@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# 使用国内清华 PyPI 镜像源加速安装 Python 依赖（避免下载大包超时）
+# 使用国内清华 PyPI 镜像源加速安装 Python 依赖
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
 
@@ -28,6 +28,7 @@ COPY --from=frontend-builder /frontend/dist ./dist
 # 创建持久化数据目录
 RUN mkdir -p /app/data
 
-EXPOSE 5183
+ENV PORT=5185
+EXPOSE 5185
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "5183"]
+CMD ["python", "app.py"]

@@ -4,22 +4,18 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from app.clients.embedding_client import EmbeddingClient
 from app.clients.parser_client import ParserClient, save_parsed_json
 from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.services.chunk_service import ChunkService
-from app.services.vector_service import VectorService
 
 
 class DocumentService:
-    def __init__(self, db: Database, settings: Settings, vector_service: VectorService):
+    def __init__(self, db: Database, settings: Settings):
         self.db = db
         self.settings = settings
         self.parser = ParserClient(settings)
         self.chunker = ChunkService(settings)
-        self.embedder = EmbeddingClient(settings)
-        self.vector_service = vector_service
 
     def create_document(self, filename: str, mime_type: str | None, file_obj) -> dict[str, Any]:
         doc_id = f"doc_{uuid.uuid4().hex[:12]}"
@@ -141,7 +137,6 @@ class DocumentService:
                     "UPDATE documents SET status = ?, parsed_path = ?, error = NULL, updated_at = ? WHERE id = ?",
                     ("parsed", str(parsed_path), utc_now(), doc_id),
                 )
-            self.vector_service.delete_by_doc_id(doc_id)
             return {"doc_id": doc_id, "status": "parsed", "chunk_count": len(drafts)}
         except Exception as exc:
             self._update_doc_status(doc_id, "failed", str(exc))
@@ -152,31 +147,11 @@ class DocumentService:
         chunks = self.get_chunks(doc_id)
         if not chunks:
             raise ValueError("Document has no chunks. Parse it before indexing.")
-        self._update_doc_status(doc_id, "indexing")
-        try:
-            embeddings = await self.embedder.embed_batch([chunk["content"] for chunk in chunks])
-            records = []
-            for chunk, embedding in zip(chunks, embeddings):
-                metadata = {
-                    **chunk.get("metadata", {}),
-                    "doc_id": doc_id,
-                    "doc_title": doc["title"],
-                    "chunk_id": chunk["id"],
-                    "page_no": chunk.get("page_no") or 0,
-                    "section_title": chunk.get("section_title") or "",
-                }
-                records.append({"id": chunk["id"], "content": chunk["content"], "embedding": embedding, "metadata": metadata})
-            self.vector_service.delete_by_doc_id(doc_id)
-            count = self.vector_service.upsert_chunks(records)
-            self._update_doc_status(doc_id, "indexed")
-            return {"doc_id": doc_id, "status": "indexed", "indexed_count": count}
-        except Exception as exc:
-            self._update_doc_status(doc_id, "failed", str(exc))
-            raise
+        self._update_doc_status(doc_id, "indexed")
+        return {"doc_id": doc_id, "status": "indexed", "indexed_count": len(chunks)}
 
     def delete_document(self, doc_id: str) -> None:
         doc = self.get_document(doc_id)
-        self.vector_service.delete_by_doc_id(doc_id)
         with self.db.connect() as conn:
             conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
             conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))

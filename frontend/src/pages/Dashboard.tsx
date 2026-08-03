@@ -73,7 +73,7 @@ export function Dashboard() {
       <div style={{ marginBottom: 24 }}>
         <Typography.Title level={3} style={{ margin: 0, color: '#1f2937' }}>工作台概览</Typography.Title>
         <Typography.Text type="secondary">
-          CDSS 知识生产平台 — 共 {documents.total} 份文档，{totalNodes} 个图谱实体，{chunks.total} 个向量切片
+          CDSS 知识生产平台 — 共 {documents.total} 份文档，{totalNodes} 个图谱实体，{knowledge.total} 条知识档案
         </Typography.Text>
       </div>
 
@@ -87,7 +87,7 @@ export function Dashboard() {
               valueStyle={{ color: '#1f2937', fontWeight: 600 }}
             />
             <div style={{ marginTop: 12, fontSize: 12, color: '#6b7280' }}>
-              已索引 {documents.indexed} 份
+              已解析 {documents.indexed} 份
             </div>
           </Card>
         </Col>
@@ -107,13 +107,13 @@ export function Dashboard() {
         <Col span={6}>
           <Card bordered={false} style={{ height: '100%' }}>
             <Statistic 
-              title={<span style={{ color: '#6b7280' }}>向量切片 (Chunks)</span>} 
-              value={chunks.total}
+              title={<span style={{ color: '#6b7280' }}>知识档案 (条)</span>} 
+              value={knowledge.total}
               prefix={<DatabaseOutlined style={{ color: '#8b5cf6', marginRight: 8 }} />} 
               valueStyle={{ color: '#1f2937', fontWeight: 600 }}
             />
             <div style={{ marginTop: 12, fontSize: 12, color: '#6b7280' }}>
-              知识条目 {knowledge.total} 条
+              对应模板 {templates.total} 个
             </div>
           </Card>
         </Col>

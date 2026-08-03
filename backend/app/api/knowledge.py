@@ -3,8 +3,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from app.api.deps import get_document_service, get_vector_service
-from app.clients.embedding_client import EmbeddingClient
+from app.api.deps import get_document_service
 from app.core.config import get_settings
 from app.db.database import get_db
 from app.schemas.knowledge import (
@@ -17,13 +16,12 @@ from app.schemas.knowledge import (
 )
 from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
-from app.services.vector_service import VectorService
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
 
 
 def get_knowledge_center_service() -> KnowledgeCenterService:
-    return KnowledgeCenterService(get_db(), get_settings(), get_vector_service())
+    return KnowledgeCenterService(get_db(), get_settings())
 
 
 @router.post("/templates", response_model=TemplateOut)
@@ -127,21 +125,27 @@ class SearchRequest(BaseModel):
 @router.post("/search")
 async def search_knowledge(
     payload: SearchRequest,
-    vector_service: VectorService = Depends(get_vector_service),
 ):
-    """Vector similarity search across indexed knowledge."""
-    settings = get_settings()
-    embedder = EmbeddingClient(settings)
-    try:
-        query_embedding = await embedder.embed(payload.query)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Embedding failed: {exc}") from exc
-
-    filters = {}
-    if payload.source_type:
-        filters["source_type"] = payload.source_type
-
-    results = vector_service.search(query_embedding, top_k=payload.top_k, filters=filters)
+    """Keyword search across stored knowledge and text chunks."""
+    db = get_db()
+    results = []
+    like_term = f"%{payload.query}%"
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT id, doc_title, content, page_no, section_title FROM chunks WHERE content LIKE ? LIMIT ?",
+            (like_term, payload.top_k)
+        ).fetchall()
+        for row in rows:
+            results.append({
+                "id": row["id"],
+                "content": row["content"],
+                "score": 1.0,
+                "metadata": {
+                    "doc_title": row["doc_title"],
+                    "page_no": row["page_no"],
+                    "section_title": row["section_title"],
+                }
+            })
     return {
         "query": payload.query,
         "trace_id": uuid.uuid4().hex[:16],

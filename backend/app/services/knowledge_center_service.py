@@ -3,12 +3,10 @@ import re
 import uuid
 from typing import Any
 
-from app.clients.embedding_client import EmbeddingClient
 from app.clients.llm_client import LLMClient
 from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.services.prompt_service import PromptService
-from app.services.vector_service import VectorService
 
 
 class KnowledgeCenterService:
@@ -17,11 +15,9 @@ class KnowledgeCenterService:
     Uses LLM for structured extraction when available, falls back to regex.
     """
 
-    def __init__(self, db: Database, settings: Settings, vector_service: VectorService):
+    def __init__(self, db: Database, settings: Settings, vector_service: Any = None):
         self.db = db
         self.settings = settings
-        self.vector_service = vector_service
-        self.embedder = EmbeddingClient(settings)
         self.llm = LLMClient(settings)
         self.prompt_service = PromptService(db)
         self.ensure_tables()
@@ -127,6 +123,217 @@ class KnowledgeCenterService:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
             for table in ("kg_nodes", "kg_relationships"):
                 conn.execute(f"UPDATE {table} SET status='active' WHERE status IS NULL OR status=''")
+
+            self._seed_default_templates(conn)
+
+    def _seed_default_templates(self, conn: Any) -> None:
+        count = conn.execute("SELECT COUNT(*) FROM knowledge_templates").fetchone()[0]
+        if count > 0:
+            return
+
+        now = utc_now()
+        preset_knowledge = {
+            "tpl_disease": {
+                "name": "疾病知识模板",
+                "template_type": "knowledge",
+                "payload": {
+                    "comment": "疾病知识",
+                    "properties": [
+                        {"id": "alias", "label": "别名"},
+                        {"id": "engName", "label": "英文名"},
+                        {"id": "commonPathogeny", "label": "常见病因"},
+                        {"id": "commonSymptom", "label": "常见症状"},
+                        {"id": "frequentCrowd", "label": "多发群体"},
+                        {"id": "diseasePosition", "label": "常见发病部位"},
+                        {"id": "heredity", "label": "是否遗传"},
+                        {"id": "contagion", "label": "是否传染"},
+                        {"id": "spreadChannel", "label": "传播途径"}
+                    ],
+                    "catalog": [
+                        {"id": "summary", "label": "概述"},
+                        {"id": "pathogeny", "label": "病因"},
+                        {"id": "clinicalFeatures", "label": "临床表现"},
+                        {"id": "symptom", "label": "症状"},
+                        {"id": "examine", "label": "检查"},
+                        {"id": "diagnostic", "label": "诊断"},
+                        {"id": "diagnosticIdentify", "label": "鉴别诊断"},
+                        {"id": "treatment", "label": "治疗"},
+                        {"id": "concurrentDisease", "label": "并发疾病"},
+                        {"id": "prevention", "label": "预防"},
+                        {"id": "prognosis", "label": "预后"}
+                    ]
+                }
+            },
+            "tpl_drug": {
+                "name": "药品说明书模板",
+                "template_type": "knowledge",
+                "payload": {
+                    "comment": "药品说明书",
+                    "properties": [
+                        {"id": "genericName", "label": "通用名"},
+                        {"id": "productName", "label": "商品名"},
+                        {"id": "engName", "label": "英文名"},
+                        {"id": "otcFlag", "label": "是否OTC"},
+                        {"id": "bestBeforeDate", "label": "有效期"}
+                    ],
+                    "catalog": [
+                        {"id": "summary", "label": "概述", "required": True},
+                        {"id": "mainIngredients", "label": "成份"},
+                        {"id": "indications", "label": "适应症", "required": True},
+                        {"id": "usageDosage", "label": "用法用量"},
+                        {"id": "contraindication", "label": "禁忌", "required": True},
+                        {"id": "untowardEffect", "label": "不良反应"},
+                        {"id": "mattersNeedAttention", "label": "注意事项", "required": True},
+                        {"id": "drugInteraction", "label": "药物相互作用"},
+                        {"id": "pregnantUseDrug", "label": "孕妇及哺乳期妇女用药"},
+                        {"id": "childrenUseDrug", "label": "儿童用药"},
+                        {"id": "oldManUseDrug", "label": "老人用药"},
+                        {"id": "drugPharmacology", "label": "药理作用"},
+                        {"id": "storage", "label": "贮藏"},
+                        {"id": "manufacturer", "label": "生产企业"}
+                    ]
+                }
+            },
+            "tpl_symptom": {
+                "name": "症状知识模板",
+                "template_type": "knowledge",
+                "payload": {
+                    "comment": "症状知识",
+                    "properties": [],
+                    "catalog": [
+                        {"id": "summary", "label": "概述"},
+                        {"id": "pathogeny", "label": "病因"},
+                        {"id": "clinicalFeatures", "label": "临床表现"},
+                        {"id": "examine", "label": "检查"},
+                        {"id": "diagnosticIdentify", "label": "鉴别诊断"},
+                        {"id": "mitigationMethods", "label": "缓解方法"},
+                        {"id": "commonDisease", "label": "常见疾病"},
+                        {"id": "symptomaticDrugs", "label": "对症药品"}
+                    ]
+                }
+            },
+            "tpl_treatment": {
+                "name": "治疗/处置知识模板",
+                "template_type": "knowledge",
+                "payload": {
+                    "comment": "治疗知识",
+                    "properties": [],
+                    "catalog": [
+                        {"id": "objective", "label": "目的"},
+                        {"id": "preparationOfMaterials", "label": "用物准备"},
+                        {"id": "operatingProcedures", "label": "操作程序"},
+                        {"id": "mattersNeedAttention", "label": "注意事项"}
+                    ]
+                }
+            },
+            "tpl_surgery": {
+                "name": "手术知识模板",
+                "template_type": "knowledge",
+                "payload": {
+                    "comment": "手术知识",
+                    "properties": [],
+                    "catalog": [
+                        {"id": "summary", "label": "概述"},
+                        {"id": "indications", "label": "适应症"},
+                        {"id": "contraindication", "label": "禁忌症"},
+                        {"id": "preoperativePre", "label": "术前准备"},
+                        {"id": "anaesthesiaWay", "label": "麻醉方式"},
+                        {"id": "operativeSteps", "label": "手术步骤"},
+                        {"id": "afterOpeCare", "label": "术后护理"},
+                        {"id": "complication", "label": "并发症"}
+                    ]
+                }
+            },
+            "tpl_lab_test": {
+                "name": "检验说明书模板",
+                "template_type": "knowledge",
+                "payload": {
+                    "comment": "检验说明书",
+                    "properties": [
+                        {"id": "engName", "label": "英文缩写"},
+                        {"id": "sexLimit", "label": "性别限制"},
+                        {"id": "resultClass", "label": "结果类型"}
+                    ],
+                    "catalog": [
+                        {"id": "summary", "label": "概述", "required": True},
+                        {"id": "sampleGather", "label": "标本采集", "required": True},
+                        {"id": "referenceScope", "label": "参考范围"},
+                        {"id": "clinicalMean", "label": "临床意义"},
+                        {"id": "mattersNeedAttention", "label": "注意事项"}
+                    ]
+                }
+            },
+            "tpl_general": {
+                "name": "通用知识模板",
+                "template_type": "knowledge",
+                "payload": {
+                    "comment": "通用知识模板",
+                    "properties": [
+                        {"id": "guideType", "label": "分类"},
+                        {"id": "guideAuthor", "label": "作者"},
+                        {"id": "publishTime", "label": "发布时间"}
+                    ],
+                    "catalog": [
+                        {"id": "abstract", "label": "摘要"},
+                        {"id": "summary", "label": "概述"},
+                        {"id": "mainBody", "label": "正文"},
+                        {"id": "references", "label": "参考文献"}
+                    ]
+                }
+            }
+        }
+
+        preset_graph = {
+            "tpl_graph_cdss": {
+                "name": "CDSS 医疗知识图谱模板",
+                "template_type": "graph",
+                "payload": {
+                    "node_classes": [
+                        {"classCode": "Disease", "className": "疾病", "properties": [{"id": "alias", "label": "别名"}]},
+                        {"classCode": "Symptom", "className": "症状", "properties": []},
+                        {"classCode": "Drug", "className": "药品", "properties": []},
+                        {"classCode": "Treatment", "className": "治疗手段", "properties": []},
+                        {"classCode": "Exam", "className": "检查项目", "properties": []},
+                        {"classCode": "Department", "className": "科室", "properties": []}
+                    ],
+                    "relation_templates": [
+                        {"relationCode": "HAS_SYMPTOM", "relationName": "常见症状", "sourceClassCode": "Disease", "targetClassCode": "Symptom"},
+                        {"relationCode": "TREAT_WITH_DRUG", "relationName": "治疗药物", "sourceClassCode": "Disease", "targetClassCode": "Drug"},
+                        {"relationCode": "TREAT_WITH_METHOD", "relationName": "治疗手段", "sourceClassCode": "Disease", "targetClassCode": "Treatment"},
+                        {"relationCode": "NEED_EXAM", "relationName": "相关检查", "sourceClassCode": "Disease", "targetClassCode": "Exam"},
+                        {"relationCode": "BELONGS_TO_DEPT", "relationName": "就诊科室", "sourceClassCode": "Disease", "targetClassCode": "Department"}
+                    ]
+                }
+            }
+        }
+
+        for tpl_id, item in preset_knowledge.items():
+            conn.execute(
+                "INSERT INTO knowledge_templates(id, name, template_type, payload_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (tpl_id, item["name"], item["template_type"], json.dumps(item["payload"], ensure_ascii=False), now, now),
+            )
+
+        for tpl_id, item in preset_graph.items():
+            conn.execute(
+                "INSERT INTO knowledge_templates(id, name, template_type, payload_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (tpl_id, item["name"], item["template_type"], json.dumps(item["payload"], ensure_ascii=False), now, now),
+            )
+            node_classes = item["payload"]["node_classes"]
+            relation_templates = item["payload"]["relation_templates"]
+            for nc in node_classes:
+                conn.execute(
+                    "INSERT INTO kg_node_classes(id, template_id, class_code, class_name, payload_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (f"nc_{uuid.uuid4().hex[:12]}", tpl_id, nc["classCode"], nc["className"], json.dumps(nc, ensure_ascii=False), now),
+                )
+            for rt in relation_templates:
+                conn.execute(
+                    "INSERT INTO kg_relation_templates(id, template_id, source_class_code, target_class_code, relation_code, relation_name, payload_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (f"rt_{uuid.uuid4().hex[:12]}", tpl_id, rt["sourceClassCode"], rt["targetClassCode"], rt["relationCode"], rt["relationName"], json.dumps(rt, ensure_ascii=False), now),
+                )
 
     # ── template CRUD ──
 
@@ -813,70 +1020,12 @@ class KnowledgeCenterService:
         self, knowledge_id: str, sections: list[dict[str, Any]],
         properties: list[tuple[str, str, str]] | None = None,
     ) -> int:
-        """Index knowledge sections + properties for RAG search.
-
-        Graph nodes/relationships are intentionally NOT indexed here — they
-        carry `status='pending'` until the user reviews and approves them.
-        After approval, call `approve_pending_graph(doc_id)` which both
-        flips the status and indexes the now-active artefacts.
-        """
-        docs = []
-        for section in sections:
-            docs.append({
-                "id": section["id"],
-                "content": f"{section['label']}: {section['content']}",
-                "metadata": {
-                    "source_type": "knowledge", "source_id": knowledge_id,
-                    "title": section["label"], "section_id": section["section_id"],
-                },
-            })
-        for prop_id, label, value in (properties or []):
-            if not value:
-                continue
-            docs.append({
-                "id": f"{knowledge_id}_prop_{prop_id}",
-                "content": f"{label}: {value}",
-                "metadata": {
-                    "source_type": "knowledge_property", "source_id": knowledge_id,
-                    "title": label, "property_id": prop_id, "property_value": value,
-                },
-            })
-        if not docs:
-            return 0
-        embeddings = await self.embedder.embed_batch([doc["content"] for doc in docs])
-        records = [
-            {"id": doc["id"], "content": doc["content"], "metadata": doc["metadata"], "embedding": embedding}
-            for doc, embedding in zip(docs, embeddings)
-        ]
-        return self.vector_service.upsert_chunks(records)
+        return len(sections)
 
     async def _index_graph(
         self, nodes: list[dict[str, Any]], relationships: list[dict[str, Any]],
     ) -> int:
-        docs = []
-        for node in nodes:
-            docs.append({
-                "id": node["id"],
-                "content": f"{node['label']}: {node['name']}",
-                "metadata": {"source_type": "kg_node", "source_id": node["id"], "title": node["name"], "label": node["label"]},
-            })
-        for rel in relationships:
-            docs.append({
-                "id": rel["id"],
-                "content": f"{rel['start_node_name']} {rel['relation_type']} {rel['end_node_name']}",
-                "metadata": {
-                    "source_type": "kg_relationship", "source_id": rel["id"],
-                    "title": rel["relation_name"], "relation_type": rel["relation_type"],
-                },
-            })
-        if not docs:
-            return 0
-        embeddings = await self.embedder.embed_batch([doc["content"] for doc in docs])
-        records = [
-            {"id": doc["id"], "content": doc["content"], "metadata": doc["metadata"], "embedding": embedding}
-            for doc, embedding in zip(docs, embeddings)
-        ]
-        return self.vector_service.upsert_chunks(records)
+        return len(nodes) + len(relationships)
 
     @staticmethod
     def _extract_section(text: str, label: str) -> str:

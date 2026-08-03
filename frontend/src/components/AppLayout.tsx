@@ -68,8 +68,7 @@ export function AppLayout() {
               label: '知识资产库',
               children: [
                 { key: 'knowledge-data/graph', icon: <NodeIndexOutlined />, label: <Link to="/knowledge-data/graph">图谱节点实例</Link> },
-                { key: 'knowledge-data/structured', icon: <DatabaseOutlined />, label: <Link to="/knowledge-data/structured">结构化档案库</Link> },
-                { key: 'knowledge-data/vector', icon: <AppstoreOutlined />, label: <Link to="/knowledge-data/vector">向量索引库</Link> }
+                { key: 'knowledge-data/structured', icon: <DatabaseOutlined />, label: <Link to="/knowledge-data/structured">结构化档案库</Link> }
               ]
             },
 

@@ -6,8 +6,14 @@ export default defineConfig({
   server: {
     port: 5185,
     proxy: {
-      '/api': 'http://localhost:5183',
-      '/health': 'http://localhost:5183'
+      '/api': {
+        target: 'http://127.0.0.1:5183',
+        changeOrigin: true
+      },
+      '/health': {
+        target: 'http://127.0.0.1:5183',
+        changeOrigin: true
+      }
     }
   }
 });

@@ -74,7 +74,6 @@ try {
         "--exclude=frontend/dist",
         "--exclude=.venv",
         "--exclude=backend/.venv",
-        "--exclude=backend/data",
         "--exclude=*.pyc",
         "--exclude=*.stackdump",
         "--exclude=output.log",
@@ -164,22 +163,22 @@ else
 fi
 
 echo "==> Using compose command: $DOCKER_COMPOSE_CMD"
-echo "==> Building Docker image and starting container (Port 5183)..."
+echo "==> Building Docker image and starting container (Port 5185)..."
 $DOCKER_COMPOSE_CMD up --build -d
 
 echo "==> Checking container status:"
 $DOCKER_COMPOSE_CMD ps
 
-echo "==> Service Health Check (http://localhost:5183/health):"
+echo "==> Service Health Check (http://localhost:5185/health):"
 sleep 3
 if command -v curl &>/dev/null; then
-    curl -s http://localhost:5183/health || echo "Health check ping complete"
+    curl -s http://localhost:5185/health || echo "Health check ping complete"
 fi
 
 echo ""
 echo "=========================================================="
 echo " Deployment Complete!"
-echo " Access URL: http://192.168.8.94:5183"
+echo " Access URL: http://192.168.8.94:5185"
 echo "=========================================================="
 '@
 

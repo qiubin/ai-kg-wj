@@ -1,51 +1,33 @@
 # Zoe CDSS Knowledge
 
-一个面向知识生产的工程平台：React + TypeScript 前端，Python FastAPI 后端，网站爬取适配层，云端文档解析，SQLite 元数据，本地/Chroma 向量索引，知识模板管理，结构化知识抽取，图谱数据生成。
+一个面向医疗知识生产的工程平台：React + TypeScript 前端，Python FastAPI 后端，云端/本地文档解析适配，SQLite 数据库，知识模板管理，结构化知识抽取，图谱数据生成与人机审核。
 
-## 已实现范围
+---
 
-- 文档上传
-- 云端解析 API 适配层
-- 本地解析 fallback，支持 txt/md/csv/json/pdf/docx 的基础解析
-- 文档切片
-- Embedding 适配层
-- 本地 hash embedding fallback，支持中文字符和 bigram，用于无外部 API 时验证闭环
-- 向量索引
-  - 优先使用 Chroma 持久化向量库
-  - 未安装 Chroma 时自动使用本地 JSON 向量索引 fallback
-- RAG 检索
-- RAG 问答
-- 引用来源
-- trace_id
-- 查询日志
-- 检索验证用例
-- React 管理端页面
+## 核心功能与架构
 
-## 暂不包含
+- **文档管理与解析**：支持 TXT / MD / CSV / JSON / PDF / DOCX 文档上传、解析与智能切片。
+- **知识模板管理**：内置 8 大预置结构化知识与图谱抽取模板（疾病知识、药品说明书、症状知识、治疗处置、手术知识、检验检查说明书、通用知识及 CDSS 医疗图谱模板）。
+- **结构化抽取与图谱生成**：利用 LLM 自动提取实体、关系与知识结构，提供人机协同 (Human-in-the-Loop) 审核工作流。
+- **轻量化设计**：无额外向量库依赖，全面提升镜像构建与部署速度。
+- **一键打包部署**：使用统一入口，FastAPI 内置托管前端静态产物，支持全自动同步部署。
 
-- Oracle 自动同步
-- Neo4j / GraphRAG
-- 复杂权限
-- 医疗规则引擎
-- 病种解析推荐
-- 批量合理性校验
-- 业务系统正式替换
-
-这些能力建议在 MVP 验证通过后再逐步接入。
+---
 
 ## 项目结构
 
 ```text
 zoe-cdss-knowledge/
 ├── backend/
+│   ├── app.py            # 后端统一启动入口 (python app.py)
 │   ├── app/
-│   │   ├── api/          # FastAPI 路由
-│   │   ├── clients/      # 云解析、Embedding、LLM 适配层
-│   │   ├── core/         # 配置
-│   │   ├── db/           # SQLite 初始化
-│   │   ├── schemas/      # Pydantic schema
-│   │   └── services/     # 文档、切片、向量、RAG、验证服务
-│   ├── scripts/          # 自验证脚本
+│   │   ├── api/          # FastAPI 路由 (documents, knowledge, crawler, prompts, stats)
+│   │   ├── clients/      # 云解析、LLM 适配层
+│   │   ├── core/         # 配置 (config.py)
+│   │   ├── db/           # SQLite 数据库管理 (database.py)
+│   │   ├── schemas/      # Pydantic 类型 Schema
+│   │   └── services/     # 文档解析、切片、知识中心、提示词服务
+│   ├── data/             # SQLite 数据库与解析数据存储
 │   ├── requirements.txt
 │   └── .env.example
 ├── frontend/
@@ -56,151 +38,73 @@ zoe-cdss-knowledge/
 │   │   └── types/
 │   ├── package.json
 │   └── .env.example
-└── docker-compose.yml
+├── Dockerfile            # 前后端一体化多阶段构建 Dockerfile
+├── docker-compose.yml     # 容器编排文件
+├── deploy.bat            # Windows 本地一键部署脚本
+└── deploy.ps1            # 自动化同步部署 PowerShell 脚本
 ```
 
-## 后端启动
+---
+
+## 本地开发启动
+
+### 1. 后端启动
 
 ```bash
 cd backend
 python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\\Scripts\\activate
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+# 直接运行 app.py 启动服务
+python app.py
 ```
 
-访问：
+服务接口与文档：
+* API 健康检查：`http://localhost:5185/health` (或 8000)
+* Swagger API 文档：`http://localhost:5185/docs`
 
-```text
-http://localhost:8000/health
-http://localhost:8000/docs
-```
+---
 
-## 前端启动
+### 2. 前端启动
 
 ```bash
 cd frontend
 npm install
 cp .env.example .env
+
+# 启动开发服务器
 npm run dev
 ```
 
-访问：
+前端网页访问地址：
+* `http://localhost:5185`
 
-```text
-http://localhost:5173
-```
+---
 
-## 云端解析 API 配置
+## 服务器一键部署
 
-后端复制 `.env.example` 为 `.env`，配置：
+项目中已配置自动化打包、SSH 传输与 Docker 容器更新脚本：
 
-```env
-PARSER_API_URL=https://your-parser-api/parse
-PARSER_API_KEY=your-key
-```
+直接在项目根目录下**双击运行 `deploy.bat`**：
 
-云解析 API 适配契约：
+1. 脚本会自动打包本地代码与 `backend/data` 数据库及解析产物。
+2. 自动上传至目标服务器 (`192.168.8.94`) 的 `/zoesoft/zoe-cdss-knowledge` 目录。
+3. 在服务器上通过 Docker Compose 一键启动前后端统一应用。
 
-请求：multipart form，字段名为 `file`。
+部署完成后访问：
+* **`http://192.168.8.94:5185`**
 
-返回支持三种格式之一：
+---
 
-```json
-{"markdown":"# 标题\n内容"}
-```
+## LLM 配置说明
 
-```json
-{"text":"纯文本内容"}
-```
-
-```json
-{"pages":[{"page_no":1,"text":"第一页文本","tables":[]}]}
-```
-
-如果不配置 `PARSER_API_URL`，后端会使用本地 fallback，方便先验证 MVP 闭环。
-
-## Embedding 与 LLM 配置
-
-不配置外部接口也能运行：
-
-- Embedding：使用本地 hash embedding fallback
-- LLM：使用抽取式回答 fallback
-
-配置外部 API：
+后端复制 `.env.example` 为 `.env`，配置大模型 API 密钥：
 
 ```env
-EMBEDDING_API_URL=https://your-embedding-api
-EMBEDDING_API_KEY=your-key
-EMBEDDING_MODEL=your-embedding-model
-
+# LLM 接口配置（按 OpenAI Chat Completions 兼容格式调用）
 LLM_API_URL=https://your-openai-compatible-chat-api
 LLM_API_KEY=your-key
-LLM_MODEL=your-chat-model
+LLM_MODEL=doubao-seed-2.0-pro
 ```
-
-LLM 接口按 OpenAI Chat Completions 兼容格式调用。
-
-## API 列表
-
-```text
-GET  /health
-GET  /api/config
-
-POST /api/documents/upload
-GET  /api/documents
-GET  /api/documents/{doc_id}
-POST /api/documents/{doc_id}/parse
-POST /api/documents/{doc_id}/index
-GET  /api/documents/{doc_id}/chunks
-DELETE /api/documents/{doc_id}
-
-POST /api/rag/search
-POST /api/rag/ask
-
-POST /api/eval/cases
-GET  /api/eval/cases
-POST /api/eval/run
-```
-
-## 自验证
-
-后端包含一个端到端自验证脚本，会自动执行：
-
-```text
-健康检查 → 上传示例文档 → 解析 → 切片 → 索引 → 检索 → 问答 → 新增验证用例 → 运行验证
-```
-
-运行：
-
-```bash
-cd backend
-python scripts/e2e_smoke.py
-```
-
-看到 `E2E_OK_RELEVANCE_OK` 即通过。
-
-## Docker Compose
-
-```bash
-docker compose up --build
-```
-
-启动后：
-
-- 前端：http://localhost:5173
-- 后端：http://localhost:8000
-
-## 后续建议
-
-MVP 跑通后，建议按这个顺序扩展：
-
-1. 接真实云解析 API
-2. 接真实 Embedding 和 LLM
-3. 把本地向量索引切换为 Chroma / Qdrant
-4. 增加 Excel/CSV 结构化知识导入
-5. 增加 Oracle 只读同步
-6. 增加合理性校验接口
-7. 增加病种解析和辅助推荐
-8. 最后再接 Neo4j / GraphRAG

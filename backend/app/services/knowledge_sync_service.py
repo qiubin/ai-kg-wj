@@ -1,18 +1,12 @@
 from typing import Any
 
-from app.clients.embedding_client import EmbeddingClient
 from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.services.knowledge_center_service import KnowledgeCenterService
-from app.services.vector_service import VectorService
 
 
 class KnowledgeSyncService:
-    """Small sampled sync service for validation runs.
-
-    Graph template tables are loaded without sampling. Business data tables are
-    sampled by caller-provided limit so tests and demos do not pull full CDSS data.
-    """
+    """Small sampled sync service for validation runs."""
 
     TABLES = {
         "graph_template": ["zycdss.neo4j_node_class", "zycdss.neo4j_node_relation"],
@@ -20,13 +14,11 @@ class KnowledgeSyncService:
         "knowledge": ["zycdss.k_knowledge"],
     }
 
-    def __init__(self, db: Database, settings: Settings, vector_service: VectorService, oracle_client: Any):
+    def __init__(self, db: Database, settings: Settings, oracle_client: Any):
         self.db = db
         self.settings = settings
-        self.vector_service = vector_service
         self.oracle_client = oracle_client
-        self.embedder = EmbeddingClient(settings)
-        KnowledgeCenterService(db, settings, vector_service).ensure_tables()
+        KnowledgeCenterService(db, settings).ensure_tables()
 
     async def sync(self, scope: str = "all", sample_limit: int = 200) -> dict[str, Any]:
         scopes = ["graph_template", "graph_data", "knowledge"] if scope == "all" else [scope]
@@ -47,7 +39,6 @@ class KnowledgeSyncService:
             counts["kg_relationships"] = self._store_relationships(rows_by_table["zycdss.neo4j_relationship"])
         if "zycdss.k_knowledge" in rows_by_table:
             counts["knowledge_items"] = self._store_knowledge(rows_by_table["zycdss.k_knowledge"])
-        await self._index_sampled_data()
         return {"status": "success", "counts": counts}
 
     def _store_node_classes(self, rows: list[dict[str, Any]]) -> int:
@@ -171,62 +162,6 @@ class KnowledgeSyncService:
                     ),
                 )
         return len(rows)
-
-    async def _index_sampled_data(self) -> None:
-        records = []
-        with self.db.connect() as conn:
-            for row in conn.execute("SELECT id, title, content_json FROM knowledge_items").fetchall():
-                data = self.db.json_loads(row["content_json"], {})
-                records.append(
-                    {
-                        "id": f"knowledge_{row['id']}",
-                        "content": f"{row['title']}\n{data.get('text') or data.get('raw')}",
-                        "metadata": {"source_type": "knowledge", "source_table": "zycdss.k_knowledge", "source_id": row["id"], "title": row["title"]},
-                    }
-                )
-            for row in conn.execute("SELECT id, label, name FROM kg_nodes").fetchall():
-                records.append(
-                    {
-                        "id": f"kg_node_{row['id']}",
-                        "content": f"{row['label']}: {row['name']}",
-                        "metadata": {"source_type": "kg_node", "source_table": "zycdss.neo4j_node", "source_id": row["id"], "title": row["name"]},
-                    }
-                )
-            for row in conn.execute("SELECT id, relation_type, start_node_name, end_node_name FROM kg_relationships").fetchall():
-                records.append(
-                    {
-                        "id": f"kg_relationship_{row['id']}",
-                        "content": f"{row['start_node_name']} {row['relation_type']} {row['end_node_name']}",
-                        "metadata": {
-                            "source_type": "kg_relationship",
-                            "source_table": "zycdss.neo4j_relationship",
-                            "source_id": row["id"],
-                            "title": row["relation_type"],
-                        },
-                    }
-                )
-            for row in conn.execute("SELECT id, relation_name, relation_code FROM kg_relation_templates").fetchall():
-                records.append(
-                    {
-                        "id": f"kg_template_{row['id']}",
-                        "content": f"{row['relation_code']}: {row['relation_name']}",
-                        "metadata": {
-                            "source_type": "kg_template",
-                            "source_table": "zycdss.neo4j_node_relation",
-                            "source_id": row["id"],
-                            "title": row["relation_name"],
-                        },
-                    }
-                )
-        if not records:
-            return
-        embeddings = await self.embedder.embed_batch([record["content"] for record in records])
-        self.vector_service.upsert_chunks(
-            [
-                {"id": record["id"], "content": record["content"], "metadata": record["metadata"], "embedding": embedding}
-                for record, embedding in zip(records, embeddings)
-            ]
-        )
 
     @staticmethod
     def _value(row: dict[str, Any], *keys: str) -> Any:
