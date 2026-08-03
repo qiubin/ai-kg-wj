@@ -1,0 +1,110 @@
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: #f0f2f5; 
+}
+
+/* Base App Layout */
+.app-shell {
+  min-height: 100vh;
+}
+
+/* Sider customization */
+.app-sider {
+  border-right: 1px solid #f0f0f0;
+}
+
+.logo {
+  height: 64px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 24px;
+  font-weight: 700;
+  font-size: 16px;
+  color: #fff;
+}
+
+/* Header customization */
+.app-header {
+  display: flex;
+  align-items: center;
+  background: #fff;
+  border-bottom: 1px solid #f0f0f0;
+  padding: 0 24px;
+  height: 64px !important;
+}
+
+.app-content {
+  padding: 16px;
+}
+
+.ant-layout {
+  background: transparent !important;
+}
+
+/* Utility classes */
+.text-secondary {
+  color: #6B7280;
+}
+
+/* Slim elegant scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Custom Sidebar Tree Styles */
+.sidebar-tree .ant-tree-treenode {
+  padding: 2px 0 !important; /* Decrease vertical spacing */
+}
+
+.sidebar-tree .ant-tree-switcher {
+  width: 14px !important; /* Reduce width of the expand/collapse icon area */
+  line-height: 24px !important;
+}
+
+.sidebar-tree .ant-tree-indent-unit {
+  width: 10px !important; /* Reduce indentation */
+}
+
+.sidebar-tree .ant-tree-node-content-wrapper {
+  line-height: 24px !important; /* Normal height */
+  min-height: 24px !important;
+  border-radius: 6px !important;
+}
+
+.sidebar-tree .ant-tree-title {
+  font-size: 14px; /* Standard text size */
+}
+
+/* Borderless Table for RAGFlow Aesthetic */
+.borderless-table .ant-table-thead > tr > th {
+  background: transparent !important;
+  border-bottom: 1px solid #f0f0f0 !important;
+  color: #64748b !important;
+  font-weight: 500 !important;
+}
+
+.borderless-table .ant-table-tbody > tr > td {
+  border-bottom: 1px solid #f8fafc !important;
+}
+
+.borderless-table .ant-table-tbody > tr:hover > td {
+  background: #f1f5f9 !important;
+}

@@ -1,0 +1,336 @@
+"""Prompt configuration and assembly service.
+
+Supports two levels:
+- Global defaults: stored in `prompt_configs` table (key-value)
+- Template-level overrides: stored in template payload under `prompt_config`
+
+Final prompt = global default ← template override ← runtime context
+"""
+
+import json
+from typing import Any
+
+from app.db.database import Database, utc_now
+
+# ── Built-in defaults (used when nothing is configured) ──
+
+DEFAULT_KNOWLEDGE_SYSTEM = (
+    "你是一个精确的中文医学知识提取助手。你的任务是从医学文档中提取结构化知识。\n"
+    "规则：\n"
+    "1. 只从原文中提取信息，不要编造或推测原文没有的内容\n"
+    "2. 如果无法从文档中确定某个字段的值，请留空（空字符串）\n"
+    "3. 优先从表格（[TABLE] 标记）中提取，正文作为补充\n"
+    "4. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
+)
+
+DEFAULT_KNOWLEDGE_INSTRUCTION = (
+    "从下方文档中提取结构化知识，严格按 JSON 格式返回。\n\n"
+    "返回结构：\n"
+    '{{"properties": {{<prop_id>: "<value>", ...}}, "content": {{<section_id>: "<text>", ...}}}}\n\n'
+    "要求：\n"
+    "- properties 中的值为简短词语或短语（不超过50字）\n"
+    "- content 中的值为完整段落或多句话\n"
+    "- 所有值必须来源于原文，无法确定时留空字符串\n"
+)
+
+DEFAULT_GRAPH_SYSTEM = (
+    "你是一个精确的中文医学知识图谱提取助手。你的任务是从医学文档中提取实体和关系。\n"
+    "规则：\n"
+    "1. 只提取文档中明确提及或直接可推断的实体和关系\n"
+    "2. 实体名称必须与原文表述一致，不要自行改写\n"
+    "3. 如果无法确定某个关系，不要编造\n"
+    "4. 优先从表格（[TABLE] 标记）中提取，正文作为补充\n"
+    "5. 只返回 JSON 对象，不要使用 markdown 代码块"
+)
+
+DEFAULT_GRAPH_INSTRUCTION = (
+    "从下方文档中提取实体和关系，严格按 JSON 格式返回。\n\n"
+    "返回结构：\n"
+    '{{"nodes": [{{"label": "<实体类型>", "name": "<实体名称>"}}], '
+    '"relationships": [{{"start": "<起始实体名>", "type": "<关系类型>", "end": "<目标实体名>"}}]}}\n\n'
+    "要求：\n"
+    "- label 必须是给定的实体类型之一\n"
+    "- type 必须是给定的关系类型之一\n"
+    "- relationships 中的 start/end 必须是 nodes 中已列出的实体名称\n"
+    "- 不要提取文档中未明确提及的实体或关系\n"
+)
+
+
+class PromptService:
+    """Manages global prompt configs and assembles final prompts."""
+
+    def __init__(self, db: Database):
+        self.db = db
+        self.ensure_tables()
+
+    def ensure_tables(self) -> None:
+        with self.db.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS prompt_configs (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+
+    # ── Global config CRUD ──
+
+    def get_all_configs(self) -> dict[str, Any]:
+        """Return all global prompt configs as a dict."""
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT key, value, description FROM prompt_configs").fetchall()
+        result = {}
+        for row in rows:
+            result[row["key"]] = {
+                "value": row["value"],
+                "description": row["description"],
+            }
+        return result
+
+    def get_config(self, key: str) -> str | None:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT value FROM prompt_configs WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def save_config(self, key: str, value: str, description: str = "") -> None:
+        now = utc_now()
+        with self.db.connect() as conn:
+            conn.execute(
+                "INSERT INTO prompt_configs(key, value, description, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = ?, description = ?, updated_at = ?",
+                (key, value, description, now, value, description, now),
+            )
+
+    def save_configs_batch(self, configs: dict[str, str]) -> None:
+        """Save multiple configs at once. Keys not provided are left unchanged."""
+        now = utc_now()
+        descriptions = {
+            "knowledge_system": "知识抽取 - 系统指令（定义LLM角色和通用规则）",
+            "knowledge_instruction": "知识抽取 - 用户指令模板（定义输出格式和要求）",
+            "graph_system": "图谱抽取 - 系统指令（定义LLM角色和通用规则）",
+            "graph_instruction": "图谱抽取 - 用户指令模板（定义输出格式和要求）",
+        }
+        with self.db.connect() as conn:
+            for key, value in configs.items():
+                desc = descriptions.get(key, "")
+                conn.execute(
+                    "INSERT INTO prompt_configs(key, value, description, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = ?, description = ?, updated_at = ?",
+                    (key, value, desc, now, value, desc, now),
+                )
+
+    # ── Prompt assembly ──
+
+    def build_knowledge_prompt(
+        self,
+        template_payload: dict[str, Any],
+        prop_fields: dict[str, str],
+        section_fields: dict[str, str],
+        document_text: str,
+    ) -> tuple[str, str]:
+        """Assemble the final (system, user) prompt for knowledge extraction.
+
+        Args:
+            template_payload: The full template payload (may contain prompt_config)
+            prop_fields: {prop_id: label} mapping for properties
+            section_fields: {section_id: label} mapping for catalog sections
+            document_text: The document text to extract from
+
+        Returns:
+            (system_prompt, user_prompt) tuple
+        """
+        prompt_config = template_payload.get("prompt_config") or {}
+
+        # System prompt: template override > global config > built-in default
+        system = (
+            prompt_config.get("system")
+            or self.get_config("knowledge_system")
+            or DEFAULT_KNOWLEDGE_SYSTEM
+        )
+
+        # User instruction: template override > global config > built-in default
+        instruction = (
+            prompt_config.get("instruction")
+            or self.get_config("knowledge_instruction")
+            or DEFAULT_KNOWLEDGE_INSTRUCTION
+        )
+
+        # Build field descriptions section
+        field_desc_text = self._build_field_descriptions(
+            prompt_config, prop_fields, section_fields
+        )
+
+        # Build few-shot examples section
+        few_shot_text = self._build_few_shot(prompt_config)
+
+        # Assemble final user prompt
+        parts = [instruction]
+
+        if field_desc_text:
+            parts.append(field_desc_text)
+
+        # Always include the raw field mapping (for JSON key reference)
+        parts.append(
+            f"属性字段（共 {len(prop_fields)} 个，简短值）:\n"
+            f"{json.dumps(prop_fields, ensure_ascii=False)}\n\n"
+            f"目录章节（共 {len(section_fields)} 个，长文本）:\n"
+            f"{json.dumps(section_fields, ensure_ascii=False)}"
+        )
+
+        if few_shot_text:
+            parts.append(few_shot_text)
+
+        parts.append(f"文档内容：\n{document_text}")
+
+        user_prompt = "\n\n".join(parts)
+        return system, user_prompt
+
+    def build_graph_prompt(
+        self,
+        template_payload: dict[str, Any],
+        node_classes: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        document_text: str,
+    ) -> tuple[str, str]:
+        """Assemble the final (system, user) prompt for graph extraction.
+
+        Returns:
+            (system_prompt, user_prompt) tuple
+        """
+        prompt_config = template_payload.get("prompt_config") or {}
+
+        system = (
+            prompt_config.get("system")
+            or self.get_config("graph_system")
+            or DEFAULT_GRAPH_SYSTEM
+        )
+
+        instruction = (
+            prompt_config.get("instruction")
+            or self.get_config("graph_instruction")
+            or DEFAULT_GRAPH_INSTRUCTION
+        )
+
+        # Build entity type descriptions
+        entity_desc = self._build_entity_type_descriptions(node_classes)
+
+        # Build relation constraint descriptions
+        relation_desc = self._build_relation_descriptions(relation_templates)
+
+        # Few-shot examples
+        few_shot_text = self._build_few_shot(prompt_config)
+
+        parts = [instruction]
+
+        if entity_desc:
+            parts.append(entity_desc)
+
+        if relation_desc:
+            parts.append(relation_desc)
+
+        if few_shot_text:
+            parts.append(few_shot_text)
+
+        parts.append(f"文档内容：\n{document_text}")
+
+        user_prompt = "\n\n".join(parts)
+        return system, user_prompt
+
+    # ── Internal helpers ──
+
+    def _build_field_descriptions(
+        self,
+        prompt_config: dict[str, Any],
+        prop_fields: dict[str, str],
+        section_fields: dict[str, str],
+    ) -> str:
+        """Build detailed field description text from prompt_config.field_descriptions."""
+        field_descriptions = prompt_config.get("field_descriptions") or []
+        if not field_descriptions:
+            return ""
+
+        lines = ["字段提取说明："]
+        for fd in field_descriptions:
+            field_id = fd.get("id", "")
+            label = fd.get("label", "")
+            description = fd.get("description", "")
+            constraint = fd.get("constraint", "")
+            example_value = fd.get("example_value", "")
+
+            line = f"- {label}({field_id})"
+            if description:
+                line += f"：{description}"
+            if constraint:
+                line += f"。约束：{constraint}"
+            if example_value:
+                line += f"。示例值：{example_value}"
+            lines.append(line)
+
+        return "\n".join(lines)
+
+    @staticmethod
+    def _build_few_shot(prompt_config: dict[str, Any]) -> str:
+        """Build few-shot examples text."""
+        examples = prompt_config.get("few_shot_examples") or []
+        if not examples:
+            return ""
+
+        lines = ["参考示例："]
+        for i, ex in enumerate(examples, 1):
+            input_text = ex.get("input", "")
+            output_text = ex.get("output", "")
+            if input_text and output_text:
+                lines.append(f"\n示例 {i}：")
+                lines.append(f"输入文档片段：\n{input_text}")
+                lines.append(f"期望输出：\n{output_text}")
+
+        return "\n".join(lines) if len(lines) > 1 else ""
+
+    @staticmethod
+    def _build_entity_type_descriptions(node_classes: list[dict[str, Any]]) -> str:
+        """Build entity type descriptions with optional definitions from class config."""
+        if not node_classes:
+            return ""
+
+        lines = ["实体类型定义："]
+        for nc in node_classes:
+            code = nc.get("classCode") or nc.get("class_code") or nc.get("code") or ""
+            name = nc.get("className") or nc.get("class_name") or nc.get("name") or code
+            definition = nc.get("definition") or nc.get("description") or ""
+            examples = nc.get("examples") or ""
+
+            line = f"- {name}({code})"
+            if definition:
+                line += f"：{definition}"
+            if examples:
+                line += f"。例如：{examples}"
+            lines.append(line)
+
+        return "\n".join(lines)
+
+    @staticmethod
+    def _build_relation_descriptions(relation_templates: list[dict[str, Any]]) -> str:
+        """Build relation type descriptions with source/target constraints."""
+        if not relation_templates:
+            return ""
+
+        lines = ["关系类型定义（含约束）："]
+        for rt in relation_templates:
+            code = rt.get("relationCode") or rt.get("relation_code") or rt.get("code") or ""
+            name = rt.get("relationName") or rt.get("relation_name") or rt.get("name") or code
+            source = rt.get("sourceClassCode") or rt.get("source_class_code") or ""
+            target = rt.get("targetClassCode") or rt.get("target_class_code") or ""
+
+            line = f"- {name}({code})"
+            if source and target:
+                line += f"：{source} → {target}"
+            elif source:
+                line += f"：起始类型 {source}"
+            elif target:
+                line += f"：目标类型 {target}"
+            lines.append(line)
+
+        return "\n".join(lines)

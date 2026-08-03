@@ -1,0 +1,82 @@
+import logging
+import os
+import time
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.api.config import router as config_router
+from app.api.crawler import router as crawler_router
+from app.api.documents import router as documents_router
+from app.api.knowledge import router as knowledge_router
+from app.api.prompts import router as prompts_router
+from app.api.stats import router as stats_router
+from app.core.config import get_settings
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("zoe-cdss")
+
+settings = get_settings()
+
+app = FastAPI(title=settings.app_name, version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    if request.url.path != "/health":
+        logger.info("%s %s → %d (%.0fms)", request.method, request.url.path, response.status_code, elapsed_ms)
+    return response
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "app": settings.app_name, "version": "1.0.0"}
+
+
+app.include_router(config_router, prefix=settings.api_prefix)
+app.include_router(documents_router, prefix=settings.api_prefix)
+app.include_router(knowledge_router, prefix=settings.api_prefix)
+app.include_router(crawler_router, prefix=settings.api_prefix)
+app.include_router(prompts_router, prefix=settings.api_prefix)
+app.include_router(stats_router, prefix=settings.api_prefix)
+
+
+# ---------------------------------------------------------------------------
+# 前端静态资源托管（无 Nginx 方案）
+# Docker 构建时会将前端 dist 产物复制到 /app/dist 目录
+# 如果 dist 目录存在，FastAPI 直接托管前端页面并支持 SPA 路由
+# ---------------------------------------------------------------------------
+_dist_dir = os.path.join(os.path.dirname(__file__), "..", "dist")
+
+if os.path.isdir(_dist_dir):
+    logger.info("检测到前端 dist 目录，启用静态资源托管: %s", os.path.abspath(_dist_dir))
+
+    # 挂载 assets 子目录（JS/CSS/图片等编译产物）
+    _assets_dir = os.path.join(_dist_dir, "assets")
+    if os.path.isdir(_assets_dir):
+        app.mount("/assets", StaticFiles(directory=_assets_dir), name="static-assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        """捕获所有非 API 路由，优先返回对应静态文件，否则返回 index.html（SPA fallback）"""
+        file_path = os.path.join(_dist_dir, full_path)
+        if full_path and os.path.isfile(file_path):
+            return FileResponse(file_path)
+        return FileResponse(os.path.join(_dist_dir, "index.html"))

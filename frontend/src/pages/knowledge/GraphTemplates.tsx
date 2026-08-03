@@ -1,0 +1,613 @@
+import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
+import { Button, Col, Input, Row, Space, Typography, message, Modal, Form, Select, InputNumber, Tree, Collapse, Divider } from 'antd';
+import * as echarts from 'echarts';
+import { useEffect, useRef, useState } from 'react';
+import { listKnowledgeTemplates, saveKnowledgeTemplate } from '../../api/knowledge';
+
+interface PropertyItem {
+  name: string;
+  code: string;
+  order: number;
+  field_type: string;
+  display: string;
+}
+
+export function GraphTemplates() {
+  const [templates, setTemplates] = useState<any[]>([]);
+  const [selectedTemplate, setSelectedTemplate] = useState<any>(null);
+  const [loading, setLoading] = useState(false);
+  
+  // Basic Info Modal (for left sidebar Add / Edit)
+  const [isBasicModalOpen, setIsBasicModalOpen] = useState(false);
+  const [basicMode, setBasicMode] = useState<'add' | 'edit'>('add');
+  const [basicForm] = Form.useForm();
+
+  // Full Node / Property / Relation Modal (for right side chart clicks)
+  const [isItemModalOpen, setIsItemModalOpen] = useState(false);
+  const [itemForm] = Form.useForm();
+  const [editingItem, setEditingItem] = useState<{ type: 'full_node' | 'property' | 'relation', index?: number } | null>(null);
+  
+  const chartRef = useRef<HTMLDivElement>(null);
+  const chartInstance = useRef<echarts.ECharts | null>(null);
+
+  async function fetchTemplates() {
+    setLoading(true);
+    try {
+      const data = await listKnowledgeTemplates('graph');
+      setTemplates(data);
+      if (data.length > 0 && !selectedTemplate) {
+        setSelectedTemplate(data[0]);
+      } else if (selectedTemplate) {
+        const updated = data.find(t => t.id === selectedTemplate.id);
+        if (updated) setSelectedTemplate(updated);
+      }
+    } catch (error) {
+      message.error('加载图谱模板失败');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    fetchTemplates();
+  }, []);
+
+  // --- Basic Actions (Left Sidebar) ---
+  const openBasicAdd = () => {
+    setBasicMode('add');
+    basicForm.resetFields();
+    setIsBasicModalOpen(true);
+  };
+
+  const openBasicEdit = () => {
+    if (!selectedTemplate) return;
+    const payload = selectedTemplate.payload || {};
+    setBasicMode('edit');
+    basicForm.setFieldsValue({
+      name: selectedTemplate.name,
+      code: payload.node_label || ''
+    });
+    setIsBasicModalOpen(true);
+  };
+
+  const handleBasicOk = async () => {
+    try {
+      const values = await basicForm.validateFields();
+      if (basicMode === 'add') {
+        const payload = {
+          node_label: values.code,
+          node_name: values.name,
+          properties: []
+        };
+        await saveKnowledgeTemplate(values.name, 'graph', payload);
+        message.success('新增成功');
+      } else {
+        const payload = { ...selectedTemplate.payload, node_label: values.code, node_name: values.name };
+        await saveKnowledgeTemplate(values.name, 'graph', payload);
+        message.success('基本信息修改成功');
+      }
+      setIsBasicModalOpen(false);
+      fetchTemplates();
+    } catch (error: any) {
+      message.error('保存失败，请检查表单');
+    }
+  };
+
+  // --- Full Node Actions (Right Side Chart) ---
+  const openFullNodeEditor = () => {
+    if (!selectedTemplate) return;
+    const payload = selectedTemplate.payload || {};
+    const props = payload.properties || [];
+    const promptConfig = payload.prompt_config || {};
+    setEditingItem({ type: 'full_node' });
+    itemForm.setFieldsValue({
+      name: selectedTemplate.name,
+      code: payload.node_label || '',
+      node_properties: props.filter((p: any) => p.field_type !== 'relation'),
+      node_relations: props.filter((p: any) => p.field_type === 'relation'),
+      prompt_system: promptConfig.system || '',
+      prompt_instruction: promptConfig.instruction || '',
+      few_shot_examples: promptConfig.few_shot_examples || [],
+    });
+    setIsItemModalOpen(true);
+  };
+
+  const openPropOrRelEditor = (idx: number, propType: 'property' | 'relation') => {
+    if (!selectedTemplate) return;
+    const payload = selectedTemplate.payload || { properties: [] };
+    const prop = payload.properties[idx];
+    setEditingItem({ type: propType, index: idx });
+    itemForm.setFieldsValue(prop);
+    setIsItemModalOpen(true);
+  };
+
+  const handleDeleteTemplate = async () => {
+    if (!selectedTemplate) return;
+    Modal.confirm({
+      title: '确认删除',
+      content: `确定要删除模板 "${selectedTemplate.name}" 吗？`,
+      onOk: async () => {
+        message.warning('当前为MVP版本，删除功能未在后端暴露，建议联系管理员清理数据库。');
+      }
+    });
+  };
+
+  const handleItemOk = async () => {
+    try {
+      const values = await itemForm.validateFields();
+      const currentPayload = selectedTemplate.payload || { properties: [] };
+      let payloadToSave = { ...currentPayload };
+      if (!payloadToSave.properties) payloadToSave.properties = [];
+
+      let templateNameToSave = selectedTemplate.name;
+
+      if (editingItem?.type === 'full_node') {
+        templateNameToSave = values.name;
+        payloadToSave.node_label = values.code;
+        payloadToSave.node_name = values.name;
+        payloadToSave.properties = [...(values.node_properties || []), ...(values.node_relations || [])];
+        // Build prompt_config
+        const promptConfig: Record<string, unknown> = {};
+        if (values.prompt_system?.trim()) promptConfig.system = values.prompt_system.trim();
+        if (values.prompt_instruction?.trim()) promptConfig.instruction = values.prompt_instruction.trim();
+        if (values.few_shot_examples?.length) {
+          promptConfig.few_shot_examples = values.few_shot_examples.filter(
+            (ex: any) => ex && (ex.input || ex.output)
+          );
+        }
+        if (Object.keys(promptConfig).length > 0) {
+          payloadToSave.prompt_config = promptConfig;
+        } else {
+          delete payloadToSave.prompt_config;
+        }
+      } else if ((editingItem?.type === 'property' || editingItem?.type === 'relation') && editingItem.index !== undefined) {
+        payloadToSave.properties[editingItem.index] = {
+          ...payloadToSave.properties[editingItem.index],
+          ...values
+        };
+      }
+
+      await saveKnowledgeTemplate(templateNameToSave, 'graph', payloadToSave);
+      message.success('全量保存成功');
+      setIsItemModalOpen(false);
+      fetchTemplates();
+    } catch (error: any) {
+      message.error('保存失败，请检查表单');
+    }
+  };
+
+  // ECharts render logic
+  useEffect(() => {
+    if (!chartRef.current || !selectedTemplate) return;
+
+    if (chartInstance.current) {
+      chartInstance.current.dispose();
+    }
+    
+    chartInstance.current = echarts.init(chartRef.current);
+    
+    const payload = selectedTemplate.payload || { properties: [] };
+    const properties: PropertyItem[] = payload.properties || [];
+    const rootName = selectedTemplate.name || '未命名节点';
+
+    const eNodes: any[] = [
+      {
+        id: 'root',
+        name: rootName.replace(' 图谱模型', '').replace('图谱模型', ''), // 显示短名字
+        symbol: 'circle',
+        symbolSize: 100,
+        itemStyle: { color: '#ee6666', borderColor: '#ea5455', borderWidth: 2, shadowBlur: 10, shadowColor: 'rgba(238, 102, 102, 0.3)' },
+        label: { fontSize: 16, fontWeight: 'bold', color: '#fff' }
+      }
+    ];
+
+    const eLinks: any[] = [];
+
+    properties.forEach((p, idx) => {
+      const isRelation = p.field_type === 'relation';
+      
+      // 关系：菱形 (diamond), 柔和黄绿色 或 柔和紫色
+      // 属性：圆角矩形 (roundRect), 柔和蓝色
+      const color = isRelation ? '#fac858' : '#73c0de'; 
+      const borderColor = isRelation ? '#f8b422' : '#5ab1ef';
+      const fontColor = isRelation ? '#333' : '#fff';
+      const symbol = isRelation ? 'diamond' : 'roundRect';
+      const symbolSize = isRelation ? 70 : [90, 36];
+      
+      eNodes.push({
+        id: `prop_${idx}`,
+        name: p.name,
+        symbol: symbol,
+        symbolSize: symbolSize,
+        itemStyle: { color: color, borderColor: borderColor, borderWidth: 1, shadowBlur: 6, shadowColor: 'rgba(0,0,0,0.1)', borderRadius: 4 },
+        label: { fontSize: 13, fontWeight: 'normal', width: 80, overflow: 'truncate', color: fontColor }
+      });
+
+      eLinks.push({
+        source: 'root',
+        target: `prop_${idx}`,
+        lineStyle: { 
+          color: isRelation ? '#fac858' : '#a0c5e8',
+          width: isRelation ? 2 : 1.5,
+          type: isRelation ? 'dashed' : 'solid'
+        }
+      });
+    });
+
+    const option = {
+      tooltip: {
+        formatter: '{b}'
+      },
+      animationDurationUpdate: 1500,
+      animationEasingUpdate: 'quinticInOut' as const,
+      series: [
+        {
+          type: 'graph',
+          layout: 'force',
+          data: eNodes,
+          links: eLinks,
+          roam: true,
+          label: {
+            show: true,
+            position: 'inside',
+            formatter: '{b}',
+            color: '#fff'
+          },
+          force: {
+            repulsion: 1500,
+            edgeLength: [120, 250],
+            layoutAnimation: false
+          }
+        }
+      ]
+    };
+
+    chartInstance.current.setOption(option);
+    
+    chartInstance.current.on('click', (params) => {
+      if (params.dataType === 'node' && params.data) {
+        const data = params.data as any;
+        const nodeId = data.id as string;
+        if (nodeId === 'root') {
+          openFullNodeEditor();
+        } else if (nodeId.startsWith('prop_')) {
+          const idx = parseInt(nodeId.split('_')[1], 10);
+          const isRelation = properties[idx].field_type === 'relation';
+          openPropOrRelEditor(idx, isRelation ? 'relation' : 'property');
+        }
+      }
+    });
+
+    const handleResize = () => chartInstance.current?.resize();
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      chartInstance.current?.dispose();
+      chartInstance.current = null;
+    };
+  }, [selectedTemplate]);
+
+  // 构建 Tree 数据
+  const [queryName, setQueryName] = useState('');
+  const filteredTemplates = templates.filter(t => !queryName || t.name.includes(queryName));
+
+  const treeData = [
+    {
+      title: <span style={{ fontWeight: 600, color: '#0F172A' }}>图谱节点标签</span>,
+      key: 'root_category',
+      selectable: false, // Parent category should not be selectable
+      children: filteredTemplates.map(t => ({
+        title: t.name.replace(' 图谱模型', '').replace('图谱模型', ''), // 缩短显示名称
+        key: t.id,
+        isLeaf: true
+      }))
+    }
+  ];
+
+  return (
+    <Row gutter={0} style={{ height: 'calc(100vh - 120px)', margin: 0, background: '#f5f5f5', overflow: 'hidden' }}>
+      <Col span={5} style={{ height: '100%', background: '#fff', borderRight: '1px solid #e8e8e8', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <div style={{ padding: '16px', borderBottom: '1px solid #f0f0f0', background: '#ffffff' }}>
+          <Input 
+            prefix={<PlusOutlined style={{ display: 'none' }} />} // Just a placeholder trick to use prefix later if needed
+            value={queryName} 
+            onChange={e => setQueryName(e.target.value)} 
+            placeholder="搜索图谱模板..." 
+            allowClear
+            style={{ borderRadius: 6 }}
+          />
+        </div>
+        <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '12px 8px' }}>
+          {templates.length > 0 ? (
+            <Tree
+              className="sidebar-tree"
+              blockNode
+              treeData={treeData}
+              defaultExpandedKeys={['root_category']}
+              selectedKeys={selectedTemplate ? [selectedTemplate.id] : []}
+              onSelect={(selectedKeys) => {
+                if (selectedKeys.length > 0) {
+                  const t = templates.find(x => x.id === selectedKeys[0]);
+                    if (t) setSelectedTemplate(t);
+                  }
+                }}
+                style={{ fontSize: 14 }}
+              />
+            ) : (
+              <div style={{ textAlign: 'center', color: '#999', marginTop: 50 }}>加载中...</div>
+            )}
+          </div>
+        <div style={{ padding: '12px', borderTop: '1px solid #f0f0f0', display: 'flex', justifyContent: 'center', background: '#ffffff' }}>
+          <Space>
+            <Button type="primary" size="small" icon={<PlusOutlined />} onClick={openBasicAdd}>新增</Button>
+            <Button size="small" icon={<EditOutlined />} onClick={openBasicEdit} disabled={!selectedTemplate}>修改</Button>
+            <Button danger size="small" type="text" icon={<DeleteOutlined />} onClick={handleDeleteTemplate} disabled={!selectedTemplate}>删除</Button>
+          </Space>
+        </div>
+      </Col>
+      
+      <Col span={19} style={{ height: '100%', display: 'flex', flexDirection: 'column', padding: '16px' }}>
+        <div style={{ background: '#fff', flex: 1, borderRadius: '8px', boxShadow: '0 2px 8px rgba(0,0,0,0.05)', position: 'relative' }}>
+          {!selectedTemplate ? (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: '#999' }}>
+              请在左侧选择图谱模板
+            </div>
+          ) : (
+            <>
+              <div style={{ position: 'absolute', top: 16, left: 16, zIndex: 10 }}>
+                 <Typography.Text type="secondary">💡 提示：点击中心大节点编辑全部，点击单个周围节点仅修改单项</Typography.Text>
+              </div>
+              <div ref={chartRef} style={{ width: '100%', height: '100%' }}></div>
+            </>
+          )}
+        </div>
+      </Col>
+
+      {/* Basic Edit Modal (Left Sidebar Add/Edit) */}
+      <Modal 
+        title={basicMode === 'add' ? "新增实体模型基本信息" : "修改实体模型基本信息"} 
+        open={isBasicModalOpen} 
+        onOk={handleBasicOk} 
+        onCancel={() => setIsBasicModalOpen(false)}
+        destroyOnClose
+      >
+        <Form form={basicForm} layout="vertical">
+          <Form.Item name="name" label="实体名称 (如: 疾病 图谱模型)" rules={[{ required: true }]}>
+            <Input placeholder="输入中文名称" />
+          </Form.Item>
+          <Form.Item name="code" label="实体编号 (如: Disease)" rules={[{ required: true }]}>
+            <Input placeholder="输入英文编号" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Full Item Modal */}
+      <Modal 
+        title={
+          editingItem?.type === 'full_node' ? '编辑图谱节点标签 (查看全部)' :
+          editingItem?.type === 'relation' ? '编辑关系字段' : '编辑属性字段'
+        } 
+        open={isItemModalOpen} 
+        onOk={handleItemOk} 
+        onCancel={() => setIsItemModalOpen(false)} 
+        width={editingItem?.type === 'full_node' ? 900 : 500}
+        destroyOnClose
+        okText="保存"
+      >
+        <Form form={itemForm} layout="vertical">
+          { editingItem?.type === 'full_node' && (
+            <>
+              <Row gutter={16}>
+                <Col span={12}>
+                  <Form.Item name="name" label="实体名称 (如: 疾病 图谱模型)" rules={[{ required: true }]}>
+                    <Input placeholder="输入中文名称" />
+                  </Form.Item>
+                </Col>
+                <Col span={12}>
+                  <Form.Item name="code" label="实体编号 (如: Disease)" rules={[{ required: true }]}>
+                    <Input placeholder="输入英文编号" />
+                  </Form.Item>
+                </Col>
+              </Row>
+
+              <Collapse defaultActiveKey={[]} ghost style={{ marginTop: 16 }}>
+                <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#1677ff' }}>节点属性</Typography.Text>} key="1" style={{ border: '1px solid #e8e8e8', borderRadius: 8, marginBottom: 16, background: '#fafafa' }}>
+                  <Row gutter={8} style={{ paddingBottom: 8, marginBottom: 8, borderBottom: '1px solid #f0f0f0', fontWeight: 500, color: '#666' }}>
+                    <Col span={5}>名称</Col>
+                    <Col span={6}>字段编号 (Code)</Col>
+                    <Col span={3}>排序</Col>
+                    <Col span={5}>类型</Col>
+                    <Col span={4}>展示状态</Col>
+                    <Col span={1}></Col>
+                  </Row>
+                  <Form.List name="node_properties">
+                    {(fields, { add, remove }) => (
+                      <>
+                        {fields.map(({ key, name, ...restField }) => (
+                          <Row key={key} gutter={8} style={{ marginBottom: 12 }} align="middle">
+                            <Col span={5}>
+                              <Form.Item {...restField} name={[name, 'name']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
+                                <Input placeholder="属性名称" />
+                              </Form.Item>
+                            </Col>
+                            <Col span={6}>
+                              <Form.Item {...restField} name={[name, 'code']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
+                                <Input placeholder="英文字段名" />
+                              </Form.Item>
+                            </Col>
+                            <Col span={3}>
+                              <Form.Item {...restField} name={[name, 'order']} style={{ marginBottom: 0 }}>
+                                <InputNumber placeholder="排序" min={1} style={{ width: '100%' }} />
+                              </Form.Item>
+                            </Col>
+                            <Col span={5}>
+                              <Form.Item {...restField} name={[name, 'field_type']} initialValue="string" style={{ marginBottom: 0 }}>
+                                <Select style={{ width: '100%' }}>
+                                  <Select.Option value="string">文本</Select.Option>
+                                  <Select.Option value="textarea">多行文本</Select.Option>
+                                  <Select.Option value="select">下拉单选</Select.Option>
+                                  <Select.Option value="number">数字</Select.Option>
+                                </Select>
+                              </Form.Item>
+                            </Col>
+                            <Col span={4}>
+                              <Form.Item {...restField} name={[name, 'display']} initialValue="展示" style={{ marginBottom: 0 }}>
+                                <Select style={{ width: '100%' }}>
+                                  <Select.Option value="展示">展示</Select.Option>
+                                  <Select.Option value="不展示">隐藏</Select.Option>
+                                </Select>
+                              </Form.Item>
+                            </Col>
+                            <Col span={1} style={{ textAlign: 'center' }}>
+                              <DeleteOutlined onClick={() => remove(name)} style={{ color: '#ff4d4f', cursor: 'pointer', fontSize: 16 }} title="删除" />
+                            </Col>
+                          </Row>
+                        ))}
+                        <Button type="dashed" onClick={() => add({ field_type: 'string', display: '展示' })} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
+                          添加节点属性
+                        </Button>
+                      </>
+                    )}
+                  </Form.List>
+                </Collapse.Panel>
+
+                <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#52c41a' }}>节点关系</Typography.Text>} key="2" style={{ border: '1px solid #e8e8e8', borderRadius: 8, background: '#fafafa' }}>
+                  <Row gutter={8} style={{ paddingBottom: 8, marginBottom: 8, borderBottom: '1px solid #f0f0f0', fontWeight: 500, color: '#666' }}>
+                    <Col span={5}>名称</Col>
+                    <Col span={6}>字段编号 (Code)</Col>
+                    <Col span={3}>排序</Col>
+                    <Col span={5}>类型</Col>
+                    <Col span={4}>展示状态</Col>
+                    <Col span={1}></Col>
+                  </Row>
+                  <Form.List name="node_relations">
+                    {(fields, { add, remove }) => (
+                      <>
+                        {fields.map(({ key, name, ...restField }) => (
+                          <Row key={key} gutter={8} style={{ marginBottom: 12 }} align="middle">
+                            <Col span={5}>
+                              <Form.Item {...restField} name={[name, 'name']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
+                                <Input placeholder="关系名称" />
+                              </Form.Item>
+                            </Col>
+                            <Col span={6}>
+                              <Form.Item {...restField} name={[name, 'code']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
+                                <Input placeholder="英文关系名" />
+                              </Form.Item>
+                            </Col>
+                            <Col span={3}>
+                              <Form.Item {...restField} name={[name, 'order']} style={{ marginBottom: 0 }}>
+                                <InputNumber placeholder="排序" min={1} style={{ width: '100%' }} />
+                              </Form.Item>
+                            </Col>
+                            <Col span={5}>
+                              <Form.Item {...restField} name={[name, 'field_type']} initialValue="relation" style={{ marginBottom: 0 }}>
+                                <Select style={{ width: '100%' }}>
+                                  <Select.Option value="relation">关联图谱节点</Select.Option>
+                                </Select>
+                              </Form.Item>
+                            </Col>
+                            <Col span={4}>
+                              <Form.Item {...restField} name={[name, 'display']} initialValue="展示" style={{ marginBottom: 0 }}>
+                                <Select style={{ width: '100%' }}>
+                                  <Select.Option value="展示">展示</Select.Option>
+                                  <Select.Option value="不展示">隐藏</Select.Option>
+                                </Select>
+                              </Form.Item>
+                            </Col>
+                            <Col span={1} style={{ textAlign: 'center' }}>
+                              <DeleteOutlined onClick={() => remove(name)} style={{ color: '#ff4d4f', cursor: 'pointer', fontSize: 16 }} title="删除" />
+                            </Col>
+                          </Row>
+                        ))}
+                        <Button type="dashed" onClick={() => add({ field_type: 'relation', display: '展示' })} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
+                          添加节点关系
+                        </Button>
+                      </>
+                    )}
+                  </Form.List>
+                </Collapse.Panel>
+
+                <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#722ed1' }}>提示词配置 (Prompt)</Typography.Text>} key="3" style={{ border: '1px solid #e8e8e8', borderRadius: 8, marginTop: 16, background: '#fafafa' }}>
+                  <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
+                    配置后优先使用模板级提示词，留空则使用全局默认提示词。
+                  </Typography.Paragraph>
+                  <Form.Item name="prompt_system" label="系统指令 (System Prompt)" tooltip="定义 LLM 的角色和通用规则">
+                    <Input.TextArea rows={3} placeholder="留空使用全局默认。例如：你是一个精确的中文医学知识图谱提取助手..." />
+                  </Form.Item>
+                  <Form.Item name="prompt_instruction" label="抽取指令 (Instruction)" tooltip="定义输出格式和抽取要求">
+                    <Input.TextArea rows={3} placeholder="留空使用全局默认。例如：从下方文档中提取实体和关系..." />
+                  </Form.Item>
+
+                  <Divider plain>Few-shot 示例</Divider>
+                  <Form.List name="few_shot_examples">
+                    {(fields, { add, remove }) => (
+                      <>
+                        {fields.map(({ key, name, ...restField }) => (
+                          <div key={key} style={{ marginBottom: 12, padding: 12, background: '#fff', border: '1px solid #f0f0f0', borderRadius: 6, position: 'relative' }}>
+                            <DeleteOutlined onClick={() => remove(name)} style={{ color: '#ff4d4f', cursor: 'pointer', position: 'absolute', top: 8, right: 8 }} />
+                            <Form.Item {...restField} name={[name, 'input']} label="输入文档片段" style={{ marginBottom: 8 }}>
+                              <Input.TextArea rows={2} placeholder="示例输入文本" />
+                            </Form.Item>
+                            <Form.Item {...restField} name={[name, 'output']} label="期望输出 (JSON)" style={{ marginBottom: 0 }}>
+                              <Input.TextArea rows={2} placeholder='示例输出，如 {"nodes": [...], "relationships": [...]}' />
+                            </Form.Item>
+                          </div>
+                        ))}
+                        <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />} size="small">
+                          添加示例
+                        </Button>
+                      </>
+                    )}
+                  </Form.List>
+                </Collapse.Panel>
+              </Collapse>
+            </>
+          )}
+
+          { (editingItem?.type === 'property' || editingItem?.type === 'relation') && (
+            <>
+              <Form.Item name="name" label={editingItem?.type === 'relation' ? '关系名称' : '属性名称'} rules={[{ required: true, message: '必填' }]}>
+                <Input placeholder="名称" />
+              </Form.Item>
+              <Form.Item name="code" label="英文字段名/编号" rules={[{ required: true, message: '必填' }]}>
+                <Input placeholder="code" />
+              </Form.Item>
+              <Row gutter={16}>
+                <Col span={8}>
+                  <Form.Item name="order" label="排序">
+                    <InputNumber min={1} style={{ width: '100%' }} />
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item name="field_type" label="类型">
+                    <Select>
+                      {editingItem?.type === 'relation' ? (
+                        <Select.Option value="relation">关系类型</Select.Option>
+                      ) : (
+                        <>
+                          <Select.Option value="string">文本</Select.Option>
+                          <Select.Option value="textarea">文本域</Select.Option>
+                          <Select.Option value="select">下拉单选</Select.Option>
+                          <Select.Option value="number">数字</Select.Option>
+                        </>
+                      )}
+                    </Select>
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item name="display" label="展示状态">
+                    <Select>
+                      <Select.Option value="展示">展示</Select.Option>
+                      <Select.Option value="不展示">不展示</Select.Option>
+                    </Select>
+                  </Form.Item>
+                </Col>
+              </Row>
+            </>
+          )}
+        </Form>
+      </Modal>
+    </Row>
+  );
+}

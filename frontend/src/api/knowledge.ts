@@ -1,0 +1,92 @@
+import { api } from './client';
+
+export interface KnowledgeTemplate {
+  id: string;
+  name: string;
+  template_type: 'knowledge' | 'graph';
+  payload: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GeneratedData {
+  knowledge_items: any[];
+  knowledge_sections: any[];
+  kg_nodes: any[];
+  kg_relationships: any[];
+  kg_pending_nodes?: any[];
+  kg_pending_relationships?: any[];
+}
+
+export async function saveKnowledgeTemplate(name: string, templateType: 'knowledge' | 'graph', payload: Record<string, unknown>) {
+  const { data } = await api.post('/knowledge/templates', { name, template_type: templateType, payload });
+  return data as KnowledgeTemplate;
+}
+
+export async function updateKnowledgeTemplate(id: string, name: string, templateType: 'knowledge' | 'graph', payload: Record<string, unknown>) {
+  const { data } = await api.put(`/knowledge/templates/${id}`, { name, template_type: templateType, payload });
+  return data as KnowledgeTemplate;
+}
+
+export async function deleteKnowledgeTemplate(id: string) {
+  const { data } = await api.delete(`/knowledge/templates/${id}`);
+  return data;
+}
+
+export async function listKnowledgeTemplates(templateType?: 'knowledge' | 'graph') {
+  const { data } = await api.get('/knowledge/templates', { params: templateType ? { template_type: templateType } : {} });
+  return data as KnowledgeTemplate[];
+}
+
+export async function syncGraphMetaModel() {
+  const { data } = await api.post('/knowledge/sync_meta_model');
+  return data;
+}
+
+export async function extractKnowledge(payload: {
+  doc_id: string;
+  knowledge_template_id?: string;
+  graph_template_id?: string;
+  knowledge_type?: string;
+}) {
+  const { data } = await api.post('/knowledge/extract', {
+    knowledge_type: '9999',
+    ...payload,
+  });
+  return data;
+}
+
+export async function getGeneratedKnowledge() {
+  const { data } = await api.get('/knowledge/generated');
+  return data as GeneratedData;
+}
+
+export async function approveGraph(docId: string, nodeIds?: string[]) {
+  const { data } = await api.post('/knowledge/graph/approve', { doc_id: docId, node_ids: nodeIds });
+  return data;
+}
+
+export async function rejectGraph(docId: string, nodeIds?: string[]) {
+  const { data } = await api.post('/knowledge/graph/reject', { doc_id: docId, node_ids: nodeIds });
+  return data;
+}
+
+export async function deleteKnowledgeItem(itemId: string) {
+  const { data } = await api.delete(`/knowledge/items/${itemId}`);
+  return data;
+}
+
+export async function deleteKgNode(nodeId: string) {
+  const { data } = await api.delete(`/knowledge/kg/nodes/${nodeId}`);
+  return data;
+}
+
+export async function deleteKgRelationship(relId: string) {
+  const { data } = await api.delete(`/knowledge/kg/relationships/${relId}`);
+  return data;
+}
+
+export async function searchKnowledge(query: string, topK = 8, sourceType = '') {
+  const { data } = await api.post('/knowledge/search', { query, top_k: topK, source_type: sourceType });
+  return data as { query: string; trace_id: string; results: any[] };
+}

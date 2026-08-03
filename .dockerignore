@@ -1,0 +1,21 @@
+.git
+.gitignore
+.idea
+.agents
+.claude
+.codebase-memory
+docs
+
+# 前端本地开发产物（Docker 构建阶段会在容器内重新安装）
+frontend/node_modules
+frontend/dist
+
+# 后端本地开发产物
+backend/.venv
+backend/__pycache__
+backend/**/__pycache__
+backend/*.pyc
+backend/.pytest_cache
+
+# 数据目录（通过 volume 挂载，不打入镜像）
+backend/data

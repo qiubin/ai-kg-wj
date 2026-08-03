@@ -1,0 +1,19 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: zoe-cdss-app
+    restart: unless-stopped
+    ports:
+      - "5183:5183"
+    volumes:
+      # 持久化 SQLite 数据库、上传文档、Chroma 向量索引
+      - ./backend/data:/app/data
+    env_file:
+      - ./backend/.env
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5183/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
