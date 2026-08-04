@@ -1,6 +1,5 @@
 import { 
   AppstoreOutlined, 
-  BookOutlined, 
   DashboardOutlined, 
   FileTextOutlined, 
   GlobalOutlined,
@@ -17,6 +16,35 @@ import { Link, Outlet, useLocation } from 'react-router-dom';
 
 const { Header, Sider, Content } = Layout;
 
+// 自定义「知识生产」图标（打开的书本 + 生产齿轮），对应 ts_caid_知识生产 设计
+function KnowledgeProductionIcon({ style, className }: { style?: React.CSSProperties; className?: string }) {
+  return (
+    <svg
+      width="1em"
+      height="1em"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      style={{ display: 'inline-block', verticalAlign: '-0.125em', ...style }}
+      className={className}
+    >
+      {/* 打开的书本 */}
+      <path d="M2 5.5C6 4 10 5 12 6.5V19.5C10 18 6 17 2 18.5V5.5Z" />
+      <path d="M22 5.5C18 4 14 5 12 6.5V19.5C14 18 18 17 22 18.5V5.5Z" />
+      {/* 齿轮叠加底色遮罩 */}
+      <circle cx="17" cy="16.5" r="3.8" fill="#ffffff" stroke="none" />
+      {/* 齿轮外框与轮廓 */}
+      <circle cx="17" cy="16.5" r="2.8" fill="none" stroke="currentColor" strokeWidth="1.5" />
+      <circle cx="17" cy="16.5" r="0.9" fill="currentColor" stroke="none" />
+      {/* 齿轮齿 */}
+      <path d="M17 12.8v0.9M17 19.3v0.9M13.3 16.5h0.9M19.8 16.5h0.9M14.4 13.9l0.6 0.6M19 18.5l0.6 0.6M14.4 19.1l0.6-0.6M19 14.5l0.6-0.6" strokeWidth="1.3" />
+    </svg>
+  );
+}
+
 export function AppLayout() {
   const location = useLocation();
   const pathParts = location.pathname.split('/').filter(Boolean);
@@ -29,8 +57,8 @@ export function AppLayout() {
   return (
     <Layout className="app-shell" style={{ minHeight: '100vh' }}>
       <Sider width={240} theme="light" className="app-sider" style={{ boxShadow: '2px 0 8px 0 rgba(29,35,41,.05)', zIndex: 10 }}>
-        <div className="logo" style={{ cursor: 'pointer', background: 'transparent', color: '#0E7490' }}>
-          <BookOutlined style={{ fontSize: 24 }} />
+        <div className="logo" style={{ cursor: 'pointer', background: 'transparent', color: '#0E7490', display: 'flex', alignItems: 'center', gap: 10, padding: '16px 20px' }}>
+          <KnowledgeProductionIcon style={{ fontSize: 24 }} />
           <span style={{ fontSize: 18, fontWeight: 800 }}>CDSS知识生产</span>
         </div>
         <Menu
