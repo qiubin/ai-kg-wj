@@ -2,6 +2,7 @@ import { AimOutlined, CheckCircleOutlined, DeleteOutlined, EditOutlined, MinusOu
 import { Badge, Button, Col, Descriptions, Drawer, Form, Input, Popconfirm, Row, Space, Table, Tag, Tabs, Tooltip, Typography, message } from 'antd';
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { approveGraph, deleteKgNode, deleteKgRelationship, getGeneratedKnowledge, rejectGraph } from '../../api/knowledge';
 
 const PALETTE = [
@@ -30,7 +31,8 @@ const getCatColor = (cat: string) => {
 // user approve (→ active + indexed) or reject (→ removed) from the audit tab,
 // and shows the active pool in the main graph view.
 export function GraphData() {
-  const [activeTab, setActiveTab] = useState('graph');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState(() => searchParams.get('tab') || 'audit');
 
   // Pending pool (audit tab)
   const [pendingNodes, setPendingNodes] = useState<any[]>([]);
@@ -265,7 +267,7 @@ export function GraphData() {
     <div style={{ height: 'calc(100vh - 64px)', display: 'flex', flexDirection: 'column' }}>
       {/* Tab Bar */}
       <div style={{ padding: '0 24px', background: '#fff', borderBottom: '1px solid #E2E8F0', flexShrink: 0 }}>
-        <Tabs activeKey={activeTab} onChange={key => { setActiveTab(key); setSelectedNode(null); }} items={[
+        <Tabs activeKey={activeTab} onChange={key => { setActiveTab(key); setSelectedNode(null); setSearchParams({ tab: key }, { replace: true }); }} items={[
           { key: 'audit', label: <><Badge count={pendingNodes.length} size="small" style={{ marginRight: 4 }} />待审核数据</> },
           { key: 'graph', label: '正式图谱大盘' },
         ]} />
