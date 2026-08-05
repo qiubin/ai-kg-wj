@@ -1,5 +1,3 @@
-import uuid
-
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -114,42 +112,3 @@ def delete_kg_relationship(rel_id: str, service: KnowledgeCenterService = Depend
         return service.delete_kg_relationship(rel_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-class SearchRequest(BaseModel):
-    query: str
-    top_k: int = 8
-    source_type: str = ""
-
-
-@router.post("/search")
-async def search_knowledge(
-    payload: SearchRequest,
-):
-    """Keyword search across stored knowledge and text chunks."""
-    db = get_db()
-    results = []
-    like_term = f"%{payload.query}%"
-    with db.connect() as conn:
-        rows = conn.execute(
-            "SELECT id, doc_title, content, page_no, section_title FROM chunks WHERE content LIKE ? LIMIT ?",
-            (like_term, payload.top_k)
-        ).fetchall()
-        for row in rows:
-            results.append({
-                "id": row["id"],
-                "content": row["content"],
-                "score": 1.0,
-                "metadata": {
-                    "doc_title": row["doc_title"],
-                    "page_no": row["page_no"],
-                    "section_title": row["section_title"],
-                }
-            })
-    return {
-        "query": payload.query,
-        "trace_id": uuid.uuid4().hex[:16],
-        "results": results,
-    }
-
-

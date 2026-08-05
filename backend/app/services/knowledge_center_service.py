@@ -1,5 +1,4 @@
 import json
-import re
 import uuid
 from typing import Any
 
@@ -10,14 +9,16 @@ from app.services.prompt_service import PromptService
 
 
 class KnowledgeCenterService:
-    """Knowledge extraction and graph construction.
+    """Knowledge extraction and graph construction (LLM-only, no regex fallback).
 
-    Uses LLM for structured extraction when available, falls back to regex.
+    Extraction always requires an LLM API. Regex fallback was removed because
+    degraded data is unreliable for CDSS knowledge production.
     """
 
     def __init__(self, db: Database, settings: Settings, vector_service: Any = None):
         self.db = db
         self.settings = settings
+        self.vector_service = vector_service
         self.llm = LLMClient(settings)
         self.prompt_service = PromptService(db)
         self.ensure_tables()
@@ -398,6 +399,8 @@ class KnowledgeCenterService:
     ) -> dict[str, Any]:
         if not knowledge_template_id and not graph_template_id:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
+        if not self.settings.llm_api_url:
+            raise ValueError("未配置 LLM API（llm_api_url），知识/图谱抽取必须使用模型，禁止降级")
 
         text, title = self._document_text(doc_id)
         knowledge_template = self.get_template(knowledge_template_id) if knowledge_template_id else None
@@ -420,24 +423,15 @@ class KnowledgeCenterService:
             nodes = []
             relationships = []
 
-            # LLM-based extraction when API available
-            if self.settings.llm_api_url:
-                if knowledge_template_id and knowledge_template:
-                    knowledge_id, section_records, prop_records = await self._extract_with_llm(
-                        doc_id, title, knowledge_type, knowledge_template_id, knowledge_spec, text
-                    )
-                if graph_template_id and graph_template:
-                    nodes, relationships = await self._extract_graph_with_llm(
-                        doc_id, title, text, graph_template["payload"]
-                    )
-            else:
-                if knowledge_template_id and knowledge_template:
-                    knowledge_id, section_records, prop_records = self._create_knowledge_item(
-                        doc_id=doc_id, title=title, knowledge_type=knowledge_type,
-                        template_id=knowledge_template_id, spec=knowledge_spec, text=text,
-                    )
-                if graph_template_id and graph_template:
-                    nodes, relationships = self._create_graph_data(doc_id, title, text, graph_template["payload"])
+            # LLM-only extraction (no regex fallback — degraded data is unreliable)
+            if knowledge_template_id and knowledge_template:
+                knowledge_id, section_records, prop_records = await self._extract_with_llm(
+                    doc_id, title, knowledge_type, knowledge_template_id, knowledge_spec, text
+                )
+            if graph_template_id and graph_template:
+                nodes, relationships = await self._extract_graph_with_llm(
+                    doc_id, title, text, graph_template["payload"]
+                )
 
             with self.db.connect() as conn:
                 conn.execute(
@@ -447,7 +441,7 @@ class KnowledgeCenterService:
             return {
                 "job_id": job_id, "status": "success", "knowledge_count": 1,
                 "section_count": len(section_records), "node_count": len(nodes),
-                "relationship_count": len(relationships),
+                "relationship_count": len(relationships), "indexed_count": 0,
             }
         except Exception as exc:
             with self.db.connect() as conn:
@@ -489,11 +483,11 @@ class KnowledgeCenterService:
             result_text = await self.llm._chat(prompt, system=system, temperature=0.0, max_tokens=4096)
             import json as _json
             parsed = _json.loads(self.llm._extract_json(result_text))
-        except Exception:
-            return self._create_knowledge_item(doc_id, title, knowledge_type, template_id, spec, text)
+        except Exception as exc:
+            raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
 
         if not isinstance(parsed, dict):
-            return self._create_knowledge_item(doc_id, title, knowledge_type, template_id, spec, text)
+            raise RuntimeError("LLM 知识抽取返回格式非法（不降级，请检查提示词与模型输出）")
 
         prop_values = parsed.get("properties") or {}
         if not isinstance(prop_values, dict):
@@ -512,10 +506,6 @@ class KnowledgeCenterService:
         sections = []
         for i, sid in enumerate(section_ids):
             section_text = clean_content.get(sid, "")
-            if not section_text and i == 0:
-                section_text = text[: self.settings.chunk_size]
-            if not section_text:
-                section_text = self._extract_section(text, section_labels[i])
             if section_text:
                 sections.append({
                     "id": f"section_{uuid.uuid4().hex[:12]}",
@@ -569,8 +559,8 @@ class KnowledgeCenterService:
             result_text = await self.llm._chat(prompt, system=system, temperature=0.0, max_tokens=4096)
             import json as _json
             data = _json.loads(self.llm._extract_json(result_text))
-        except Exception:
-            return self._create_graph_data(doc_id, title, text, payload)
+        except Exception as exc:
+            raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
 
         nodes = []
         relationships = []
@@ -728,7 +718,7 @@ class KnowledgeCenterService:
             d_rels = conn.execute("DELETE FROM kg_relationships WHERE doc_id = ?", (doc_id,)).rowcount or 0
             d_nodes = conn.execute("DELETE FROM kg_nodes WHERE doc_id = ?", (doc_id,)).rowcount or 0
         vector_ids = section_ids + node_ids + rel_ids
-        deleted_vectors = self.vector_service.delete_by_ids(vector_ids)
+        deleted_vectors = self.vector_service.delete_by_ids(vector_ids) if self.vector_service else 0
         return {
             "deleted_sections": int(d_sections),
             "deleted_knowledge_items": int(d_items),
@@ -750,7 +740,7 @@ class KnowledgeCenterService:
             ).fetchall()]
             d_sections = conn.execute("DELETE FROM knowledge_sections WHERE knowledge_id = ?", (item_id,)).rowcount or 0
             d_items = conn.execute("DELETE FROM knowledge_items WHERE id = ?", (item_id,)).rowcount or 0
-        deleted_vectors = self.vector_service.delete_by_ids(section_ids)
+        deleted_vectors = self.vector_service.delete_by_ids(section_ids) if self.vector_service else 0
         return {"deleted_sections": int(d_sections), "deleted_knowledge_items": int(d_items), "deleted_vectors": int(deleted_vectors)}
 
     def delete_kg_node(self, node_id: str) -> dict[str, int]:
@@ -765,7 +755,7 @@ class KnowledgeCenterService:
                 "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?", (node_id, node_id),
             ).rowcount or 0
             d_nodes = conn.execute("DELETE FROM kg_nodes WHERE id = ?", (node_id,)).rowcount or 0
-        deleted_vectors = self.vector_service.delete_by_ids([node_id, *rel_ids])
+        deleted_vectors = self.vector_service.delete_by_ids([node_id, *rel_ids]) if self.vector_service else 0
         return {"deleted_kg_nodes": int(d_nodes), "deleted_kg_relationships": int(d_rels), "deleted_vectors": int(deleted_vectors)}
 
     def delete_kg_relationship(self, rel_id: str) -> dict[str, int]:
@@ -773,7 +763,7 @@ class KnowledgeCenterService:
             if not conn.execute("SELECT 1 FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone():
                 raise KeyError(f"KG relationship not found: {rel_id}")
             d = conn.execute("DELETE FROM kg_relationships WHERE id = ?", (rel_id,)).rowcount or 0
-        deleted_vectors = self.vector_service.delete_by_ids([rel_id])
+        deleted_vectors = self.vector_service.delete_by_ids([rel_id]) if self.vector_service else 0
         return {"deleted_kg_relationships": int(d), "deleted_vectors": int(deleted_vectors)}
 
     # ── listing / search ──
@@ -883,168 +873,6 @@ class KnowledgeCenterService:
             if isinstance(value, dict):
                 return value
         return default
-
-    def _create_knowledge_item(
-        self, doc_id: str, title: str, knowledge_type: str,
-        template_id: str, spec: dict[str, Any], text: str,
-    ) -> tuple[str, list[dict[str, Any]], list[tuple[str, str, str]]]:
-        knowledge_id = f"knowledge_{uuid.uuid4().hex[:12]}"
-        catalog = spec.get("catalog") or [{"id": "summary", "label": "summary"}]
-        properties = spec.get("properties") or []
-        content = {}
-        sections = []
-        for index, item in enumerate(catalog):
-            section_id = str(item.get("id") or f"section_{index}")
-            label = str(item.get("label") or section_id)
-            section_text = self._extract_section(text, label)
-            if not section_text and index == 0:
-                section_text = text[:self.settings.chunk_size]
-            if section_text:
-                content[section_id] = section_text
-                sections.append({
-                    "id": f"section_{uuid.uuid4().hex[:12]}",
-                    "knowledge_id": knowledge_id,
-                    "section_id": section_id,
-                    "label": label,
-                    "content": section_text,
-                    "sort_no": index,
-                })
-        if not sections:
-            sections.append({
-                "id": f"section_{uuid.uuid4().hex[:12]}",
-                "knowledge_id": knowledge_id,
-                "section_id": "summary",
-                "label": "summary",
-                "content": text[:self.settings.chunk_size],
-                "sort_no": 0,
-            })
-            content["summary"] = sections[0]["content"]
-        # Extract properties from the document text. Each property is a short
-        # label→value pair (e.g. "别名: 高血压病"). Regex matches the first
-        # occurrence of "label: value" in the source.
-        prop_values: dict[str, str] = {}
-        prop_records: list[tuple[str, str, str]] = []
-        for p in properties:
-            pid = str(p.get("id") or "")
-            label = str(p.get("label") or pid)
-            if not pid or not label:
-                continue
-            value = self._first_value(text, label)
-            if value:
-                prop_values[pid] = value
-                prop_records.append((pid, label, value))
-        now = utc_now()
-        with self.db.connect() as conn:
-            conn.execute("DELETE FROM knowledge_items WHERE doc_id = ?", (doc_id,))
-            conn.execute(
-                "INSERT INTO knowledge_items(id, doc_id, title, knowledge_type, template_id, content_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (knowledge_id, doc_id, title, knowledge_type, template_id,
-                 self.db.json_dumps({"properties": prop_values, "catalog": catalog, "content": content}), now, now),
-            )
-            for section in sections:
-                conn.execute(
-                    "INSERT INTO knowledge_sections(id, knowledge_id, section_id, label, content, sort_no, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (section["id"], knowledge_id, section["section_id"], section["label"],
-                     section["content"], section["sort_no"], now),
-                )
-        return knowledge_id, sections, prop_records
-
-    def _create_graph_data(self, doc_id: str, title: str, text: str, payload: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
-        relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
-        root_class = node_classes[0] if node_classes else {"classCode": "Knowledge", "className": "Knowledge"}
-        root_label = root_class.get("classCode") or root_class.get("code") or "Knowledge"
-        root_name = self._first_value(text, root_class.get("className") or root_label) or title
-        nodes_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-
-        def add_node(label: str, name: str, properties: dict[str, Any] | None = None) -> dict[str, Any]:
-            clean_name = name.strip()
-            key = (label, clean_name)
-            if key not in nodes_by_key:
-                nodes_by_key[key] = {
-                    "id": f"kg_node_{uuid.uuid4().hex[:12]}",
-                    "doc_id": doc_id, "label": label, "name": clean_name,
-                    "code": "", "properties": properties or {},
-                }
-            return nodes_by_key[key]
-
-        root = add_node(root_label, root_name, {"root": True})
-        relationships = []
-        for item in relation_templates:
-            relation_type = item.get("relationCode") or item.get("relation_code") or item.get("type") or "RELATED_TO"
-            relation_name = item.get("relationName") or item.get("relation_name") or item.get("name") or relation_type
-            target_label = item.get("targetClassCode") or item.get("target_class_code") or ""
-            target_class = self._find_node_class(node_classes, target_label)
-            target_name = target_class.get("className") or target_class.get("name") or target_label or relation_name
-            values = self._values_for_relation(text, relation_name, target_name, relation_type)
-            for value in values:
-                target = add_node(target_label or target_name, value, {"from_relation": relation_type})
-                relationships.append({
-                    "id": f"kg_rel_{uuid.uuid4().hex[:12]}",
-                    "doc_id": doc_id, "start_node_id": root["id"], "start_node_name": root["name"],
-                    "end_node_id": target["id"], "end_node_name": target["name"],
-                    "relation_type": relation_type, "relation_name": relation_name, "properties": {},
-                })
-        nodes = list(nodes_by_key.values())
-        now = utc_now()
-        with self.db.connect() as conn:
-            conn.execute("DELETE FROM kg_nodes WHERE doc_id = ? AND status = 'pending'", (doc_id,))
-            conn.execute("DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'pending'", (doc_id,))
-            for node in nodes:
-                conn.execute(
-                    "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (node["id"], doc_id, node["label"], node["name"], node["code"],
-                     self.db.json_dumps(node["properties"]), "pending", now, now),
-                )
-            for rel in relationships:
-                conn.execute(
-                    "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (rel["id"], doc_id, rel["start_node_id"], rel["start_node_name"],
-                     rel["end_node_id"], rel["end_node_name"], rel["relation_type"], rel["relation_name"],
-                     self.db.json_dumps(rel["properties"]), "pending", now, now),
-                )
-        return nodes, relationships
-
-    @staticmethod
-    def _extract_section(text: str, label: str) -> str:
-        pattern = re.compile(rf"{re.escape(label)}\s*[:：]\s*(.+)")
-        match = pattern.search(text)
-        return match.group(1).strip() if match else ""
-
-    @staticmethod
-    def _first_value(text: str, label: str) -> str:
-        pattern = re.compile(rf"{re.escape(label)}\s*[:：]\s*([^\n\r,，;；]+)")
-        match = pattern.search(text)
-        return match.group(1).strip() if match else ""
-
-    @staticmethod
-    def _find_node_class(node_classes: list[dict[str, Any]], class_code: str) -> dict[str, Any]:
-        for item in node_classes:
-            if (item.get("classCode") or item.get("class_code") or item.get("code")) == class_code:
-                return item
-        return {"classCode": class_code, "className": class_code}
-
-    @staticmethod
-    def _values_for_relation(text: str, relation_name: str, target_name: str, relation_type: str) -> list[str]:
-        labels = [relation_name, target_name]
-        if relation_type == "HAS_SYMPTOM":
-            labels.extend(["症状", "相关症状"])
-        if "DRUG" in relation_type:
-            labels.extend(["药品", "推荐药品", "用药"])
-        if "CHECK" in relation_type:
-            labels.extend(["检查", "推荐检查", "检验"])
-        for label in labels:
-            if not label:
-                continue
-            pattern = re.compile(rf"{re.escape(label)}\s*[:：]\s*([^\n\r]+)")
-            match = pattern.search(text)
-            if match:
-                return [x.strip() for x in re.split(r"[,，、;；]", match.group(1)) if x.strip()]
-        return []
 
 
 if __name__ == "__main__":

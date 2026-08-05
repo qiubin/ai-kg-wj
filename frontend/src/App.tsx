@@ -8,7 +8,6 @@ import { GraphData } from './pages/knowledge/GraphData';
 import { GraphTemplates } from './pages/knowledge/GraphTemplates';
 import { KnowledgeData } from './pages/knowledge/KnowledgeData';
 import { KnowledgeTemplates } from './pages/knowledge/KnowledgeTemplates';
-import { VectorData } from './pages/knowledge/VectorData';
 
 export default function App() {
   return (
@@ -32,7 +31,6 @@ export default function App() {
           <Route index element={<Navigate to="graph" replace />} />
           <Route path="graph" element={<GraphData />} />
           <Route path="structured" element={<KnowledgeData />} />
-          <Route path="vector" element={<VectorData />} />
         </Route>
 
         <Route path="settings" element={<Settings />} />

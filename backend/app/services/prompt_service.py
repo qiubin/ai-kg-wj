@@ -25,8 +25,8 @@ DEFAULT_KNOWLEDGE_SYSTEM = (
 
 DEFAULT_KNOWLEDGE_INSTRUCTION = (
     "从下方文档中提取结构化知识，严格按 JSON 格式返回。\n\n"
-    "返回结构：\n"
-    '{{"properties": {{<prop_id>: "<value>", ...}}, "content": {{<section_id>: "<text>", ...}}}}\n\n'
+    "返回结构（注意：外层只有一层花括号）：\n"
+    '{"properties": {<prop_id>: "<value>", ...}, "content": {<section_id>: "<text>", ...}}}\n\n'
     "要求：\n"
     "- properties 中的值为简短词语或短语（不超过50字）\n"
     "- content 中的值为完整段落或多句话\n"
@@ -45,9 +45,9 @@ DEFAULT_GRAPH_SYSTEM = (
 
 DEFAULT_GRAPH_INSTRUCTION = (
     "从下方文档中提取实体和关系，严格按 JSON 格式返回。\n\n"
-    "返回结构：\n"
-    '{{"nodes": [{{"label": "<实体类型>", "name": "<实体名称>"}}], '
-    '"relationships": [{{"start": "<起始实体名>", "type": "<关系类型>", "end": "<目标实体名>"}}]}}\n\n'
+    "返回结构（注意：外层只有一层花括号）：\n"
+    '{"nodes": [{"label": "<实体类型>", "name": "<实体名称>"}], '
+    '"relationships": [{"start": "<起始实体名>", "type": "<关系类型>", "end": "<目标实体名>"}]}\n\n'
     "要求：\n"
     "- label 必须是给定的实体类型之一\n"
     "- type 必须是给定的关系类型之一\n"

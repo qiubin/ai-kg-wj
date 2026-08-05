@@ -129,5 +129,13 @@ class LLMClient:
         end = max(ends)
 
         if end > start:
-            return text[start : end + 1]
+            candidate = text[start : end + 1]
+            # Defensive: strip one redundant outer brace pair (e.g. `{{...}}`)
+            # without touching the inner payload. The data itself still comes
+            # from the model; this only normalises envelope formatting.
+            if candidate.startswith("{{{") and candidate.endswith("}}}}"):
+                candidate = candidate[1:-1]
+            elif candidate.startswith("{{") and candidate.endswith("}}"):
+                candidate = candidate[1:-1]
+            return candidate
         return text

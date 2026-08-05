@@ -85,8 +85,3 @@ export async function deleteKgRelationship(relId: string) {
   const { data } = await api.delete(`/knowledge/kg/relationships/${relId}`);
   return data;
 }
-
-export async function searchKnowledge(query: string, topK = 8, sourceType = '') {
-  const { data } = await api.post('/knowledge/search', { query, top_k: topK, source_type: sourceType });
-  return data as { query: string; trace_id: string; results: any[] };
-}
