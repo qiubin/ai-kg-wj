@@ -142,14 +142,6 @@ class DocumentService:
             self._update_doc_status(doc_id, "failed", str(exc))
             raise
 
-    async def index_document(self, doc_id: str) -> dict[str, Any]:
-        doc = self.get_document(doc_id)
-        chunks = self.get_chunks(doc_id)
-        if not chunks:
-            raise ValueError("Document has no chunks. Parse it before indexing.")
-        self._update_doc_status(doc_id, "indexed")
-        return {"doc_id": doc_id, "status": "indexed", "indexed_count": len(chunks)}
-
     def delete_document(self, doc_id: str) -> None:
         doc = self.get_document(doc_id)
         with self.db.connect() as conn:

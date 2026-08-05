@@ -1,11 +1,11 @@
 {
-    "schema_version": 1,
-    "commit": "",
-    "indexed_at": "2026-07-03T11:08:06Z",
-    "project": "D-work-zoe-cdss-knowledge",
-    "nodes": 439,
-    "edges": 1011,
-    "original_size": 1507328,
-    "compressed_size": 78959,
-    "compression_level": 9
+    "schema_version": 2,
+    "commit": "6f012145483f25942f85ecfd9d5e90ea5f76a611",
+    "indexed_at": "2026-08-05T08:55:35Z",
+    "project": "E-work-zoe-cdss-knowledge",
+    "nodes": 650,
+    "edges": 2438,
+    "original_size": 3932160,
+    "compressed_size": 619549,
+    "compression_level": 3
 }

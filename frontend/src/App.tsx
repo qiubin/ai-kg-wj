@@ -1,6 +1,5 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { AppLayout } from './components/AppLayout';
-import { Crawler } from './pages/Crawler';
 import { Dashboard } from './pages/Dashboard';
 import { Documents } from './pages/Documents';
 import { Settings } from './pages/Settings';
@@ -19,11 +18,7 @@ export default function App() {
         <Route path="dashboard" element={<Dashboard />} />
         
         {/* 文档与解析 */}
-        <Route path="documents">
-          <Route index element={<Navigate to="list" replace />} />
-          <Route path="list" element={<Documents />} />
-          <Route path="crawler" element={<Crawler />} />
-        </Route>
+        <Route path="documents" element={<Documents />} />
 
         {/* 模板管理 */}
         <Route path="templates">

@@ -439,16 +439,15 @@ class KnowledgeCenterService:
                 if graph_template_id and graph_template:
                     nodes, relationships = self._create_graph_data(doc_id, title, text, graph_template["payload"])
 
-            indexed_count = await self._index_generated(knowledge_id, section_records, prop_records)
             with self.db.connect() as conn:
                 conn.execute(
                     "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
-                    ("success", f"indexed={indexed_count}", utc_now(), job_id),
+                    ("success", f"sections={len(section_records)}", utc_now(), job_id),
                 )
             return {
                 "job_id": job_id, "status": "success", "knowledge_count": 1,
                 "section_count": len(section_records), "node_count": len(nodes),
-                "relationship_count": len(relationships), "indexed_count": indexed_count,
+                "relationship_count": len(relationships),
             }
         except Exception as exc:
             with self.db.connect() as conn:
@@ -639,7 +638,7 @@ class KnowledgeCenterService:
                     "SELECT * FROM kg_nodes WHERE doc_id = ? AND status = 'pending'", (doc_id,),
                 ).fetchall()]
             if not pending_nodes:
-                return {"approved_nodes": 0, "approved_relationships": 0, "indexed": 0}
+                return {"approved_nodes": 0, "approved_relationships": 0}
             approved_ids = {n["id"] for n in pending_nodes}
             now = utc_now()
             conn.execute(
@@ -661,13 +660,7 @@ class KnowledgeCenterService:
                     "WHERE doc_id = ? AND status = 'pending' AND id IN ({})".format(",".join("?" * len(rel_ids))),
                     (now, doc_id, *rel_ids),
                 )
-        # Index the now-active artefacts so RAG can find them.
-        for n in pending_nodes:
-            n["properties"] = self.db.json_loads(n.get("properties_json"), {}) or {}
-        for r in activable_rels:
-            r["properties"] = self.db.json_loads(r.get("properties_json"), {}) or {}
-        indexed = await self._index_graph(pending_nodes, activable_rels)
-        return {"approved_nodes": len(pending_nodes), "approved_relationships": len(activable_rels), "indexed": indexed}
+        return {"approved_nodes": len(pending_nodes), "approved_relationships": len(activable_rels)}
 
     def reject_pending_graph(self, doc_id: str, node_ids: list[str] | None = None) -> dict[str, int]:
         """Discard pending graph rows for a doc (or specific nodes).
@@ -1015,17 +1008,6 @@ class KnowledgeCenterService:
                      self.db.json_dumps(rel["properties"]), "pending", now, now),
                 )
         return nodes, relationships
-
-    async def _index_generated(
-        self, knowledge_id: str, sections: list[dict[str, Any]],
-        properties: list[tuple[str, str, str]] | None = None,
-    ) -> int:
-        return len(sections)
-
-    async def _index_graph(
-        self, nodes: list[dict[str, Any]], relationships: list[dict[str, Any]],
-    ) -> int:
-        return len(nodes) + len(relationships)
 
     @staticmethod
     def _extract_section(text: str, label: str) -> str:

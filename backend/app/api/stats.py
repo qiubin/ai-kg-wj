@@ -11,7 +11,7 @@ def get_stats():
     db = get_db()
     with db.connect() as conn:
         doc_total = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-        doc_indexed = conn.execute("SELECT COUNT(*) FROM documents WHERE status = 'indexed'").fetchone()[0]
+        doc_indexed = conn.execute("SELECT COUNT(*) FROM documents WHERE status = 'parsed'").fetchone()[0]
         chunk_total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         knowledge_total = conn.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0]
         node_active = conn.execute("SELECT COUNT(*) FROM kg_nodes WHERE status = 'active'").fetchone()[0]

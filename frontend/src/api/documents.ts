@@ -20,11 +20,6 @@ export async function parseDocument(docId: string) {
   return data;
 }
 
-export async function indexDocument(docId: string) {
-  const { data } = await api.post(`/documents/${docId}/index`);
-  return data;
-}
-
 export async function deleteDocument(docId: string) {
   const { data } = await api.delete(`/documents/${docId}`);
   return data;

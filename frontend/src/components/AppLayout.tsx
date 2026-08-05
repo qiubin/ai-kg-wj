@@ -1,13 +1,10 @@
-import { 
-  AppstoreOutlined, 
-  DashboardOutlined, 
-  FileTextOutlined, 
-  GlobalOutlined,
-  SettingOutlined, 
-  BuildOutlined, 
-  ProfileOutlined, 
-  DatabaseOutlined, 
-  NodeIndexOutlined, 
+import {
+  AppstoreOutlined,
+  DashboardOutlined,
+  SettingOutlined,
+  ProfileOutlined,
+  DatabaseOutlined,
+  NodeIndexOutlined,
   CloudUploadOutlined,
   ShareAltOutlined
 } from '@ant-design/icons';
@@ -70,15 +67,7 @@ export function AppLayout() {
           items={[
             { key: 'dashboard', icon: <DashboardOutlined />, label: <Link to="/dashboard">仪表盘</Link> },
             
-            { 
-              key: 'documents', 
-              icon: <CloudUploadOutlined />, 
-              label: '文档与解析',
-              children: [
-                { key: 'documents/list', icon: <FileTextOutlined />, label: <Link to="/documents/list">源文档管理</Link> },
-                { key: 'documents/crawler', icon: <GlobalOutlined />, label: <Link to="/documents/crawler">网站爬取</Link> }
-              ]
-            },
+            { key: 'documents', icon: <CloudUploadOutlined />, label: <Link to="/documents">文档管理</Link> },
 
             { 
               key: 'templates', 

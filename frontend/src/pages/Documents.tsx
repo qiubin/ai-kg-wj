@@ -3,7 +3,7 @@ import { Button, Drawer, List, message, Modal, Space, Table, Tag, Typography, Up
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState } from 'react';
-import { deleteDocument, getChunks, indexDocument, listDocuments, parseDocument, uploadDocument } from '../api/documents';
+import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocument } from '../api/documents';
 import { extractKnowledge, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
 
@@ -70,17 +70,15 @@ export function Documents() {
     return false;
   }
 
-  async function runProcessDocument(docId: string) {
+  async function handleParse(docId: string) {
     setLoading(true);
     try {
-      message.loading({ content: '正在文本分块...', key: 'process' });
+      message.loading({ content: '正在解析文档...', key: 'parse' });
       await parseDocument(docId);
-      message.loading({ content: '正在构建向量索引...', key: 'process' });
-      await indexDocument(docId);
-      message.success({ content: '一键建库完成！', key: 'process' });
+      message.success({ content: '解析完成！', key: 'parse' });
       await refresh();
     } catch (error: any) {
-      message.error({ content: error?.response?.data?.detail || '处理失败', key: 'process' });
+      message.error({ content: error?.response?.data?.detail || '解析失败', key: 'parse' });
       await refresh();
     } finally {
       setLoading(false);
@@ -167,12 +165,11 @@ export function Documents() {
 
         return (
           <Space>
-            <Button 
-              type="primary" 
-              icon={<PlayCircleOutlined />} 
-              onClick={() => runProcessDocument(record.id)}
+            <Button
+              icon={<PlayCircleOutlined />}
+              onClick={() => handleParse(record.id)}
             >
-              一键建库
+              解析
             </Button>
             <Button
               type="primary"

@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
 from app.api.deps import get_document_service
 from app.api.knowledge import get_knowledge_center_service
-from app.schemas.document import ChunkOut, DocumentOut, IndexResult, ParseResult, ChunkListOut
+from app.schemas.document import ChunkOut, DocumentOut, ParseResult, ChunkListOut
 from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
 
@@ -51,18 +51,6 @@ async def parse_document(doc_id: str, service: DocumentService = Depends(get_doc
         return await service.parse_document(doc_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@router.post("/{doc_id}/index", response_model=IndexResult)
-async def index_document(doc_id: str, service: DocumentService = Depends(get_document_service)):
-    try:
-        return await service.index_document(doc_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

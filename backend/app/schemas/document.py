@@ -33,12 +33,6 @@ class ParseResult(BaseModel):
     chunk_count: int
 
 
-class IndexResult(BaseModel):
-    doc_id: str
-    status: str
-    indexed_count: int
-
-
 class ChunkListOut(BaseModel):
     total: int
     items: list[ChunkOut]

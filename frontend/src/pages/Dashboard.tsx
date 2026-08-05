@@ -126,7 +126,7 @@ export function Dashboard() {
               valueStyle={{ color: '#1f2937', fontWeight: 600 }}
             />
             <div style={{ marginTop: 12, fontSize: 12, color: '#6b7280' }}>
-              模板 {templates.total} 个 · 爬取 {crawler.results} 篇
+              模板 {templates.total} 个
             </div>
           </Card>
         </Col>
