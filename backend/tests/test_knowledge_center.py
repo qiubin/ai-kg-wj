@@ -42,7 +42,7 @@ GRAPH_LLM_RESPONSE = json.dumps(
 def install_fake_llm(service: KnowledgeCenterService, knowledge_response: str = KNOWLEDGE_LLM_RESPONSE, graph_response: str = GRAPH_LLM_RESPONSE) -> None:
     """Replace LLMClient._chat with a deterministic fake keyed on prompt content."""
 
-    async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048) -> str:
+    async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
         if "实体类型定义" in user:  # graph prompt marker
             return graph_response
         return knowledge_response
@@ -189,7 +189,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             doc_id = self.seed_document(db)
             kt, gt = self.save_templates(service)
 
-            async def broken_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048) -> str:
+            async def broken_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
                 raise RuntimeError("llm down")
 
             service.llm._chat = broken_chat  # type: ignore[method-assign]

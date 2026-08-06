@@ -1,4 +1,7 @@
+import asyncio
+import hashlib
 import json
+import logging
 import uuid
 from typing import Any
 
@@ -6,6 +9,8 @@ from app.clients.llm_client import LLMClient
 from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.services.prompt_service import PromptService
+
+logger = logging.getLogger("zoe-cdss")
 
 
 class KnowledgeCenterService:
@@ -21,6 +26,7 @@ class KnowledgeCenterService:
         self.vector_service = vector_service
         self.llm = LLMClient(settings)
         self.prompt_service = PromptService(db)
+        self.extract_cache: dict[str, dict[str, Any]] = {}
         self.ensure_tables()
 
     def ensure_tables(self) -> None:
@@ -407,6 +413,11 @@ class KnowledgeCenterService:
         graph_template = self.get_template(graph_template_id) if graph_template_id else None
         knowledge_spec = self._pick_knowledge_spec(knowledge_template["payload"], knowledge_type) if knowledge_template else {}
 
+        # Cache key: doc content + template + requested model. In-memory cache,
+        # so changing the model in the ARK console invalidates on restart.
+        content_hash = hashlib.md5(text.encode("utf-8")).hexdigest()[:16]
+        model = self.settings.resolve_model("extract")
+
         now = utc_now()
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         with self.db.connect() as conn:
@@ -417,30 +428,38 @@ class KnowledgeCenterService:
             )
 
         try:
-            knowledge_id = None
-            section_records: list[dict[str, Any]] = []
-            prop_records: list[tuple[str, str, str]] = []
-            nodes = []
-            relationships = []
-
-            # LLM-only extraction (no regex fallback — degraded data is unreliable)
+            # B1: knowledge + graph extraction are independent LLM calls — run in parallel.
+            tasks = []
+            idx_knowledge: int | None = None
+            idx_graph: int | None = None
             if knowledge_template_id and knowledge_template:
-                knowledge_id, section_records, prop_records = await self._extract_with_llm(
-                    doc_id, title, knowledge_type, knowledge_template_id, knowledge_spec, text
-                )
+                idx_knowledge = len(tasks)
+                tasks.append(self._extract_with_llm(
+                    doc_id, title, knowledge_type, knowledge_template_id, knowledge_spec, text, content_hash, model
+                ))
             if graph_template_id and graph_template:
-                nodes, relationships = await self._extract_graph_with_llm(
-                    doc_id, title, text, graph_template["payload"]
-                )
+                idx_graph = len(tasks)
+                tasks.append(self._extract_graph_with_llm(
+                    doc_id, title, text, graph_template["payload"], graph_template_id, content_hash, model
+                ))
+
+            results = await asyncio.gather(*tasks) if tasks else []
+
+            knowledge_id = section_records = prop_records = None
+            nodes, relationships = [], []
+            if idx_knowledge is not None:
+                knowledge_id, section_records, prop_records = results[idx_knowledge]
+            if idx_graph is not None:
+                nodes, relationships = results[idx_graph]
 
             with self.db.connect() as conn:
                 conn.execute(
                     "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
-                    ("success", f"sections={len(section_records)}", utc_now(), job_id),
+                    ("success", f"sections={len(section_records or [])}", utc_now(), job_id),
                 )
             return {
                 "job_id": job_id, "status": "success", "knowledge_count": 1,
-                "section_count": len(section_records), "node_count": len(nodes),
+                "section_count": len(section_records or []), "node_count": len(nodes),
                 "relationship_count": len(relationships), "indexed_count": 0,
             }
         except Exception as exc:
@@ -454,13 +473,37 @@ class KnowledgeCenterService:
     async def _extract_with_llm(
         self, doc_id: str, title: str, knowledge_type: str,
         template_id: str, spec: dict[str, Any], text: str,
+        content_hash: str, model: str,
     ) -> tuple[str, list[dict[str, Any]], list[tuple[str, str, str]]]:
-        """LLM-powered structured knowledge extraction.
+        """LLM knowledge extraction with cache + optional long-doc map-reduce.
 
         Returns (knowledge_id, section_records, property_records) where
         property_records is a list of (prop_id, label, value) tuples suitable
         for vector indexing.
         """
+        cache_key = self._cache_key("k", doc_id, template_id, model, content_hash)
+        parsed = self._cache_get(cache_key)
+        if parsed is None:
+            parsed = await self._llm_extract_knowledge(text, spec, template_id)
+            self._cache_put(cache_key, parsed)
+        return self._persist_knowledge(doc_id, title, knowledge_type, template_id, spec, parsed)
+
+    async def _extract_graph_with_llm(
+        self, doc_id: str, title: str, text: str, payload: dict[str, Any],
+        graph_template_id: str, content_hash: str, model: str,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """LLM graph extraction with cache + optional long-doc map-reduce."""
+        cache_key = self._cache_key("g", doc_id, graph_template_id, model, content_hash)
+        parsed = self._cache_get(cache_key)
+        if parsed is None:
+            parsed = await self._llm_extract_graph(text, payload)
+            self._cache_put(cache_key, parsed)
+        return self._persist_graph(doc_id, parsed)
+
+    # ── extraction internals (cache, chunking, json_schema) ──
+
+    async def _llm_extract_knowledge(self, text: str, spec: dict[str, Any], template_id: str) -> dict[str, Any]:
+        """Run knowledge extraction, splitting long docs into overlapping segments (A4)."""
         catalog = spec.get("catalog") or [{"id": "summary", "label": "summary"}]
         properties = spec.get("properties") or []
         section_ids = [str(item.get("id") or f"section_{i}") for i, item in enumerate(catalog)]
@@ -468,21 +511,37 @@ class KnowledgeCenterService:
         prop_ids = [str(p.get("id") or f"prop_{i}") for i, p in enumerate(properties)]
         prop_labels = [str(p.get("label") or pid) for pid, p in zip(prop_ids, properties)]
 
-        # Build prompt using PromptService (global config + template-level override)
         template_payload = self.get_template(template_id)["payload"] if template_id else {}
         prop_fields = dict(zip(prop_ids, prop_labels))
         section_fields = dict(zip(section_ids, section_labels))
+
+        segments = self._split_text(text)
+        if len(segments) == 1:
+            return await self._llm_knowledge_segment(text, template_payload, prop_fields, section_fields, prop_ids, section_ids)
+
+        results = await asyncio.gather(*[
+            self._llm_knowledge_segment(seg, template_payload, prop_fields, section_fields, prop_ids, section_ids)
+            for seg in segments
+        ])
+        return self._merge_knowledge(results, section_ids, prop_ids)
+
+    async def _llm_knowledge_segment(
+        self, text: str, template_payload: dict[str, Any],
+        prop_fields: dict[str, str], section_fields: dict[str, str],
+        prop_ids: list[str], section_ids: list[str],
+    ) -> dict[str, Any]:
         system, prompt = self.prompt_service.build_knowledge_prompt(
             template_payload=template_payload,
             prop_fields=prop_fields,
             section_fields=section_fields,
-            document_text=text[:8000],
+            document_text=text,  # full text, no truncation (A1)
         )
-
+        json_schema = self._build_knowledge_schema(prop_ids, section_ids) if self.settings.llm_json_schema else None
         try:
-            result_text = await self.llm._chat(prompt, system=system, temperature=0.0, max_tokens=4096)
-            import json as _json
-            parsed = _json.loads(self.llm._extract_json(result_text))
+            result_text = await self.llm._chat(
+                prompt, system=system, temperature=0.0, max_tokens=8192, json_mode=True, json_schema=json_schema
+            )
+            parsed = json.loads(self.llm._extract_json(result_text))
         except Exception as exc:
             raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
 
@@ -490,9 +549,9 @@ class KnowledgeCenterService:
             raise RuntimeError("LLM 知识抽取返回格式非法（不降级，请检查提示词与模型输出）")
 
         prop_values = parsed.get("properties") or {}
+        content_values = parsed.get("content") or {}
         if not isinstance(prop_values, dict):
             prop_values = {}
-        content_values = parsed.get("content") or {}
         if not isinstance(content_values, dict):
             content_values = {}
 
@@ -501,6 +560,36 @@ class KnowledgeCenterService:
         clean_props = {k: v for k, v in clean_props.items() if v}
         clean_content = {sid: str(content_values.get(sid, "")).strip() for sid in section_ids}
         clean_content = {k: v for k, v in clean_content.items() if v}
+        return {"properties": clean_props, "content": clean_content}
+
+    @staticmethod
+    def _merge_knowledge(results: list[dict[str, Any]], section_ids: list[str], prop_ids: list[str]) -> dict[str, Any]:
+        """Merge per-segment knowledge results (map-reduce combine step)."""
+        merged_props: dict[str, str] = {}
+        merged_content: dict[str, str] = {}
+        for r in results:
+            for k, v in r.get("properties", {}).items():
+                merged_props.setdefault(k, v)
+            for k, v in r.get("content", {}).items():
+                if k in merged_content:
+                    merged_content[k] += "\n" + v
+                else:
+                    merged_content[k] = v
+        return {"properties": merged_props, "content": merged_content}
+
+    def _persist_knowledge(
+        self, doc_id: str, title: str, knowledge_type: str, template_id: str,
+        spec: dict[str, Any], parsed: dict[str, Any],
+    ) -> tuple[str, list[dict[str, Any]], list[tuple[str, str, str]]]:
+        catalog = spec.get("catalog") or [{"id": "summary", "label": "summary"}]
+        properties = spec.get("properties") or []
+        section_ids = [str(item.get("id") or f"section_{i}") for i, item in enumerate(catalog)]
+        section_labels = [str(item.get("label") or sid) for sid, item in zip(section_ids, catalog)]
+        prop_ids = [str(p.get("id") or f"prop_{i}") for i, p in enumerate(properties)]
+        prop_labels = [str(p.get("label") or pid) for pid, p in zip(prop_ids, properties)]
+
+        clean_props = parsed.get("properties") or {}
+        clean_content = parsed.get("content") or {}
 
         knowledge_id = f"knowledge_{uuid.uuid4().hex[:12]}"
         sections = []
@@ -540,28 +629,60 @@ class KnowledgeCenterService:
         ]
         return knowledge_id, sections, prop_records
 
-    async def _extract_graph_with_llm(
-        self, doc_id: str, title: str, text: str, payload: dict[str, Any],
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """LLM-powered graph extraction."""
+    async def _llm_extract_graph(self, text: str, payload: dict[str, Any]) -> dict[str, Any]:
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
 
-        # Build prompt using PromptService (global config + template-level override)
+        segments = self._split_text(text)
+        if len(segments) == 1:
+            return await self._llm_graph_segment(text, payload, node_classes, relation_templates)
+
+        results = await asyncio.gather(*[
+            self._llm_graph_segment(seg, payload, node_classes, relation_templates) for seg in segments
+        ])
+        return self._merge_graph(results)
+
+    async def _llm_graph_segment(
+        self, text: str, payload: dict[str, Any], node_classes: list[dict[str, Any]], relation_templates: list[dict[str, Any]],
+    ) -> dict[str, Any]:
         system, prompt = self.prompt_service.build_graph_prompt(
             template_payload=payload,
             node_classes=node_classes,
             relation_templates=relation_templates,
-            document_text=text[:6000],
+            document_text=text,
         )
-
+        json_schema = self._build_graph_schema() if self.settings.llm_json_schema else None
         try:
-            result_text = await self.llm._chat(prompt, system=system, temperature=0.0, max_tokens=4096)
-            import json as _json
-            data = _json.loads(self.llm._extract_json(result_text))
+            result_text = await self.llm._chat(
+                prompt, system=system, temperature=0.0, max_tokens=8192, json_mode=True, json_schema=json_schema
+            )
+            data = json.loads(self.llm._extract_json(result_text))
         except Exception as exc:
             raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
 
+        if not isinstance(data, dict):
+            raise RuntimeError("LLM 图谱抽取返回格式非法（不降级，请检查提示词与模型输出）")
+        return {"nodes": data.get("nodes") or [], "relationships": data.get("relationships") or []}
+
+    @staticmethod
+    def _merge_graph(results: list[dict[str, Any]]) -> dict[str, Any]:
+        """Merge per-segment graph results: dedup nodes by name, rels by (start,type,end)."""
+        node_map: dict[str, dict[str, Any]] = {}
+        rels: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for r in results:
+            for n in r.get("nodes", []):
+                name = str(n.get("name", ""))
+                if name and name not in node_map:
+                    node_map[name] = {"label": str(n.get("label", "")), "name": name, "properties": n.get("properties", {})}
+            for rel in r.get("relationships", []):
+                key = (str(rel.get("start", "")), str(rel.get("type", "")), str(rel.get("end", "")))
+                if key not in seen:
+                    seen.add(key)
+                    rels.append(rel)
+        return {"nodes": list(node_map.values()), "relationships": rels}
+
+    def _persist_graph(self, doc_id: str, parsed: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         nodes = []
         relationships = []
         now = utc_now()
@@ -569,12 +690,11 @@ class KnowledgeCenterService:
 
         with self.db.connect() as conn:
             # Delete only the still-pending rows from previous runs of this doc.
-            # Active nodes/relationships are preserved (this is an additive
-            # workflow: extract → review → approve).
+            # Active nodes/relationships are preserved (additive extract → review → approve).
             conn.execute("DELETE FROM kg_nodes WHERE doc_id = ? AND status = 'pending'", (doc_id,))
             conn.execute("DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'pending'", (doc_id,))
 
-            for n in (data.get("nodes") or []):
+            for n in (parsed.get("nodes") or []):
                 nid = f"kg_node_{uuid.uuid4().hex[:12]}"
                 label = str(n.get("label", ""))
                 name = str(n.get("name", ""))
@@ -586,7 +706,7 @@ class KnowledgeCenterService:
                     (nid, doc_id, label, name, "", self.db.json_dumps(n.get("properties", {})), "pending", now, now),
                 )
 
-            for r in (data.get("relationships") or []):
+            for r in (parsed.get("relationships") or []):
                 rid = f"kg_rel_{uuid.uuid4().hex[:12]}"
                 start_name = str(r.get("start", ""))
                 end_name = str(r.get("end", ""))
@@ -604,8 +724,106 @@ class KnowledgeCenterService:
                     (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_type,
                      self.db.json_dumps(r.get("properties", {})), "pending", now, now),
                 )
-
         return nodes, relationships
+
+    def _cache_key(self, kind: str, doc_id: str, template_id: str, model: str, content_hash: str) -> str:
+        return f"{kind}:{doc_id}:{template_id}:{model}:{content_hash}"
+
+    def _cache_get(self, key: str) -> dict[str, Any] | None:
+        val = self.extract_cache.get(key)
+        if val is not None:
+            # move to end (MRU)
+            del self.extract_cache[key]
+            self.extract_cache[key] = val
+        return val
+
+    def _cache_put(self, key: str, val: dict[str, Any]) -> None:
+        cap = self.settings.llm_extract_cache_size
+        if cap <= 0:
+            return
+        if key in self.extract_cache:
+            del self.extract_cache[key]
+        elif len(self.extract_cache) >= cap:
+            self.extract_cache.pop(next(iter(self.extract_cache)))
+        self.extract_cache[key] = val
+
+    def _split_text(self, text: str) -> list[str]:
+        """Split a long document into overlapping segments for map-reduce (A4)."""
+        limit = self.settings.llm_max_input_chars
+        if len(text) <= limit:
+            return [text]
+        overlap = self.settings.llm_extract_overlap
+        segments = []
+        start = 0
+        while start < len(text):
+            end = min(start + limit, len(text))
+            segments.append(text[start:end])
+            if end >= len(text):
+                break
+            start = max(end - overlap, start + 1)
+        return segments
+
+    @staticmethod
+    def _build_knowledge_schema(prop_ids: list[str], section_ids: list[str]) -> dict[str, Any]:
+        return {
+            "name": "knowledge_extract",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "properties": {
+                        "type": "object",
+                        "properties": {pid: {"type": "string"} for pid in prop_ids},
+                        "additionalProperties": False,
+                        "required": prop_ids,
+                    },
+                    "content": {
+                        "type": "object",
+                        "properties": {sid: {"type": "string"} for sid in section_ids},
+                        "additionalProperties": False,
+                        "required": section_ids,
+                    },
+                },
+                "required": ["properties", "content"],
+                "additionalProperties": False,
+            },
+        }
+
+    @staticmethod
+    def _build_graph_schema() -> dict[str, Any]:
+        return {
+            "name": "graph_extract",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "nodes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"label": {"type": "string"}, "name": {"type": "string"}},
+                            "required": ["label", "name"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "relationships": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "start": {"type": "string"},
+                                "type": {"type": "string"},
+                                "end": {"type": "string"},
+                            },
+                            "required": ["start", "type", "end"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["nodes", "relationships"],
+                "additionalProperties": False,
+            },
+        }
 
     # ── graph review workflow ──
 
@@ -839,14 +1057,30 @@ class KnowledgeCenterService:
         if not doc:
             raise KeyError(f"Document not found: {doc_id}")
         # Tables first, then text; within each, preserve chunk_index order.
-        # LLM extraction truncates to first 6000-8000 chars, so table content must lead.
-        typed: list[tuple[int, int, str]] = []
+        # Chunks carry a section_title; rebuild the document with those as
+        # markdown headings so the LLM sees structure (A2), not a flat blob.
+        typed: list[tuple[int, int, str, str]] = []
         for r in rows:
             meta = self.db.json_loads(r["metadata_json"], {})
             priority = 0 if meta.get("content_type") == "table" else 1
-            typed.append((priority, r["chunk_index"], r["content"]))
+            typed.append((priority, r["chunk_index"], r["content"], meta.get("section_title") or ""))
         typed.sort(key=lambda x: (x[0], x[1]))
-        text = "\n\n".join(content for _, _, content in typed)
+
+        parts: list[str] = []
+        current_title: str | None = None
+        buffer: list[str] = []
+        for _, _, content, section_title in typed:
+            if section_title != current_title:
+                if buffer:
+                    parts.append("\n\n".join(buffer))
+                    buffer = []
+                current_title = section_title
+                if section_title:
+                    parts.append(f"## {section_title}")
+            buffer.append(content)
+        if buffer:
+            parts.append("\n\n".join(buffer))
+        text = "\n\n".join(parts)
         if not text.strip():
             raise ValueError("Document has no parsed chunks")
         return text, doc["title"]

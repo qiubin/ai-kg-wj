@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: zoe-cdss-app
+    container_name: zoe-cdss-knowledge
     restart: unless-stopped
     ports:
       - "5185:5185"

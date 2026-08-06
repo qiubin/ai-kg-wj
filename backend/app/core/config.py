@@ -22,8 +22,14 @@ class Settings(BaseSettings):
     # --- LLM (OpenAI-compatible) ---
     llm_api_url: str | None = None
     llm_api_key: str | None = None
-    llm_model: str = "doubao-seed-2.0-pro"
+    llm_model: str = "ark-code-latest"
     llm_timeout_seconds: int = 120
+
+    # --- LLM extraction tuning (accuracy / speed) ---
+    llm_max_input_chars: int = 40000   # max doc chars fed to one LLM call (was 8000)
+    llm_json_schema: bool = True       # use strict response_format:json_schema when supported
+    llm_extract_overlap: int = 2000    # overlap between segments when splitting long docs
+    llm_extract_cache_size: int = 100  # in-memory extraction cache entries (0 disables)
 
     # --- Multi-model routing ---
     llm_router_enabled: bool = False

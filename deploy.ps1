@@ -131,6 +131,9 @@ if [ -f "$REMOTE_DIR/backend/.env" ]; then
     cp "$REMOTE_DIR/backend/.env" /tmp/zoe_backend_env_backup
 fi
 
+echo "==> Cleaning old source directories on server to purge deleted files..."
+rm -rf "$REMOTE_DIR/frontend/src" "$REMOTE_DIR/backend/app"
+
 echo "==> Extracting project files..."
 tar -xzf "$ARCHIVE" -C "$REMOTE_DIR"
 rm -f "$ARCHIVE"
@@ -163,6 +166,14 @@ else
 fi
 
 echo "==> Using compose command: $DOCKER_COMPOSE_CMD"
+
+echo "==> Removing any existing app containers to prevent name conflicts..."
+# A prior failed/interrupted deploy can leave a renamed leftover (e.g. <id>_zoe-cdss-knowledge)
+# that blocks the next recreate with "container name already in use". Clean it up first.
+# Matches both the new name and legacy zoe-cdss-app (from before the rename).
+$DOCKER_COMPOSE_CMD down --remove-orphans 2>/dev/null || true
+docker ps -a --format '{{.Names}}' | grep -E 'zoe-cdss-(app|knowledge)' | xargs -r docker rm -f 2>/dev/null || true
+
 echo "==> Building Docker image and starting container (Port 5185)..."
 $DOCKER_COMPOSE_CMD up --build -d
 

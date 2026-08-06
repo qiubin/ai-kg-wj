@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, AsyncIterator
 
 import httpx
 from app.core.config import Settings
+
+logger = logging.getLogger("zoe-cdss")
 
 
 class LLMClient:
@@ -32,7 +35,16 @@ class LLMClient:
         model: str | None = None,
         temperature: float = 0.2,
         max_tokens: int = 2048,
+        json_mode: bool = False,
+        json_schema: dict[str, Any] | None = None,
     ) -> str:
+        """Chat with the LLM and return assistant content.
+
+        `json_mode=True` requests `response_format: {"type": "json_object"}`.
+        If `json_schema` is provided it takes precedence and requests
+        `response_format: {"type": "json_schema", "json_schema": ...}` (strict
+        structured output). The prompt must mention "json".
+        """
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
@@ -44,14 +56,47 @@ class LLMClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if json_schema is not None:
+            payload["response_format"] = {"type": "json_schema", "json_schema": json_schema}
+        elif json_mode:
+            # Request guaranteed-valid JSON. The prompt must mention "json".
+            payload["response_format"] = {"type": "json_object"}
+
         headers = self._headers()
         async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
-            response = await client.post(self.settings.llm_api_url, json=payload, headers=headers)
-            response.raise_for_status()
+            try:
+                response = await client.post(self.settings.llm_api_url, json=payload, headers=headers)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                # Keep the provider's error body (model not found / rate limit / context
+                # length ...) so callers can diagnose instead of a bare 500.
+                raise ValueError(f"LLM API error {response.status_code}: {response.text}") from exc
+            except httpx.HTTPError as exc:
+                raise ValueError(f"LLM API request failed: {exc}") from exc
             data = response.json()
 
         if "choices" in data and data["choices"]:
-            return data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            message = choice.get("message") or {}
+            content = message.get("content") or ""
+            finish = choice.get("finish_reason")
+
+            if finish == "length":
+                logger.warning(
+                    "LLM output truncated (finish_reason=length, model=%s, max_tokens=%s); content may be incomplete",
+                    data.get("model"), max_tokens,
+                )
+            if not content:
+                raise ValueError(
+                    "LLM returned empty content (model=%s, finish=%s). For reasoning models, raise max_tokens."
+                    % (data.get("model"), finish)
+                )
+            logger.info(
+                "llm model=%s requested=%s tokens=%s finish=%s",
+                data.get("model"), model or self.settings.llm_model,
+                (data.get("usage") or {}).get("total_tokens"), finish,
+            )
+            return content
         if "answer" in data:
             return data["answer"]
         raise ValueError("LLM API response must be OpenAI-compatible or include `answer`.")
