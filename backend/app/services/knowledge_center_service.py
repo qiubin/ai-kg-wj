@@ -484,7 +484,7 @@ class KnowledgeCenterService:
         cache_key = self._cache_key("k", doc_id, template_id, model, content_hash)
         parsed = self._cache_get(cache_key)
         if parsed is None:
-            parsed = await self._llm_extract_knowledge(text, spec, template_id)
+            parsed = await self._llm_extract_knowledge(text, spec, template_id, model)
             self._cache_put(cache_key, parsed)
         return self._persist_knowledge(doc_id, title, knowledge_type, template_id, spec, parsed)
 
@@ -496,13 +496,13 @@ class KnowledgeCenterService:
         cache_key = self._cache_key("g", doc_id, graph_template_id, model, content_hash)
         parsed = self._cache_get(cache_key)
         if parsed is None:
-            parsed = await self._llm_extract_graph(text, payload)
+            parsed = await self._llm_extract_graph(text, payload, model)
             self._cache_put(cache_key, parsed)
         return self._persist_graph(doc_id, parsed)
 
     # ── extraction internals (cache, chunking, json_schema) ──
 
-    async def _llm_extract_knowledge(self, text: str, spec: dict[str, Any], template_id: str) -> dict[str, Any]:
+    async def _llm_extract_knowledge(self, text: str, spec: dict[str, Any], template_id: str, model: str) -> dict[str, Any]:
         """Run knowledge extraction, splitting long docs into overlapping segments (A4)."""
         catalog = spec.get("catalog") or [{"id": "summary", "label": "summary"}]
         properties = spec.get("properties") or []
@@ -517,10 +517,10 @@ class KnowledgeCenterService:
 
         segments = self._split_text(text)
         if len(segments) == 1:
-            return await self._llm_knowledge_segment(text, template_payload, prop_fields, section_fields, prop_ids, section_ids)
+            return await self._llm_knowledge_segment(text, template_payload, prop_fields, section_fields, prop_ids, section_ids, model)
 
         results = await asyncio.gather(*[
-            self._llm_knowledge_segment(seg, template_payload, prop_fields, section_fields, prop_ids, section_ids)
+            self._llm_knowledge_segment(seg, template_payload, prop_fields, section_fields, prop_ids, section_ids, model)
             for seg in segments
         ])
         return self._merge_knowledge(results, section_ids, prop_ids)
@@ -528,7 +528,7 @@ class KnowledgeCenterService:
     async def _llm_knowledge_segment(
         self, text: str, template_payload: dict[str, Any],
         prop_fields: dict[str, str], section_fields: dict[str, str],
-        prop_ids: list[str], section_ids: list[str],
+        prop_ids: list[str], section_ids: list[str], model: str,
     ) -> dict[str, Any]:
         system, prompt = self.prompt_service.build_knowledge_prompt(
             template_payload=template_payload,
@@ -539,7 +539,7 @@ class KnowledgeCenterService:
         json_schema = self._build_knowledge_schema(prop_ids, section_ids) if self.settings.llm_json_schema else None
         try:
             result_text = await self.llm._chat(
-                prompt, system=system, temperature=0.0, max_tokens=8192, json_mode=True, json_schema=json_schema
+                prompt, system=system, model=model, temperature=0.0, max_tokens=8192, json_mode=True, json_schema=json_schema
             )
             parsed = json.loads(self.llm._extract_json(result_text))
         except Exception as exc:
@@ -629,21 +629,21 @@ class KnowledgeCenterService:
         ]
         return knowledge_id, sections, prop_records
 
-    async def _llm_extract_graph(self, text: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _llm_extract_graph(self, text: str, payload: dict[str, Any], model: str) -> dict[str, Any]:
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
 
         segments = self._split_text(text)
         if len(segments) == 1:
-            return await self._llm_graph_segment(text, payload, node_classes, relation_templates)
+            return await self._llm_graph_segment(text, payload, node_classes, relation_templates, model)
 
         results = await asyncio.gather(*[
-            self._llm_graph_segment(seg, payload, node_classes, relation_templates) for seg in segments
+            self._llm_graph_segment(seg, payload, node_classes, relation_templates, model) for seg in segments
         ])
         return self._merge_graph(results)
 
     async def _llm_graph_segment(
-        self, text: str, payload: dict[str, Any], node_classes: list[dict[str, Any]], relation_templates: list[dict[str, Any]],
+        self, text: str, payload: dict[str, Any], node_classes: list[dict[str, Any]], relation_templates: list[dict[str, Any]], model: str,
     ) -> dict[str, Any]:
         system, prompt = self.prompt_service.build_graph_prompt(
             template_payload=payload,
@@ -654,7 +654,7 @@ class KnowledgeCenterService:
         json_schema = self._build_graph_schema() if self.settings.llm_json_schema else None
         try:
             result_text = await self.llm._chat(
-                prompt, system=system, temperature=0.0, max_tokens=8192, json_mode=True, json_schema=json_schema
+                prompt, system=system, model=model, temperature=0.0, max_tokens=8192, json_mode=True, json_schema=json_schema
             )
             data = json.loads(self.llm._extract_json(result_text))
         except Exception as exc:
