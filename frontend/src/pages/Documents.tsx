@@ -123,16 +123,25 @@ export function Documents() {
         return;
       }
       setLoading(true);
+      
+      // Auto-parse if needed
+      if (extractingDoc.status !== 'parsed' && extractingDoc.status !== 'indexed') {
+        message.loading({ content: '正在自动解析文档...', key: 'extract_process' });
+        await parseDocument(extractingDoc.id);
+      }
+
+      message.loading({ content: '正在提交抽取任务...', key: 'extract_process' });
       await extractKnowledge({
         doc_id: extractingDoc.id,
         knowledge_template_id: values.knowledge_template_id,
         graph_template_id: values.graph_template_id,
         knowledge_type: '9999'  // 单类型模板场景下不被消费；后端 schema 默认值
       });
-      message.success('知识+图谱抽取任务已提交，请到「知识资产库」查看结果');
+      message.success({ content: '知识+图谱抽取任务已提交，请到「知识资产库」查看结果', key: 'extract_process' });
       setExtractModalOpen(false);
+      await refresh();
     } catch (error: any) {
-      message.error(error?.response?.data?.detail || '抽取失败');
+      message.error({ content: error?.response?.data?.detail || '抽取失败', key: 'extract_process' });
     } finally {
       setLoading(false);
     }
@@ -145,7 +154,7 @@ export function Documents() {
     { title: '更新时间', dataIndex: 'updated_at', width: 190 },
     {
       title: '操作',
-      width: 280,
+      width: 200,
       render: (_, record) => {
         const moreItems: MenuProps['items'] = [
           {
@@ -165,19 +174,21 @@ export function Documents() {
 
         return (
           <Space>
+            {/* 隐藏单独的解析按钮 
             <Button
               icon={<PlayCircleOutlined />}
               onClick={() => handleParse(record.id)}
             >
               解析
             </Button>
+            */}
             <Button
               type="primary"
               style={{ background: '#722ed1', borderColor: '#722ed1' }}
               icon={<BuildOutlined />}
               onClick={() => openExtractModal(record)}
             >
-              ✨ 知识+图谱抽取
+              ✨ 抽取
             </Button>
             <Dropdown menu={{ items: moreItems }} placement="bottomRight">
               <Button type="text" icon={<MoreOutlined />} />

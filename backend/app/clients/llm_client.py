@@ -6,6 +6,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 from app.core.config import Settings
+from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -16,14 +17,30 @@ class LLMClient:
     Supports model routing by task type (extract/light).
     """
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, sys_config: SysConfigService | None = None):
         self.settings = settings
+        self.sys_config = sys_config
+
+    def _get_config(self, key: str, default: str | None = None) -> str:
+        if self.sys_config:
+            val = self.sys_config.get_config(key)
+            if val:
+                return val
+        return getattr(self.settings, key, default)
 
     # ── routing helpers ──
 
     def _model_for(self, task: str) -> str:
-        if not self.settings.llm_router_enabled:
-            return self.settings.llm_model
+        router_enabled = self.settings.llm_router_enabled
+        if not router_enabled:
+            return self._get_config("llm_model")
+            
+        # Try dynamic mapping first
+        if self.sys_config:
+            mapped = self.sys_config.get_config(f"llm_model_{task}")
+            if mapped:
+                return mapped
+                
         return self.settings.resolve_model(task)
 
     # ── cloud chat ──
@@ -51,7 +68,7 @@ class LLMClient:
         messages.append({"role": "user", "content": user})
 
         payload: dict[str, Any] = {
-            "model": model or self.settings.llm_model,
+            "model": model or self._get_config("llm_model"),
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
@@ -65,7 +82,8 @@ class LLMClient:
         headers = self._headers()
         async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
             try:
-                response = await client.post(self.settings.llm_api_url, json=payload, headers=headers)
+                llm_api_url = self._get_config("llm_api_url")
+                response = await client.post(llm_api_url, json=payload, headers=headers)
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
                 # Keep the provider's error body (model not found / rate limit / context
@@ -93,7 +111,7 @@ class LLMClient:
                 )
             logger.info(
                 "llm model=%s requested=%s tokens=%s finish=%s",
-                data.get("model"), model or self.settings.llm_model,
+                data.get("model"), model or self._get_config("llm_model"),
                 (data.get("usage") or {}).get("total_tokens"), finish,
             )
             return content
@@ -114,14 +132,15 @@ class LLMClient:
         messages.append({"role": "user", "content": user})
 
         payload: dict[str, Any] = {
-            "model": model or self.settings.llm_model,
+            "model": model or self._get_config("llm_model"),
             "messages": messages,
             "temperature": temperature,
             "stream": True,
         }
         headers = self._headers()
         async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
-            async with client.stream("POST", self.settings.llm_api_url, json=payload, headers=headers) as response:
+            llm_api_url = self._get_config("llm_api_url")
+            async with client.stream("POST", llm_api_url, json=payload, headers=headers) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
                     if line.startswith("data:"):
@@ -141,8 +160,9 @@ class LLMClient:
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
-        if self.settings.llm_api_key:
-            headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
+        llm_api_key = self._get_config("llm_api_key")
+        if llm_api_key:
+            headers["Authorization"] = f"Bearer {llm_api_key}"
         return headers
 
     @staticmethod

@@ -88,8 +88,16 @@ export function AppLayout() {
                 { key: 'knowledge-data/structured', icon: <DatabaseOutlined />, label: <Link to="/knowledge-data/structured">结构化档案库</Link> }
               ]
             },
-
-            { key: 'settings', icon: <SettingOutlined />, label: <Link to="/settings">系统设置</Link> }
+            { 
+              key: 'settings', 
+              icon: <SettingOutlined />, 
+              label: '系统设置',
+              children: [
+                { key: 'settings/model', icon: <SettingOutlined />, label: <Link to="/settings/model">模型配置</Link> },
+                { key: 'settings/env', icon: <SettingOutlined />, label: <Link to="/settings/env">环境变量</Link> },
+                { key: 'settings/database', icon: <DatabaseOutlined />, label: <Link to="/settings/database">表数据与查询</Link> }
+              ]
+            }
           ]}
         />
       </Sider>

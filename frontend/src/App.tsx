@@ -1,13 +1,16 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { AppLayout } from './components/AppLayout';
 import { Dashboard } from './pages/Dashboard';
+import { DatabaseExplorer } from './pages/DatabaseExplorer';
 import { Documents } from './pages/Documents';
-import { Settings } from './pages/Settings';
 
 import { GraphData } from './pages/knowledge/GraphData';
 import { GraphTemplates } from './pages/knowledge/GraphTemplates';
 import { KnowledgeData } from './pages/knowledge/KnowledgeData';
 import { KnowledgeTemplates } from './pages/knowledge/KnowledgeTemplates';
+
+import { EnvSettings } from './pages/settings/EnvSettings';
+import { ModelSettings } from './pages/settings/ModelSettings';
 
 export default function App() {
   return (
@@ -33,8 +36,15 @@ export default function App() {
           <Route path="structured" element={<KnowledgeData />} />
         </Route>
 
-        <Route path="settings" element={<Settings />} />
+        {/* 系统设置 */}
+        <Route path="settings">
+          <Route index element={<Navigate to="model" replace />} />
+          <Route path="model" element={<ModelSettings />} />
+          <Route path="env" element={<EnvSettings />} />
+          <Route path="database" element={<DatabaseExplorer />} />
+        </Route>
       </Route>
     </Routes>
   );
 }
+

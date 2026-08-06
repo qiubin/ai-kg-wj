@@ -9,6 +9,7 @@ from app.clients.llm_client import LLMClient
 from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.services.prompt_service import PromptService
+from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -24,7 +25,8 @@ class KnowledgeCenterService:
         self.db = db
         self.settings = settings
         self.vector_service = vector_service
-        self.llm = LLMClient(settings)
+        sys_config = SysConfigService(db)
+        self.llm = LLMClient(settings, sys_config)
         self.prompt_service = PromptService(db)
         self.extract_cache: dict[str, dict[str, Any]] = {}
         self.ensure_tables()
