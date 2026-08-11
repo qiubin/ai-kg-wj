@@ -1,0 +1,248 @@
+"""Tests for the L3 orchestration layer: background extraction jobs."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.core.config import Settings
+from app.db.database import Database, utc_now
+from app.services.task_service import (
+    JOB_FAILED,
+    JOB_RUNNING,
+    ERR_LLM,
+    ERR_PARSE,
+    ERR_VALIDATION,
+    TaskService,
+    classify_error,
+)
+
+
+def make_settings(root: Path) -> Settings:
+    settings = Settings(
+        data_dir=root,
+        upload_dir=root / "uploads",
+        parsed_dir=root / "parsed",
+        sqlite_path=root / "sqlite" / "test.db",
+        llm_api_url="http://localhost:9999/v1/chat/completions",
+    )
+    settings.ensure_dirs()
+    return settings
+
+
+class FakeDocumentService:
+    def __init__(self):
+        self.parse_calls = 0
+        self.chunk_count = 0
+        self.needs_parse_result = None  # None -> derive from chunk_count
+
+    def get_document(self, doc_id):
+        return {"id": doc_id, "chunk_count": self.chunk_count}
+
+    def needs_parse(self, doc):
+        if self.needs_parse_result is not None:
+            return self.needs_parse_result
+        return int(doc.get("chunk_count") or 0) == 0
+
+    async def parse_document(self, doc_id):
+        self.parse_calls += 1
+        self.chunk_count = 10
+
+
+class FakeKnowledgeCenter:
+    def __init__(self):
+        self.extract_calls = 0
+        self.fail = False
+        self.delay = 0.0
+        self.active_calls = 0
+        self.max_active_calls = 0
+        self.templates = {"tpl_k": {"id": "tpl_k"}, "tpl_g": {"id": "tpl_g"}}
+
+    def get_template(self, template_id):
+        if template_id not in self.templates:
+            raise KeyError(f"Template not found: {template_id}")
+        return self.templates[template_id]
+
+    async def extract_document(self, **kwargs):
+        self.extract_calls += 1
+        self.last_kwargs = kwargs
+        self.active_calls += 1
+        self.max_active_calls = max(self.max_active_calls, self.active_calls)
+        try:
+            if self.delay:
+                await __import__("asyncio").sleep(self.delay)
+            if self.fail:
+                raise RuntimeError("LLM 知识抽取失败（不降级）: boom")
+        finally:
+            self.active_calls -= 1
+
+
+class TaskServiceTest(unittest.IsolatedAsyncioTestCase):
+    def build(self, tmp: str):
+        settings = make_settings(Path(tmp))
+        db = Database(settings.sqlite_path)
+        # knowledge_extraction_jobs table lives in KnowledgeCenterService;
+        # create it here for the standalone task tests.
+        with db.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS knowledge_extraction_jobs (
+                    id TEXT PRIMARY KEY,
+                    doc_id TEXT NOT NULL,
+                    knowledge_template_id TEXT,
+                    graph_template_id TEXT,
+                    knowledge_type TEXT DEFAULT '9999',
+                    status TEXT NOT NULL,
+                    message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+        docs = FakeDocumentService()
+        kc = FakeKnowledgeCenter()
+        service = TaskService(db, settings, docs, kc)
+        return settings, db, docs, kc, service
+
+    async def test_submit_runs_pipeline_to_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, docs, kc, service = self.build(tmp)
+            result = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            self.assertEqual(result["status"], JOB_RUNNING)
+            self.assertFalse(result["reused"])
+
+            job = service.get_job(result["job_id"])
+            self.assertIsNotNone(job)
+            # Wait for the background task to finish.
+            for _ in range(50):
+                job = service.get_job(result["job_id"])
+                if job["status"] != JOB_RUNNING:
+                    break
+                await __import__("asyncio").sleep(0.05)
+            self.assertEqual(job["status"], "success")
+            self.assertEqual(docs.parse_calls, 1)
+            self.assertEqual(kc.extract_calls, 1)
+            self.assertEqual(kc.last_kwargs["job_id"], result["job_id"])
+            self.assertEqual(kc.last_kwargs["knowledge_type"], "9999")
+
+    async def test_parse_is_skipped_when_chunks_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, docs, kc, service = self.build(tmp)
+            docs.chunk_count = 5  # already parsed
+            result = await service.submit_extraction("doc_1", None, "tpl_g", "9999")
+            for _ in range(50):
+                job = service.get_job(result["job_id"])
+                if job["status"] != JOB_RUNNING:
+                    break
+                await __import__("asyncio").sleep(0.05)
+            self.assertEqual(job["status"], "success")
+            self.assertEqual(docs.parse_calls, 0)
+
+    async def test_document_extractions_use_global_job_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, docs, kc, service = self.build(tmp)
+            docs.chunk_count = 5
+            kc.delay = 0.1
+            first = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            second = await service.submit_extraction("doc_2", "tpl_k", None, "9999")
+            tasks = [service._tasks[first["job_id"]], service._tasks[second["job_id"]]]
+
+            await __import__("asyncio").gather(*tasks)
+
+            self.assertEqual(kc.extract_calls, 2)
+            # Global job gate still bounds concurrency to the configured
+            # limit (llm_extract_max_concurrent_jobs, default 2).
+            self.assertEqual(
+                kc.max_active_calls,
+                service.settings.llm_extract_max_concurrent_jobs,
+            )
+
+    async def test_submit_is_idempotent_for_running_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, _, kc, service = self.build(tmp)
+            kc.fail = True  # keep the first job in flight longer
+            first = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            second = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            self.assertEqual(first["job_id"], second["job_id"])
+            self.assertTrue(second["reused"])
+
+    async def test_failed_extraction_marks_job_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, _, kc, service = self.build(tmp)
+            kc.fail = True
+            result = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            for _ in range(50):
+                job = service.get_job(result["job_id"])
+                if job["status"] != JOB_RUNNING:
+                    break
+                await __import__("asyncio").sleep(0.05)
+            self.assertEqual(job["status"], JOB_FAILED)
+            self.assertIn(ERR_LLM, job["message"])
+
+    async def test_retry_reruns_failed_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, _, kc, service = self.build(tmp)
+            kc.fail = True
+            result = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            for _ in range(50):
+                job = service.get_job(result["job_id"])
+                if job["status"] != JOB_RUNNING:
+                    break
+                await __import__("asyncio").sleep(0.05)
+            kc.fail = False
+            retried = service.retry_job(result["job_id"])
+            self.assertEqual(retried["status"], JOB_RUNNING)
+            for _ in range(50):
+                job = service.get_job(result["job_id"])
+                if job["status"] != JOB_RUNNING:
+                    break
+                await __import__("asyncio").sleep(0.05)
+            self.assertEqual(job["status"], "success")
+
+    async def test_running_job_survives_new_task_service_instance(self):
+        """Regression: constructing another TaskService (as per-request
+        dependency injection used to do) must NOT rescue (kill) jobs that are
+        still running — rescue runs exactly once per process."""
+        with tempfile.TemporaryDirectory() as tmp:
+            settings, db, docs, kc, service = self.build(tmp)
+
+            # Keep the job in flight long enough to "poll" it.
+            import asyncio
+
+            async def slow_parse(doc_id):
+                await asyncio.sleep(0.5)
+                docs.parse_calls += 1
+                docs.chunk_count = 10
+
+            docs.parse_document = slow_parse
+
+            result = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            # Simulate the polling request: a brand-new TaskService instance.
+            service2 = TaskService(db, settings, docs, kc)
+            job = service2.get_job(result["job_id"])
+            self.assertNotEqual(job["status"], JOB_FAILED)
+            self.assertNotIn("服务重启", job["message"] or "")
+
+    def test_validation_without_llm_config_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(Path(tmp))
+            settings.llm_api_url = None
+            db = Database(settings.sqlite_path)
+            service = TaskService(db, settings, FakeDocumentService(), FakeKnowledgeCenter())
+            import asyncio
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    service.submit_extraction("doc_1", "tpl_k", None, "9999")
+                )
+
+
+class ErrorClassificationTest(unittest.TestCase):
+    def test_classifies_by_message(self):
+        self.assertEqual(classify_error(RuntimeError("docling parse failed")), ERR_PARSE)
+        self.assertEqual(classify_error(RuntimeError("文档解析质量不达标")), ERR_PARSE)
+        self.assertEqual(classify_error(RuntimeError("LLM 知识抽取失败")), ERR_LLM)
+        self.assertEqual(classify_error(RuntimeError("LLM 知识抽取结果校验失败")), ERR_VALIDATION)
+        self.assertEqual(classify_error(RuntimeError("unknown")), "unknown_error")
+
+
+if __name__ == "__main__":
+    unittest.main()

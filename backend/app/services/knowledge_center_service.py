@@ -2,16 +2,87 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import uuid
-from typing import Any
+from typing import Any, Callable
 
-from app.clients.llm_client import LLMClient
+from app.clients.llm_client import (  # noqa: E501
+    LLMClient,
+    LLMOutputError,
+    LLMProviderError,
+    LLMTransientError,
+)
 from app.core.config import Settings
 from app.db.database import Database, utc_now
+from app.services.evidence_retrieval_service import (
+    EvidenceRetriever,
+    FieldQuery,
+    build_evidence_text,
+)
 from app.services.prompt_service import PromptService
 from app.services.sys_config_service import SysConfigService
+from app.templating import (
+    SchemaValidator,
+    compile_document_meta_schema,
+    compile_graph_schema,
+    compile_knowledge_schema,
+)
 
 logger = logging.getLogger("zoe-cdss")
+
+
+class AdaptiveGate:
+    """Dynamic concurrency gate.
+
+    Shrinks after consecutive transient LLM failures (circuit-breaker-lite to
+    avoid retry storms) and recovers after a stable run of successes.
+    Usable with `async with gate:` like asyncio.Semaphore.
+    """
+
+    def __init__(self, max_concurrency: int, min_concurrency: int = 1):
+        self._max = max(1, max_concurrency)
+        self._min = max(1, min_concurrency)
+        self._current = self._max
+        self._active = 0
+        self._condition = asyncio.Condition()
+        self._fail_streak = 0
+        self._success_streak = 0
+
+    async def __aenter__(self) -> "AdaptiveGate":
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        await self.release()
+
+    async def acquire(self) -> None:
+        async with self._condition:
+            while self._active >= self._current:
+                await self._condition.wait()
+            self._active += 1
+
+    async def release(self) -> None:
+        async with self._condition:
+            self._active -= 1
+            self._condition.notify_all()
+
+    def on_failure(self) -> None:
+        """Record a transient failure; shrink concurrency after 3 in a row."""
+        self._fail_streak += 1
+        self._success_streak = 0
+        if self._fail_streak >= 3 and self._current > self._min:
+            self._current -= 1
+            self._fail_streak = 0
+            logger.warning("adaptive gate shrank concurrency to %s", self._current)
+
+    def on_success(self) -> None:
+        """Record a success; grow back after a stable run."""
+        self._success_streak += 1
+        self._fail_streak = 0
+        if self._success_streak >= 10 and self._current < self._max:
+            self._current += 1
+            self._success_streak = 0
+            logger.info("adaptive gate grew concurrency to %s", self._current)
 
 
 class KnowledgeCenterService:
@@ -29,6 +100,15 @@ class KnowledgeCenterService:
         self.llm = LLMClient(settings, sys_config)
         self.prompt_service = PromptService(db)
         self.extract_cache: dict[str, dict[str, Any]] = {}
+        # Per-template synonym expansions for evidence retrieval queries
+        # (light-model enhancement; empty when disabled/failed).
+        self._expansion_cache: dict[str, dict[str, str]] = {}
+        # Shared by knowledge + graph calls in this service, preventing their
+        # combined concurrency from exceeding the provider limit. Adaptive:
+        # shrinks on transient failures, recovers on a stable run.
+        self._llm_gate = AdaptiveGate(
+            max(1, self.settings.llm_extract_max_concurrency)
+        )
         self.ensure_tables()
 
     def ensure_tables(self) -> None:
@@ -117,6 +197,7 @@ class KnowledgeCenterService:
                     doc_id TEXT NOT NULL,
                     knowledge_template_id TEXT,
                     graph_template_id TEXT,
+                    knowledge_type TEXT DEFAULT '9999',
                     status TEXT NOT NULL,
                     message TEXT,
                     created_at TEXT NOT NULL,
@@ -133,6 +214,11 @@ class KnowledgeCenterService:
             for table in ("kg_nodes", "kg_relationships"):
                 conn.execute(f"UPDATE {table} SET status='active' WHERE status IS NULL OR status=''")
 
+            # knowledge_extraction_jobs may predate knowledge_type (background
+            # task orchestration); add it idempotently.
+            job_cols = {row["name"] for row in conn.execute("PRAGMA table_info(knowledge_extraction_jobs)").fetchall()}
+            if "knowledge_type" not in job_cols:
+                conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN knowledge_type TEXT DEFAULT '9999'")
             self._seed_default_templates(conn)
 
     def _seed_default_templates(self, conn: Any) -> None:
@@ -404,11 +490,12 @@ class KnowledgeCenterService:
         knowledge_template_id: str | None,
         graph_template_id: str | None,
         knowledge_type: str,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         if not knowledge_template_id and not graph_template_id:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
-        if not self.settings.llm_api_url:
-            raise ValueError("未配置 LLM API（llm_api_url），知识/图谱抽取必须使用模型，禁止降级")
+        # Both API URL and model may be overridden in sys_configs at runtime.
+        self.llm.api_url()
 
         text, title = self._document_text(doc_id)
         knowledge_template = self.get_template(knowledge_template_id) if knowledge_template_id else None
@@ -418,16 +505,47 @@ class KnowledgeCenterService:
         # Cache key: doc content + template + requested model. In-memory cache,
         # so changing the model in the ARK console invalidates on restart.
         content_hash = hashlib.md5(text.encode("utf-8")).hexdigest()[:16]
-        model = self.settings.resolve_model("extract")
+        model = self.llm.model_for()
 
         now = utc_now()
-        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        job_id = job_id or f"job_{uuid.uuid4().hex[:12]}"
         with self.db.connect() as conn:
-            conn.execute(
-                "INSERT INTO knowledge_extraction_jobs(id, doc_id, knowledge_template_id, graph_template_id, status, message, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (job_id, doc_id, knowledge_template_id, graph_template_id, "running", "", now, now),
-            )
+            exists = conn.execute(
+                "SELECT 1 FROM knowledge_extraction_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if exists:
+                conn.execute(
+                    "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
+                    ("running", "", now, job_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO knowledge_extraction_jobs(id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, status, message, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (job_id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, "running", "", now, now),
+                )
+
+        def progress(message: str) -> None:
+            """Low-frequency progress update: persist job message + broadcast
+            via WebSocket. Called once per completed entity/group, so the
+            overhead (one UPDATE + one tiny broadcast) is negligible."""
+            try:
+                with self.db.connect() as conn:
+                    conn.execute(
+                        "UPDATE knowledge_extraction_jobs SET message = ?, updated_at = ? WHERE id = ?",
+                        (message, utc_now(), job_id),
+                    )
+                from app.core.notifier import notifier
+                loop = asyncio.get_running_loop()
+                loop.create_task(notifier.broadcast({
+                    "type": "extract_status",
+                    "job_id": job_id,
+                    "doc_id": doc_id,
+                    "status": "extracting",
+                    "message": message,
+                }))
+            except RuntimeError:
+                pass
 
         try:
             # B1: knowledge + graph extraction are independent LLM calls — run in parallel.
@@ -437,30 +555,40 @@ class KnowledgeCenterService:
             if knowledge_template_id and knowledge_template:
                 idx_knowledge = len(tasks)
                 tasks.append(self._extract_with_llm(
-                    doc_id, title, knowledge_type, knowledge_template_id, knowledge_spec, text, content_hash, model
+                    doc_id, title, knowledge_type, knowledge_template_id, knowledge_spec, text, content_hash, model,
+                    progress=progress,
                 ))
             if graph_template_id and graph_template:
                 idx_graph = len(tasks)
                 tasks.append(self._extract_graph_with_llm(
-                    doc_id, title, text, graph_template["payload"], graph_template_id, content_hash, model
+                    doc_id, title, text, graph_template["payload"], graph_template_id, content_hash, model,
+                    progress=progress,
                 ))
 
             results = await asyncio.gather(*tasks) if tasks else []
 
             knowledge_id = section_records = prop_records = None
             nodes, relationships = [], []
+            knowledge_count = 0
             if idx_knowledge is not None:
                 knowledge_id, section_records, prop_records = results[idx_knowledge]
+                knowledge_count = (
+                    len(knowledge_id) if isinstance(knowledge_id, list) else 1
+                )
             if idx_graph is not None:
                 nodes, relationships = results[idx_graph]
 
             with self.db.connect() as conn:
                 conn.execute(
                     "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
-                    ("success", f"sections={len(section_records or [])}", utc_now(), job_id),
+                    (
+                        "success",
+                        f"items={knowledge_count} sections={len(section_records or [])}",
+                        utc_now(), job_id,
+                    ),
                 )
             return {
-                "job_id": job_id, "status": "success", "knowledge_count": 1,
+                "job_id": job_id, "status": "success", "knowledge_count": knowledge_count,
                 "section_count": len(section_records or []), "node_count": len(nodes),
                 "relationship_count": len(relationships), "indexed_count": 0,
             }
@@ -476,6 +604,7 @@ class KnowledgeCenterService:
         self, doc_id: str, title: str, knowledge_type: str,
         template_id: str, spec: dict[str, Any], text: str,
         content_hash: str, model: str,
+        progress: Callable[[str], None] | None = None,
     ) -> tuple[str, list[dict[str, Any]], list[tuple[str, str, str]]]:
         """LLM knowledge extraction with cache + optional long-doc map-reduce.
 
@@ -483,29 +612,200 @@ class KnowledgeCenterService:
         property_records is a list of (prop_id, label, value) tuples suitable
         for vector indexing.
         """
-        cache_key = self._cache_key("k", doc_id, template_id, model, content_hash)
+        strategy = (
+            f"retrieval-v1:{min(3, max(1, self.settings.llm_retrieval_top_k))}:"
+            f"{max(1, self.settings.llm_retrieval_group_fields)}:"
+            f"{self.settings.llm_retrieval_max_context_chars}:"
+            f"{self.settings.llm_extract_max_tokens}"
+        )
+        cache_key = self._cache_key(
+            "k", doc_id, template_id, model, f"{content_hash}:{strategy}"
+        )
         parsed = self._cache_get(cache_key)
         if parsed is None:
-            parsed = await self._llm_extract_knowledge(text, spec, template_id, model)
+            parsed = await self._llm_extract_knowledge(
+                doc_id, text, spec, model, template_id, progress=progress
+            )
             self._cache_put(cache_key, parsed)
+        if isinstance(parsed.get("items"), list):
+            return self._persist_knowledge_multi(
+                doc_id, title, knowledge_type, template_id, spec, parsed
+            )
         return self._persist_knowledge(doc_id, title, knowledge_type, template_id, spec, parsed)
 
     async def _extract_graph_with_llm(
         self, doc_id: str, title: str, text: str, payload: dict[str, Any],
         graph_template_id: str, content_hash: str, model: str,
+        progress: Callable[[str], None] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """LLM graph extraction with cache + optional long-doc map-reduce."""
         cache_key = self._cache_key("g", doc_id, graph_template_id, model, content_hash)
         parsed = self._cache_get(cache_key)
         if parsed is None:
-            parsed = await self._llm_extract_graph(text, payload, model)
+            parsed = await self._llm_extract_graph(
+                doc_id, text, payload, model, progress=progress
+            )
             self._cache_put(cache_key, parsed)
         return self._persist_graph(doc_id, parsed)
 
     # ── extraction internals (cache, chunking, json_schema) ──
 
-    async def _llm_extract_knowledge(self, text: str, spec: dict[str, Any], template_id: str, model: str) -> dict[str, Any]:
-        """Run knowledge extraction, splitting long docs into overlapping segments (A4)."""
+    async def _llm_extract_knowledge(
+        self, doc_id: str, text: str, spec: dict[str, Any], model: str,
+        template_id: str | None = None,
+        progress: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve 2-3 focused chunks per field, then extract in small groups.
+
+        The old implementation sent every chapter to the model with the entire
+        template.  A 22-field/400k-character document therefore produced more
+        than 30 large calls.  Retrieval-first extraction scans chunks locally,
+        while the LLM sees only evidence relevant to four fields at a time.
+        """
+        catalog = spec.get("catalog") or [{"id": "summary", "label": "summary"}]
+        properties = spec.get("properties") or []
+        section_ids = [str(item.get("id") or f"section_{i}") for i, item in enumerate(catalog)]
+        section_labels = [str(item.get("label") or sid) for sid, item in zip(section_ids, catalog)]
+        prop_ids = [str(p.get("id") or f"prop_{i}") for i, p in enumerate(properties)]
+        prop_labels = [str(p.get("label") or pid) for pid, p in zip(prop_ids, properties)]
+        template_payload = spec
+        chunks = self._retrieval_chunks(doc_id, text)
+        retriever = EvidenceRetriever(chunks)
+        top_k = max(1, min(3, self.settings.llm_retrieval_top_k))
+
+        # Entity-level extraction: the template declares an item_key field
+        # (e.g. examName for a lab-test template); the document is split into
+        # one knowledge item per distinct entity value.
+        item_key = str(spec.get("item_key") or "").strip()
+        if item_key:
+            return await self._llm_extract_entities(
+                doc_id, text, spec, item_key, model, template_id, progress=progress
+            )
+
+        expansions = await self._expanded_queries(template_id, [*prop_labels, *section_labels])
+        prop_queries = [
+            self._field_query(item, prop_ids[index], prop_labels[index], "property",
+                              expansions.get(prop_labels[index], ""))
+            for index, item in enumerate(properties)
+        ]
+        section_queries = [
+            self._field_query(item, section_ids[index], section_labels[index], "content",
+                              expansions.get(section_labels[index], ""))
+            for index, item in enumerate(catalog)
+        ]
+        fields = [*prop_queries, *section_queries]
+        evidence = {field.field_id: retriever.retrieve(field, top_k) for field in fields}
+
+        # Document metadata is also retrieval-based instead of receiving the
+        # whole document or an arbitrary prefix.
+        document_meta: dict[str, Any] = {}
+        doc_schema = compile_document_meta_schema(template_payload)
+        if doc_schema:
+            meta_items = template_payload.get("document_fields") or []
+            meta_queries = [
+                self._field_query(
+                    item,
+                    str(item.get("id") or f"document_field_{index}"),
+                    str(item.get("label") or item.get("id") or f"document_field_{index}"),
+                    "document_meta",
+                )
+                for index, item in enumerate(meta_items)
+            ]
+            meta_evidence = {
+                field.field_id: retriever.retrieve(field, top_k) for field in meta_queries
+            }
+            meta_input = build_evidence_text(
+                meta_queries,
+                meta_evidence,
+                self.settings.llm_retrieval_max_context_chars,
+            )
+            async with self._llm_gate:
+                document_meta = await self._llm_document_meta(
+                    meta_input, template_payload, doc_schema, model
+                )
+
+        group_size = max(1, self.settings.llm_retrieval_group_fields)
+        field_groups = [fields[index : index + group_size] for index in range(0, len(fields), group_size)]
+
+        logger.info(
+            "retrieval extraction doc=%s chunks=%s fields=%s groups=%s top_k=%s model=%s",
+            doc_id, len(chunks), len(fields), len(field_groups), top_k, model,
+        )
+        results = await asyncio.gather(*[
+            self._extract_field_group(
+                group, evidence, template_payload, properties, catalog,
+                prop_ids, section_ids, model,
+            )
+            for group in field_groups
+        ])
+        if progress:
+            progress(f"知识字段抽取完成（{len(field_groups)} 组）")
+        parsed = self._merge_knowledge(results, section_ids, prop_ids)
+
+        parsed["document_meta"] = document_meta
+        return parsed
+
+    async def _extract_field_group(
+        self,
+        group: list[FieldQuery],
+        evidence: dict[str, list[Any]],
+        template_payload: dict[str, Any],
+        properties: list[dict[str, Any]],
+        catalog: list[dict[str, Any]],
+        prop_ids: list[str],
+        section_ids: list[str],
+        model: str,
+    ) -> dict[str, Any]:
+        """Run one LLM call for a group of template fields (shared by the
+        document-level and entity-level extraction paths)."""
+        group_prop_ids = [field.field_id for field in group if field.kind == "property"]
+        group_section_ids = [field.field_id for field in group if field.kind == "content"]
+        group_prop_set = set(group_prop_ids)
+        group_section_set = set(group_section_ids)
+        group_payload = {
+            "comment": template_payload.get("comment", ""),
+            "prompt_config": template_payload.get("prompt_config") or {},
+            "properties": [
+                item for index, item in enumerate(properties) if prop_ids[index] in group_prop_set
+            ],
+            "catalog": [
+                item for index, item in enumerate(catalog) if section_ids[index] in group_section_set
+            ],
+        }
+        compiled = (
+            compile_knowledge_schema(group_payload, include_document_meta=False)
+            if self.settings.llm_json_schema else None
+        )
+        source_text = build_evidence_text(
+            group,
+            evidence,
+            self.settings.llm_retrieval_max_context_chars,
+        )
+        async with self._llm_gate:
+            return await self._llm_knowledge_segment(
+                source_text,
+                group_payload,
+                {field.field_id: field.label for field in group if field.kind == "property"},
+                {field.field_id: field.label for field in group if field.kind == "content"},
+                group_prop_ids,
+                group_section_ids,
+                model,
+                compiled,
+            )
+
+    # ── entity-level extraction (template item_key) ──
+
+    async def _llm_extract_entities(
+        self, doc_id: str, text: str, spec: dict[str, Any], item_key: str, model: str,
+        template_id: str | None = None,
+        progress: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Split the document into one knowledge item per entity.
+
+        Pipeline: identify every distinct entity value of `item_key` (one LLM
+        call over retrieval evidence), then extract one full record per entity
+        (field-group calls scoped by the entity name).
+        """
         catalog = spec.get("catalog") or [{"id": "summary", "label": "summary"}]
         properties = spec.get("properties") or []
         section_ids = [str(item.get("id") or f"section_{i}") for i, item in enumerate(catalog)]
@@ -513,24 +813,350 @@ class KnowledgeCenterService:
         prop_ids = [str(p.get("id") or f"prop_{i}") for i, p in enumerate(properties)]
         prop_labels = [str(p.get("label") or pid) for pid, p in zip(prop_ids, properties)]
 
-        template_payload = self.get_template(template_id)["payload"] if template_id else {}
-        prop_fields = dict(zip(prop_ids, prop_labels))
-        section_fields = dict(zip(section_ids, section_labels))
+        chunks = self._retrieval_chunks(doc_id, text)
+        retriever = EvidenceRetriever(chunks)
+        top_k = max(1, min(3, self.settings.llm_retrieval_top_k))
 
-        segments = self._split_text(text)
-        if len(segments) == 1:
-            return await self._llm_knowledge_segment(text, template_payload, prop_fields, section_fields, prop_ids, section_ids, model)
+        # Document metadata: shared by every entity item (one call).
+        document_meta: dict[str, Any] = {}
+        doc_schema = compile_document_meta_schema(spec)
+        if doc_schema:
+            meta_items = spec.get("document_fields") or []
+            meta_queries = [
+                self._field_query(
+                    item,
+                    str(item.get("id") or f"document_field_{index}"),
+                    str(item.get("label") or item.get("id") or f"document_field_{index}"),
+                    "document_meta",
+                )
+                for index, item in enumerate(meta_items)
+            ]
+            meta_evidence = {
+                field.field_id: retriever.retrieve(field, top_k) for field in meta_queries
+            }
+            meta_input = build_evidence_text(
+                meta_queries,
+                meta_evidence,
+                self.settings.llm_retrieval_max_context_chars,
+            )
+            async with self._llm_gate:
+                document_meta = await self._llm_document_meta(
+                    meta_input, spec, doc_schema, model
+                )
 
+        entities = await self._identify_entities(retriever, spec, item_key, model)
+        expansions = await self._expanded_queries(template_id, [*prop_labels, *section_labels])
+        logger.info(
+            "entity extraction doc=%s item_key=%s entities=%d",
+            doc_id, item_key, len(entities),
+        )
+        if progress:
+            progress(f"实体识别完成，共 {len(entities)} 个条目，开始逐条抽取")
+
+        total = len(entities)
+        done = 0
+
+        async def extract_one(entity: dict[str, str]) -> dict[str, Any] | None:
+            """Extract one entity; a single failure must not sink the whole
+            document (isolation): the entity is skipped with a log entry and
+            the remaining entities still persist."""
+            nonlocal done
+            try:
+                result = await self._extract_entity(
+                    retriever, spec, item_key, entity, model,
+                    prop_ids, prop_labels, section_ids, section_labels, top_k,
+                    expansions,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "entity extraction failed name=%s: %s", entity.get("name"), exc,
+                )
+                result = None
+            done += 1
+            if progress:
+                progress(f"知识条目 {done}/{total}：{entity.get('name', '')}")
+            return result
+
+        item_results = await asyncio.gather(*[extract_one(entity) for entity in entities])
+        item_results = [result for result in item_results if result is not None]
+        skipped = len(entities) - len(item_results)
+        if skipped:
+            logger.warning(
+                "entity extraction skipped %d/%d entities (failed individually)",
+                skipped, len(entities),
+            )
+        if not item_results:
+            raise RuntimeError("所有实体抽取均失败（不降级）")
+        return {"items": item_results, "document_meta": document_meta}
+
+    async def _identify_entities(
+        self,
+        retriever: EvidenceRetriever,
+        spec: dict[str, Any],
+        item_key: str,
+        model: str,
+    ) -> list[dict[str, str]]:
+        """List all distinct entity values of the item_key field.
+
+        Entity recall is recall-first: the query is broadened with synonyms
+        (e.g. 检验/检查/实验室) and more candidates are retrieved than for
+        field extraction, because missing an entity loses an entire item.
+        """
+        properties = spec.get("properties") or []
+        item_def = next(
+            (p for p in properties if str(p.get("id")) == item_key), {}
+        )
+        label = str(item_def.get("label") or item_key)
+        base = self._field_query(item_def, item_key, label, "property")
+        broad = FieldQuery(
+            item_key, label, "property",
+            f"{base.query} 检查 检验 项目 实验室 指标 名称 检测",
+        )
+        evidence = retriever.retrieve(broad, top_k=50)
+        source = build_evidence_text(
+            [broad], {item_key: evidence}, self.settings.llm_retrieval_max_context_chars
+        )
+        system = (
+            "你是一个精确的中文医学知识提取助手。你的任务是列出文档中出现的全部实体名称。\n"
+            "规则：\n"
+            "1. 只从原文中提取，名称与原文表述一致，不要改写\n"
+            "2. 去重，宁全勿漏\n"
+            "3. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
+        )
+        prompt = (
+            f"从下方文档证据中，列出所有「{label}」实体的名称。"
+            f"如果文档包含多个{label}，必须全部列出。\n\n"
+            f'返回格式：{{"items": [{{"name": "实体名称"}}]}}\n\n'
+            f"文档证据：\n{source}"
+        )
+        async with self._llm_gate:
+            try:
+                result_text = await self.llm._chat(
+                    prompt, system=system, model=model, temperature=0.0,
+                    max_tokens=2048, json_mode=True,
+                )
+            except LLMTransientError:
+                self._llm_gate.on_failure()
+                raise
+        data = SchemaValidator.parse_llm_json(result_text)
+        candidates = data.get("items") or data.get("entities") or data.get("names") or []
+        names: list[str] = []
+        for candidate in candidates if isinstance(candidates, list) else []:
+            if isinstance(candidate, dict):
+                name = str(candidate.get("name") or candidate.get("value") or "").strip()
+            else:
+                name = str(candidate).strip()
+            if name:
+                names.append(name)
+        dedup = list(dict.fromkeys(names))
+        if not dedup:
+            raise RuntimeError("LLM 实体识别结果为空（不降级，请检查文档与提示词）")
+        return [{"name": name} for name in dedup]
+
+    async def _extract_entity(
+        self,
+        retriever: EvidenceRetriever,
+        spec: dict[str, Any],
+        item_key: str,
+        entity: dict[str, str],
+        model: str,
+        prop_ids: list[str],
+        prop_labels: list[str],
+        section_ids: list[str],
+        section_labels: list[str],
+        top_k: int,
+        expansions: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Extract one full record for a single entity value."""
+        name = entity["name"]
+        expansions = expansions or {}
+        properties = spec.get("properties") or []
+        catalog = spec.get("catalog") or []
+
+        fields: list[FieldQuery] = []
+        for index, item in enumerate(properties):
+            base = self._field_query(item, prop_ids[index], prop_labels[index], "property",
+                                     expansions.get(prop_labels[index], ""))
+            fields.append(
+                FieldQuery(prop_ids[index], prop_labels[index], "property", f"{name} {base.query}")
+            )
+        for index, item in enumerate(catalog):
+            base = self._field_query(item, section_ids[index], section_labels[index], "content",
+                                     expansions.get(section_labels[index], ""))
+            fields.append(
+                FieldQuery(section_ids[index], section_labels[index], "content", f"{name} {base.query}")
+            )
+        evidence = {field.field_id: retriever.retrieve(field, top_k) for field in fields}
+
+        group_size = max(1, self.settings.llm_retrieval_group_fields)
+        field_groups = [
+            fields[index : index + group_size] for index in range(0, len(fields), group_size)
+        ]
         results = await asyncio.gather(*[
-            self._llm_knowledge_segment(seg, template_payload, prop_fields, section_fields, prop_ids, section_ids, model)
-            for seg in segments
+            self._extract_field_group(
+                group, evidence, spec, properties, catalog,
+                prop_ids, section_ids, model,
+            )
+            for group in field_groups
         ])
-        return self._merge_knowledge(results, section_ids, prop_ids)
+        parsed = self._merge_knowledge(results, section_ids, prop_ids)
+        parsed["item_key_value"] = name
+        return parsed
+
+    def _retrieval_chunks(self, doc_id: str, fallback_text: str) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT content, page_no, section_title, chunk_index FROM chunks "
+                "WHERE doc_id = ? ORDER BY chunk_index",
+                (doc_id,),
+            ).fetchall()
+        if rows:
+            return [dict(row) for row in rows]
+        # Direct service calls normally have chunks, but retain a safe fallback
+        # that is still retrieval-based rather than sending the whole text.
+        return [
+            {
+                "content": segment,
+                "page_no": 0,
+                "section_title": "",
+                "chunk_index": index,
+            }
+            for index, segment in enumerate(self._split_text(fallback_text))
+        ]
+
+    @staticmethod
+    def _field_query(
+        item: dict[str, Any], field_id: str, label: str, kind: str, extra: str = ""
+    ) -> FieldQuery:
+        query_parts = [
+            label,
+            field_id,
+            str(item.get("description") or ""),
+            str(item.get("constraint") or ""),
+            str(item.get("example_value") or ""),
+            extra,
+        ]
+        return FieldQuery(
+            field_id=field_id,
+            label=label,
+            kind=kind,
+            query=" ".join(part for part in query_parts if part),
+        )
+
+    async def _expanded_queries(
+        self, template_id: str | None, labels: list[str]
+    ) -> dict[str, str]:
+        """One batched light-model call expanding every field label into
+        synonym retrieval terms (检查 ↔ 检验 ↔ 实验室). Cached per template;
+        any failure returns {} and retrieval keeps label-only queries."""
+        if not template_id or not labels:
+            return {}
+        cached = self._expansion_cache.get(template_id)
+        if cached is not None:
+            return cached
+        model = self.llm.light_model()
+        if not model:
+            return {}
+        listing = "\n".join(f"{index}. {label}" for index, label in enumerate(labels, start=1))
+        prompt = (
+            "字段标签列表：\n"
+            f"{listing}\n\n"
+            "为每个标签生成 2-3 个中文医学同义/近义检索词（空格分隔），"
+            "用于在文档中检索对应内容。\n"
+            '返回格式：{"expansions": {"标签": "同义词1 同义词2"}}\n'
+            "只返回 JSON 对象，键必须与标签原文完全一致。"
+        )
+        try:
+            result_text = await asyncio.wait_for(
+                self.llm._chat(
+                    prompt,
+                    system="你是医学检索词扩展助手。只输出 JSON。",
+                    model=model, temperature=0.0, max_tokens=1024, json_mode=True,
+                ),
+                timeout=30,
+            )
+            data = json.loads(self.llm._extract_json(result_text))
+            items = data.get("expansions") if isinstance(data, dict) else None
+            if not isinstance(items, dict):
+                return {}
+            expansions: dict[str, str] = {}
+            for label in labels:
+                value = items.get(label)
+                if isinstance(value, list):
+                    value = " ".join(str(v) for v in value)
+                value = str(value or "").strip()
+                if value:
+                    expansions[label] = value
+            self._expansion_cache[template_id] = expansions
+            logger.info(
+                "query expansion template=%s labels=%d expanded=%d model=%s",
+                template_id, len(labels), len(expansions), model,
+            )
+            return expansions
+        except Exception as exc:
+            logger.warning("query expansion skipped (keeping label-only queries): %s", exc)
+            return {}
+
+    async def _llm_document_meta(
+        self,
+        text: str,
+        template_payload: dict[str, Any],
+        doc_schema: dict[str, Any],
+        model: str,
+    ) -> dict[str, Any]:
+        """Extract document-level metadata in one call over the whole text."""
+        system, prompt = self.prompt_service.build_document_meta_prompt(template_payload, text)
+        validator = SchemaValidator(doc_schema)
+        parsed: dict[str, Any] | None = None
+        errors: list[dict[str, str]] = []
+        for attempt in range(2):
+            attempt_model = model if attempt == 0 else self.llm.repair_model()
+            try:
+                result_text = await self.llm._chat(
+                    prompt, system=system, model=attempt_model, temperature=0.0,
+                    max_tokens=2048, json_mode=True, json_schema=doc_schema,
+                )
+                parsed = SchemaValidator.parse_llm_json(result_text)
+            except LLMTransientError as exc:
+                # Network/rate-limit failures: transport retries are
+                # exhausted; shrink concurrency and fail fast (no repair).
+                self._llm_gate.on_failure()
+                raise RuntimeError(f"LLM 文档元信息抽取失败（不降级）: {exc}") from exc
+            except LLMProviderError as exc:
+                raise RuntimeError(f"LLM 文档元信息抽取失败（不降级）: {exc}") from exc
+            except ValueError as exc:
+                if attempt == 0:
+                    logger.warning("document_meta JSON parse failed; retrying with repair model=%s", self.llm.repair_model())
+                    prompt += "\n\n上一次响应不是合法 JSON 对象。请重新执行原任务，只输出完整、合法的 JSON 对象，不要输出解释、Markdown 或思考过程。"
+                    continue
+                raise RuntimeError(f"LLM 文档元信息抽取失败（不降级）: {exc}") from exc
+            except Exception as exc:
+                raise RuntimeError(f"LLM 文档元信息抽取失败（不降级）: {exc}") from exc
+            parsed = self._filter_document_meta(parsed)
+            errors = validator.validate(parsed)
+            if not errors:
+                self._llm_gate.on_success()
+                break
+            logger.warning("document_meta validation failed (attempt %s/2): %s", attempt + 1, errors[:5])
+            prompt += "\n\n" + validator.repair_prompt(errors)
+        if parsed is None:
+            raise RuntimeError("LLM 文档元信息抽取返回空结果（不降级）")
+        meta = parsed.get("document_meta") or {}
+        return meta if isinstance(meta, dict) else {}
+
+    @staticmethod
+    def _filter_document_meta(parsed: dict[str, Any]) -> dict[str, Any]:
+        """Keep only the document_meta key (providers may ignore strict
+        schema constraints and emit extra keys)."""
+        if not isinstance(parsed, dict):
+            return parsed
+        return {k: v for k, v in parsed.items() if k == "document_meta"}
 
     async def _llm_knowledge_segment(
         self, text: str, template_payload: dict[str, Any],
         prop_fields: dict[str, str], section_fields: dict[str, str],
         prop_ids: list[str], section_ids: list[str], model: str,
+        compiled: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         system, prompt = self.prompt_service.build_knowledge_prompt(
             template_payload=template_payload,
@@ -538,17 +1164,54 @@ class KnowledgeCenterService:
             section_fields=section_fields,
             document_text=text,  # full text, no truncation (A1)
         )
-        json_schema = self._build_knowledge_schema(prop_ids, section_ids) if self.settings.llm_json_schema else None
-        try:
-            result_text = await self.llm._chat(
-                prompt, system=system, model=model, temperature=0.0, max_tokens=8192, json_mode=True, json_schema=json_schema
+        validator = SchemaValidator(compiled)
+        parsed: dict[str, Any] | None = None
+        errors: list[dict[str, str]] = []
+        for attempt in range(2):  # one self-healing retry on parse/schema errors
+            attempt_model = model if attempt == 0 else self.llm.repair_model()
+            try:
+                result_text = await self.llm._chat(
+                    prompt, system=system, model=attempt_model, temperature=0.0,
+                    max_tokens=self.settings.llm_extract_max_tokens,
+                    json_mode=True, json_schema=compiled,
+                )
+                parsed = SchemaValidator.parse_llm_json(result_text)
+            except LLMTransientError as exc:
+                # Network/rate-limit failures: transport retries are
+                # exhausted; shrink concurrency and fail fast (no repair).
+                self._llm_gate.on_failure()
+                raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
+            except LLMProviderError as exc:
+                raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
+            except ValueError as exc:
+                if attempt == 0:
+                    logger.warning("knowledge extract JSON parse failed; retrying with repair model=%s", self.llm.repair_model())
+                    prompt += "\n\n上一次响应不是合法 JSON 对象。请重新执行原任务，只输出完整、合法的 JSON 对象，不要输出解释、Markdown 或思考过程。"
+                    continue
+                raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
+            except Exception as exc:
+                raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
+            # Providers may ignore strict-schema constraints; keep only the
+            # keys the template declares BEFORE validation, so extra model
+            # output cannot fail the template.
+            parsed = self._filter_to_declared(parsed, prop_ids, section_ids)
+            errors = validator.validate(parsed)
+            if not errors:
+                self._llm_gate.on_success()
+                break
+            logger.warning(
+                "knowledge extract validation failed (attempt %s/2): %s",
+                attempt + 1, errors[:5],
             )
-            parsed = json.loads(self.llm._extract_json(result_text))
-        except Exception as exc:
-            raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
+            prompt = prompt + "\n\n" + validator.repair_prompt(errors)
 
-        if not isinstance(parsed, dict):
-            raise RuntimeError("LLM 知识抽取返回格式非法（不降级，请检查提示词与模型输出）")
+        if parsed is None:
+            raise RuntimeError("LLM 知识抽取返回空结果（不降级，请检查提示词与模型输出）")
+        if errors:
+            # Validation still fails after the self-healing retry: fail the
+            # task rather than persist data that does not match the template.
+            detail = "; ".join(f"{e['path']}: {e['message']}" for e in errors[:5])
+            raise RuntimeError(f"LLM 知识抽取结果校验失败（不降级）: {detail}")
 
         prop_values = parsed.get("properties") or {}
         content_values = parsed.get("content") or {}
@@ -563,6 +1226,27 @@ class KnowledgeCenterService:
         clean_content = {sid: str(content_values.get(sid, "")).strip() for sid in section_ids}
         clean_content = {k: v for k, v in clean_content.items() if v}
         return {"properties": clean_props, "content": clean_content}
+
+    @staticmethod
+    def _filter_to_declared(
+        parsed: dict[str, Any], prop_ids: list[str], section_ids: list[str]
+    ) -> dict[str, Any]:
+        """Reduce model output to the keys declared by the template.
+
+        Providers that ignore `additionalProperties: false` emit extra fields;
+        stripping them before validation makes strict schemas and plain
+        json_mode behave identically.
+        """
+        if not isinstance(parsed, dict):
+            return parsed
+        clean: dict[str, Any] = {}
+        props = parsed.get("properties")
+        content = parsed.get("content")
+        if isinstance(props, dict):
+            clean["properties"] = {pid: props[pid] for pid in prop_ids if pid in props}
+        if isinstance(content, dict):
+            clean["content"] = {sid: content[sid] for sid in section_ids if sid in content}
+        return clean
 
     @staticmethod
     def _merge_knowledge(results: list[dict[str, Any]], section_ids: list[str], prop_ids: list[str]) -> dict[str, Any]:
@@ -610,11 +1294,14 @@ class KnowledgeCenterService:
         now = utc_now()
         with self.db.connect() as conn:
             conn.execute("DELETE FROM knowledge_items WHERE doc_id = ?", (doc_id,))
+            content_json = {"properties": clean_props, "catalog": catalog, "content": clean_content}
+            if parsed.get("document_meta"):
+                content_json["document_meta"] = parsed["document_meta"]
             conn.execute(
                 "INSERT INTO knowledge_items(id, doc_id, title, knowledge_type, template_id, content_json, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (knowledge_id, doc_id, title, knowledge_type, template_id,
-                 self.db.json_dumps({"properties": clean_props, "catalog": catalog, "content": clean_content}),
+                 self.db.json_dumps(content_json),
                  now, now),
             )
             for section in sections:
@@ -631,18 +1318,267 @@ class KnowledgeCenterService:
         ]
         return knowledge_id, sections, prop_records
 
-    async def _llm_extract_graph(self, text: str, payload: dict[str, Any], model: str) -> dict[str, Any]:
+    def _persist_knowledge_multi(
+        self, doc_id: str, title: str, knowledge_type: str, template_id: str,
+        spec: dict[str, Any], parsed: dict[str, Any],
+    ) -> tuple[list[str], list[dict[str, Any]], list[tuple[str, str, str]]]:
+        """Persist one knowledge item per entity, merging incrementally.
+
+        Existing items with the same (doc_id, item_key value) are updated in
+        place; new entities are inserted. Re-extraction never deletes items
+        that are still present in the document.
+        """
+        catalog = spec.get("catalog") or [{"id": "summary", "label": "summary"}]
+        properties = spec.get("properties") or []
+        section_ids = [str(item.get("id") or f"section_{i}") for i, item in enumerate(catalog)]
+        section_labels = [str(item.get("label") or sid) for sid, item in zip(section_ids, catalog)]
+        prop_ids = [str(p.get("id") or f"prop_{i}") for i, p in enumerate(properties)]
+        prop_labels = [str(p.get("label") or pid) for pid, p in zip(prop_ids, properties)]
+        item_key = str(spec.get("item_key") or "").strip()
+        document_meta = parsed.get("document_meta") or {}
+        items = parsed.get("items") or []
+
+        now = utc_now()
+        item_ids: list[str] = []
+        sections_out: list[dict[str, Any]] = []
+        prop_records: list[tuple[str, str, str]] = []
+
+        with self.db.connect() as conn:
+            for item in items:
+                clean_props = item.get("properties") or {}
+                clean_content = item.get("content") or {}
+                item_key_value = str(item.get("item_key_value") or "").strip()
+
+                content_json: dict[str, Any] = {
+                    "properties": clean_props,
+                    "catalog": catalog,
+                    "content": clean_content,
+                }
+                if item_key_value:
+                    content_json["item_key"] = item_key_value
+                if document_meta:
+                    content_json["document_meta"] = document_meta
+
+                existing = None
+                if item_key_value:
+                    existing = conn.execute(
+                        "SELECT id FROM knowledge_items WHERE doc_id = ? "
+                        "AND json_extract(content_json, '$.item_key') = ?",
+                        (doc_id, item_key_value),
+                    ).fetchone()
+                if existing:
+                    knowledge_id = existing["id"]
+                    conn.execute(
+                        "UPDATE knowledge_items SET title = ?, content_json = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (item_key_value or title, self.db.json_dumps(content_json), now, knowledge_id),
+                    )
+                    conn.execute(
+                        "DELETE FROM knowledge_sections WHERE knowledge_id = ?", (knowledge_id,)
+                    )
+                else:
+                    knowledge_id = f"knowledge_{uuid.uuid4().hex[:12]}"
+                    conn.execute(
+                        "INSERT INTO knowledge_items(id, doc_id, title, knowledge_type, template_id, content_json, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (knowledge_id, doc_id, item_key_value or title, knowledge_type,
+                         template_id, self.db.json_dumps(content_json), now, now),
+                    )
+
+                for i, sid in enumerate(section_ids):
+                    section_text = clean_content.get(sid, "")
+                    if not section_text:
+                        continue
+                    section_id = f"section_{uuid.uuid4().hex[:12]}"
+                    conn.execute(
+                        "INSERT INTO knowledge_sections(id, knowledge_id, section_id, label, content, sort_no, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (section_id, knowledge_id, sid, section_labels[i],
+                         section_text[: self.settings.chunk_size], i, now),
+                    )
+                    sections_out.append({
+                        "id": section_id, "knowledge_id": knowledge_id, "section_id": sid,
+                        "label": section_labels[i], "content": section_text[: self.settings.chunk_size],
+                        "sort_no": i,
+                    })
+
+                prop_records.extend([
+                    (pid, prop_labels[i], clean_props[pid])
+                    for i, pid in enumerate(prop_ids)
+                    if pid in clean_props
+                ])
+                item_ids.append(knowledge_id)
+
+        return item_ids, sections_out, prop_records
+
+    async def _llm_extract_graph(
+        self, doc_id: str, text: str, payload: dict[str, Any], model: str,
+        progress: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Retrieval-first graph extraction.
+
+        Identifies candidate entities per node class (recall-first), then
+        extracts each entity with a small focused context (evidence chunks
+        scoped by entity name). Individual entity failures are isolated and
+        skipped; there is no all-or-nothing 35-segment map-reduce anymore.
+        """
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
+        chunks = self._retrieval_chunks(doc_id, text)
+        retriever = EvidenceRetriever(chunks)
 
-        segments = self._split_text(text)
-        if len(segments) == 1:
-            return await self._llm_graph_segment(text, payload, node_classes, relation_templates, model)
+        entities = await self._identify_graph_entities(retriever, node_classes, model)
+        # Resume support: entities already persisted for this doc (pending or
+        # reviewed) are skipped, so a retry only re-runs failed segments.
+        existing = self._existing_graph_entities(doc_id)
+        todo = [e for e in entities if (e["label"], e["name"]) not in existing]
+        skipped_existing = len(entities) - len(todo)
+        if skipped_existing:
+            logger.info(
+                "graph resume doc=%s skipped %d already-persisted entities",
+                doc_id, skipped_existing,
+            )
+        entities = todo
+        logger.info(
+            "graph entity identification doc=%s classes=%s entities=%d",
+            doc_id, len(node_classes), len(entities),
+        )
+        if progress:
+            progress(f"图谱实体识别完成，共 {len(entities)} 个，开始逐条抽取")
 
-        results = await asyncio.gather(*[
-            self._llm_graph_segment(seg, payload, node_classes, relation_templates, model) for seg in segments
-        ])
+        total = len(entities)
+        done = 0
+
+        async def extract_one(entity: dict[str, str]) -> dict[str, Any] | None:
+            nonlocal done
+            try:
+                result = await self._extract_graph_entity(
+                    retriever, payload, node_classes, relation_templates, entity, model
+                )
+            except Exception as exc:
+                logger.warning(
+                    "graph entity extraction failed label=%s name=%s: %s",
+                    entity.get("label"), entity.get("name"), exc,
+                )
+                result = None
+            done += 1
+            if progress:
+                progress(f"图谱实体 {done}/{total}：{entity.get('name', '')}")
+            return result
+
+        results = await asyncio.gather(*[extract_one(entity) for entity in entities])
+        results = [result for result in results if result is not None]
+        skipped = len(entities) - len(results)
+        if skipped:
+            logger.warning(
+                "graph entity extraction skipped %d/%d entities (failed individually)",
+                skipped, len(entities),
+            )
+        if not results:
+            raise RuntimeError("图谱实体抽取全部失败（不降级）")
         return self._merge_graph(results)
+
+    def _existing_graph_entities(self, doc_id: str) -> set[tuple[str, str]]:
+        """(label, name) pairs already persisted for this doc — retries skip
+        them so failed segments are re-run instead of the whole document."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT label, name FROM kg_nodes WHERE doc_id = ? "
+                "AND status IN ('pending','active')",
+                (doc_id,),
+            ).fetchall()
+        return {(str(r["label"]), str(r["name"])) for r in rows}
+
+    async def _identify_graph_entities(
+        self,
+        retriever: EvidenceRetriever,
+        node_classes: list[dict[str, Any]],
+        model: str,
+    ) -> list[dict[str, str]]:
+        """List distinct entity names per node class (recall-first)."""
+        async def identify_one(nc: dict[str, Any]) -> list[dict[str, str]]:
+            class_code = str(
+                nc.get("classCode") or nc.get("class_code") or nc.get("code") or nc.get("label") or ""
+            ).strip()
+            class_name = str(
+                nc.get("className") or nc.get("class_name") or nc.get("name") or class_code
+            ).strip()
+            if not class_code:
+                return []
+            broad = FieldQuery(
+                class_code, class_name, "property",
+                f"{class_name} {class_code} 检查 检验 治疗 疾病 药物 名称 定义",
+            )
+            evidence = retriever.retrieve(broad, top_k=50)
+            source = build_evidence_text(
+                [broad], {class_code: evidence},
+                self.settings.llm_retrieval_max_context_chars,
+            )
+            system = (
+                "你是一个精确的中文医学知识图谱提取助手。你的任务是列出文档中出现的全部实体名称。\n"
+                "规则：\n"
+                "1. 只从原文中提取，名称与原文表述一致，不要改写\n"
+                "2. 去重，宁全勿漏\n"
+                "3. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
+            )
+            prompt = (
+                f"从下方文档证据中，列出所有属于「{class_name}」（{class_code}）类型的实体名称。"
+                f"如果文档包含多个，必须全部列出。\n\n"
+                f'返回格式：{{"items": [{{"name": "实体名称"}}]}}\n\n'
+                f"文档证据：\n{source}"
+            )
+            async with self._llm_gate:
+                try:
+                    result_text = await self.llm._chat(
+                        prompt, system=system, model=model, temperature=0.0,
+                        max_tokens=2048, json_mode=True,
+                    )
+                except LLMTransientError:
+                    self._llm_gate.on_failure()
+                    raise
+            data = SchemaValidator.parse_llm_json(result_text)
+            candidates = data.get("items") or data.get("entities") or data.get("names") or []
+            names: list[str] = []
+            for candidate in candidates if isinstance(candidates, list) else []:
+                if isinstance(candidate, dict):
+                    name = str(candidate.get("name") or candidate.get("value") or "").strip()
+                else:
+                    name = str(candidate).strip()
+                if name:
+                    names.append(name)
+            return [{"label": class_code, "name": n} for n in dict.fromkeys(names)]
+
+        results = await asyncio.gather(*[identify_one(nc) for nc in node_classes])
+        entities = [entity for sub in results for entity in sub]
+        if not entities:
+            raise RuntimeError("LLM 图谱实体识别结果为空（不降级，请检查文档与提示词）")
+        return entities
+
+    async def _extract_graph_entity(
+        self,
+        retriever: EvidenceRetriever,
+        payload: dict[str, Any],
+        node_classes: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        entity: dict[str, str],
+        model: str,
+    ) -> dict[str, Any]:
+        """Extract one entity and its direct relationships from focused evidence."""
+        name = entity["name"]
+        label = entity["label"]
+        field = FieldQuery(
+            f"{label}:{name}", name, "property",
+            f"{name} {label} 治疗 诊断 用药 检查 症状 并发症 关系 定义",
+        )
+        evidence = retriever.retrieve(field, top_k=10)
+        source = build_evidence_text(
+            [field], {field.field_id: evidence},
+            self.settings.llm_retrieval_max_context_chars,
+        )
+        focus = f"本次抽取聚焦实体「{name}」（类型 {label}）：只提取与该实体直接相关的节点和关系。"
+        return await self._llm_graph_segment(
+            f"{focus}\n\n{source}", payload, node_classes, relation_templates, model
+        )
 
     async def _llm_graph_segment(
         self, text: str, payload: dict[str, Any], node_classes: list[dict[str, Any]], relation_templates: list[dict[str, Any]], model: str,
@@ -653,32 +1589,85 @@ class KnowledgeCenterService:
             relation_templates=relation_templates,
             document_text=text,
         )
-        json_schema = self._build_graph_schema() if self.settings.llm_json_schema else None
-        try:
-            result_text = await self.llm._chat(
-                prompt, system=system, model=model, temperature=0.0, max_tokens=8192, json_mode=True, json_schema=json_schema
+        compiled = compile_graph_schema(node_classes, relation_templates) if self.settings.llm_json_schema else None
+        validator = SchemaValidator(compiled)
+        data: dict[str, Any] | None = None
+        errors: list[dict[str, str]] = []
+        for attempt in range(2):  # one self-healing retry on parse/schema errors
+            attempt_model = model if attempt == 0 else self.llm.repair_model()
+            try:
+                result_text = await self.llm._chat(
+                    prompt, system=system, model=attempt_model, temperature=0.0,
+                    max_tokens=self.settings.llm_extract_max_tokens,
+                    json_mode=True, json_schema=compiled,
+                )
+                data = SchemaValidator.parse_llm_json(result_text)
+            except LLMTransientError as exc:
+                # Network/rate-limit failures: transport retries are
+                # exhausted; shrink concurrency and fail fast (no repair).
+                self._llm_gate.on_failure()
+                raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
+            except LLMProviderError as exc:
+                raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
+            except ValueError as exc:
+                if attempt == 0:
+                    logger.warning("graph extract JSON parse failed; retrying with repair model=%s", self.llm.repair_model())
+                    prompt += "\n\n上一次响应不是合法 JSON 对象。请重新执行原任务，只输出完整、合法的 JSON 对象，不要输出解释、Markdown 或思考过程。"
+                    continue
+                raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
+            except Exception as exc:
+                raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
+            errors = validator.validate(data)
+            if not errors:
+                self._llm_gate.on_success()
+                break
+            logger.warning(
+                "graph extract validation failed (attempt %s/2): %s",
+                attempt + 1, errors[:5],
             )
-            data = json.loads(self.llm._extract_json(result_text))
-        except Exception as exc:
-            raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
+            prompt = prompt + "\n\n" + validator.repair_prompt(errors)
 
-        if not isinstance(data, dict):
-            raise RuntimeError("LLM 图谱抽取返回格式非法（不降级，请检查提示词与模型输出）")
+        if data is None:
+            raise RuntimeError("LLM 图谱抽取返回空结果（不降级，请检查提示词与模型输出）")
+        if errors:
+            detail = "; ".join(f"{e['path']}: {e['message']}" for e in errors[:5])
+            raise RuntimeError(f"LLM 图谱抽取结果校验失败（不降级）: {detail}")
         return {"nodes": data.get("nodes") or [], "relationships": data.get("relationships") or []}
 
     @staticmethod
     def _merge_graph(results: list[dict[str, Any]]) -> dict[str, Any]:
-        """Merge per-segment graph results: dedup nodes by name, rels by (start,type,end)."""
-        node_map: dict[str, dict[str, Any]] = {}
+        """Merge per-entity graph results.
+
+        Nodes dedup by (label, name); properties from later results are merged
+        in without overwriting existing values. Relationships dedup by
+        (start, type, end).
+        """
+        node_map: dict[tuple[str, str], dict[str, Any]] = {}
         rels: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
         for r in results:
             for n in r.get("nodes", []):
+                label = str(n.get("label", ""))
                 name = str(n.get("name", ""))
-                if name and name not in node_map:
-                    node_map[name] = {"label": str(n.get("label", "")), "name": name, "properties": n.get("properties", {})}
+                if not name:
+                    continue
+                key = (label, name)
+                if key in node_map:
+                    props = node_map[key].setdefault("properties", {})
+                    for k, v in (n.get("properties") or {}).items():
+                        if v and k not in props:
+                            props[k] = v
+                else:
+                    node_map[key] = {
+                        "label": label, "name": name,
+                        "properties": dict(n.get("properties") or {}),
+                    }
             for rel in r.get("relationships", []):
-                key = (str(rel.get("start", "")), str(rel.get("type", "")), str(rel.get("end", "")))
+                key = (
+                    str(rel.get("start", "")),
+                    str(rel.get("type", "")),
+                    str(rel.get("end", "")),
+                )
                 if key not in seen:
                     seen.add(key)
                     rels.append(rel)
@@ -691,41 +1680,66 @@ class KnowledgeCenterService:
         node_map: dict[str, str] = {}
 
         with self.db.connect() as conn:
-            # Delete only the still-pending rows from previous runs of this doc.
-            # Active nodes/relationships are preserved (additive extract → review → approve).
-            conn.execute("DELETE FROM kg_nodes WHERE doc_id = ? AND status = 'pending'", (doc_id,))
-            conn.execute("DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'pending'", (doc_id,))
-
+            # Incremental upsert: pending rows from previous runs are updated in
+            # place (retry only re-runs failed segments), active rows are never
+            # touched.
             for n in (parsed.get("nodes") or []):
-                nid = f"kg_node_{uuid.uuid4().hex[:12]}"
                 label = str(n.get("label", ""))
                 name = str(n.get("name", ""))
+                if not name:
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ? "
+                    "AND status = 'pending'",
+                    (doc_id, label, name),
+                ).fetchone()
+                if existing:
+                    nid = existing["id"]
+                    conn.execute(
+                        "UPDATE kg_nodes SET properties_json = ?, updated_at = ? WHERE id = ?",
+                        (self.db.json_dumps(n.get("properties", {})), now, nid),
+                    )
+                else:
+                    nid = f"kg_node_{uuid.uuid4().hex[:12]}"
+                    conn.execute(
+                        "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (nid, doc_id, label, name, "", self.db.json_dumps(n.get("properties", {})), "pending", now, now),
+                    )
                 node_map[name] = nid
                 nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": "", "properties": n.get("properties", {})})
-                conn.execute(
-                    "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (nid, doc_id, label, name, "", self.db.json_dumps(n.get("properties", {})), "pending", now, now),
-                )
 
             for r in (parsed.get("relationships") or []):
-                rid = f"kg_rel_{uuid.uuid4().hex[:12]}"
                 start_name = str(r.get("start", ""))
                 end_name = str(r.get("end", ""))
                 rel_type = str(r.get("type", ""))
                 start_id = node_map.get(start_name, "")
                 end_id = node_map.get(end_name, "")
+                existing = conn.execute(
+                    "SELECT id FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
+                    "AND relation_type = ? AND end_node_name = ? AND status = 'pending'",
+                    (doc_id, start_name, rel_type, end_name),
+                ).fetchone()
+                if existing:
+                    rid = existing["id"]
+                    conn.execute(
+                        "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
+                        "relation_name = ?, properties_json = ?, updated_at = ? WHERE id = ?",
+                        (start_id, end_id, rel_type, self.db.json_dumps(r.get("properties", {})), now, rid),
+                    )
+                else:
+                    rid = f"kg_rel_{uuid.uuid4().hex[:12]}"
+                    conn.execute(
+                        "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_type,
+                         self.db.json_dumps(r.get("properties", {})), "pending", now, now),
+                    )
                 relationships.append({
                     "id": rid, "doc_id": doc_id, "start_node_id": start_id, "start_node_name": start_name,
                     "end_node_id": end_id, "end_node_name": end_name,
                     "relation_type": rel_type, "relation_name": rel_type, "properties": r.get("properties", {}),
                 })
-                conn.execute(
-                    "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_type,
-                     self.db.json_dumps(r.get("properties", {})), "pending", now, now),
-                )
         return nodes, relationships
 
     def _cache_key(self, kind: str, doc_id: str, template_id: str, model: str, content_hash: str) -> str:
@@ -765,67 +1779,33 @@ class KnowledgeCenterService:
             start = max(end - overlap, start + 1)
         return segments
 
-    @staticmethod
-    def _build_knowledge_schema(prop_ids: list[str], section_ids: list[str]) -> dict[str, Any]:
-        return {
-            "name": "knowledge_extract",
-            "strict": True,
-            "schema": {
-                "type": "object",
-                "properties": {
-                    "properties": {
-                        "type": "object",
-                        "properties": {pid: {"type": "string"} for pid in prop_ids},
-                        "additionalProperties": False,
-                        "required": prop_ids,
-                    },
-                    "content": {
-                        "type": "object",
-                        "properties": {sid: {"type": "string"} for sid in section_ids},
-                        "additionalProperties": False,
-                        "required": section_ids,
-                    },
-                },
-                "required": ["properties", "content"],
-                "additionalProperties": False,
-            },
-        }
-
-    @staticmethod
-    def _build_graph_schema() -> dict[str, Any]:
-        return {
-            "name": "graph_extract",
-            "strict": True,
-            "schema": {
-                "type": "object",
-                "properties": {
-                    "nodes": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {"label": {"type": "string"}, "name": {"type": "string"}},
-                            "required": ["label", "name"],
-                            "additionalProperties": False,
-                        },
-                    },
-                    "relationships": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "start": {"type": "string"},
-                                "type": {"type": "string"},
-                                "end": {"type": "string"},
-                            },
-                            "required": ["start", "type", "end"],
-                            "additionalProperties": False,
-                        },
-                    },
-                },
-                "required": ["nodes", "relationships"],
-                "additionalProperties": False,
-            },
-        }
+    def _split_by_sections(self, text: str) -> list[str]:
+        """Split by markdown headings (## ...), merging small chapters so each
+        segment stays under the per-call character budget. Chapters are kept
+        whole whenever possible — cutting at heading boundaries preserves the
+        semantic unit the template catalog maps to."""
+        limit = self.settings.llm_max_input_chars
+        if len(text) <= limit:
+            return [text]
+        parts = re.split(r"(?=^##\s)", text, flags=re.MULTILINE)
+        segments: list[str] = []
+        current = ""
+        for part in parts:
+            if not part.strip():
+                continue
+            if len(current) + len(part) <= limit:
+                current += part
+                continue
+            if current:
+                segments.append(current)
+            current = part
+            # A single oversized chapter is hard-split by window (rare).
+            while len(current) > limit:
+                segments.append(current[:limit])
+                current = current[limit:]
+        if current:
+            segments.append(current)
+        return segments or [text]
 
     # ── graph review workflow ──
 

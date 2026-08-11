@@ -20,7 +20,7 @@ def get_llm_configs(service: SysConfigService = Depends(get_sys_config_service))
     all_configs = service.get_all_configs()
     settings = get_settings()
     
-    keys = ["llm_api_url", "llm_api_key", "llm_model", "llm_model_qa", "llm_model_code", "llm_model_light", "llm_model_extract"]
+    keys = ["llm_api_url", "llm_api_key", "llm_model", "llm_repair_model"]
     
     configs = {k: all_configs.get(k, "") for k in keys}
     effective = {k: all_configs.get(k, "") or getattr(settings, k, "") or "" for k in keys}

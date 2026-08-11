@@ -190,7 +190,7 @@ export function KnowledgeData() {
               rowKey="id"
               columns={columns}
               dataSource={filtered}
-              pagination={{ pageSize: 10 }}
+              pagination={{ defaultPageSize: 10, showSizeChanger: true, showTotal: total => `共 ${total} 条` }}
               size="middle"
               onRow={(record) => ({ onClick: () => openDetail(record), style: { cursor: 'pointer' } })}
             />

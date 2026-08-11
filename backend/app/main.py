@@ -15,6 +15,7 @@ from app.api.prompts import router as prompts_router
 from app.api.stats import router as stats_router
 from app.api.sys_config import router as sys_config_router
 from app.api.db_explorer import router as db_explorer_router
+from app.api.ws import router as ws_router
 from app.core.config import get_settings
 
 logging.basicConfig(
@@ -52,6 +53,21 @@ def health():
     return {"ok": True, "app": settings.app_name, "version": "1.0.0"}
 
 
+@app.get("/")
+def index():
+    """Root route: serve the SPA when the dist build exists (Docker),
+    otherwise return a pointer to the correct entry points for local dev."""
+    if os.path.isdir(_dist_dir):
+        return FileResponse(os.path.join(_dist_dir, "index.html"))
+    return {
+        "app": settings.app_name,
+        "message": "后端服务运行中。本地开发请访问前端页面 http://localhost:5185 "
+                   "（需先启动 npm run dev），或查看 API 文档 /docs。",
+        "health": "/health",
+        "docs": "/docs",
+    }
+
+
 app.include_router(config_router, prefix=settings.api_prefix)
 app.include_router(documents_router, prefix=settings.api_prefix)
 app.include_router(knowledge_router, prefix=settings.api_prefix)
@@ -60,6 +76,17 @@ app.include_router(prompts_router, prefix=settings.api_prefix)
 app.include_router(stats_router, prefix=settings.api_prefix)
 app.include_router(sys_config_router, prefix=settings.api_prefix)
 app.include_router(db_explorer_router, prefix=settings.api_prefix)
+app.include_router(ws_router, prefix=settings.api_prefix)
+
+
+# ---------------------------------------------------------------------------
+# 上传文档静态托管（/files）
+# 规则溯源的 sourceUrl 存为 {file_base_url}/files/<文件名> 完整可访问地址；
+# 必须在 SPA fallback 路由之前挂载，否则会被 `/{full_path:path}` 拦截。
+# ---------------------------------------------------------------------------
+_files_dir = settings.upload_dir
+_files_dir.mkdir(parents=True, exist_ok=True)
+app.mount("/files", StaticFiles(directory=_files_dir), name="uploaded-files")
 
 
 

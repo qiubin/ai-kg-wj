@@ -3,6 +3,9 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# backend/ 根目录（config.py 位于 backend/app/core/config.py）
+BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
+
 
 class Settings(BaseSettings):
     app_name: str = "CDSS知识生产"
@@ -18,25 +21,81 @@ class Settings(BaseSettings):
     parser_api_url: str | None = None
     parser_api_key: str | None = None
     parser_timeout_seconds: int = 120
+    # Local parse hard timeout (docling document_timeout + outer wait_for guard).
+    parser_local_timeout_seconds: int = 300
+    # Bound native OCR/layout work so concurrent uploads cannot exhaust RAM.
+    parser_max_concurrency: int = 1
+    # Split large PDFs before Docling conversion to bound peak memory.
+    # 24 pages per batch halves the per-document convert() call count versus
+    # the previous 12 while staying inside the CPU RAM budget.
+    parser_pdf_batch_pages: int = 24
+    # Upload/preflight guards for native parsers.
+    parser_max_upload_bytes: int = 100 * 1024 * 1024
+    parser_max_pdf_pages: int = 1000
+    # Local engine routing: docx/python-docx, pdf/docling(+OCR), markitdown fallback.
+    parser_engine: str = "auto"  # auto | docling | markitdown (reserved for future pinning)
+    parser_ocr_enabled: bool = True  # retry scanned PDFs (quality gate miss) with docling OCR
+    parser_quality_threshold: float = 0.3  # readability score below this triggers OCR retry / hard failure
+    # --- PDF text-layer fast path (PyMuPDF) ---
+    # Text-layer PDFs are extracted directly with PyMuPDF (seconds instead of
+    # docling layout inference per page); complex/scanned documents detected
+    # by the probe fall back to Docling, so the fast path never degrades output.
+    parser_pdf_text_first: bool = True
+    # A PDF is treated as text-layer when average chars per page is at least
+    # this many and the ratio of near-empty pages stays under the bound below.
+    parser_text_layer_min_chars_per_page: int = 150
+    parser_text_layer_max_low_pages_ratio: float = 0.3
 
     # --- LLM (OpenAI-compatible) ---
     llm_api_url: str | None = None
     llm_api_key: str | None = None
-    llm_model: str = "ark-code-latest"
-    llm_timeout_seconds: int = 120
+    # Model identifiers are provider configuration, never application logic.
+    llm_model: str = ""
+    llm_repair_model: str = ""
+    # Optional light model for enhancement passes (heading structure review,
+    # field query expansion). Empty disables those passes; extraction itself
+    # always uses llm_model.
+    llm_model_light: str = ""
+    # Long extraction calls (40000-char segments, up to 8192 output tokens)
+    # routinely exceed 120s on reasoning models; 300s keeps the guard useful
+    # without killing legitimate jobs. Transient failures retry in _chat.
+    llm_timeout_seconds: int = 300
+    # Split timeouts: connect/pool/write are short; read (model generation) is
+    # set above the observed P99 (A/B range 90-120s).
+    llm_connect_timeout_seconds: int = 10
+    llm_pool_timeout_seconds: int = 10
+    llm_write_timeout_seconds: int = 30
+    llm_read_timeout_seconds: int = 120
+    # Total network attempts per call (initial + retries); 4xx except 429 are
+    # never retried, 429 honours Retry-After, 5xx/network errors retry.
+    llm_network_retries: int = 1
 
     # --- LLM extraction tuning (accuracy / speed) ---
-    llm_max_input_chars: int = 40000   # max doc chars fed to one LLM call (was 8000)
-    llm_json_schema: bool = True       # use strict response_format:json_schema when supported
+    # 40000-char segments forced the model to emit near-max-length structured
+    # JSON (8192 tokens), exceeding provider generation windows and producing
+    # truncated/invalid output. 15000 chars keeps per-call output small and
+    # fast while the doc is split into more, parallel segments.
+    llm_max_input_chars: int = 15000   # max doc chars fed to one LLM call
+    # Strict response_format:json_schema is only useful when the provider
+    # honours `additionalProperties: false`; ark coding endpoints ignore it
+    # (extra fields are emitted) and it is ~6x slower than json_mode, so it
+    # defaults OFF. Output is filtered to declared keys + validated either way.
+    llm_json_schema: bool = False      # strict output mode (provider-dependent)
     llm_extract_overlap: int = 2000    # overlap between segments when splitting long docs
     llm_extract_cache_size: int = 100  # in-memory extraction cache entries (0 disables)
-
-    # --- Multi-model routing ---
-    llm_router_enabled: bool = False
-    llm_model_qa: str = ""
-    llm_model_code: str = ""
-    llm_model_light: str = ""  # query rewrite, rerank, simple extraction
-    llm_model_extract: str = ""  # structured knowledge extraction
+    # Concurrent LLM extraction calls per document (provider rate limits).
+    llm_extract_max_concurrency: int = 3
+    # Retrieval-first extraction: Top-K evidence chunks for each template field.
+    llm_retrieval_top_k: int = 3
+    # Fields per LLM call; 6 balances call count against per-call context size
+    # (22-field templates drop from 6 groups to 4).
+    llm_retrieval_group_fields: int = 6
+    llm_retrieval_max_context_chars: int = 10000
+    llm_extract_max_tokens: int = 2560
+    # Number of documents allowed to run LLM extraction concurrently.
+    # 2 with the adaptive concurrency gate + 429 backoff keeps provider
+    # rate-limit safety while doubling single-user throughput.
+    llm_extract_max_concurrent_jobs: int = 2
 
     # --- Chunk ---
     default_top_k: int = 5
@@ -48,6 +107,11 @@ class Settings(BaseSettings):
     oracle_user: str | None = None
     oracle_password: str | None = None
 
+    # --- File serving ---
+    # 对外可访问的文件服务基础地址（如 http://192.168.8.94:5185），
+    # 配置后规则溯源 sourceUrl 存为 {file_base_url}/files/<文件名> 全路径。
+    file_base_url: str = ""
+
     # --- Crawler ---
     crawler_timeout_seconds: int = 30
     crawler_user_agent: str = "Mozilla/5.0 (compatible; ZoeKnowledgeBot/1.0)"
@@ -58,20 +122,16 @@ class Settings(BaseSettings):
         for path in [self.data_dir, self.upload_dir, self.parsed_dir, self.sqlite_path.parent]:
             path.mkdir(parents=True, exist_ok=True)
 
-    def resolve_model(self, task: str) -> str:
-        """Resolve model name for a given task type."""
-        mapping = {
-            "qa": self.llm_model_qa,
-            "code": self.llm_model_code,
-            "light": self.llm_model_light,
-            "extract": self.llm_model_extract,
-        }
-        model = mapping.get(task, "")
-        return model if model else self.llm_model
-
-
 @lru_cache
 def get_settings() -> Settings:
     settings = Settings()
+    # 将相对路径统一基于 backend 目录解析为绝对路径，
+    # 避免启动目录（CWD）不同导致数据目录漂移、文档读取不到。
+    for attr in ("data_dir", "upload_dir", "parsed_dir"):
+        path = getattr(settings, attr)
+        if not path.is_absolute():
+            setattr(settings, attr, BACKEND_DIR / path)
+    if not settings.sqlite_path.is_absolute():
+        settings.sqlite_path = BACKEND_DIR / settings.sqlite_path
     settings.ensure_dirs()
     return settings

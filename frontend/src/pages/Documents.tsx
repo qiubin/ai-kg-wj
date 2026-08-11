@@ -1,10 +1,10 @@
-import { DeleteOutlined, EyeOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined } from '@ant-design/icons';
-import { Button, Drawer, List, message, Modal, Space, Table, Tag, Typography, Upload, Form, Select, Input, Dropdown } from 'antd';
+import { DeleteOutlined, EyeOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined } from '@ant-design/icons';
+import { Button, Drawer, List, message, Modal, Space, Table, Tag, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert } from 'antd';
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState } from 'react';
 import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocument } from '../api/documents';
-import { extractKnowledge, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
+import { backfillRuleSources, extractKnowledge, getExtractJob, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
 
 const statusColor: Record<string, string> = {
@@ -16,11 +16,21 @@ const statusColor: Record<string, string> = {
   failed: 'red'
 };
 
+const statusText: Record<string, string> = {
+  uploaded: '已上传',
+  parsing: '解析中',
+  parsed: '解析完成',
+  indexing: '索引中',
+  indexed: '已索引',
+  failed: '失败'
+};
+
 export function Documents() {
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [chunks, setChunks] = useState<ChunkItem[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [extractingDocs, setExtractingDocs] = useState<Record<string, boolean>>({});
   
   // Extraction Modal State
   const [extractModalOpen, setExtractModalOpen] = useState(false);
@@ -28,6 +38,15 @@ export function Documents() {
   const [knowledgeTemplates, setKnowledgeTemplates] = useState<KnowledgeTemplate[]>([]);
   const [graphTemplates, setGraphTemplates] = useState<KnowledgeTemplate[]>([]);
   const [form] = Form.useForm();
+
+  // Rule source backfill Modal State
+  const [sourceModalOpen, setSourceModalOpen] = useState(false);
+  const [sourcingDoc, setSourcingDoc] = useState<DocumentItem | null>(null);
+  const [sourceScope, setSourceScope] = useState<'ruleIds' | 'classId'>('ruleIds');
+  const [sourceRuleIds, setSourceRuleIds] = useState('');
+  const [sourceClassId, setSourceClassId] = useState('');
+  const [sourcing, setSourcing] = useState(false);
+  const [sourceResult, setSourceResult] = useState<any>(null);
 
   async function refresh() {
     setLoading(true);
@@ -54,16 +73,71 @@ export function Documents() {
   useEffect(() => {
     refresh();
     fetchTemplates();
+    
+    // Setup WebSocket for real-time status updates
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    // Using import.meta.env.VITE_API_URL or defaulting to current host for websocket
+    const wsUrl = import.meta.env.VITE_API_URL 
+      ? import.meta.env.VITE_API_URL.replace(/^http/, 'ws') + '/ws/notifications'
+      : `${protocol}//${window.location.host}/api/ws/notifications`;
+      
+    const ws = new WebSocket(wsUrl);
+    
+    ws.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (data.type === 'extract_status') {
+          const { doc_id, status, message: msg } = data;
+          
+          if (status === 'running' || status === 'parsing' || status === 'extracting') {
+            setExtractingDocs(prev => ({ ...prev, [doc_id]: true }));
+            // 后端会推送实体级进度消息（如“知识条目 3/10：肝功能”），直接展示；无进度时用默认文案
+            const stage = status === 'parsing' ? '文档解析中（首次解析较慢，请耐心等待）' : (msg || 'LLM 结构化抽取中');
+            message.loading({ content: stage, key: `extract_process_${doc_id}` });
+          } else if (status === 'success') {
+            message.success({ content: '抽取完成，请到「知识资产库」查看结果', key: `extract_process_${doc_id}` });
+            setExtractingDocs(prev => { const next = {...prev}; delete next[doc_id]; return next; });
+            refresh(); // Refresh list to get updated document status
+          } else if (status === 'failed') {
+            message.error({ content: `抽取失败：${msg || '未知错误'}`, key: `extract_process_${doc_id}`, duration: 8 });
+            setExtractingDocs(prev => { const next = {...prev}; delete next[doc_id]; return next; });
+            refresh();
+          }
+        }
+      } catch (e) {
+        console.error('WebSocket message parsing error', e);
+      }
+    };
+    
+    return () => {
+      ws.close();
+    };
   }, []);
 
   async function handleUpload(file: File) {
     setLoading(true);
     try {
-      await uploadDocument(file);
-      message.success('上传成功');
+      const uploaded = await uploadDocument(file);
+      message.success('上传成功，正在解析...');
+      // 上传即触发后台解析+分块（与抽取分离）；轮询直到状态离开解析中。
+      for (let attempt = 0; attempt < 120; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const list = await listDocuments();
+        const doc = list.find((d) => d.id === uploaded.id);
+        if (!doc) break;
+        if (doc.status === 'parsed') {
+          message.success(`解析完成，共 ${doc.chunk_count} 个切片`);
+          break;
+        }
+        if (doc.status === 'failed') {
+          message.error(doc.error || '解析失败，请重试');
+          break;
+        }
+      }
       await refresh();
     } catch (error: any) {
       message.error(error?.response?.data?.detail || '上传失败');
+      await refresh();
     } finally {
       setLoading(false);
     }
@@ -131,27 +205,68 @@ export function Documents() {
       }
 
       message.loading({ content: '正在提交抽取任务...', key: 'extract_process' });
-      await extractKnowledge({
+      const resp = await extractKnowledge({
         doc_id: extractingDoc.id,
         knowledge_template_id: values.knowledge_template_id,
         graph_template_id: values.graph_template_id,
         knowledge_type: '9999'  // 单类型模板场景下不被消费；后端 schema 默认值
       });
-      message.success({ content: '知识+图谱抽取任务已提交，请到「知识资产库」查看结果', key: 'extract_process' });
+      message.success({ content: '抽取任务已提交（后台执行），完成后自动提示', key: `extract_process_${extractingDoc.id}` });
       setExtractModalOpen(false);
       await refresh();
     } catch (error: any) {
-      message.error({ content: error?.response?.data?.detail || '抽取失败', key: 'extract_process' });
+      message.error({ content: error?.response?.data?.detail || '抽取失败', key: `extract_process_${extractingDoc?.id}` });
     } finally {
       setLoading(false);
     }
   }
 
+  // Rule source backfill handling
+  function openSourceModal(record: DocumentItem) {
+    setSourcingDoc(record);
+    setSourceScope('ruleIds');
+    setSourceRuleIds('');
+    setSourceClassId('');
+    setSourceResult(null);
+    setSourceModalOpen(true);
+  }
+
+  async function handleSourceSubmit() {
+    if (!sourcingDoc) return;
+    const ruleIds = sourceScope === 'ruleIds'
+      ? sourceRuleIds.split(/[，,、\s]+/).map(s => s.trim()).filter(Boolean)
+      : [];
+    const classId = sourceScope === 'classId' ? sourceClassId.trim() : '';
+    if (sourceScope === 'ruleIds' && ruleIds.length === 0) {
+      message.error('请输入至少一个规则 ID');
+      return;
+    }
+    if (sourceScope === 'classId' && !classId) {
+      message.error('请输入 CLASS_ID');
+      return;
+    }
+    setSourcing(true);
+    try {
+      message.loading({ content: '正在提取并回填规则出处（LLM 解析中）...', key: 'source_process' });
+      const res = await backfillRuleSources({
+        doc_id: sourcingDoc.id,
+        rule_ids: ruleIds.length > 0 ? ruleIds : undefined,
+        class_id: classId || undefined,
+      });
+      setSourceResult(res);
+      message.success({ content: res.message || '溯源完成', key: 'source_process' });
+    } catch (error: any) {
+      message.error({ content: error?.response?.data?.detail || '溯源失败', key: 'source_process' });
+    } finally {
+      setSourcing(false);
+    }
+  }
+
   const columns: ColumnsType<DocumentItem> = [
     { title: '文件名', dataIndex: 'filename' },
-    { title: '状态', dataIndex: 'status', render: (v) => <Tag color={statusColor[v] || 'default'}>{v}</Tag> },
+    { title: '状态', dataIndex: 'status', render: (v, record) => extractingDocs[record.id] ? <Tag color="processing">抽取中</Tag> : <Tag color={statusColor[v] || 'default'}>{statusText[v] || v}</Tag> },
     { title: '分块数', dataIndex: 'chunk_count', width: 90 },
-    { title: '更新时间', dataIndex: 'updated_at', width: 190 },
+    { title: '更新时间', dataIndex: 'updated_at', width: 190, render: (v) => v ? new Date(v).toLocaleString() : '-' },
     {
       title: '操作',
       width: 200,
@@ -189,6 +304,9 @@ export function Documents() {
               onClick={() => openExtractModal(record)}
             >
               ✨ 抽取
+            </Button>
+            <Button icon={<LinkOutlined />} onClick={() => openSourceModal(record)}>
+              溯源
             </Button>
             <Dropdown menu={{ items: moreItems }} placement="bottomRight">
               <Button type="text" icon={<MoreOutlined />} />
@@ -249,6 +367,67 @@ export function Documents() {
             </Select>
           </Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        title="🔗 规则溯源"
+        open={sourceModalOpen}
+        onOk={handleSourceSubmit}
+        onCancel={() => setSourceModalOpen(false)}
+        confirmLoading={sourcing}
+        okText="开始溯源"
+        width={640}
+      >
+        <div style={{ marginBottom: 16 }}>
+          <Typography.Text type="secondary">目标文档：</Typography.Text>
+          <Typography.Text strong style={{ marginLeft: 8 }}>{sourcingDoc?.filename}</Typography.Text>
+        </div>
+        <div style={{ marginBottom: 8 }}>
+          <Radio.Group value={sourceScope} onChange={e => setSourceScope(e.target.value)}>
+            <Radio.Button value="ruleIds">按规则 ID 数组</Radio.Button>
+            <Radio.Button value="classId">按疾病分类 CLASS_ID</Radio.Button>
+          </Radio.Group>
+        </div>
+        {sourceScope === 'ruleIds' ? (
+          <Input.TextArea
+            rows={3}
+            placeholder="输入规则 ID，多个用逗号分隔。例如：1e36ce4ebc37d976338693ec6f70dabc, 1274be6f742340c9cb9756d300e0d763"
+            value={sourceRuleIds}
+            onChange={e => setSourceRuleIds(e.target.value)}
+          />
+        ) : (
+          <Input
+            placeholder="输入 CLASS_ID，该分类下所有规则（VALID_FLAG=1）将参与溯源"
+            value={sourceClassId}
+            onChange={e => setSourceClassId(e.target.value)}
+          />
+        )}
+        <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 0, fontSize: 12 }}>
+          以规则为锚点，从本文档提取 sourceName / publishTime / sourceText（sourceUrl 取文档存储路径），已有值的字段不会覆盖。
+        </Typography.Paragraph>
+        {sourceResult && (
+          <Alert
+            style={{ marginTop: 16 }}
+            type={sourceResult.updated > 0 ? 'success' : 'info'}
+            showIcon
+            message="溯源结果"
+            description={
+              <div>
+                <div>范围内规则：{sourceResult.total} 条 ｜ 已回填：{sourceResult.updated} 条 ｜ 已齐全跳过：{sourceResult.skipped} 条</div>
+                <div>补充字段：sourceName {sourceResult.field_counts?.sourceName ?? 0} ｜ publishTime {sourceResult.field_counts?.publishTime ?? 0} ｜ sourceText {sourceResult.field_counts?.sourceText ?? 0} ｜ sourceUrl {sourceResult.field_counts?.sourceUrl ?? 0}</div>
+                {sourceResult.failed?.length > 0 && (
+                  <div style={{ marginTop: 8, maxHeight: 120, overflowY: 'auto' }}>
+                    {sourceResult.failed.map((f: any, i: number) => (
+                      <div key={i} style={{ fontSize: 12 }}>
+                        <Typography.Text type="danger">[失败] {f.rule_id}</Typography.Text>：{f.reason}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            }
+          />
+        )}
       </Modal>
     </div>
   );

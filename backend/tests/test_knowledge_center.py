@@ -38,12 +38,53 @@ GRAPH_LLM_RESPONSE = json.dumps(
     ensure_ascii=False,
 )
 
+# Narrow responses matching the minimal templates used by delete tests
+# (strict schema rejects output keys/labels that the template does not declare).
+KNOWLEDGE_LLM_SINGLE = json.dumps(
+    {"content": {"summary": "二甲双胍是常用降糖药。"}},
+    ensure_ascii=False,
+)
 
-def install_fake_llm(service: KnowledgeCenterService, knowledge_response: str = KNOWLEDGE_LLM_RESPONSE, graph_response: str = GRAPH_LLM_RESPONSE) -> None:
-    """Replace LLMClient._chat with a deterministic fake keyed on prompt content."""
+GRAPH_LLM_NARROW = json.dumps(
+    {
+        "nodes": [
+            {"label": "Disease", "name": "糖尿病"},
+            {"label": "Drug", "name": "二甲双胍"},
+        ],
+        "relationships": [{"start": "糖尿病", "type": "RECOMMEND_DRUG", "end": "二甲双胍"}],
+    },
+    ensure_ascii=False,
+)
+
+GRAPH_LLM_SINGLE = json.dumps(
+    {"nodes": [{"label": "Disease", "name": "糖尿病"}], "relationships": []},
+    ensure_ascii=False,
+)
+
+
+def install_fake_llm(
+    service: KnowledgeCenterService,
+    knowledge_response: str = KNOWLEDGE_LLM_RESPONSE,
+    graph_response: str = GRAPH_LLM_RESPONSE,
+    entity_names: list[str] | None = None,
+) -> None:
+    """Replace LLMClient._chat with a deterministic fake keyed on prompt content.
+
+    Retrieval-first pipelines call the model three ways: entity identification
+    ("列出所有属于"), focused entity extraction ("实体类型定义") and knowledge
+    field extraction (anything else).
+    """
+    if entity_names is None:
+        entity_names = ["糖尿病", "多饮", "二甲双胍", "糖化血红蛋白"]
+    entity_response = json.dumps(
+        {"items": [{"name": name} for name in entity_names]},
+        ensure_ascii=False,
+    )
 
     async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
-        if "实体类型定义" in user:  # graph prompt marker
+        if "列出所有属于" in user:  # entity identification marker
+            return entity_response
+        if "实体类型定义" in user:  # graph focused-extraction marker
             return graph_response
         return knowledge_response
 
@@ -58,6 +99,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             parsed_dir=root / "parsed",
             sqlite_path=root / "sqlite" / "test.db",
             llm_api_url="http://fake-llm.test/v1/chat/completions",
+            llm_model="fake-test-model",
         )
         settings.ensure_dirs()
         return settings
@@ -93,6 +135,9 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
         settings = self.make_settings(Path(root))
         if not with_llm:
             settings.llm_api_url = None
+        # These tests count LLM calls exactly; the light-model enhancement
+        # passes (query expansion) are disabled for determinism.
+        settings.llm_model_light = ""
         db = Database(settings.sqlite_path)
         service = KnowledgeCenterService(db, settings)
         return service, db
@@ -205,10 +250,88 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
                 job = conn.execute("SELECT status, message FROM knowledge_extraction_jobs WHERE doc_id = ?", (doc_id,)).fetchone()
             self.assertEqual(job["status"], "failed")
 
+    async def test_runtime_model_config_and_json_repair_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            service.settings.llm_model = "stale-environment-model"
+            service.llm.sys_config.save_configs_batch({
+                "llm_model": "configured-primary-model",
+                "llm_repair_model": "configured-repair-model",
+            })
+            doc_id = self.seed_document(db)
+            kt, _ = self.save_templates(service)
+            calls: list[str | None] = []
+
+            async def repair_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+                calls.append(model)
+                return "not json" if len(calls) == 1 else KNOWLEDGE_LLM_RESPONSE
+
+            service.llm._chat = repair_chat  # type: ignore[method-assign]
+            result = await service.extract_document(
+                doc_id=doc_id,
+                knowledge_template_id=kt["id"],
+                graph_template_id=None,
+                knowledge_type="1",
+            )
+
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(calls, ["configured-primary-model", "configured-repair-model"])
+
+    async def test_retrieval_first_groups_template_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            doc_id = self.seed_document(db)
+            properties = [
+                {"id": f"prop_{index}", "label": f"属性{index}"}
+                for index in range(9)
+            ]
+            catalog = [
+                {"id": f"section_{index}", "label": f"栏目{index}"}
+                for index in range(13)
+            ]
+            template = service.save_template(
+                "large-template",
+                "knowledge",
+                {"comment": "test", "properties": properties, "catalog": catalog},
+            )
+            calls: list[dict] = []
+
+            async def schema_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+                schema_props = (json_schema or {}).get("schema", {}).get("properties", {})
+                payload: dict[str, dict[str, str]] = {}
+                if "properties" in schema_props:
+                    ids = schema_props["properties"]["properties"].keys()
+                    payload["properties"] = {field_id: "测试值" for field_id in ids}
+                if "content" in schema_props:
+                    ids = schema_props["content"]["properties"].keys()
+                    payload["content"] = {field_id: "测试内容" for field_id in ids}
+                calls.append({"prompt": user, "max_tokens": max_tokens, "schema": json_schema})
+                return json.dumps(payload, ensure_ascii=False)
+
+            service.llm._chat = schema_chat  # type: ignore[method-assign]
+            result = await service.extract_document(
+                doc_id=doc_id,
+                knowledge_template_id=template["id"],
+                graph_template_id=None,
+                knowledge_type="9999",
+            )
+
+            self.assertEqual(result["status"], "success")
+            # ceil((9 + 13) / llm_retrieval_group_fields)
+            import math
+
+            expected_calls = math.ceil(
+                (9 + 13) / service.settings.llm_retrieval_group_fields
+            )
+            self.assertEqual(len(calls), expected_calls)
+            expected_tokens = service.settings.llm_extract_max_tokens
+            self.assertTrue(all(call["max_tokens"] == expected_tokens for call in calls))
+            self.assertTrue(all("目标字段" in call["prompt"] for call in calls))
+
     async def test_delete_knowledge_item_removes_item_and_sections(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, db = self.make_service_impl(tmp)
-            install_fake_llm(service)
+            install_fake_llm(service, knowledge_response=KNOWLEDGE_LLM_SINGLE)
             doc_id = self.seed_document(db)
             kt = service.save_template("k", "knowledge", {"comment": "x", "properties": [], "catalog": [{"id": "summary", "label": "概述"}], "content": {}})
             await service.extract_document(doc_id=doc_id, knowledge_template_id=kt["id"], graph_template_id=None, knowledge_type="1")
@@ -225,7 +348,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_delete_kg_node_cascades_to_relationships(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, db = self.make_service_impl(tmp)
-            install_fake_llm(service)
+            install_fake_llm(service, graph_response=GRAPH_LLM_NARROW, entity_names=["糖尿病", "二甲双胍"])
             doc_id = self.seed_document(db)
             gt = service.save_template("g", "graph", {"node_classes": [{"classCode": "Disease", "className": "疾病"}, {"classCode": "Drug", "className": "药品"}], "relation_templates": [{"sourceClassCode": "Disease", "targetClassCode": "Drug", "relationCode": "RECOMMEND_DRUG", "relationName": "推荐用药"}]})
             await service.extract_document(doc_id=doc_id, knowledge_template_id=None, graph_template_id=gt["id"], knowledge_type="9999")
@@ -247,7 +370,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_delete_document_cascade_clears_all_artefacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, db = self.make_service_impl(tmp)
-            install_fake_llm(service)
+            install_fake_llm(service, knowledge_response=KNOWLEDGE_LLM_SINGLE, graph_response=GRAPH_LLM_SINGLE, entity_names=["糖尿病"])
             doc_id = self.seed_document(db)
             kt = service.save_template("k", "knowledge", {"comment": "x", "properties": [], "catalog": [{"id": "summary", "label": "概述"}], "content": {}})
             gt = service.save_template("g", "graph", {"node_classes": [{"classCode": "Disease", "className": "疾病"}], "relation_templates": []})

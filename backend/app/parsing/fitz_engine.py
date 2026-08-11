@@ -1,0 +1,352 @@
+"""Text-layer PDF engine based on PyMuPDF (fitz).
+
+Extracts the embedded text layer directly — no layout/OCR model inference —
+so text-based PDFs (guidelines, papers) parse in seconds instead of the
+10x-slower docling CPU layout pass. Output matches the normalized ParseResult
+contract so chunk_service and extraction see the same document tree.
+
+Safety boundaries (the router enforces them):
+- Only PDFs whose text layer probe passes are routed here; scanned/complex
+  documents still go to Docling.
+- Two-column pages cannot be reconstructed reliably from the text layer;
+  the engine raises FitzUnsuitableError and the router falls back to Docling.
+- The quality gate still runs on this engine's output; a low-quality result
+  falls back to Docling + OCR exactly like the docling path.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import statistics
+from pathlib import Path
+from typing import Any
+
+from app.parsing.base import (
+    BLOCK_HEADING,
+    BLOCK_TEXT,
+    ParseBlock,
+    ParseEngine,
+    ParseResult,
+    normalize_noise,
+)
+
+logger = logging.getLogger("zoe-cdss")
+
+# Paragraph-numbered items that behave like headings in medical docs
+# (mirrors docx_engine; requires a CJK/letter label after the number so
+# bare numbers like "0.8" are not treated as headings).
+_CN_HEADING_PATTERN = re.compile(
+    r"^(?:第[一二三四五六七八九十百\d]+[章节条部]|[一二三四五六七八九十]+[、．.]|[0-9]+(?:[.、][0-9]+)*[.、]?)\s*[\u4e00-\u9fff\u3040-\u30ffA-Za-z]"
+)
+_MAX_HEADING_LEN = 60
+# Block font size >= page median * this ratio is treated as a heading.
+_HEADING_FONT_RATIO = 1.2
+# Share of pages that may be two-column before the whole document is
+# considered unsuitable for the text-layer fast path. Below the bound the
+# dropped pages are almost always reference/committee sections (their
+# content is filtered by the chunker anyway); a truly two-column body
+# exceeds the bound and falls back to Docling.
+_MAX_TWO_COLUMN_PAGES_RATIO = 0.3
+
+
+class FitzUnsuitableError(RuntimeError):
+    """Document layout cannot be extracted reliably from the text layer."""
+
+
+class FitzEngine(ParseEngine):
+    name = "fitz-text"
+
+    SUPPORTED_SUFFIXES = {".pdf"}
+
+    def __init__(
+        self,
+        file_path: Path,
+        mime_type: str | None = None,
+        ocr: bool = False,
+        timeout_seconds: int = 300,
+    ):
+        super().__init__(file_path, mime_type)
+        # Kept for router compatibility (docling engines expose the same flag).
+        self.ocr = ocr
+        self.timeout_seconds = timeout_seconds
+
+    def parse(self) -> ParseResult:
+        try:
+            import fitz
+        except ImportError as exc:
+            raise self._fail(
+                "pymupdf is not installed. Run: pip install pymupdf"
+            ) from exc
+
+        blocks: list[ParseBlock] = []
+        order = 0
+        current_section = ""
+        source_page_count = 0
+        two_column_pages: list[int] = []
+        try:
+            with fitz.open(str(self.file_path)) as document:
+                source_page_count = int(document.page_count)
+                for page_no in range(1, source_page_count + 1):
+                    page = document.load_page(page_no - 1)
+                    data = page.get_text("dict")
+                    page_blocks = self._page_blocks(
+                        data, page_no, current_section, order
+                    )
+                    if page_blocks is None:
+                        two_column_pages.append(page_no)
+                        continue
+                    for block in page_blocks:
+                        order += 1
+                        if block.type == BLOCK_HEADING and block.text:
+                            current_section = block.text
+                        blocks.append(block)
+                if (
+                    len(two_column_pages) / max(source_page_count, 1)
+                    > _MAX_TWO_COLUMN_PAGES_RATIO
+                ):
+                    raise FitzUnsuitableError(
+                        f"two-column layout on {len(two_column_pages)}/{source_page_count} pages"
+                    )
+        except FitzUnsuitableError:
+            raise
+        except Exception as exc:
+            raise self._fail(f"fitz extraction failed: {exc}") from exc
+
+        if not blocks:
+            raise self._fail("no extractable content found (empty document)")
+
+        text = self._blocks_to_text(blocks)
+        result = ParseResult(
+            title=self.file_path.stem,
+            blocks=blocks,
+            file_name=self.file_path.name,
+            parser_name=self.name,
+            markdown=self._blocks_to_markdown(blocks),
+            text=text,
+            pages=self._build_pages(blocks, source_page_count),
+            metadata={
+                "file_name": self.file_path.name,
+                "parser": self.name,
+                "ocr": self.ocr,
+                "source_page_count": source_page_count,
+                # Two-column pages are skipped by the text-layer fast path
+                # (reading order is unrecoverable); they surface as failed
+                # pages so the chunker/quality layers can account for them.
+                "processed_page_count": source_page_count - len(two_column_pages),
+                "failed_pages": sorted(two_column_pages),
+            },
+        )
+        return result
+
+    def _page_blocks(
+        self,
+        data: dict[str, Any],
+        page_no: int,
+        current_section: str,
+        order: int,
+    ) -> list[ParseBlock] | None:
+        """Extract blocks for one page; None marks a two-column page."""
+        raw_blocks: list[dict[str, Any]] = [
+            b for b in data.get("blocks", []) if b.get("type") == 0
+        ]
+        if not raw_blocks:
+            return []
+        if self._is_two_column(raw_blocks, data):
+            return None
+
+        sizes = [
+            span.get("size", 0.0)
+            for block in raw_blocks
+            for line in block.get("lines", [])
+            for span in line.get("spans", [])
+            if span.get("text", "").strip()
+        ]
+        page_median = statistics.median(sizes) if sizes else 12.0
+
+        out: list[ParseBlock] = []
+        for raw in raw_blocks:
+            text, block_median = self._block_text(raw, page_median)
+            if not text or len(text.strip()) < 2:
+                continue
+            is_heading = block_median >= page_median * _HEADING_FONT_RATIO and (
+                len(text.strip()) <= _MAX_HEADING_LEN
+            )
+            if not is_heading:
+                # Numbered items ("1.3.5 过量饮酒") the font ratio missed.
+                first_line = text.strip().split("\n", 1)[0]
+                is_heading = (
+                    len(first_line) <= _MAX_HEADING_LEN
+                    and bool(_CN_HEADING_PATTERN.match(first_line))
+                )
+            out.append(
+                ParseBlock(
+                    type=BLOCK_HEADING if is_heading else BLOCK_TEXT,
+                    text=text.strip(),
+                    page_no=page_no,
+                    section_title=current_section,
+                    level=1 if is_heading else 0,
+                    order=order + len(out) + 1,
+                    metadata={"block_id": f"block_{order + len(out) + 1}", "content_type": "heading" if is_heading else "text"},
+                )
+            )
+        return out
+
+    @staticmethod
+    def _block_text(
+        raw: dict[str, Any], page_median: float
+    ) -> tuple[str, float]:
+        """Join lines/spans of one text block preserving line breaks.
+
+        Text-layer spacing artifacts are normalized ("1 . 3 . 5" -> "1.3.5")
+        so downstream heading detection and retrieval see clean text.
+        Cover/DOI/header areas often break one visual line into many
+        single-character lines ("2\n0\n2\n4年修订版"); lines on the same
+        baseline (within 6px) are merged back into one line.
+        Returns (text, block_median_font_size). Empty text yields ("", 0).
+        """
+        lines = raw.get("lines", [])
+        raw_lines: list[tuple[float, float, str, float]] = []
+        sizes: list[float] = []
+        for line in lines:
+            spans = line.get("spans", [])
+            line_parts: list[str] = []
+            line_sizes: list[float] = []
+            for span in spans:
+                span_text = span.get("text", "")
+                if not span_text or not span_text.strip():
+                    continue
+                line_parts.append(span_text)
+                size = span.get("size", 0.0)
+                if size > 0:
+                    line_sizes.append(size)
+            if not line_parts:
+                continue
+            bbox = line.get("bbox") or (0, 0, 0, 0)
+            raw_lines.append(
+                (float(bbox[1]), float(bbox[0]), "".join(line_parts), line_sizes)
+            )
+            sizes.extend(line_sizes)
+        if not raw_lines:
+            return "", 0.0
+        raw_lines.sort(key=lambda item: (item[0], item[1]))
+        merged: list[str] = []
+        current_baseline: float | None = None
+        current_parts: list[str] = []
+        for baseline, x0, text, _ in raw_lines:
+            if current_baseline is not None and abs(baseline - current_baseline) <= 6:
+                current_parts.append(text)
+            else:
+                if current_parts:
+                    merged.append(normalize_noise("".join(current_parts)))
+                current_baseline = baseline
+                current_parts = [text]
+        if current_parts:
+            merged.append(normalize_noise("".join(current_parts)))
+        block_median = statistics.median(sizes) if sizes else page_median
+        return "\n".join(part for part in merged if part), block_median
+
+    @staticmethod
+    def _is_two_column(
+        raw_blocks: list[dict[str, Any]], data: dict[str, Any]
+    ) -> bool:
+        """Heuristic: two text columns on the same baseline.
+
+        PyMuPDF keeps the two columns of a visual line as separate lines
+        inside one block (same y0, disjoint x ranges) — but it also splits
+        digit runs ("2015年") into per-character lines and tables into
+        per-cell lines, so lines on the same baseline are clustered first
+        (within 6px, x-contiguous only) and the check runs on the merged
+        clusters. A page is two-column only when the same-baseline gaps
+        span most of the page height: tables (cells on one baseline) live
+        in a small band, while real columns run from top to bottom.
+        Running heads split left/right on one baseline, so the top/bottom
+        10% of the page is excluded.
+        """
+        width = float(data.get("width") or 0)
+        height = float(data.get("height") or 0)
+        if width <= 0 or height <= 0:
+            return False
+        gap_threshold = width * 0.25
+        baseline_tolerance = 8.0
+        merge_tolerance = 6.0
+        header_band = height * 0.1
+        footer_band = height * 0.9
+        trigger_ys: list[float] = []
+        for block in raw_blocks:
+            lines: list[tuple[float, float, float, float]] = []
+            for line in block.get("lines", []):
+                bbox = line.get("bbox") or (0, 0, 0, 0)
+                text = "".join(
+                    s.get("text", "") for s in line.get("spans", [])
+                )
+                if not text.strip():
+                    continue
+                if bbox[1] < header_band or bbox[1] > footer_band:
+                    continue
+                lines.append((bbox[0], bbox[1], bbox[2], bbox[3]))
+            if not lines:
+                continue
+            # Cluster lines on the same baseline into one visual line.
+            # Only x-contiguous fragments merge (per-character digit runs);
+            # a large x gap on the same baseline is a column/cell signal
+            # and must survive the clustering.
+            clusters: list[tuple[float, float, float]] = []
+            for x0, y0, x1, _ in sorted(lines, key=lambda item: (item[1], item[0])):
+                if clusters and abs(y0 - clusters[-1][0]) <= merge_tolerance:
+                    if x0 - clusters[-1][2] <= 40:
+                        clusters[-1] = (
+                            clusters[-1][0],
+                            min(clusters[-1][1], x0),
+                            max(clusters[-1][2], x1),
+                        )
+                        continue
+                clusters.append((y0, x0, x1))
+            for index in range(len(clusters)):
+                for other in range(index + 1, len(clusters)):
+                    if abs(clusters[index][0] - clusters[other][0]) > baseline_tolerance:
+                        continue
+                    left, right = sorted(
+                        (clusters[index], clusters[other]), key=lambda c: c[1]
+                    )
+                    if right[1] - left[2] > gap_threshold:
+                        trigger_ys.append(left[0])
+        if not trigger_ys:
+            return False
+        # Tables trigger the same gap but stay in a small band; real
+        # two-column text spans most of the page height.
+        return max(trigger_ys) - min(trigger_ys) >= height * 0.4
+
+    @staticmethod
+    def _build_pages(
+        blocks: list[ParseBlock], source_page_count: int | None = None
+    ) -> list[dict[str, Any]]:
+        pages: dict[int, dict[str, Any]] = {}
+        page_count = max(source_page_count or 0, max((b.page_no for b in blocks), default=0))
+        for page_no in range(1, page_count + 1):
+            pages[page_no] = {"page_no": page_no, "text": "", "tables": []}
+        for block in blocks:
+            page = pages.setdefault(block.page_no, {"page_no": block.page_no, "text": "", "tables": []})
+            if block.type in (BLOCK_TEXT, BLOCK_HEADING):
+                page["text"] += ("" if not page["text"] else "\n") + block.text
+        return [pages[k] for k in sorted(pages)]
+
+    @staticmethod
+    def _blocks_to_text(blocks: list[ParseBlock]) -> str:
+        parts: list[str] = []
+        for block in blocks:
+            if block.type == BLOCK_HEADING:
+                parts.append(f"## {block.text}")
+            elif block.text:
+                parts.append(block.text)
+        return "\n\n".join(p for p in parts if p)
+
+    @staticmethod
+    def _blocks_to_markdown(blocks: list[ParseBlock]) -> str:
+        parts: list[str] = []
+        for block in blocks:
+            if block.type == BLOCK_HEADING:
+                parts.append(f"{'#' * max(1, block.level)} {block.text}")
+            elif block.text:
+                parts.append(block.text)
+        return "\n\n".join(parts)

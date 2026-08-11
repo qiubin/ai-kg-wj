@@ -225,11 +225,15 @@ export function KnowledgeTemplates() {
     if (!selectedTemplate) return;
     const payload = selectedTemplate.payload || {};
     const promptConfig = payload.prompt_config || {};
+    const schema = (payload.schema as any) || null;
     editForm.setFieldsValue({
       name: selectedTemplate.name,
       comment: payload.comment || selectedTemplate.name,
       properties: payload.properties || [],
       catalog: payload.catalog || [],
+      item_key: (payload.item_key as string) || '',
+      document_fields: payload.document_fields || [],
+      schema_json: schema ? JSON.stringify(schema, null, 2) : '',
       prompt_system: promptConfig.system || '',
       prompt_instruction: promptConfig.instruction || '',
       field_descriptions: promptConfig.field_descriptions || [],
@@ -306,6 +310,22 @@ export function KnowledgeTemplates() {
         catalog: values.catalog || [],
         content: {}
       };
+      // Strict JSON Schema (Schema-First extraction). Empty string keeps
+      // auto-compilation from properties/catalog on the backend.
+      if (values.schema_json?.trim()) {
+        try {
+          payload.schema = JSON.parse(values.schema_json);
+        } catch {
+          message.error('Schema JSON 格式错误，请检查后保存');
+          return;
+        }
+      }
+      if (values.document_fields?.length) {
+        payload.document_fields = values.document_fields.filter((f: any) => f && (f.id || f.label));
+      }
+      if (values.item_key?.trim()) {
+        payload.item_key = values.item_key.trim();
+      }
       if (Object.keys(promptConfig).length > 0) {
         payload.prompt_config = promptConfig;
       }
@@ -316,6 +336,32 @@ export function KnowledgeTemplates() {
     } catch (error) {
       message.error('修改失败，请检查表单');
     }
+  };
+
+  // Generate a strict JSON Schema from the current properties/catalog fields.
+  const generateSchemaFromForm = () => {
+    const values = editForm.getFieldsValue();
+    const props: any[] = values.properties || [];
+    const catalog: any[] = values.catalog || [];
+    const schema: any = { type: 'object', properties: {}, required: [], additionalProperties: false };
+    const propObj: any = {};
+    props.forEach(p => {
+      if (p?.id) propObj[p.id] = { type: 'string', title: p.label || p.id, description: p.label || p.id };
+    });
+    if (Object.keys(propObj).length) {
+      schema.properties.properties = { type: 'object', properties: propObj, required: Object.keys(propObj), additionalProperties: false };
+      schema.required.push('properties');
+    }
+    const catObj: any = {};
+    catalog.forEach(c => {
+      if (c?.id) catObj[c.id] = { type: 'string', title: c.label || c.id, description: c.label || c.id };
+    });
+    if (Object.keys(catObj).length) {
+      schema.properties.content = { type: 'object', properties: catObj, required: Object.keys(catObj), additionalProperties: false };
+      schema.required.push('content');
+    }
+    editForm.setFieldValue('schema_json', JSON.stringify(schema, null, 2));
+    message.success('已根据属性/目录生成 Schema，可手动调整后保存');
   };
 
   const handleSmallEditOk = async () => {
@@ -658,6 +704,70 @@ export function KnowledgeTemplates() {
                     ))}
                     <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />} size="small">
                       添加示例
+                    </Button>
+                  </>
+                )}
+              </Form.List>
+            </Collapse.Panel>
+
+            {/* Strict Schema Panel (Schema-First extraction) */}
+            <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#fa8c16' }}>抽取约束 (Strict Schema)</Typography.Text>} key="4" style={{ border: '1px solid #e8e8e8', borderRadius: 8, marginTop: 16, background: '#fafafa' }}>
+              <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+                通过 JSON Schema 约束 LLM 输出结构（严格模式）。留空时系统会从「知识属性/目录」自动编译；
+                填入后以此为准。支持 maxLength / enum / description 等约束提升抽取准确性。
+              </Typography.Paragraph>
+              <Space style={{ marginBottom: 12 }}>
+                <Button size="small" icon={<PlusOutlined />} onClick={generateSchemaFromForm}>
+                  从属性/目录自动生成
+                </Button>
+              </Space>
+              <Form.Item name="schema_json" style={{ marginBottom: 12 }}>
+                <Input.TextArea
+                  rows={8}
+                  placeholder={'留空自动编译；或粘贴 JSON Schema，例如：\n{"type":"object","properties":{"properties":{"type":"object","properties":{"genericName":{"type":"string","maxLength":50}}}}}'}
+                  style={{ fontFamily: 'monospace', fontSize: 12 }}
+                />
+              </Form.Item>
+
+              <Divider plain>条目主键 (Item Key)</Divider>
+              <Typography.Paragraph type="secondary" style={{ marginBottom: 8, fontSize: 12 }}>
+                填写属性字段 id（如 examName / genericName）。配置后文档将按该字段的每个实体值产出独立知识条目（如每种检验/药品各一条）；留空则整篇文档产出单条。
+              </Typography.Paragraph>
+              <Form.Item name="item_key" style={{ marginBottom: 16 }}>
+                <Input placeholder="例如: examName（检验模板）/ genericName（药品模板）" />
+              </Form.Item>
+
+              <Divider plain>文档级字段 (Document Fields)</Divider>
+              <Typography.Paragraph type="secondary" style={{ marginBottom: 8, fontSize: 12 }}>
+                从整篇文档提取一次（标题/版本/发布机构等），与章节级字段相互独立。
+              </Typography.Paragraph>
+              <Form.List name="document_fields">
+                {(fields, { add, remove }) => (
+                  <>
+                    {fields.map(({ key, name, ...restField }) => (
+                      <Row key={key} gutter={8} style={{ marginBottom: 8 }} align="middle">
+                        <Col span={8}>
+                          <Form.Item {...restField} name={[name, 'id']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
+                            <Input placeholder="字段ID，如: version" />
+                          </Form.Item>
+                        </Col>
+                        <Col span={8}>
+                          <Form.Item {...restField} name={[name, 'label']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
+                            <Input placeholder="名称，如: 版本号" />
+                          </Form.Item>
+                        </Col>
+                        <Col span={6}>
+                          <Form.Item {...restField} name={[name, 'description']} style={{ marginBottom: 0 }}>
+                            <Input placeholder="描述（可选）" />
+                          </Form.Item>
+                        </Col>
+                        <Col span={2} style={{ textAlign: 'center' }}>
+                          <DeleteOutlined onClick={() => remove(name)} style={{ color: '#ff4d4f', cursor: 'pointer', fontSize: 16 }} title="删除" />
+                        </Col>
+                      </Row>
+                    ))}
+                    <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
+                      添加文档级字段
                     </Button>
                   </>
                 )}

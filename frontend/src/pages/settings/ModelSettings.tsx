@@ -1,23 +1,13 @@
-import { Button, Card, Form, Input, AutoComplete, Typography, message } from 'antd';
+import { Button, Card, Form, Input, Typography, message } from 'antd';
 import { useEffect, useState } from 'react';
 import { getLLMConfigs, saveLLMConfigs } from '../../api/sysConfig';
 import { getConfig } from '../../api/config';
 
-const MODEL_OPTIONS = [
-  { value: 'doubao-seed-2.0-lite', label: 'doubao-seed-2.0-lite' },
-  { value: 'glm-5.2', label: 'glm-5.2' },
-  { value: 'kimi-k2.7-code', label: 'kimi-k2.7-code' },
-  { value: 'deepseek-v4-pro', label: 'deepseek-v4-pro' },
-  { value: 'minimax-m3', label: 'minimax-m3' },
-  { value: 'doubao-seed-2.1-turbo', label: 'doubao-seed-2.1-turbo' },
-  { value: 'deepseek-v4-flash', label: 'deepseek-v4-flash' },
-  { value: 'ark-code-latest', label: 'ark-code-latest' }
-];
-
 const LLM_FIELDS = [
   { key: 'llm_api_url', label: 'LLM API URL', type: 'input', placeholder: '例如: https://api.openai.com/v1/chat/completions' },
   { key: 'llm_api_key', label: 'LLM API Key', type: 'input', placeholder: 'sk-...' },
-  { key: 'llm_model', label: '模型', type: 'select', placeholder: '例如: ark-code-latest' },
+  { key: 'llm_model', label: '主抽取模型', type: 'input', placeholder: '填写服务商提供的模型 ID' },
+  { key: 'llm_repair_model', label: 'JSON 修复模型（可选）', type: 'input', placeholder: '留空时使用主抽取模型重试' },
 ];
 
 export function ModelSettings() {
@@ -72,7 +62,7 @@ export function ModelSettings() {
       <Card style={{ marginTop: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
           <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-            配置 LLM API 参数及各个任务环节使用的具体模型名称。表单中已为您自动填入当前底层正在生效的实际值。
+            配置文档抽取使用的 LLM API、主模型和可选的 JSON 修复模型。
           </Typography.Paragraph>
           <Button type="primary" loading={savingLlm} onClick={handleSaveLLM}>保存配置</Button>
         </div>
@@ -83,16 +73,7 @@ export function ModelSettings() {
 
             return (
               <Form.Item key={field.key} name={field.key} label={field.label}>
-                {field.type === 'select' ? (
-                  <AutoComplete
-                    placeholder={displayPlaceholder}
-                    allowClear
-                    options={MODEL_OPTIONS}
-                    filterOption={(inputValue, option) =>
-                      option!.value.toUpperCase().indexOf(inputValue.toUpperCase()) !== -1
-                    }
-                  />
-                ) : field.key === 'llm_api_key' ? (
+                {field.key === 'llm_api_key' ? (
                   <Input.Password placeholder={displayPlaceholder} />
                 ) : (
                   <Input placeholder={displayPlaceholder} />

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from app.api.deps import get_document_service
+from app.api.deps import get_document_service, get_task_service
 from app.core.config import get_settings
 from app.db.database import get_db
 from app.schemas.knowledge import (
@@ -9,17 +9,26 @@ from app.schemas.knowledge import (
     ExtractResponse,
     GeneratedDataResponse,
     GraphReviewRequest,
+    JobOut,
+    RuleSourceBackfillRequest,
+    RuleSourceBackfillResponse,
     TemplateCreate,
     TemplateOut,
 )
 from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
+from app.services.rule_source_service import RuleSourceService
+from app.services.task_service import TaskService
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
 
 
 def get_knowledge_center_service() -> KnowledgeCenterService:
     return KnowledgeCenterService(get_db(), get_settings())
+
+
+def get_rule_source_service() -> RuleSourceService:
+    return RuleSourceService(get_db(), get_settings(), DocumentService(get_db(), get_settings()))
 
 
 @router.post("/templates", response_model=TemplateOut)
@@ -49,14 +58,15 @@ def list_templates(template_type: str | None = None, service: KnowledgeCenterSer
 @router.post("/extract", response_model=ExtractResponse)
 async def extract_document(
     payload: ExtractRequest,
-    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
-    document_service: DocumentService = Depends(get_document_service),
+    task_service: TaskService = Depends(get_task_service),
 ):
+    """Submit an extraction job; parse + LLM extraction run in the background.
+
+    The response carries the job_id; poll GET /extract/jobs/{job_id} for the
+    outcome instead of blocking the request.
+    """
     try:
-        doc = document_service.get_document(payload.doc_id)
-        if doc.get("chunk_count", 0) == 0:
-            await document_service.parse_document(payload.doc_id)
-        return await service.extract_document(
+        return await task_service.submit_extraction(
             doc_id=payload.doc_id,
             knowledge_template_id=payload.knowledge_template_id,
             graph_template_id=payload.graph_template_id,
@@ -64,8 +74,30 @@ async def extract_document(
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/extract/jobs", response_model=list[JobOut])
+def list_jobs(limit: int = 50, task_service: TaskService = Depends(get_task_service)):
+    return task_service.list_jobs(limit=limit)
+
+
+@router.get("/extract/jobs/{job_id}", response_model=JobOut)
+def get_job(job_id: str, task_service: TaskService = Depends(get_task_service)):
+    job = task_service.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    return job
+
+
+@router.post("/extract/jobs/{job_id}/retry", response_model=ExtractResponse)
+def retry_job(job_id: str, task_service: TaskService = Depends(get_task_service)):
+    """Re-run a failed extraction job (parse is content-hash cached)."""
+    try:
+        return task_service.retry_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/generated", response_model=GeneratedDataResponse)
@@ -88,6 +120,26 @@ async def approve_graph(payload: GraphReviewRequest, service: KnowledgeCenterSer
 @router.post("/graph/reject")
 def reject_graph(payload: GraphReviewRequest, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):
     return service.reject_pending_graph(payload.doc_id, payload.node_ids)
+
+
+@router.post("/rules/source-backfill", response_model=RuleSourceBackfillResponse)
+async def rule_source_backfill(
+    payload: RuleSourceBackfillRequest,
+    service: RuleSourceService = Depends(get_rule_source_service),
+    document_service: DocumentService = Depends(get_document_service),
+):
+    try:
+        return await service.backfill(
+            doc_id=payload.doc_id,
+            rule_ids=payload.rule_ids,
+            class_id=payload.class_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.delete("/items/{item_id}")

@@ -3,6 +3,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.core.config import Settings
+from app.parsing.base import normalize_noise  # noqa: F401  (re-exported for callers)
+
+# Bumped whenever the chunking algorithm changes materially; task_service
+# uses it to detect stale chunk sets produced by an older chunker.
+CHUNKER_VERSION = 3
 
 
 @dataclass
@@ -18,14 +23,113 @@ class ChunkDraft:
             self.metadata = {}
 
 
+# PDF text layers kern digits apart ("2 0 2 4", "1 . 2 4") and pad CJK runs
+# with spaces ("《 中国 … 》"); both wreck lexical retrieval downstream.
+_CJK_CLASS = "\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af"
+_NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+_WORD_CHAR_RE = re.compile(rf"[{_CJK_CLASS}A-Za-z]")
+
+_HEADING_PATTERN = re.compile(
+    r"^(?:#{1,6}\s+.+|第[一二三四五六七八九十0-9]+[章节条部].+|"
+    r"[0-9]+(?:[.、][0-9]+)*[.、]?\s*[\u4e00-\u9fff\u3040-\u30ffA-Za-z].*)$"
+)
+_MAX_HEADING_LEN = 60
+# Heading lines must not end like a sentence (list items often do).
+_SENTENCE_END_RE = re.compile(r"[。！？；;]$")
+# Multi-dot numbered headings ("1.3.5 过量饮酒") are almost always real
+# headings, while single-dot numbered lines are often list items.
+_MULTI_DOT_RE = re.compile(r"^[0-9]+(\.[0-9]+)+")
+_CHAPTER_RE = re.compile(r"^第[一二三四五六七八九十0-9]+[章节条部]")
+# Fused lines: layout output sometimes merges a heading with the paragraph
+# that follows it ("1.3.5 过量饮酒 长期过量饮酒或偶尔大量饮酒..."); the
+# heading prefix is the short numbered label before the body text.
+_FUSED_HEADING_RE = re.compile(
+    r"^([0-9]+(?:[.、][0-9]+)*[.、]?\s*[\u4e00-\u9fff\u3040-\u30ffA-Za-z]"
+    r"[\u4e00-\u9fff\u3040-\u30ffA-Za-z·、（）()\- ]{0,14}?)\s+[\u4e00-\u9fff]"
+)
+# "参考文献" chapter headings; anything after it is citation noise.
+_REF_HEADING_RE = re.compile(
+    r"^(?:第\s*[0-9一二三四五六七八九十]+\s*[章节部]?\s*)?"
+    r"(?:参考文献|参考文献列表|参考书目|References?|Bibliography)$",
+    re.IGNORECASE,
+)
+# Committee/author-list chapters at the end of guidelines ("中国高血压
+# 防治指南(2024年修订版)修订委员会") — name+affiliation lists carry no
+# extraction value. "国家卫生健康委员会" style body mentions never match.
+_COMMITTEE_HEADING_RE = re.compile(
+    r"^(?:中国[^，。；;]{0,30}?)?(?:修订|编写|制定|撰)?委员会(?:名单|成员)?$|"
+    r"^(?:编写|修订|制定)人员名单$"
+)
+# Journal running heads ("中国循环杂志 2024 年 10 月 第 39 卷 第 10 期").
+_JOURNAL_HEADER_RE = re.compile(
+    r"^(?:[\u4e00-\u9fff]{2,}(?:杂志|期刊|学报)|Chinese\s+[A-Za-z]+\s+[A-Za-z]*)\s*[，,．.:：（）()\s]*"
+    r"(?:\d{4}\s*年|Vol\.?\s*\d+|第\s*\d+\s*卷|总第\s*\d+\s*期)",
+    re.IGNORECASE,
+)
+# Bare page-number lines ("944", "·944·", "— 944 —").
+_PAGE_NUMBER_RE = re.compile(r"^[-—·•]?\s*\d{1,4}\s*[-—·•]?$")
+# Blocks at most this long can be a running header/footer.
+_MAX_RUNNING_LEN = 40
+
+
+def is_noise(text: str) -> bool:
+    """True for fragments that carry no retrievable content."""
+    stripped = text.strip()
+    if len(stripped) < 2:
+        return True
+    return bool(_NON_WORD_RE.fullmatch(stripped))
+
+
+def is_heading_line(line: str) -> bool:
+    stripped = line.strip()
+    return bool(
+        stripped
+        and 2 <= len(stripped) <= _MAX_HEADING_LEN
+        and not _SENTENCE_END_RE.search(stripped)
+        and _HEADING_PATTERN.match(stripped)
+        and looks_like_heading(stripped)
+    )
+
+
+def looks_like_heading(text: str) -> bool:
+    """Structural sanity for a heading candidate: short and mostly words.
+
+    Layout models mislabel table cells ("7.7", "0.8") and whole paragraphs
+    as headings; both shapes break section attribution, so they are
+    demoted to content.
+    """
+    stripped = str(text).strip()
+    if not stripped or len(stripped) > _MAX_HEADING_LEN:
+        return False
+    return len(_WORD_CHAR_RE.findall(stripped)) >= 2
+
+
+def heading_key(text: str) -> str:
+    """Whitespace-insensitive identity used to match LLM-confirmed headings."""
+    return re.sub(r"\s+", "", str(text)).lower()
+
+
+# Sentence/paragraph ends (strong) and mid-sentence commas (weak) used by
+# _sliding_window to cut at semantic boundaries instead of mid-word.
+_STRONG_BOUNDARY_RE = re.compile(r"[。！？；;\n]")
+_WEAK_BOUNDARY_RE = re.compile(r"[，、,.]")
+
+
 class ChunkService:
     def __init__(self, settings: Settings):
         self.settings = settings
 
-    def build_chunks(self, parsed: dict[str, Any], doc_title: str) -> list[ChunkDraft]:
+    def build_chunks(
+        self,
+        parsed: dict[str, Any],
+        doc_title: str,
+        confirmed_headings: dict[str, str] | None = None,
+    ) -> list[ChunkDraft]:
         blocks = parsed.get("blocks") or []
         if blocks:
-            chunks = self._chunks_from_blocks(blocks, doc_title, parsed.get("metadata") or {})
+            chunks = self._chunks_from_blocks(
+                blocks, doc_title, parsed.get("metadata") or {}, confirmed_headings
+            )
             if chunks:
                 return chunks
 
@@ -35,28 +139,287 @@ class ChunkService:
             return self._chunks_from_pages(pages, doc_title)
         return self._chunks_from_text(text, doc_title, page_no=1, section_title=None, extra_metadata={})
 
+    # ── blocks path (docling / docx structured output) ──
+
+    @staticmethod
+    def _split_fused_block(raw_text: str) -> tuple[str, str] | None:
+        """Split a heading fused with its first paragraph (raw, pre-normalize).
+
+        Layout output merges "1.3.5 过量饮酒" with the following sentence
+        into one line. Returns (heading, body) or None. Only multi-dot
+        numbered or chapter prefixes split; plain sentences and single-dot
+        list items are untouched.
+        """
+        stripped = raw_text.strip()
+        if "\n" in stripped:
+            stripped = stripped.split("\n", 1)[0].strip()
+        # PDF text layers kern digits apart ("1 . 3 . 5"); fix only the
+        # digit spacing so the numbered prefix still matches, while the CJK
+        # space between heading and body (needed as the boundary) stays.
+        digits_fixed = re.sub(r"(?<=[\d.]) (?=[\d.])", "", stripped)
+        fused = _FUSED_HEADING_RE.match(digits_fixed)
+        if not fused:
+            return None
+        prefix = fused.group(1)
+        if not (_MULTI_DOT_RE.match(prefix) or _CHAPTER_RE.match(prefix)):
+            return None
+        heading = prefix.strip()
+        rest = digits_fixed[fused.end():].strip()
+        if not rest:
+            return None
+        return heading, rest
+
+    @staticmethod
+    def _is_decorative_block(text: str) -> bool:
+        """True for single-line journal running heads and bare page numbers.
+
+        Multi-line blocks are never decorative, so body paragraphs that
+        mention years/journals pass through untouched.
+        """
+        stripped = text.strip()
+        if "\n" in stripped:
+            return False
+        return bool(_PAGE_NUMBER_RE.match(stripped)) or bool(
+            _JOURNAL_HEADER_RE.match(stripped)
+        )
+
+    @staticmethod
+    def _is_reference_heading(text: str) -> bool:
+        return bool(_REF_HEADING_RE.match(str(text).strip()))
+
+    @staticmethod
+    def _is_noise_heading(text: str) -> bool:
+        """Pure-text chapter titles that cut the document: reference lists
+        and committee/author lists (both are noise for extraction)."""
+        stripped = str(text).strip()
+        return bool(
+            _REF_HEADING_RE.match(stripped)
+            or _COMMITTEE_HEADING_RE.match(stripped)
+        )
+
+    @staticmethod
+    def _deterministic_heading_line(
+        lines: list[str], index: int, stripped: str
+    ) -> tuple[str, int] | None:
+        """Heuristic heading check for the no-confirmation path.
+
+        Returns (heading_text, rest_offset) when the line is a heading;
+        rest_offset points past the heading inside a fused line so the
+        trailing paragraph is kept as content. None means content.
+
+        Chapter headings ("第三章 诊断") always count. Multi-dot numbered
+        headings ("1.3.5 过量饮酒") almost always count, even when fused
+        with the paragraph that follows. Single-dot numbered lines only
+        count when neither neighbour is itself numbered, which filters
+        consecutive list items ("1. 减少钠盐摄入\n2. 增加钾盐摄入").
+        """
+        if is_heading_line(stripped):
+            if _CHAPTER_RE.match(stripped) or _MULTI_DOT_RE.match(stripped):
+                return stripped, len(stripped)
+            prev = lines[index - 1].strip() if index > 0 else ""
+            nxt = lines[index + 1].strip() if index + 1 < len(lines) else ""
+            if prev and is_heading_line(prev):
+                return None
+            if nxt and is_heading_line(nxt):
+                return None
+            return stripped, len(stripped)
+        # Fused line: "1.3.5 过量饮酒 长期过量饮酒...健康。" — the layout
+        # model merged the heading with its first paragraph. Only numbered
+        # (multi-dot / chapter) prefixes split, so plain sentences and
+        # single-dot list items are untouched.
+        fused = _FUSED_HEADING_RE.match(stripped)
+        if fused:
+            prefix = fused.group(1)
+            if _MULTI_DOT_RE.match(prefix) or _CHAPTER_RE.match(prefix):
+                return prefix.strip(), len(prefix)
+        return None
+
     def _chunks_from_blocks(
         self,
         blocks: list[dict[str, Any]],
         doc_title: str,
         parse_metadata: dict[str, Any],
+        confirmed_headings: dict[str, str] | None = None,
     ) -> list[ChunkDraft]:
-        chunks: list[ChunkDraft] = []
+        confirmed_keys = set(confirmed_headings) if confirmed_headings else None
+
+        # Pass 1: normalize text and drop pure noise fragments.
+        cleaned: list[dict[str, Any]] = []
         for block in blocks:
             block_type = str(block.get("type") or "text").lower()
+            if block_type == "table":
+                cleaned.append(block)
+                continue
+            raw_text = block.get("text") or ""
+            # Fused headings must split BEFORE normalization: normalize_noise
+            # removes the CJK space between heading and body ("酒 长"), which
+            # would hide the boundary from the inline scanner.
+            fused = self._split_fused_block(raw_text)
+            if fused is not None:
+                heading_part, body_part = fused
+                if normalize_noise(heading_part):
+                    cleaned.append({**block, "type": "heading", "text": normalize_noise(heading_part)})
+                if normalize_noise(body_part):
+                    cleaned.append({**block, "type": "text", "text": normalize_noise(body_part)})
+                continue
+            text = normalize_noise(raw_text)
+            if not text or is_noise(text):
+                continue
+            # Journal running heads and bare page numbers carry no
+            # retrievable content (single-line blocks only, so body
+            # paragraphs mentioning years/journals are never touched).
+            if self._is_decorative_block(text):
+                continue
+            cleaned.append({**block, "type": block_type, "text": text})
+
+        # Pass 2: drop running headers/footers (short text repeated across
+        # most pages — chapter running heads, page banners, footnotes).
+        cleaned = self._drop_running_headers(cleaned)
+
+        # Pass 3: merge consecutive small blocks of the same section into
+        # ~chunk_size semantic chunks; headings and tables are boundaries.
+        chunks: list[ChunkDraft] = []
+        current_section = ""
+        buffer: list[str] = []
+        buffer_page: int | None = None
+        buffer_section = ""
+        buffer_block_ids: list[str] = []
+        # Reference lists at the end of medical guidelines are citation
+        # noise: once a 参考文献 heading appears past 40% of the document,
+        # everything after it is dropped. Small documents never cut (the
+        # threshold page is at least 1 and the heading must come after it).
+        total_pages = max(
+            (int(b.get("page_no") or b.get("page") or 0) for b in cleaned),
+            default=0,
+        )
+        ref_threshold_page = max(1, int(total_pages * 0.4))
+        in_references = False
+
+        def flush() -> None:
+            if not buffer:
+                return
+            joined = "\n".join(buffer)
+            pieces = self._sliding_window(
+                joined, self.settings.chunk_size, self.settings.chunk_overlap
+            )
+            for piece in pieces:
+                # A whole buffer that stays under the size limit is one
+                # semantic unit — keep it even when short. Only the tail
+                # fragments of an oversized window are dropped as noise.
+                if len(pieces) > 1 and len(piece.strip()) < 20:
+                    continue
+                if not piece.strip():
+                    continue
+                metadata = {
+                    "doc_title": doc_title,
+                    "block_id": buffer_block_ids[0] if buffer_block_ids else "",
+                    "block_ids": list(buffer_block_ids),
+                    "section_title": buffer_section or "",
+                    "page_no": buffer_page or 0,
+                    "content_type": "text",
+                    "chunker_version": CHUNKER_VERSION,
+                    "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
+                }
+                chunks.append(
+                    ChunkDraft(
+                        content=piece.strip(),
+                        page_no=buffer_page,
+                        section_title=buffer_section or None,
+                        content_type="text",
+                        metadata=metadata,
+                    )
+                )
+            buffer.clear()
+            buffer_block_ids.clear()
+
+        def append_text(text: str, page_no: int | None, block_id: str) -> None:
+            nonlocal buffer_page, buffer_section
+            if buffer and len("\n".join(buffer)) + len(text) + 1 > self.settings.chunk_size:
+                flush()
+            if not buffer:
+                buffer_page = page_no
+                buffer_section = current_section
+            buffer.append(text)
+            if block_id and (not buffer_block_ids or buffer_block_ids[-1] != block_id):
+                buffer_block_ids.append(block_id)
+
+        def apply_inline_heading(text: str, page_no: int | None, block_id: str) -> bool:
+            """Split a block at every inline heading line, if any.
+
+            Returns True when at least one heading boundary was applied. With a
+            confirmed heading map only listed headings count (also as a prefix
+            of a fused line); otherwise the regex heuristic decides, with a
+            list-item guard and the reference-chapter cut-off.
+            """
+            nonlocal current_section, in_references
+            lines = text.split("\n")
+            applied = False
+            pending: list[str] = []
+            for index, line in enumerate(lines):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                # Pure-text noise titles (参考文献 / 修订委员会) cut the
+                # document even though they carry no numbering prefix.
+                if self._is_noise_heading(stripped) and page_no > ref_threshold_page:
+                    flush()
+                    in_references = True
+                    return True
+                heading_text: str | None = None
+                rest_offset = len(stripped)
+                if confirmed_headings is not None:
+                    key = heading_key(stripped)
+                    if key in confirmed_headings:
+                        heading_text = stripped
+                    else:
+                        # Layout output sometimes fuses a heading with the
+                        # paragraph that follows it ("1.3.3 增龄增龄是...");
+                        # a confirmed heading prefix still anchors a split.
+                        for cand_key, cand_text in confirmed_headings.items():
+                            if key.startswith(cand_key) and len(stripped) > len(cand_text):
+                                heading_text = cand_text
+                                rest_offset = len(cand_text)
+                                break
+                else:
+                    detected = self._deterministic_heading_line(lines, index, stripped)
+                    if detected is not None:
+                        heading_text, rest_offset = detected
+                if heading_text is None:
+                    pending.append(lines[index])
+                    continue
+                # 参考文献 heading past the guard page cuts the document.
+                if self._is_reference_heading(heading_text) and page_no > ref_threshold_page:
+                    flush()
+                    in_references = True
+                    return True
+                prefix = "\n".join(pending).strip()
+                if prefix:
+                    append_text(prefix, page_no, block_id)
+                pending = []
+                flush()
+                current_section = heading_text
+                append_text(heading_text, page_no, block_id)
+                rest = stripped[rest_offset:].strip()
+                if rest:
+                    append_text(rest, page_no, block_id)
+                applied = True
+            remaining = "\n".join(pending).strip()
+            if applied and remaining:
+                append_text(remaining, page_no, block_id)
+            return applied
+
+        for block in cleaned:
+            block_type = block["type"]
             page_no = block.get("page_no") or block.get("page")
-            section_title = block.get("section_title") or None
-            base_metadata = {
-                "doc_title": doc_title,
-                "block_id": block.get("id") or "",
-                "section_title": section_title or "",
-                "page_no": page_no or 0,
-                "content_type": block_type,
-                "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
-            }
-            base_metadata.update(block.get("metadata") or {})
+            block_id = block.get("id") or ""
+
+            if in_references:
+                # Reference-list mode: citation entries are pure noise for
+                # knowledge extraction; skip everything until the end.
+                continue
 
             if block_type == "table":
+                flush()
                 rendered = self._render_table(block.get("table"))
                 if len(rendered.strip()) < 10:
                     continue
@@ -64,24 +427,78 @@ class ChunkService:
                     ChunkDraft(
                         content=f"[TABLE]\n{rendered}",
                         page_no=page_no,
-                        section_title=section_title or "table",
+                        section_title=current_section or "table",
                         content_type="table",
-                        metadata=base_metadata,
+                        metadata={
+                            "doc_title": doc_title,
+                            "block_id": block_id,
+                            "section_title": current_section or "",
+                            "page_no": page_no or 0,
+                            "content_type": "table",
+                            "chunker_version": CHUNKER_VERSION,
+                            "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
+                        },
                     )
                 )
                 continue
 
-            text = str(block.get("text") or "")
-            chunks.extend(
-                self._chunks_from_text(
-                    text,
-                    doc_title,
-                    page_no=page_no,
-                    section_title=section_title,
-                    extra_metadata=base_metadata,
-                )
-            )
+            text = block["text"]
+            if block_type == "heading":
+                if confirmed_keys is not None:
+                    trusted = heading_key(text) in confirmed_keys
+                else:
+                    # Deterministic path: the layout model mislabels table
+                    # cells ("7.7") and whole paragraphs as headings; only
+                    # structurally plausible ones may act as boundaries.
+                    trusted = looks_like_heading(text)
+                if self._is_noise_heading(text) and page_no > ref_threshold_page:
+                    flush()
+                    in_references = True
+                    continue
+                if not trusted:
+                    append_text(text, page_no, block_id)
+                    continue
+                flush()
+                current_section = text
+                append_text(text, page_no, block_id)
+                continue
+
+            # text / list: an inline numbering header ("1.3.5 过量饮酒") that
+            # the layout model missed still re-anchors the section.
+            if apply_inline_heading(text, page_no, block_id):
+                continue
+            append_text(text, page_no, block_id)
+
+        flush()
         return chunks
+
+    @staticmethod
+    def _drop_running_headers(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        pages = {
+            int(b.get("page_no") or b.get("page") or 0)
+            for b in blocks
+            if b.get("page_no") or b.get("page")
+        }
+        if len(pages) < 3:
+            return blocks
+        seen: dict[str, set[int]] = {}
+        for block in blocks:
+            if block.get("type") not in ("text", "list"):
+                continue
+            text = block.get("text") or ""
+            if 0 < len(text) <= _MAX_RUNNING_LEN:
+                seen.setdefault(text, set()).add(int(block.get("page_no") or block.get("page") or 0))
+        repeating = {
+            text for text, page_set in seen.items() if len(page_set) > 0.4 * len(pages)
+        }
+        if not repeating:
+            return blocks
+        return [
+            b for b in blocks
+            if not (b.get("type") in ("text", "list") and b.get("text") in repeating)
+        ]
+
+    # ── fallback paths (no structured blocks) ──
 
     def _chunks_from_pages(self, pages: list[dict[str, Any]], doc_title: str) -> list[ChunkDraft]:
         chunks: list[ChunkDraft] = []
@@ -120,6 +537,7 @@ class ChunkService:
                     "section_title": current_title or "",
                     "page_no": page_no or 0,
                     "content_type": "text",
+                    "chunker_version": CHUNKER_VERSION,
                 }
                 metadata.update(extra_metadata)
                 metadata["section_title"] = current_title or metadata.get("section_title", "")
@@ -152,6 +570,7 @@ class ChunkService:
                         "section_title": section_title,
                         "page_no": page_no or 0,
                         "content_type": "table",
+                        "chunker_version": CHUNKER_VERSION,
                     },
                 )
             )
@@ -170,9 +589,7 @@ class ChunkService:
 
     @staticmethod
     def _normalize_text(text: str) -> str:
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-        text = re.sub(r"\n{3,}", "\n\n", text)
-        return text.strip()
+        return normalize_noise(text)
 
     @staticmethod
     def _split_sections(text: str) -> list[tuple[str | None, str]]:
@@ -183,11 +600,9 @@ class ChunkService:
         current_title: str | None = None
         current_lines: list[str] = []
 
-        heading_pattern = re.compile(r"^(#{1,6}\s+.+|第[一二三四五六七八九十0-9]+[章节条].+|[0-9]+[.、]\s*.+)$")
         for line in lines:
             stripped = line.strip()
-            is_heading = bool(stripped and len(stripped) <= 80 and heading_pattern.match(stripped))
-            if is_heading:
+            if is_heading_line(stripped):
                 if current_lines:
                     sections.append((current_title, current_lines))
                 current_title = stripped.lstrip("#").strip()
@@ -207,12 +622,22 @@ class ChunkService:
         start = 0
         while start < len(text):
             end = min(start + size, len(text))
-            chunk = text[start:end]
-            boundary = max(chunk.rfind("。"), chunk.rfind("\n"), chunk.rfind("."))
-            if boundary > size * 0.6 and end < len(text):
-                end = start + boundary + 1
-                chunk = text[start:end]
-            chunks.append(chunk)
+            if end < len(text):
+                segment = text[start : start + size]
+                # Prefer the LAST strong boundary (sentence/paragraph end)
+                # inside the second half of the window; fall back to a weak
+                # boundary (comma/space) in the last 40%. Only when neither
+                # exists does the window hard-cut (rare, overlap covers it).
+                strong = [m.start() for m in _STRONG_BOUNDARY_RE.finditer(segment)]
+                weak = [m.start() for m in _WEAK_BOUNDARY_RE.finditer(segment)]
+                boundary = max(
+                    [p for p in strong if p >= size * 0.5]
+                    or [p for p in weak if p >= size * 0.6]
+                    or [-1]
+                )
+                if boundary >= 0:
+                    end = start + boundary + 1
+            chunks.append(text[start:end])
             if end >= len(text):
                 break
             start = max(end - overlap, start + 1)

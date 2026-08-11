@@ -17,6 +17,15 @@ const statusColorMap: Record<string, string> = {
   indexing: 'processing', indexed: 'green', failed: 'red',
 };
 
+// Backend stores UTC timestamps ("2026-08-11T02:07:19Z"); render in local time.
+function formatTime(value?: string) {
+  if (!value) return '-';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 export function Dashboard() {
   const pieChartRef = useRef<HTMLDivElement>(null);
   const [stats, setStats] = useState<StatsData | null>(null);
@@ -66,7 +75,7 @@ export function Dashboard() {
   }
 
   const { documents, chunks, knowledge, graph, templates, crawler } = stats;
-  const totalNodes = graph.nodes_active + graph.nodes_pending;
+  const totalNodes = graph.nodes_active;
 
   return (
     <div style={{ maxWidth: 1400, margin: '0 auto' }}>
@@ -121,7 +130,7 @@ export function Dashboard() {
           <Card bordered={false} style={{ height: '100%' }}>
             <Statistic 
               title={<span style={{ color: '#6b7280' }}>图谱关系 (条)</span>} 
-              value={graph.relationships_active + graph.relationships_pending}
+              value={graph.relationships_active}
               prefix={<BranchesOutlined style={{ color: '#10b981', marginRight: 8 }} />} 
               valueStyle={{ color: '#1f2937', fontWeight: 600 }}
             />
@@ -151,7 +160,7 @@ export function Dashboard() {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <div>
                         <Typography.Text strong>{doc.title || doc.filename}</Typography.Text>
-                        <div style={{ fontSize: 12, color: '#999' }}>{doc.created_at?.replace('T', ' ').replace('Z', '')}</div>
+                        <div style={{ fontSize: 12, color: '#999' }}>{formatTime(doc.created_at)}</div>
                       </div>
                       <Tag color={statusColorMap[doc.status] || 'default'}>{doc.status}</Tag>
                     </div>
@@ -177,7 +186,7 @@ export function Dashboard() {
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>{job.doc_id}</Typography.Text>
                     <Typography.Text style={{ fontSize: 12 }}>{job.message || '-'}</Typography.Text>
                     <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>
-                      {job.created_at?.replace('T', ' ').replace('Z', '')}
+                      {formatTime(job.created_at)}
                     </Typography.Text>
                   </div>
                 ))}

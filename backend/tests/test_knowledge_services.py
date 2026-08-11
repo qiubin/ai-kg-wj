@@ -44,30 +44,6 @@ class FakeOracleClient:
         return rows if limit is None else rows[:limit]
 
 
-class FakeVectorService:
-    def __init__(self):
-        self.records = []
-
-    def upsert_chunks(self, records):
-        self.records.extend(records)
-        return len(records)
-
-    def search(self, query_embedding, top_k=5, filters=None):
-        return [
-            {
-                "chunk_id": "knowledge_know-1",
-                "content": "糖尿病诊疗知识\n二甲双胍是常用降糖药。",
-                "score": 0.91,
-                "metadata": {
-                    "source_type": "knowledge",
-                    "source_table": "zycdss.k_knowledge",
-                    "source_id": "know-1",
-                    "title": "糖尿病诊疗知识",
-                },
-            }
-        ][:top_k]
-
-
 class KnowledgeServicesTest(unittest.IsolatedAsyncioTestCase):
     def make_settings(self, root: Path) -> Settings:
         settings = Settings(
@@ -85,9 +61,8 @@ class KnowledgeServicesTest(unittest.IsolatedAsyncioTestCase):
             settings = self.make_settings(Path(tmp))
             db = Database(settings.sqlite_path)
             oracle = FakeOracleClient()
-            vector = FakeVectorService()
 
-            service = KnowledgeSyncService(db, settings, vector, oracle_client=oracle)
+            service = KnowledgeSyncService(db, settings, oracle_client=oracle)
             result = await service.sync(scope="all", sample_limit=2)
 
             self.assertEqual(result["status"], "success")
@@ -103,9 +78,6 @@ class KnowledgeServicesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM kg_nodes").fetchone()[0], 2)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM kg_relationships").fetchone()[0], 2)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0], 2)
-
-            source_types = {record["metadata"]["source_type"] for record in vector.records}
-            self.assertTrue({"knowledge", "kg_node", "kg_relationship", "kg_template"}.issubset(source_types))
 
 
 if __name__ == "__main__":

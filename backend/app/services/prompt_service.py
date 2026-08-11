@@ -55,6 +55,28 @@ DEFAULT_GRAPH_INSTRUCTION = (
     "- 不要提取文档中未明确提及的实体或关系\n"
 )
 
+DEFAULT_RULE_SOURCE_SYSTEM = (
+    "你是一个精确的中文医学文档溯源助手。你的任务是从医学文档中定位每条规则结论的依据内容，并提取出处信息。\n"
+    "规则：\n"
+    "1. 只从原文中提取信息，不要编造或推测原文没有的内容\n"
+    "2. 规则清单中的 ruleId / nodeId 必须原样返回，不要改动\n"
+    "3. sourceName 为来源文档名称（如：《xxx指南（2022版）》）\n"
+    "4. publishTime 为发布时间（如：2022 或 2022-03）\n"
+    "5. sourceText 为支持该规则结论的原文片段（完整的一句话或一段话，不超过200字）\n"
+    "6. 文档中找不到某条规则的依据时，该条目的 sourceName / publishTime / sourceText 均为空字符串\n"
+    "7. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
+)
+
+DEFAULT_RULE_SOURCE_INSTRUCTION = (
+    "根据下方文档，为每条规则结论提取出处信息，严格按 JSON 格式返回。\n\n"
+    "返回结构（注意：外层只有一层花括号）：\n"
+    '{"results": [{"ruleId": "<规则ID>", "nodeId": "<结果节点ID>", "sourceName": "<来源文档>", "publishTime": "<发布时间>", "sourceText": "<来源上下文>"}]}\n\n'
+    "要求：\n"
+    "- 每条规则必须返回一个条目（与规则清单一一对应）\n"
+    "- 文档中找不到依据时，sourceName / publishTime / sourceText 均为空字符串\n"
+    "- 所有值必须来源于原文，无法确定时留空字符串\n"
+)
+
 
 class PromptService:
     """Manages global prompt configs and assembles final prompts."""
@@ -112,6 +134,8 @@ class PromptService:
             "knowledge_instruction": "知识抽取 - 用户指令模板（定义输出格式和要求）",
             "graph_system": "图谱抽取 - 系统指令（定义LLM角色和通用规则）",
             "graph_instruction": "图谱抽取 - 用户指令模板（定义输出格式和要求）",
+            "rule_source_system": "规则溯源 - 系统指令（定义LLM角色和通用规则）",
+            "rule_source_instruction": "规则溯源 - 用户指令模板（定义输出格式和要求）",
         }
         with self.db.connect() as conn:
             for key, value in configs.items():
@@ -237,6 +261,67 @@ class PromptService:
         parts.append(f"文档内容：\n{document_text}")
 
         user_prompt = "\n\n".join(parts)
+        return system, user_prompt
+
+    def build_document_meta_prompt(
+        self,
+        template_payload: dict[str, Any],
+        document_text: str,
+    ) -> tuple[str, str]:
+        """Assemble the (system, user) prompt for document-level metadata
+        extraction (title / version / organization etc.) — one call per doc."""
+        prompt_config = template_payload.get("prompt_config") or {}
+        system = (
+            prompt_config.get("system")
+            or self.get_config("knowledge_system")
+            or DEFAULT_KNOWLEDGE_SYSTEM
+        )
+
+        doc_fields = template_payload.get("document_fields") or []
+        field_lines = [
+            f"- {f.get('label') or f.get('id')}({f.get('id')})：{f.get('description') or ''}"
+            for f in doc_fields
+            if f.get("id")
+        ]
+        instruction = (
+            "从下方文档中提取文档级元信息（标题、版本、发布机构等），严格按 JSON 格式返回。\n\n"
+            "返回结构（注意：外层只有一层花括号）：\n"
+            '{"document_meta": {<field_id>: "<value>", ...}}\n\n'
+            "要求：\n"
+            "- 所有值必须来源于原文，无法确定时留空字符串\n"
+            "- 值为简短词语或短语（不超过50字）"
+        )
+        user_prompt = (
+            f"{instruction}\n\n文档级字段：\n"
+            + ("\n".join(field_lines) if field_lines else "（无）")
+            + f"\n\n文档内容：\n{document_text}"
+        )
+        return system, user_prompt
+
+    def build_rule_source_prompt(
+        self,
+        anchors: list[dict[str, Any]],
+        document_text: str,
+    ) -> tuple[str, str]:
+        """Assemble the (system, user) prompt for rule source extraction.
+
+        Args:
+            anchors: rule anchors with their result nodes, e.g.
+                [{"ruleId": ..., "ruleName": ..., "nodes": [{"nodeId": ..., "nodeName": ..., "nodeValue": ...}]}]
+            document_text: The document text to extract source info from
+
+        Returns:
+            (system_prompt, user_prompt) tuple
+        """
+        system = self.get_config("rule_source_system") or DEFAULT_RULE_SOURCE_SYSTEM
+        instruction = self.get_config("rule_source_instruction") or DEFAULT_RULE_SOURCE_INSTRUCTION
+
+        anchors_text = json.dumps(anchors, ensure_ascii=False, indent=2)
+        user_prompt = (
+            f"{instruction}\n\n"
+            f"规则清单（共 {len(anchors)} 条，锚点）：\n{anchors_text}\n\n"
+            f"文档内容：\n{document_text}"
+        )
         return system, user_prompt
 
     # ── Internal helpers ──

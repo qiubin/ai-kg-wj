@@ -298,7 +298,7 @@ export function GraphData() {
                   <Typography.Text type="secondary">暂无待审核数据。在「知识提取」页提取图谱后，会出现在这里等待人工审核。</Typography.Text>
                 </div>
               ) : (
-                <Table columns={pendingColumns} dataSource={pendingNodes} rowKey="id" pagination={false} className="borderless-table" bordered={false} />
+                <Table columns={pendingColumns} dataSource={pendingNodes} rowKey="id" pagination={{ defaultPageSize: 10, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} className="borderless-table" bordered={false} />
               )}
             </div>
           </div>

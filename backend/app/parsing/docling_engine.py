@@ -1,0 +1,407 @@
+"""PDF engine based on IBM Docling.
+
+Converts PDF (text-based and scanned-with-OCR) into a structured document
+tree: headings with levels, paragraphs, tables as cell matrices, list items
+and page numbers — preserving reading order. Falls back clearly when Docling
+is not installed (it is an optional heavy dependency).
+
+Docling APIs vary across versions; all optional imports and attribute reads
+are defensive so a version bump degrades to a readable error instead of a
+crash.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import tempfile
+import time
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from app.parsing.base import (
+    BLOCK_HEADING,
+    BLOCK_LIST,
+    BLOCK_TABLE,
+    BLOCK_TEXT,
+    ParseBlock,
+    ParseEngine,
+    ParseResult,
+)
+
+# docling 2.x runs torch layout/OCR models through torchdynamo; on Windows
+# without a MSVC toolchain this fails with "InvalidCxxCompiler: cl is not
+# found". Disabling dynamo compilation keeps CPU inference working.
+os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
+
+logger = logging.getLogger("zoe-cdss")
+
+
+class DoclingEngine(ParseEngine):
+    name = "docling"
+
+    SUPPORTED_SUFFIXES = {".pdf", ".docx", ".doc", ".pptx", ".xlsx", ".html"}
+
+    def __init__(
+        self,
+        file_path: Path,
+        mime_type: str | None = None,
+        ocr: bool = False,
+        timeout_seconds: int = 300,
+        batch_pages: int = 12,
+    ):
+        super().__init__(file_path, mime_type)
+        self.ocr = ocr
+        self.timeout_seconds = timeout_seconds
+        self.batch_pages = max(1, batch_pages)
+        self._doc: Any = None
+
+    def parse(self) -> ParseResult:
+        try:
+            from docling.document_converter import DocumentConverter
+        except ImportError as exc:
+            raise self._fail(
+                "docling is not installed. Run: pip install docling "
+                "(scanned PDFs additionally need OCR deps: easyocr / rapidocr)"
+            ) from exc
+
+        source_page_count = self._source_page_count(self.file_path)
+        try:
+            converter = self._build_converter(DocumentConverter, self.ocr, self.timeout_seconds)
+            if source_page_count and source_page_count > self.batch_pages:
+                blocks, processed_page_count, failed_pages = self._parse_batched(
+                    converter, source_page_count
+                )
+            else:
+                convert_started = time.perf_counter()
+                result = converter.convert(str(self.file_path))
+                logger.info(
+                    "docling convert file=%s pages=%s elapsed=%.1fs",
+                    self.file_path.name, source_page_count,
+                    time.perf_counter() - convert_started,
+                )
+                blocks, _ = self._blocks_from_document(result.document, 0, 0, "")
+                document_pages = self._document_page_numbers(result.document, 0)
+                processed_page_count = len(document_pages) if document_pages is not None else (
+                    source_page_count or max((b.page_no for b in blocks), default=0)
+                )
+                failed_pages = []
+        except Exception as exc:
+            mode = " (OCR enabled)" if self.ocr else ""
+            raise self._fail(f"docling conversion failed{mode}: {exc}") from exc
+
+        if not blocks:
+            raise self._fail("no extractable content found (empty document)")
+
+        text = self._blocks_to_text(blocks)
+        result = ParseResult(
+            title=self.file_path.stem,
+            blocks=blocks,
+            file_name=self.file_path.name,
+            parser_name=f"{self.name}-ocr" if self.ocr else self.name,
+            markdown=self._blocks_to_markdown(blocks),
+            text=text,
+            pages=self._build_pages(blocks, source_page_count),
+            metadata={
+                "file_name": self.file_path.name,
+                "parser": self.name,
+                "ocr": self.ocr,
+                "source_page_count": source_page_count or processed_page_count,
+                "processed_page_count": processed_page_count,
+                "failed_pages": sorted(set(failed_pages)),
+            },
+        )
+        return result
+
+    @staticmethod
+    def _source_page_count(file_path: Path) -> int | None:
+        """Read the page count without loading layout/OCR models."""
+        try:
+            import fitz
+
+            with fitz.open(str(file_path)) as document:
+                return int(document.page_count)
+        except Exception:
+            return None
+
+    def _parse_batched(
+        self, converter: Any, source_page_count: int
+    ) -> tuple[list[ParseBlock], int, list[int]]:
+        """Convert large PDFs in bounded-memory batches and retain page failures."""
+        try:
+            import fitz
+        except ImportError:
+            # PyMuPDF is an optional optimization; preserve the old path when absent.
+            result = converter.convert(str(self.file_path))
+            blocks, _ = self._blocks_from_document(result.document, 0, 0, "")
+            return blocks, source_page_count, []
+
+        blocks: list[ParseBlock] = []
+        failed_pages: list[int] = []
+        processed_page_count = 0
+        current_section = ""
+        order = 0
+        batch_total = (source_page_count + self.batch_pages - 1) // self.batch_pages
+        with fitz.open(str(self.file_path)) as source:
+            with tempfile.TemporaryDirectory(prefix="docling-batches-") as temp_dir:
+                batch_no = 0
+                for start in range(0, source_page_count, self.batch_pages):
+                    end = min(start + self.batch_pages, source_page_count)
+                    batch_no += 1
+                    batch_path = Path(temp_dir) / f"batch-{start + 1}-{end}.pdf"
+                    batch = fitz.open()
+                    try:
+                        batch.insert_pdf(source, from_page=start, to_page=end - 1)
+                        batch.save(str(batch_path))
+                    finally:
+                        batch.close()
+                    try:
+                        convert_started = time.perf_counter()
+                        result = converter.convert(str(batch_path))
+                        logger.info(
+                            "docling batch %d/%d pages=%d-%d elapsed=%.1fs",
+                            batch_no, batch_total, start + 1, end,
+                            time.perf_counter() - convert_started,
+                        )
+                        batch_blocks, current_section = self._blocks_from_document(
+                            result.document, start, order, current_section
+                        )
+                        blocks.extend(batch_blocks)
+                        order += len(batch_blocks)
+                        expected_pages = set(range(start + 1, end + 1))
+                        document_pages = self._document_page_numbers(result.document, start)
+                        if document_pages is None:
+                            document_pages = {block.page_no for block in batch_blocks}
+                        processed_pages = expected_pages & document_pages
+                        failed_pages.extend(expected_pages - processed_pages)
+                        processed_page_count += len(processed_pages)
+                    except Exception:
+                        failed_pages.extend(range(start + 1, end + 1))
+        return blocks, processed_page_count, failed_pages
+
+    @staticmethod
+    def _document_page_numbers(doc: Any, page_offset: int) -> set[int] | None:
+        """Extract pages that Docling actually materialized for a conversion."""
+        pages = getattr(doc, "pages", None)
+        if pages is None:
+            return None
+        try:
+            if hasattr(pages, "keys"):
+                raw_pages = pages.keys()
+                return {int(page) + page_offset for page in raw_pages}
+            if isinstance(pages, (list, tuple)):
+                return {index + 1 + page_offset for index in range(len(pages))}
+        except (TypeError, ValueError):
+            return None
+        return None
+
+    def _blocks_from_document(
+        self,
+        doc: Any,
+        page_offset: int,
+        order_start: int,
+        current_section: str,
+    ) -> tuple[list[ParseBlock], str]:
+        self._doc = doc
+        blocks: list[ParseBlock] = []
+        order = order_start
+        try:
+            items = doc.iterate_items()
+        except AttributeError:
+            raise self._fail("unsupported docling document model (iterate_items missing)") from None
+        for item, level in items:
+            block = self._item_block(item, level, current_section, order + 1, page_offset)
+            if block is None:
+                continue
+            order += 1
+            if block.type == BLOCK_HEADING and block.text:
+                current_section = block.text
+            blocks.append(block)
+        return blocks, current_section
+
+    # ── helpers ──
+
+    @staticmethod
+    def _build_converter(DocumentConverter: Any, ocr: bool, timeout_seconds: int) -> Any:
+        """Create a DocumentConverter tuned for speed on CPU.
+
+        The stock pipeline enables the tableformer table-structure model and
+        OCR by default — both are extremely slow on CPU and can stall a parse
+        for minutes. We disable them unless explicitly requested and set a
+        hard document timeout so a bad file fails instead of hanging.
+
+        - do_table_structure=False: table cells are still extracted (heuristic
+          layout); only the semantic table-structure analysis is skipped,
+          which template extraction does not consume.
+        - do_ocr=ocr: only scanned pages need OCR.
+        - document_timeout: hard stop for corrupt/oversized files.
+        - layout engine: ONNX Runtime when available (2-4x faster on CPU than
+          the stock PyTorch engine), otherwise the PyTorch engine.
+        """
+        # docling 2.x wires pipeline options via format_options; the legacy
+        # DocumentConverter(pipeline_options=...) signature is gone.
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import (
+            LayoutObjectDetectionOptions,
+            PdfPipelineOptions,
+        )
+        from docling.document_converter import PdfFormatOption
+
+        pipeline_options = PdfPipelineOptions()
+        pipeline_options.do_ocr = ocr
+        pipeline_options.do_table_structure = False
+        pipeline_options.document_timeout = timeout_seconds
+        try:
+            from docling.models.inference_engines.object_detection.onnxruntime_engine import (  # noqa: E501
+                OnnxRuntimeObjectDetectionEngineOptions,
+            )
+
+            pipeline_options.layout_options = LayoutObjectDetectionOptions(
+                engine_options=OnnxRuntimeObjectDetectionEngineOptions(),
+            )
+        except ImportError:
+            pass  # onnxruntime not installed -> stock PyTorch engine
+        return DocumentConverter(
+            format_options={
+                InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)
+            }
+        )
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _doc_types() -> tuple:
+        """Locate docling item types across supported import paths."""
+        for module in ("docling.types.doc", "docling_core.types.doc"):
+            try:
+                from importlib import import_module
+
+                m = import_module(module)
+                return (
+                    getattr(m, "ListItem"),
+                    getattr(m, "SectionHeaderItem"),
+                    getattr(m, "TableItem"),
+                    getattr(m, "TextItem"),
+                )
+            except (ImportError, AttributeError):
+                continue
+        raise RuntimeError(
+            "docling item types not found; check the installed docling version"
+        )
+
+    def _item_block(
+        self,
+        item: Any,
+        level: int,
+        current_section: str,
+        order: int,
+        page_offset: int = 0,
+    ) -> ParseBlock | None:
+        from app.parsing.docling_engine import DoclingEngine as _E
+
+        ListItem, SectionHeaderItem, TableItem, TextItem = _E._doc_types()
+
+        page_no = 1 + page_offset
+        provs = getattr(item, "prov", None) or []
+        if provs:
+            page_no = int(getattr(provs[0], "page_no", 1) or 1) + page_offset
+
+        block_type = BLOCK_TEXT
+        text = ""
+        table: list[list[str]] | None = None
+
+        if isinstance(item, SectionHeaderItem):
+            block_type = BLOCK_HEADING
+            text = item.text.strip()
+            level = int(level) if level else 1
+        elif isinstance(item, TableItem):
+            block_type = BLOCK_TABLE
+            table = self._table_to_matrix(item)
+            if not table:
+                return None
+        elif isinstance(item, ListItem):
+            block_type = BLOCK_LIST
+            text = item.text.strip()
+        elif isinstance(item, TextItem):
+            text = item.text.strip()
+
+        if block_type != BLOCK_TABLE and not text:
+            return None
+
+        return ParseBlock(
+            type=block_type,
+            text=text,
+            page_no=page_no,
+            section_title=current_section,
+            level=level if block_type == BLOCK_HEADING else 0,
+            order=order,
+            table=table,
+            metadata={"block_id": f"block_{order}", "content_type": block_type},
+        )
+
+    def _table_to_matrix(self, item: Any) -> list[list[str]]:
+        """Export a Docling TableItem to a list-of-lists matrix.
+
+        docling >= 0.6 wants the document passed to avoid a deprecation
+        warning; older versions accept no argument.
+        """
+        export = getattr(item, "export_to_dataframe", None)
+        if export is None:
+            return []
+        try:
+            if self._doc is not None:
+                df = export(doc=self._doc)
+            else:
+                df = export()
+            if df is None or df.empty:
+                return []
+            return [[str(v) if v is not None else "" for v in row] for row in df.values.tolist()]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _build_pages(
+        blocks: list[ParseBlock], source_page_count: int | None = None
+    ) -> list[dict[str, Any]]:
+        pages: dict[int, dict[str, Any]] = {}
+        page_count = max(source_page_count or 0, max((b.page_no for b in blocks), default=0))
+        for page_no in range(1, page_count + 1):
+            pages[page_no] = {"page_no": page_no, "text": "", "tables": []}
+        for block in blocks:
+            page = pages.setdefault(block.page_no, {"page_no": block.page_no, "text": "", "tables": []})
+            if block.type in (BLOCK_TEXT, BLOCK_LIST):
+                page["text"] += ("" if not page["text"] else "\n") + block.text
+            elif block.type == BLOCK_TABLE and block.table:
+                page["tables"].append(block.table)
+        return [pages[k] for k in sorted(pages)]
+
+    @staticmethod
+    def _blocks_to_text(blocks: list[ParseBlock]) -> str:
+        parts: list[str] = []
+        for block in blocks:
+            if block.type == BLOCK_HEADING:
+                parts.append(f"## {block.text}")
+            elif block.type == BLOCK_TABLE and block.table:
+                rows = [", ".join(str(c) for c in row) for row in block.table]
+                parts.append("[TABLE]\n" + "\n".join(rows))
+            elif block.text:
+                parts.append(block.text)
+        return "\n\n".join(p for p in parts if p)
+
+    @staticmethod
+    def _blocks_to_markdown(blocks: list[ParseBlock]) -> str:
+        parts: list[str] = []
+        for block in blocks:
+            if block.type == BLOCK_HEADING:
+                parts.append(f"{'#' * max(1, block.level)} {block.text}")
+            elif block.type == BLOCK_TABLE and block.table:
+                rows = block.table
+                if not rows:
+                    continue
+                header = "| " + " | ".join(str(c) for c in rows[0]) + " |"
+                sep = "| " + " | ".join("---" for _ in rows[0]) + " |"
+                body = ["| " + " | ".join(str(c) for c in row) + " |" for row in rows[1:]]
+                parts.append("\n".join([header, sep, *body]))
+            elif block.text:
+                parts.append(block.text)
+        return "\n\n".join(parts)

@@ -1,24 +1,42 @@
-﻿import json
+﻿import asyncio
+import json
+import threading
 from pathlib import Path
 from typing import Any
 
 import httpx
 from app.core.config import Settings
+from app.parsing.router import ParseRouter
+
+
+_LOCAL_PARSE_GATES: dict[int, threading.BoundedSemaphore] = {}
+_LOCAL_PARSE_GATES_LOCK = threading.Lock()
+
+
+def _local_parse_gate(limit: int) -> threading.BoundedSemaphore:
+    limit = max(1, limit)
+    with _LOCAL_PARSE_GATES_LOCK:
+        return _LOCAL_PARSE_GATES.setdefault(limit, threading.BoundedSemaphore(limit))
 
 
 class ParserClient:
-    """Document parser adapter with a normalized parse artifact contract."""
+    """Document parser adapter with a normalized parse artifact contract.
+
+    Local parsing goes through the structural engine router (python-docx /
+    docling / markitdown with quality-based fallback and content-hash cache);
+    a configured cloud parser stays available as an explicit alternative.
+    """
 
     CONTRACT_VERSION = "zoe-cdss-knowledge-v1"
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self._markitdown = None
+        self.router = ParseRouter(settings)
 
     async def parse(self, file_path: Path, mime_type: str | None = None) -> dict[str, Any]:
         if self.settings.parser_api_url:
             return await self._parse_with_cloud(file_path, mime_type)
-        return await self._parse_local(file_path)
+        return await self._parse_local(file_path, mime_type)
 
     async def _parse_with_cloud(self, file_path: Path, mime_type: str | None) -> dict[str, Any]:
         headers = {}
@@ -34,53 +52,15 @@ class ParserClient:
 
         return self._normalize_response(data, file_path)
 
-    async def _parse_local(self, file_path: Path) -> dict[str, Any]:
-        suffix = file_path.suffix.lower()
-        if suffix in {".txt", ".md", ".markdown"}:
-            text = file_path.read_text(encoding="utf-8", errors="ignore")
-            return self._normalize_response(
-                {
-                    "title": file_path.stem,
-                    "markdown": text,
-                    "text": text,
-                    "pages": [{"page_no": 1, "text": text, "tables": []}],
-                    "metadata": {"file_name": file_path.name, "parser": "raw-text"},
-                },
-                file_path,
-            )
+    async def _parse_local(self, file_path: Path, mime_type: str | None) -> dict[str, Any]:
+        """Run the structural engine router in a thread (CPU-bound work)."""
+        gate = _local_parse_gate(self.settings.parser_max_concurrency)
 
-        md = self._get_markitdown()
-        if md is None:
-            raise ImportError("markitdown is not installed. Run: pip install markitdown[all]")
+        def run() -> dict[str, Any]:
+            with gate:
+                return self.router.parse(file_path, mime_type)
 
-        try:
-            result = md.convert(str(file_path))
-            text = result.text_content
-            return self._normalize_response(
-                {
-                    "title": file_path.stem,
-                    "markdown": text,
-                    "text": text,
-                    "pages": [{"page_no": 1, "text": text, "tables": []}],
-                    "metadata": {"file_name": file_path.name, "parser": "markitdown"},
-                },
-                file_path,
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                f"MarkItDown parse failed: {exc}. Configure a cloud parser for stronger PDF/Word parsing."
-            ) from exc
-
-    def _get_markitdown(self):
-        if self._markitdown is not None:
-            return self._markitdown
-        try:
-            from markitdown import MarkItDown
-
-            self._markitdown = MarkItDown()
-            return self._markitdown
-        except ImportError:
-            return None
+        return await asyncio.to_thread(run)
 
     def _normalize_response(self, data: dict[str, Any], file_path: Path) -> dict[str, Any]:
         markdown = data.get("markdown")

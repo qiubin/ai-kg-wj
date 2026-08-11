@@ -1,12 +1,40 @@
+import asyncio
+import logging
+
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
 from app.api.deps import get_document_service
 from app.api.knowledge import get_knowledge_center_service
+from app.core.config import get_settings
+from app.db.database import get_db
 from app.schemas.document import ChunkOut, DocumentOut, ParseResult, ChunkListOut
 from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
 
+logger = logging.getLogger("zoe-cdss")
+
 router = APIRouter(prefix="/documents", tags=["documents"])
+
+# In-flight parse tasks keyed by doc_id (upload triggers parse+chunk in the
+# background; extraction stays a separate, user-triggered step).
+_parse_tasks: dict[str, asyncio.Task] = {}
+
+
+def _start_background_parse(doc_id: str) -> None:
+    """Parse + chunk a freshly uploaded document in the background."""
+    if doc_id in _parse_tasks and not _parse_tasks[doc_id].done():
+        return
+
+    async def run() -> None:
+        service = DocumentService(get_db(), get_settings())
+        try:
+            await service.parse_document(doc_id)
+        except Exception as exc:
+            logger.warning("background parse failed doc=%s: %s", doc_id, exc)
+        finally:
+            _parse_tasks.pop(doc_id, None)
+
+    _parse_tasks[doc_id] = asyncio.create_task(run())
 
 
 @router.get("/chunks", response_model=ChunkListOut)
@@ -17,11 +45,21 @@ def get_all_chunks(page: int = 1, page_size: int = 20, keyword: str | None = Non
 
 
 @router.post("/upload", response_model=DocumentOut)
-def upload_document(file: UploadFile = File(...), service: DocumentService = Depends(get_document_service)):
+async def upload_document(file: UploadFile = File(...), service: DocumentService = Depends(get_document_service)):
+    """Save the file, then parse + chunk it in the background.
+
+    The upload returns immediately with status=parsing; the document list
+    polls until it becomes parsed. Chunking lives in the upload pipeline,
+    so extraction (a separate user action) never waits for parsing.
+    """
     try:
-        return service.create_document(file.filename or "unknown", file.content_type, file.file)
+        doc = service.create_document(file.filename or "unknown", file.content_type, file.file)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    _start_background_parse(doc["id"])
+    return doc
 
 
 @router.get("", response_model=list[DocumentOut])

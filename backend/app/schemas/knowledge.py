@@ -26,13 +26,27 @@ class ExtractRequest(BaseModel):
 
 
 class ExtractResponse(BaseModel):
+    """Response of submitting an extraction job (runs in the background)."""
     job_id: str
     status: str
-    knowledge_count: int
-    section_count: int
-    node_count: int
-    relationship_count: int
-    indexed_count: int
+    knowledge_count: int = 0
+    section_count: int = 0
+    node_count: int = 0
+    relationship_count: int = 0
+    indexed_count: int = 0
+    reused: bool | None = None
+
+
+class JobOut(BaseModel):
+    id: str
+    doc_id: str
+    knowledge_template_id: str | None = None
+    graph_template_id: str | None = None
+    knowledge_type: str = "9999"
+    status: str
+    message: str | None = None
+    created_at: str
+    updated_at: str
 
 
 class GeneratedDataResponse(BaseModel):
@@ -47,3 +61,19 @@ class GeneratedDataResponse(BaseModel):
 class GraphReviewRequest(BaseModel):
     doc_id: str
     node_ids: list[str] | None = None  # If None, applies to all pending for the doc.
+
+
+class RuleSourceBackfillRequest(BaseModel):
+    doc_id: str
+    rule_ids: list[str] | None = None
+    class_id: str | None = None
+
+
+class RuleSourceBackfillResponse(BaseModel):
+    status: str
+    message: str
+    total: int
+    updated: int
+    skipped: int
+    failed: list[dict[str, Any]]
+    field_counts: dict[str, int]

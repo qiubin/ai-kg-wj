@@ -7,11 +7,8 @@ import { DatabaseExplorer } from './DatabaseExplorer';
 const LLM_FIELDS = [
   { key: 'llm_api_url', label: 'LLM API URL', placeholder: '例如: https://api.openai.com/v1/chat/completions' },
   { key: 'llm_api_key', label: 'LLM API Key', placeholder: 'sk-...' },
-  { key: 'llm_model', label: '默认模型 (llm_model)', placeholder: '例如: gpt-4o-mini' },
-  { key: 'llm_model_qa', label: 'QA 问答模型 (llm_model_qa)', placeholder: '用于问答的模型名称' },
-  { key: 'llm_model_code', label: '代码生成模型 (llm_model_code)', placeholder: '用于代码生成的模型名称' },
-  { key: 'llm_model_light', label: '轻量处理模型 (llm_model_light)', placeholder: '用于简单处理、改写的模型' },
-  { key: 'llm_model_extract', label: '抽取模型 (llm_model_extract)', placeholder: '用于复杂结构化抽取的模型' },
+  { key: 'llm_model', label: '主抽取模型 (llm_model)', placeholder: '填写服务商提供的模型 ID' },
+  { key: 'llm_repair_model', label: 'JSON 修复模型 (llm_repair_model)', placeholder: '可选；留空时使用主抽取模型重试' },
 ];
 
 export function Settings() {
@@ -61,7 +58,7 @@ export function Settings() {
     <Card style={{ maxWidth: 900, marginTop: 16 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
         <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-          配置 LLM API 参数及各个任务环节使用的具体模型名称。表单中已为您自动填入当前底层正在生效的实际值。
+          配置文档抽取使用的 LLM API、主模型和可选的 JSON 修复模型。
         </Typography.Paragraph>
         <Button type="primary" loading={savingLlm} onClick={handleSaveLLM}>保存配置</Button>
       </div>

@@ -1,7 +1,27 @@
+"""OpenAI-compatible LLM client with layered error handling.
+
+Error taxonomy (callers branch on these):
+- LLMTransientError  : network/rate-limit failures that MAY succeed on retry
+                       (timeouts, connect errors, 429, 5xx). Retried at the
+                       transport layer only.
+- LLMProviderError   : deterministic provider rejections (4xx: bad model,
+                       auth, context length). Never retried.
+- LLMOutputError     : the transport succeeded but the payload is unusable
+                       (empty content, truncation, malformed JSON). Repair
+                       models handle these, not network retries.
+
+The client reuses one process-wide httpx.AsyncClient (keep-alive connection
+pool); split timeouts keep slow model generation from hanging connects.
+"""
+
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import random
+import time
+import uuid
 from typing import Any, AsyncIterator
 
 import httpx
@@ -11,11 +31,31 @@ from app.services.sys_config_service import SysConfigService
 logger = logging.getLogger("zoe-cdss")
 
 
-class LLMClient:
-    """Multi-model LLM adapter for knowledge extraction.
+class LLMTransientError(ValueError):
+    """Network/rate-limit failure; retrying the same request may succeed."""
 
-    Supports model routing by task type (extract/light).
-    """
+
+class LLMProviderError(ValueError):
+    """Deterministic provider rejection; retrying will not help."""
+
+
+class LLMOutputError(ValueError):
+    """Transport succeeded but the response payload is unusable."""
+
+
+_shared_client: httpx.AsyncClient | None = None
+_shared_client_lock: asyncio.Lock | None = None
+
+
+def _client_lock() -> asyncio.Lock:
+    global _shared_client_lock
+    if _shared_client_lock is None:
+        _shared_client_lock = asyncio.Lock()
+    return _shared_client_lock
+
+
+class LLMClient:
+    """OpenAI-compatible client for document extraction."""
 
     def __init__(self, settings: Settings, sys_config: SysConfigService | None = None):
         self.settings = settings
@@ -28,20 +68,51 @@ class LLMClient:
                 return val
         return getattr(self.settings, key, default)
 
-    # ── routing helpers ──
+    def api_url(self) -> str:
+        url = str(self._get_config("llm_api_url", "") or "").strip()
+        if not url:
+            raise ValueError("未配置 LLM API（llm_api_url）")
+        return url
 
-    def _model_for(self, task: str) -> str:
-        router_enabled = self.settings.llm_router_enabled
-        if not router_enabled:
-            return self._get_config("llm_model")
-            
-        # Try dynamic mapping first
-        if self.sys_config:
-            mapped = self.sys_config.get_config(f"llm_model_{task}")
-            if mapped:
-                return mapped
-                
-        return self.settings.resolve_model(task)
+    def model_for(self) -> str:
+        model = str(self._get_config("llm_model", "") or "").strip()
+        if not model:
+            raise ValueError("未配置主抽取模型（llm_model）")
+        return model
+
+    def repair_model(self) -> str:
+        """Return the optional repair model, falling back to the primary."""
+        return str(self._get_config("llm_repair_model", "") or "").strip() or self.model_for()
+
+    def light_model(self) -> str | None:
+        """Optional light model for enhancement passes (heading structure
+        review, field query expansion). None disables those passes; the
+        extraction main path never uses this model."""
+        model = str(self._get_config("llm_model_light", "") or "").strip()
+        return model or None
+
+    # ── shared transport ──
+
+    async def _client(self) -> httpx.AsyncClient:
+        """Process-wide AsyncClient with keep-alive and split timeouts."""
+        global _shared_client
+        if _shared_client is None:
+            async with _client_lock():
+                if _shared_client is None:
+                    timeout = httpx.Timeout(
+                        connect=self.settings.llm_connect_timeout_seconds,
+                        pool=self.settings.llm_pool_timeout_seconds,
+                        write=self.settings.llm_write_timeout_seconds,
+                        read=self.settings.llm_read_timeout_seconds,
+                    )
+                    _shared_client = httpx.AsyncClient(
+                        timeout=timeout,
+                        limits=httpx.Limits(
+                            max_connections=50,
+                            max_keepalive_connections=10,
+                        ),
+                    )
+        return _shared_client
 
     # ── cloud chat ──
 
@@ -57,10 +128,9 @@ class LLMClient:
     ) -> str:
         """Chat with the LLM and return assistant content.
 
-        `json_mode=True` requests `response_format: {"type": "json_object"}`.
-        If `json_schema` is provided it takes precedence and requests
-        `response_format: {"type": "json_schema", "json_schema": ...}` (strict
-        structured output). The prompt must mention "json".
+        Network-level retries only (transient errors); provider rejections and
+        output problems surface as typed exceptions for the caller to handle
+        (repair model etc).
         """
         messages: list[dict[str, str]] = []
         if system:
@@ -68,7 +138,7 @@ class LLMClient:
         messages.append({"role": "user", "content": user})
 
         payload: dict[str, Any] = {
-            "model": model or self._get_config("llm_model"),
+            "model": model or self.model_for(),
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
@@ -76,48 +146,125 @@ class LLMClient:
         if json_schema is not None:
             payload["response_format"] = {"type": "json_schema", "json_schema": json_schema}
         elif json_mode:
-            # Request guaranteed-valid JSON. The prompt must mention "json".
             payload["response_format"] = {"type": "json_object"}
 
         headers = self._headers()
-        async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
-            try:
-                llm_api_url = self._get_config("llm_api_url")
-                response = await client.post(llm_api_url, json=payload, headers=headers)
-                response.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                # Keep the provider's error body (model not found / rate limit / context
-                # length ...) so callers can diagnose instead of a bare 500.
-                raise ValueError(f"LLM API error {response.status_code}: {response.text}") from exc
-            except httpx.HTTPError as exc:
-                raise ValueError(f"LLM API request failed: {exc}") from exc
-            data = response.json()
+        client = await self._client()
+        request_id = uuid.uuid4().hex[:10]
+        prompt_chars = len(user) + len(system)
+        retries = max(0, self.settings.llm_network_retries)
 
+        response: httpx.Response | None = None
+        for attempt in range(retries + 1):
+            started = time.perf_counter()
+            try:
+                response = await client.post(self.api_url(), json=payload, headers=headers)
+            except httpx.TimeoutException as exc:
+                if attempt < retries:
+                    await self._backoff(attempt)
+                    continue
+                raise LLMTransientError(
+                    f"LLM request timed out ({type(exc).__name__}) after {attempt + 1} attempts"
+                ) from exc
+            except httpx.NetworkError as exc:
+                if attempt < retries:
+                    logger.warning(
+                        "llm network fail request_id=%s attempt=%s/%s error=%s",
+                        request_id, attempt + 1, retries + 1, type(exc).__name__,
+                    )
+                    await self._backoff(attempt)
+                    continue
+                raise LLMTransientError(
+                    f"LLM API request failed ({type(exc).__name__}): {exc}"
+                ) from exc
+
+            provider_ms = int((time.perf_counter() - started) * 1000)
+
+            if response.status_code == 429:
+                retry_after = self._retry_after(response) or (2 ** attempt)
+                if attempt < retries:
+                    logger.warning(
+                        "llm rate-limited request_id=%s attempt=%s/%s retry_after=%ss",
+                        request_id, attempt + 1, retries + 1, retry_after,
+                    )
+                    await asyncio.sleep(retry_after)
+                    continue
+                raise LLMTransientError(
+                    f"LLM rate limited (429) after {attempt + 1} attempts"
+                )
+            if response.status_code >= 500:
+                if attempt < retries:
+                    logger.warning(
+                        "llm 5xx request_id=%s attempt=%s/%s status=%s",
+                        request_id, attempt + 1, retries + 1, response.status_code,
+                    )
+                    await self._backoff(attempt)
+                    continue
+                raise LLMTransientError(
+                    f"LLM API error {response.status_code} after {attempt + 1} attempts: {response.text[:300]}"
+                )
+            if response.status_code >= 400:
+                raise LLMProviderError(
+                    f"LLM API error {response.status_code}: {response.text[:500]}"
+                )
+            break
+
+        if response is None:
+            raise LLMTransientError("LLM request failed without response")
+
+        try:
+            data = response.json()
+        except json.JSONDecodeError as exc:
+            raise LLMOutputError(f"LLM response is not JSON: {exc}") from exc
+
+        content = self._extract_content(data, max_tokens, request_id, prompt_chars, provider_ms, model)
+        return content
+
+    def _extract_content(
+        self,
+        data: dict[str, Any],
+        max_tokens: int,
+        request_id: str,
+        prompt_chars: int,
+        provider_ms: int,
+        requested_model: str | None,
+    ) -> str:
+        """Normalize the assistant content and emit one rich log line."""
         if "choices" in data and data["choices"]:
             choice = data["choices"][0]
             message = choice.get("message") or {}
             content = message.get("content") or ""
             finish = choice.get("finish_reason")
-
+            usage = data.get("usage") or {}
+            logger.info(
+                "llm request_id=%s model=%s requested=%s attempts=%s provider_ms=%s "
+                "prompt_chars=%s tokens=%s finish=%s",
+                request_id,
+                data.get("model"),
+                requested_model or self.model_for(),
+                1,  # transport attempts are logged per-attempt above
+                provider_ms,
+                prompt_chars,
+                usage.get("total_tokens"),
+                finish,
+            )
             if finish == "length":
                 logger.warning(
-                    "LLM output truncated (finish_reason=length, model=%s, max_tokens=%s); content may be incomplete",
-                    data.get("model"), max_tokens,
+                    "llm truncated request_id=%s model=%s max_tokens=%s",
+                    request_id, data.get("model"), max_tokens,
+                )
+                raise LLMOutputError(
+                    "LLM 输出被截断（finish_reason=length）：请减小单次抽取范围或提高输出预算"
                 )
             if not content:
-                raise ValueError(
-                    "LLM returned empty content (model=%s, finish=%s). For reasoning models, raise max_tokens."
+                raise LLMOutputError(
+                    "LLM returned empty content (model=%s, finish=%s)"
                     % (data.get("model"), finish)
                 )
-            logger.info(
-                "llm model=%s requested=%s tokens=%s finish=%s",
-                data.get("model"), model or self._get_config("llm_model"),
-                (data.get("usage") or {}).get("total_tokens"), finish,
-            )
             return content
         if "answer" in data:
             return data["answer"]
-        raise ValueError("LLM API response must be OpenAI-compatible or include `answer`.")
+        raise LLMOutputError("LLM API response must be OpenAI-compatible or include `answer`.")
 
     async def _chat_stream(
         self,
@@ -132,31 +279,45 @@ class LLMClient:
         messages.append({"role": "user", "content": user})
 
         payload: dict[str, Any] = {
-            "model": model or self._get_config("llm_model"),
+            "model": model or self.model_for(),
             "messages": messages,
             "temperature": temperature,
             "stream": True,
         }
         headers = self._headers()
-        async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
-            llm_api_url = self._get_config("llm_api_url")
-            async with client.stream("POST", llm_api_url, json=payload, headers=headers) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if line.startswith("data:"):
-                        data_str = line[len("data:"):].strip()
-                        if data_str == "[DONE]":
-                            return
-                        try:
-                            data = json.loads(data_str)
-                            delta = data.get("choices", [{}])[0].get("delta", {})
-                            content = delta.get("content", "")
-                            if content:
-                                yield content
-                        except json.JSONDecodeError:
-                            continue
+        client = await self._client()
+        async with client.stream("POST", self.api_url(), json=payload, headers=headers) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if line.startswith("data:"):
+                    data_str = line[len("data:"):].strip()
+                    if data_str == "[DONE]":
+                        return
+                    try:
+                        data = json.loads(data_str)
+                        delta = data.get("choices", [{}])[0].get("delta", {})
+                        content = delta.get("content", "")
+                        if content:
+                            yield content
+                    except json.JSONDecodeError:
+                        continue
 
     # ── helpers ──
+
+    async def _backoff(self, attempt: int) -> None:
+        """Exponential backoff with random jitter (1s, 2s, 4s ...)."""
+        delay = (2 ** attempt) + random.uniform(0, 0.5)
+        await asyncio.sleep(delay)
+
+    @staticmethod
+    def _retry_after(response: httpx.Response) -> float | None:
+        raw = response.headers.get("retry-after")
+        if not raw:
+            return None
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return None
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}

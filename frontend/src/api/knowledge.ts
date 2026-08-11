@@ -56,16 +56,46 @@ export async function extractKnowledge(payload: {
   return data;
 }
 
+export interface ExtractJob {
+  id: string;
+  doc_id: string;
+  knowledge_template_id?: string | null;
+  graph_template_id?: string | null;
+  knowledge_type?: string;
+  status: 'running' | 'parsing' | 'extracting' | 'success' | 'failed';
+  message?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function getExtractJob(jobId: string) {
+  const { data } = await api.get(`/knowledge/extract/jobs/${jobId}`);
+  return data as ExtractJob;
+}
+
+export async function retryExtractJob(jobId: string) {
+  const { data } = await api.post(`/knowledge/extract/jobs/${jobId}/retry`);
+  return data;
+}
+
 export async function getGeneratedKnowledge() {
   const { data } = await api.get('/knowledge/generated');
   return data as GeneratedData;
+}
+
+export async function backfillRuleSources(payload: {
+  doc_id: string;
+  rule_ids?: string[];
+  class_id?: string;
+}) {
+  const { data } = await api.post('/knowledge/rules/source-backfill', payload);
+  return data;
 }
 
 export async function approveGraph(docId: string, nodeIds?: string[]) {
   const { data } = await api.post('/knowledge/graph/approve', { doc_id: docId, node_ids: nodeIds });
   return data;
 }
-
 export async function rejectGraph(docId: string, nodeIds?: string[]) {
   const { data } = await api.post('/knowledge/graph/reject', { doc_id: docId, node_ids: nodeIds });
   return data;

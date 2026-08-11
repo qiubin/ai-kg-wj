@@ -59,7 +59,7 @@ def main() -> None:
     logger.info(">> parsed chunk_count=%s", parse.json()["chunk_count"])
 
     # 3) knowledge + graph extraction (knowledge & graph run in parallel via LLM)
-    logger.info(">> calling /api/knowledge/extract (doubao-seed-2.0-pro expected)...")
+    logger.info(">> calling /api/knowledge/extract with the configured model...")
     resp = client.post(
         "/api/knowledge/extract",
         json={

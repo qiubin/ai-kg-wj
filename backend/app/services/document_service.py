@@ -1,13 +1,20 @@
+import asyncio
 import json
-import shutil
+import logging
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+from app.clients.llm_client import LLMClient
 from app.clients.parser_client import ParserClient, save_parsed_json
 from app.core.config import Settings
 from app.db.database import Database, utc_now
-from app.services.chunk_service import ChunkService
+from app.services.chunk_service import CHUNKER_VERSION, ChunkService, ChunkDraft
+from app.services.structure_service import StructureService
+from app.services.sys_config_service import SysConfigService
+
+logger = logging.getLogger("zoe-cdss")
 
 
 class DocumentService:
@@ -16,6 +23,10 @@ class DocumentService:
         self.settings = settings
         self.parser = ParserClient(settings)
         self.chunker = ChunkService(settings)
+        # Enhancement-only LLM usage (heading structure review); the
+        # extraction main path stays on the primary model.
+        llm = LLMClient(settings, SysConfigService(db))
+        self.structure = StructureService(settings, llm)
 
     def create_document(self, filename: str, mime_type: str | None, file_obj) -> dict[str, Any]:
         doc_id = f"doc_{uuid.uuid4().hex[:12]}"
@@ -23,8 +34,12 @@ class DocumentService:
         suffix = Path(safe_name).suffix
         stored_name = f"{doc_id}{suffix}"
         file_path = self.settings.upload_dir / stored_name
-        with file_path.open("wb") as out:
-            shutil.copyfileobj(file_obj, out)
+        try:
+            self._copy_upload(file_obj, file_path)
+            self._validate_pdf_page_limit(file_path)
+        except Exception:
+            file_path.unlink(missing_ok=True)
+            raise
         now = utc_now()
         with self.db.connect() as conn:
             conn.execute(
@@ -32,6 +47,48 @@ class DocumentService:
                 (doc_id, safe_name, Path(safe_name).stem, mime_type, "uploaded", str(file_path), now, now),
             )
         return self.get_document(doc_id)
+
+    def _copy_upload(self, file_obj, file_path: Path) -> None:
+        max_bytes = max(1, self.settings.parser_max_upload_bytes)
+        total = 0
+        with file_path.open("wb") as out:
+            while True:
+                chunk = file_obj.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(
+                        f"文件超过上传限制：{max_bytes // (1024 * 1024)} MB"
+                    )
+                out.write(chunk)
+
+    def _validate_pdf_page_limit(self, file_path: Path) -> None:
+        if file_path.suffix.lower() != ".pdf":
+            return
+        try:
+            import fitz
+        except ImportError:
+            return
+        try:
+            with fitz.open(str(file_path)) as document:
+                page_count = int(document.page_count)
+        except Exception as exc:
+            raise ValueError(f"无法读取 PDF 页数：{exc}") from exc
+        if page_count > self.settings.parser_max_pdf_pages:
+            raise ValueError(
+                f"PDF 页数 {page_count} 超过限制 {self.settings.parser_max_pdf_pages}"
+            )
+
+    @staticmethod
+    def _resolve_path(raw: str | None) -> Path:
+        """Normalize a stored file path: backslashes (Windows legacy) + relative -> absolute."""
+        if not raw:
+            return Path("")
+        path = Path(str(raw).replace("\\", "/"))
+        if not path.is_absolute():
+            path = Path(__file__).resolve().parent.parent.parent / path
+        return path
 
     def list_documents(self) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
@@ -97,50 +154,128 @@ class DocumentService:
     async def parse_document(self, doc_id: str) -> dict[str, Any]:
         doc = self.get_document(doc_id)
         self._update_doc_status(doc_id, "parsing")
+        started = time.perf_counter()
         try:
-            file_path = Path(doc["file_path"])
-            parsed = await self.parser.parse(file_path, doc.get("mime_type"))
+            file_path = self._resolve_path(doc["file_path"])
+            # Outer timeout guard: a stuck engine must fail the task with a
+            # readable error instead of hanging the job forever (docling has
+            # its own document_timeout; this protects the whole chain).
+            parse_started = time.perf_counter()
+            parsed = await asyncio.wait_for(
+                self.parser.parse(file_path, doc.get("mime_type")),
+                timeout=self.settings.parser_local_timeout_seconds,
+            )
+            parse_elapsed = time.perf_counter() - parse_started
+            quality = parsed.get("quality") or {}
+            logger.info(
+                "parse done doc=%s engine=%s elapsed=%.1fs quality=%s",
+                doc_id, (parsed.get("metadata") or {}).get("parser"),
+                parse_elapsed, quality,
+            )
             parsed_path = self.settings.parsed_dir / f"{doc_id}.json"
             save_parsed_json(parsed_path, parsed)
-            drafts = self.chunker.build_chunks(parsed, doc_title=doc["title"])
 
+            # Optional LLM heading review (light model). Failures keep the
+            # deterministic chunking — an enhancement must never fail a parse.
+            structure_started = time.perf_counter()
+            confirmed_headings: dict[str, str] | None = None
+            try:
+                confirmed_headings = await self.structure.confirm_headings(parsed)
+            except Exception as exc:
+                logger.warning("structure review skipped doc=%s: %s", doc_id, exc)
+            structure_elapsed = time.perf_counter() - structure_started
+
+            chunk_started = time.perf_counter()
+            drafts = self.chunker.build_chunks(
+                parsed, doc_title=doc["title"], confirmed_headings=confirmed_headings
+            )
+            chunk_elapsed = time.perf_counter() - chunk_started
+
+            db_started = time.perf_counter()
+            chunk_count = self.store_chunks(doc_id, doc["title"], drafts, quality)
+            db_elapsed = time.perf_counter() - db_started
             with self.db.connect() as conn:
-                conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
-                for index, draft in enumerate(drafts):
-                    chunk_id = f"chunk_{uuid.uuid4().hex[:16]}"
-                    metadata = {
-                        **draft.metadata,
-                        "doc_id": doc_id,
-                        "doc_title": doc["title"],
-                        "chunk_id": chunk_id,
-                        "page_no": draft.page_no or 0,
-                        "section_title": draft.section_title or "",
-                    }
-                    conn.execute(
-                        """
-                        INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            chunk_id,
-                            doc_id,
-                            doc["title"],
-                            draft.content,
-                            draft.page_no,
-                            draft.section_title,
-                            index,
-                            self.db.json_dumps(metadata),
-                            utc_now(),
-                        ),
-                    )
                 conn.execute(
                     "UPDATE documents SET status = ?, parsed_path = ?, error = NULL, updated_at = ? WHERE id = ?",
                     ("parsed", str(parsed_path), utc_now(), doc_id),
                 )
-            return {"doc_id": doc_id, "status": "parsed", "chunk_count": len(drafts)}
+            logger.info(
+                "parse pipeline doc=%s total=%.1fs parse=%.1fs structure=%.1fs "
+                "chunk=%.1fs db=%.1fs chunks=%d confirmed_headings=%s",
+                doc_id, time.perf_counter() - started, parse_elapsed,
+                structure_elapsed, chunk_elapsed, db_elapsed, chunk_count,
+                len(confirmed_headings) if confirmed_headings else "off",
+            )
+            return {"doc_id": doc_id, "status": "parsed", "chunk_count": chunk_count}
+        except asyncio.TimeoutError:
+            msg = (
+                f"文档解析超时（超过 {self.settings.parser_local_timeout_seconds} 秒），"
+                "文件可能过大或损坏，请检查后重试"
+            )
+            self._update_doc_status(doc_id, "failed", msg)
+            raise RuntimeError(msg) from None
         except Exception as exc:
             self._update_doc_status(doc_id, "failed", str(exc))
             raise
+
+    def store_chunks(
+        self,
+        doc_id: str,
+        doc_title: str,
+        drafts: list[ChunkDraft],
+        quality: dict[str, Any] | None = None,
+    ) -> int:
+        """Replace a document's chunks with `drafts` in one batched write."""
+        now = utc_now()
+        rows: list[tuple[Any, ...]] = []
+        for index, draft in enumerate(drafts):
+            chunk_id = f"chunk_{uuid.uuid4().hex[:16]}"
+            metadata = {
+                **draft.metadata,
+                "doc_id": doc_id,
+                "doc_title": doc_title,
+                "chunk_id": chunk_id,
+                "page_no": draft.page_no or 0,
+                "section_title": draft.section_title or "",
+            }
+            if index == 0 and quality:
+                # Attach parse quality once (first chunk) so consumers can
+                # inspect how well the document was parsed.
+                metadata["parse_quality"] = quality
+            rows.append(
+                (
+                    chunk_id, doc_id, doc_title, draft.content,
+                    draft.page_no, draft.section_title, index,
+                    self.db.json_dumps(metadata), now,
+                )
+            )
+        with self.db.connect() as conn:
+            conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            conn.executemany(
+                """
+                INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def needs_parse(self, doc: dict[str, Any]) -> bool:
+        """True when chunks are missing or were built by an older chunker."""
+        if int(doc.get("chunk_count") or 0) == 0:
+            return True
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT metadata_json FROM chunks WHERE doc_id = ? ORDER BY chunk_index LIMIT 1",
+                (doc["id"],),
+            ).fetchone()
+        if not row:
+            return True
+        meta = self.db.json_loads(row["metadata_json"], {})
+        try:
+            return int(meta.get("chunker_version") or 1) < CHUNKER_VERSION
+        except (TypeError, ValueError):
+            return True
 
     def delete_document(self, doc_id: str) -> None:
         doc = self.get_document(doc_id)
@@ -149,7 +284,7 @@ class DocumentService:
             conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         for path_key in ["file_path", "parsed_path"]:
             if doc.get(path_key):
-                path = Path(doc[path_key])
+                path = self._resolve_path(doc[path_key])
                 if path.exists():
                     path.unlink()
 
