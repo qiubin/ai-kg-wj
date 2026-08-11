@@ -86,6 +86,16 @@ export function Documents() {
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
+        if (data.type === 'doc_status') {
+          // 上传自动解析完成/失败：自动刷新列表，状态无需手动刷新
+          const { doc_id, status, message: msg } = data;
+          if (status === 'parsed') {
+            message.success({ content: msg || '解析完成', key: `parse_${doc_id}` });
+          } else if (status === 'failed') {
+            message.error({ content: `解析失败：${msg || '未知错误'}`, key: `parse_${doc_id}`, duration: 8 });
+          }
+          refresh();
+        }
         if (data.type === 'extract_status') {
           const { doc_id, status, message: msg } = data;
           
@@ -117,23 +127,10 @@ export function Documents() {
   async function handleUpload(file: File) {
     setLoading(true);
     try {
-      const uploaded = await uploadDocument(file);
-      message.success('上传成功，正在解析...');
-      // 上传即触发后台解析+分块（与抽取分离）；轮询直到状态离开解析中。
-      for (let attempt = 0; attempt < 120; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-        const list = await listDocuments();
-        const doc = list.find((d) => d.id === uploaded.id);
-        if (!doc) break;
-        if (doc.status === 'parsed') {
-          message.success(`解析完成，共 ${doc.chunk_count} 个切片`);
-          break;
-        }
-        if (doc.status === 'failed') {
-          message.error(doc.error || '解析失败，请重试');
-          break;
-        }
-      }
+      await uploadDocument(file);
+      // 上传即落库：文档立即以“解析中”状态出现在列表，解析状态由后台流转，
+      // 不阻塞等待解析完成（首次 docling 解析可能较慢）
+      message.success('上传成功，已开始后台解析');
       await refresh();
     } catch (error: any) {
       message.error(error?.response?.data?.detail || '上传失败');

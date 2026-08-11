@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path("./data")
     upload_dir: Path = Path("./data/uploads")
     parsed_dir: Path = Path("./data/parsed")
-    sqlite_path: Path = Path("./data/sqlite/rag_lite.db")
+    sqlite_path: Path = Path("./data/sqlite/zoe_cdss_knowledge.db")
 
     # --- Parser ---
     parser_api_url: str | None = None

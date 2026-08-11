@@ -27,12 +27,23 @@ def _start_background_parse(doc_id: str) -> None:
 
     async def run() -> None:
         service = DocumentService(get_db(), get_settings())
+        status, message = "parsed", ""
         try:
-            await service.parse_document(doc_id)
+            result = await service.parse_document(doc_id)
+            message = f"解析完成，共 {result.get('chunk_count', 0)} 个切片"
         except Exception as exc:
             logger.warning("background parse failed doc=%s: %s", doc_id, exc)
+            status, message = "failed", str(exc)
         finally:
             _parse_tasks.pop(doc_id, None)
+        # 解析状态变化通过 WebSocket 广播，前端监听后自动刷新列表状态
+        from app.core.notifier import notifier
+        await notifier.broadcast({
+            "type": "doc_status",
+            "doc_id": doc_id,
+            "status": status,
+            "message": message,
+        })
 
     _parse_tasks[doc_id] = asyncio.create_task(run())
 

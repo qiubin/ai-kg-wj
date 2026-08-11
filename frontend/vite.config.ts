@@ -8,11 +8,13 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:5183',
-        changeOrigin: true
+        changeOrigin: true,
+        ws: true // WebSocket（/ws/notifications）也需要代理转发
       },
       '/health': {
         target: 'http://127.0.0.1:5183',
-        changeOrigin: true
+        changeOrigin: true,
+        ws: true
       }
     }
   }
