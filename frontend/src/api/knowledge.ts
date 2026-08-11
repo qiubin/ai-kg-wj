@@ -78,8 +78,8 @@ export async function retryExtractJob(jobId: string) {
   return data;
 }
 
-export async function getGeneratedKnowledge() {
-  const { data } = await api.get('/knowledge/generated');
+export async function getGeneratedKnowledge(pageSize = 2000) {
+  const { data } = await api.get('/knowledge/generated', { params: { page_size: pageSize } });
   return data as GeneratedData;
 }
 

@@ -1,5 +1,5 @@
 import { AimOutlined, CheckCircleOutlined, DeleteOutlined, EditOutlined, MinusOutlined, PlusOutlined, SaveOutlined } from '@ant-design/icons';
-import { Badge, Button, Col, Descriptions, Drawer, Form, Input, Popconfirm, Row, Space, Table, Tag, Tabs, Tooltip, Typography, message } from 'antd';
+import { Badge, Button, Col, Descriptions, Drawer, Form, Input, Popconfirm, Radio, Row, Space, Table, Tag, Tabs, Tooltip, Typography, message } from 'antd';
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -49,6 +49,9 @@ export function GraphData() {
   const [selectedPendingNode, setSelectedPendingNode] = useState<any>(null);
   const [form] = Form.useForm();
 
+  // Node ledger: show pending + active together, filterable by status.
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'active'>('all');
+
   const chartRef = useRef<HTMLDivElement>(null);
   const chartInstance = useRef<echarts.ECharts | null>(null);
 
@@ -80,6 +83,19 @@ export function GraphData() {
     return map;
   }, [nodes]);
 
+  // All node instances (pending + active), deduped by id, newest first.
+  const allNodes = useMemo(() => {
+    const map = new Map<string, any>();
+    [...pendingNodes, ...nodes].forEach(n => { if (n?.id) map.set(n.id, n); });
+    return [...map.values()].sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  }, [pendingNodes, nodes]);
+
+  const filteredAllNodes = useMemo(() => {
+    if (statusFilter === 'all') return allNodes;
+    const want = statusFilter === 'active' ? 'active' : 'pending';
+    return allNodes.filter(n => (n.status || 'pending') === want);
+  }, [allNodes, statusFilter]);
+
   const filteredNodes = useMemo(() => nodes.filter(n => activeCategories.includes(n.label)), [nodes, activeCategories]);
   const filteredRelations = useMemo(() =>
     relations.filter(r => {
@@ -88,19 +104,35 @@ export function GraphData() {
       return src && tgt && activeCategories.includes(src.label) && activeCategories.includes(tgt.label);
     }), [relations, nodes, activeCategories]);
 
+  // ECharts requires unique node ids AND names; merge same-name nodes
+  // (different labels) at render time so the graph never crashes.
+  const mergedNodes = useMemo(() => {
+    const map = new Map<string, any>();
+    filteredNodes.forEach(n => {
+      const exist = map.get(n.name);
+      if (exist) {
+        exist.properties = { ...exist.properties, ...n.properties };
+        if (!exist.labels.includes(n.label)) exist.labels.push(n.label);
+      } else {
+        map.set(n.name, { ...n, labels: [n.label], properties: { ...n.properties }, id: n.id });
+      }
+    });
+    return [...map.values()];
+  }, [filteredNodes]);
+
   const graphOption = useMemo(() => {
     const categories = Array.from(new Set(filteredNodes.map(n => n.label))).map(name => ({
       name,
       itemStyle: { color: getCatColor(name).text },
     }));
 
-    const eNodes = filteredNodes.map(n => {
-      const catIdx = categories.findIndex(c => c.name === n.label);
+    const eNodes = mergedNodes.map(n => {
+      const catIdx = categories.findIndex(c => c.name === n.labels[0]);
       const conn = connectionCount[n.name] || 0;
       const size = Math.min(24 + conn * 5, 58);
-      const color = getCatColor(n.label).text;
+      const color = getCatColor(n.labels[0]).text;
       return {
-        id: n.name, name: n.name, category: catIdx > -1 ? catIdx : 0, symbolSize: size,
+        id: n.id || n.name, name: n.name, category: catIdx > -1 ? catIdx : 0, symbolSize: size,
         itemStyle: { color, borderColor: '#ffffff', borderWidth: 2, shadowBlur: 10, shadowColor: color + '66' },
         label: { show: true, color: '#475569', fontSize: conn > 3 ? 13 : 12, fontWeight: conn > 3 ? 'bold' as const : 'normal' as const, textBorderColor: '#fff', textBorderWidth: 2, textBorderType: 'solid' },
         properties: n.properties,
@@ -145,7 +177,7 @@ export function GraphData() {
         force: { repulsion: 350, edgeLength: [80, 180], gravity: 0.08, layoutAnimation: true },
       }],
     };
-  }, [filteredNodes, filteredRelations, connectionCount]);
+  }, [mergedNodes, filteredRelations, connectionCount]);
 
   useEffect(() => {
     if (activeTab !== 'graph' || !chartRef.current) return;
@@ -182,6 +214,25 @@ export function GraphData() {
       await fetchData();
     } catch (err: any) {
       message.error(`废弃失败：${err?.message || err}`);
+    }
+  };
+
+  const handleApproveAll = async () => {
+    if (pendingNodes.length === 0) return;
+    // Group by doc and approve each doc fully (node_ids omitted = all pending).
+    const docIds = Array.from(new Set(pendingNodes.map((n: any) => n.doc_id)));
+    let totalNodes = 0;
+    let totalRels = 0;
+    try {
+      for (const docId of docIds) {
+        const result = await approveGraph(docId);
+        totalNodes += result.approved_nodes || 0;
+        totalRels += result.approved_relationships || 0;
+      }
+      message.success(`已入库全部待审核数据（${totalNodes} 节点 / ${totalRels} 关系）`);
+      await fetchData();
+    } catch (err: any) {
+      message.error(`入库失败：${err?.message || err}`);
     }
   };
 
@@ -228,6 +279,9 @@ export function GraphData() {
   }, [pendingRelations]);
 
   const pendingColumns = [
+    { title: '状态', width: 90, render: (_: any, r: any) => r.status === 'active'
+        ? <Tag color="green">已入库</Tag>
+        : <Tag color="orange">待审核</Tag> },
     { title: '实体名称', dataIndex: 'name', width: 150, render: (v: string) => <Typography.Text strong>{v}</Typography.Text> },
     { title: '类别', dataIndex: 'label', width: 90, render: (v: string) => { const c = getCatColor(v); return <span style={{ padding: '2px 10px', borderRadius: 99, fontSize: 12, fontWeight: 600, background: c.bg, color: c.text, border: `1px solid ${c.border}` }}>{v}</span>; } },
     { title: '源文档', dataIndex: 'doc_id', ellipsis: true, width: 200 },
@@ -235,7 +289,13 @@ export function GraphData() {
     { title: '提取时间', dataIndex: 'created_at', width: 160, render: (v: string) => <span style={{ color: '#64748B', fontSize: 12 }}>{(v || '').replace('T', ' ').slice(0, 19)}</span> },
     {
       title: '操作', width: 220,
-      render: (_: any, record: any) => (
+      render: (_: any, record: any) => record.status === 'active' ? (
+        <Space>
+          <Popconfirm title={`删除节点 [${record.name}]?`} description="将同时清理所有关联关系与向量索引" onConfirm={() => handleDeleteNode(record)}>
+            <Button danger type="text" size="small" icon={<DeleteOutlined />}>删除</Button>
+          </Popconfirm>
+        </Space>
+      ) : (
         <Space>
           <Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setSelectedPendingNode(record); form.setFieldsValue(record.properties || {}); setPendingDrawerOpen(true); }}>审查</Button>
           <Button type="primary" size="small" icon={<CheckCircleOutlined />} style={{ background: '#0E7490' }} onClick={() => handleApprove(record)}>入库</Button>
@@ -268,7 +328,7 @@ export function GraphData() {
       {/* Tab Bar */}
       <div style={{ padding: '0 24px', background: '#fff', borderBottom: '1px solid #E2E8F0', flexShrink: 0 }}>
         <Tabs activeKey={activeTab} onChange={key => { setActiveTab(key); setSelectedNode(null); setSearchParams({ tab: key }, { replace: true }); }} items={[
-          { key: 'audit', label: <><Badge count={pendingNodes.length} size="small" style={{ marginRight: 4 }} />待审核数据</> },
+          { key: 'audit', label: <><Badge count={pendingNodes.length} size="small" style={{ marginRight: 4 }} />节点台账</> },
           { key: 'graph', label: '正式图谱大盘' },
         ]} />
       </div>
@@ -279,26 +339,42 @@ export function GraphData() {
           <div style={{ padding: 24, height: '100%', overflowY: 'auto', background: '#F8FAFC' }}>
             <div style={{ background: '#fff', borderRadius: 10, padding: 24, border: '1px solid #E2E8F0' }}>
               <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <Typography.Title level={5} style={{ margin: 0 }}>图谱节点台账</Typography.Title>
+                <Space>
+                  <Typography.Title level={5} style={{ margin: 0 }}>图谱节点台账</Typography.Title>
+                  <Radio.Group size="small" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+                    <Radio.Button value="all">全部 {allNodes.length}</Radio.Button>
+                    <Radio.Button value="pending">待审核 {pendingNodes.length}</Radio.Button>
+                    <Radio.Button value="active">已入库 {nodes.length}</Radio.Button>
+                  </Radio.Group>
+                </Space>
                 <Space size="large">
-                  <Typography.Text type="secondary" style={{ fontSize: 13 }}>共 {pendingNodes.length} 个待审核节点，{pendingRelations.length} 条待审核关系</Typography.Text>
+                  <Typography.Text type="secondary" style={{ fontSize: 13 }}>共 {allNodes.length} 个节点实例，{pendingRelations.length} 条待审核关系</Typography.Text>
                   {pendingNodes.length > 0 && (
-                    <Popconfirm
-                      title="确定废弃本批全部待审核数据?"
-                      description="将删除当前文档下所有未审核节点与关系"
-                      onConfirm={handleRejectAll}
-                    >
-                      <Button danger size="small" icon={<DeleteOutlined />}>全部废弃</Button>
-                    </Popconfirm>
+                    <Space>
+                      <Popconfirm
+                        title="确定入库本批全部待审核数据?"
+                        description="将当前文档下所有未审核节点与关系转为正式图谱数据"
+                        onConfirm={handleApproveAll}
+                      >
+                        <Button type="primary" size="small" icon={<CheckCircleOutlined />} style={{ background: '#0E7490' }}>全部入库</Button>
+                      </Popconfirm>
+                      <Popconfirm
+                        title="确定废弃本批全部待审核数据?"
+                        description="将删除当前文档下所有未审核节点与关系"
+                        onConfirm={handleRejectAll}
+                      >
+                        <Button danger size="small" icon={<DeleteOutlined />}>全部废弃</Button>
+                      </Popconfirm>
+                    </Space>
                   )}
                 </Space>
               </div>
-              {pendingNodes.length === 0 ? (
+              {filteredAllNodes.length === 0 ? (
                 <div style={{ padding: '60px 0', textAlign: 'center', color: '#94A3B8' }}>
-                  <Typography.Text type="secondary">暂无待审核数据。在「知识提取」页提取图谱后，会出现在这里等待人工审核。</Typography.Text>
+                  <Typography.Text type="secondary">暂无节点数据。在「知识提取」页提取图谱后，会出现在这里等待人工审核。</Typography.Text>
                 </div>
               ) : (
-                <Table columns={pendingColumns} dataSource={pendingNodes} rowKey="id" pagination={{ defaultPageSize: 10, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} className="borderless-table" bordered={false} />
+                <Table columns={pendingColumns} dataSource={filteredAllNodes} rowKey="id" pagination={{ defaultPageSize: 10, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} className="borderless-table" bordered={false} />
               )}
             </div>
           </div>
@@ -309,7 +385,7 @@ export function GraphData() {
           title={<Space><Typography.Text strong>节点溯源审查</Typography.Text><Tag color="orange">待审核</Tag></Space>}
           width="65%" placement="right" onClose={() => setPendingDrawerOpen(false)} open={pendingDrawerOpen}
           extra={<Button type="primary" icon={<SaveOutlined />} style={{ background: '#0E7490' }} onClick={() => selectedPendingNode && handleApprove(selectedPendingNode)}>保存并入库</Button>}
-          bodyStyle={{ padding: 0 }}
+          styles={{ body: { padding: 0 } }}
         >
           {selectedPendingNode && (
             <Row style={{ height: '100%' }}>
