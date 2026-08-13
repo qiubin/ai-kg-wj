@@ -51,7 +51,6 @@ class KnowledgeServicesTest(unittest.IsolatedAsyncioTestCase):
             upload_dir=root / "uploads",
             parsed_dir=root / "parsed",
             sqlite_path=root / "sqlite" / "test.db",
-            chroma_path=root / "chroma",
         )
         settings.ensure_dirs()
         return settings

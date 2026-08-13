@@ -67,8 +67,14 @@ export interface ExtractJob {
   knowledge_type?: string;
   status: 'running' | 'parsing' | 'extracting' | 'success' | 'failed';
   message?: string | null;
+  progress?: number;
   created_at: string;
   updated_at: string;
+}
+
+export async function listExtractJobs(limit = 20) {
+  const { data } = await api.get('/knowledge/extract/jobs', { params: { limit } });
+  return data as ExtractJob[];
 }
 
 export async function getExtractJob(jobId: string) {

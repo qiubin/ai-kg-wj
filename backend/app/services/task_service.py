@@ -100,6 +100,8 @@ class TaskService:
             job_cols = {row["name"] for row in conn.execute("PRAGMA table_info(knowledge_extraction_jobs)").fetchall()}
             if "doc_ids_json" not in job_cols:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN doc_ids_json TEXT NOT NULL DEFAULT '[]'")
+            if "progress" not in job_cols:
+                conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_extraction_jobs_status ON knowledge_extraction_jobs(status, updated_at)")
     def _rescue_stale_jobs(self) -> None:
         """Jobs left in a running state by a previous process are dead."""
@@ -145,9 +147,9 @@ class TaskService:
         now = utc_now()
         with self.db.connect() as conn:
             conn.execute(
-                "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, knowledge_type, status, message, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (job_id, doc_ids[0], self.db.json_dumps(doc_ids), knowledge_template_id, graph_template_id, knowledge_type, JOB_RUNNING, "", now, now),
+                "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, knowledge_type, status, message, progress, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, doc_ids[0], self.db.json_dumps(doc_ids), knowledge_template_id, graph_template_id, knowledge_type, JOB_RUNNING, "", 0, now, now),
             )
 
         from app.core.notifier import notifier
@@ -155,6 +157,7 @@ class TaskService:
             "type": "extract_status",
             "job_id": job_id,
             "doc_id": doc_ids[0],
+            "doc_ids": doc_ids,
             "status": JOB_RUNNING,
             "message": "",
             "progress": 0
@@ -171,8 +174,8 @@ class TaskService:
             raise KeyError(f"Job not found: {job_id}")
         with self.db.connect() as conn:
             conn.execute(
-                "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
-                (JOB_RUNNING, "", utc_now(), job_id),
+                "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, progress = ?, updated_at = ? WHERE id = ?",
+                (JOB_RUNNING, "", 0, utc_now(), job_id),
             )
             
         from app.core.notifier import notifier
@@ -181,6 +184,7 @@ class TaskService:
             "type": "extract_status",
             "job_id": job_id,
             "doc_id": job["doc_id"],
+            "doc_ids": job.get("doc_ids") or [job["doc_id"]],
             "status": JOB_RUNNING,
             "message": "",
             "progress": 0
@@ -337,8 +341,8 @@ class TaskService:
     ) -> None:
         with self.db.connect() as conn:
             conn.execute(
-                "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
-                (status, message, utc_now(), job_id),
+                "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, progress = ?, updated_at = ? WHERE id = ?",
+                (status, message, progress if progress is not None else 0, utc_now(), job_id),
             )
         job = self.get_job(job_id)
         if job:
@@ -348,6 +352,7 @@ class TaskService:
                 "type": "extract_status",
                 "job_id": job_id,
                 "doc_id": job["doc_id"],
+                "doc_ids": job.get("doc_ids") or [job["doc_id"]],
                 "status": status,
                 "message": message
             }

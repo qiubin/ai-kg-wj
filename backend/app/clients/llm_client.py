@@ -143,6 +143,8 @@ class LLMClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if self.settings.llm_disable_thinking and "seed-2" in (model or self.model_for()).lower():
+            payload["thinking"] = {"type": "disabled"}
         if json_schema is not None:
             payload["response_format"] = {"type": "json_schema", "json_schema": json_schema}
         elif json_mode:

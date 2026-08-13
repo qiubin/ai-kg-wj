@@ -69,6 +69,12 @@ class Settings(BaseSettings):
     # Total network attempts per call (initial + retries); 4xx except 429 are
     # never retried, 429 honours Retry-After, 5xx/network errors retry.
     llm_network_retries: int = 2
+    # Doubao Seed 2.0 models do deep reasoning by default (reasoning_content),
+    # which roughly doubles per-call latency on extraction prompts. Sending
+    # thinking={"type":"disabled"} makes them answer directly; quality impact
+    # is minimal for deterministic JSON extraction. Only applied to models
+    # whose name contains "seed-2" so other providers are unaffected.
+    llm_disable_thinking: bool = False
 
     # --- LLM extraction tuning (accuracy / speed) ---
     # 40000-char segments forced the model to emit near-max-length structured
@@ -92,6 +98,12 @@ class Settings(BaseSettings):
     llm_retrieval_group_fields: int = 6
     llm_retrieval_max_context_chars: int = 10000
     llm_extract_max_tokens: int = 2560
+    # Entity-level knowledge extraction: a field is sent to the LLM only when
+    # the retrieved evidence chunks actually mention the entity. Fields with
+    # no entity-scoped evidence would return empty strings anyway; pruning
+    # them cuts per-entity LLM calls (and prompt size) dramatically on
+    # entity-heavy documents (e.g. 疾病知识: 23 fields -> only the relevant few).
+    llm_entity_evidence_filter: bool = True
     # Number of documents allowed to run LLM extraction concurrently.
     # 2 with the adaptive concurrency gate + 429 backoff keeps provider
     # rate-limit safety while doubling single-user throughput.

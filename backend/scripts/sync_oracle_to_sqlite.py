@@ -9,7 +9,6 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from app.core.config import get_settings
 from app.db.database import get_db
 from app.services.knowledge_center_service import KnowledgeCenterService
-from app.services.vector_service import VectorService
 
 def sync_oracle():
     print("Starting Oracle Sync...")
@@ -25,9 +24,8 @@ def sync_oracle():
         # Get KnowledgeCenterService
         settings = get_settings()
         db = get_db()
-        # VectorService is needed for init but not used for save_template
-        vector_service = VectorService(settings)
-        kc_service = KnowledgeCenterService(db, settings, vector_service)
+        # Vector indexing was removed from the project; templates sync without it.
+        kc_service = KnowledgeCenterService(db, settings)
 
         print("Fetching Node Classes...")
         cursor.execute("SELECT ID, CLASS_CODE, CLASS_NAME FROM zycdss.neo4j_node_class WHERE VALID_FLAG = 1")

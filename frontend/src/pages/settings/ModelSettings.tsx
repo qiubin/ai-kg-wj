@@ -8,6 +8,7 @@ const LLM_FIELDS = [
   { key: 'llm_api_key', label: 'LLM API Key', type: 'input', placeholder: 'sk-...' },
   { key: 'llm_model', label: '主抽取模型', type: 'input', placeholder: '填写服务商提供的模型 ID' },
   { key: 'llm_repair_model', label: 'JSON 修复模型（可选）', type: 'input', placeholder: '留空时使用主抽取模型重试' },
+  { key: 'llm_model_light', label: '轻量增强模型（可选）', type: 'input', placeholder: '标题结构复核与查询词扩展；留空则跳过增强' },
 ];
 
 export function ModelSettings() {

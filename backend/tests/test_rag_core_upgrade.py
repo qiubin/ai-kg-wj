@@ -14,7 +14,6 @@ class KnowledgeCoreTest(unittest.IsolatedAsyncioTestCase):
             upload_dir=root / "uploads",
             parsed_dir=root / "parsed",
             sqlite_path=root / "sqlite" / "test.db",
-            chroma_path=root / "chroma",
             **overrides,
         )
         settings.ensure_dirs()

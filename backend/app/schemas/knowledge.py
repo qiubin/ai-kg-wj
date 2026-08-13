@@ -47,6 +47,7 @@ class JobOut(BaseModel):
     knowledge_type: str = "9999"
     status: str
     message: str | None = None
+    progress: int = 0
     created_at: str
     updated_at: str
 

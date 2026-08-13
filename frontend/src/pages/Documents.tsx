@@ -1,10 +1,10 @@
-import { DeleteOutlined, EyeOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined } from '@ant-design/icons';
-import { Button, Drawer, List, message, Modal, Space, Table, Tag, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert } from 'antd';
+import { DeleteOutlined, EyeOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined, LoadingOutlined } from '@ant-design/icons';
+import { Button, Drawer, List, message, Modal, Space, Table, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert } from 'antd';
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState, type Key } from 'react';
 import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocument } from '../api/documents';
-import { backfillRuleSources, extractKnowledge, getExtractJob, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
+import { backfillRuleSources, extractKnowledge, getExtractJob, listExtractJobs, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
 
 const statusColor: Record<string, string> = {
@@ -31,6 +31,8 @@ export function Documents() {
   const [chunks, setChunks] = useState<ChunkItem[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [extractingDocs, setExtractingDocs] = useState<Record<string, boolean>>({});
+  const [jobProgress, setJobProgress] = useState<Record<string, number>>({});
+  const [jobFailures, setJobFailures] = useState<Record<string, string>>({});
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
   
   // Extraction Modal State
@@ -49,10 +51,41 @@ export function Documents() {
   const [sourcing, setSourcing] = useState(false);
   const [sourceResult, setSourceResult] = useState<any>(null);
 
+  async function refreshJobs() {
+    try {
+      const jobs = await listExtractJobs(50);
+      const nextActive: Record<string, boolean> = {};
+      const nextProgress: Record<string, number> = {};
+      const nextFailures: Record<string, string> = {};
+      const seen = new Set<string>();
+      for (const job of jobs) {
+        const ids = job.doc_ids?.length ? job.doc_ids : [job.doc_id];
+        for (const id of ids) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          if (job.status === 'running' || job.status === 'parsing' || job.status === 'extracting') {
+            nextActive[id] = true;
+            if (typeof job.progress === 'number') {
+              nextProgress[id] = job.progress;
+            }
+          } else if (job.status === 'failed') {
+            nextFailures[id] = job.message || '抽取失败';
+          }
+        }
+      }
+      setExtractingDocs(nextActive);
+      setJobProgress(nextProgress);
+      setJobFailures(nextFailures);
+    } catch (e) {
+      console.error('加载抽取任务失败', e);
+    }
+  }
+
   async function refresh() {
     setLoading(true);
     try {
-      setDocs(await listDocuments());
+      const [documentList] = await Promise.all([listDocuments(), refreshJobs()]);
+      setDocs(documentList);
     } finally {
       setLoading(false);
     }
@@ -98,20 +131,66 @@ export function Documents() {
           refresh();
         }
         if (data.type === 'extract_status') {
-          const { doc_id, status, message: msg, progress } = data;
-          
+          const { doc_id, doc_ids, status, message: msg, progress } = data;
+          const targetIds = Array.isArray(doc_ids) && doc_ids.length ? doc_ids : [doc_id];
+
           if (status === 'running' || status === 'parsing' || status === 'extracting') {
-            setExtractingDocs(prev => ({ ...prev, [doc_id]: true }));
-            const suffix = typeof progress === 'number' ? `（${progress}%）` : '';
+            setExtractingDocs(prev => {
+              const next = { ...prev };
+              for (const id of targetIds) next[id] = true;
+              return next;
+            });
+            if (typeof progress === 'number') {
+              setJobProgress(prev => {
+                const next = { ...prev };
+                for (const id of targetIds) next[id] = progress;
+                return next;
+              });
+            }
+            setJobFailures(prev => {
+              const next = { ...prev };
+              for (const id of targetIds) delete next[id];
+              return next;
+            });
+            const suffix = typeof progress === 'number' ? `（${progress}）` : '';
             const stage = status === 'parsing' ? `文档解析中（首次解析较慢，请耐心等待）${suffix}` : ((msg || 'LLM 结构化抽取中') + suffix);
-            message.loading({ content: stage, key: `extract_process_${doc_id}` });
+            const messageKey = `extract_process_${targetIds.join('_')}`;
+            message.loading({ content: stage, key: messageKey });
           } else if (status === 'success') {
-            message.success({ content: '抽取完成，请到「知识资产库」查看结果', key: `extract_process_${doc_id}` });
-            setExtractingDocs(prev => { const next = {...prev}; delete next[doc_id]; return next; });
-            refresh(); // Refresh list to get updated document status
+            message.success({ content: '抽取完成，请到「知识资产库」查看结果', key: `extract_process_${targetIds.join('_')}` });
+            setExtractingDocs(prev => {
+              const next = { ...prev };
+              for (const id of targetIds) delete next[id];
+              return next;
+            });
+            setJobProgress(prev => {
+              const next = { ...prev };
+              for (const id of targetIds) delete next[id];
+              return next;
+            });
+            setJobFailures(prev => {
+              const next = { ...prev };
+              for (const id of targetIds) delete next[id];
+              return next;
+            });
+            refresh();
           } else if (status === 'failed') {
-            message.error({ content: `抽取失败：${msg || '未知错误'}`, key: `extract_process_${doc_id}`, duration: 8 });
-            setExtractingDocs(prev => { const next = {...prev}; delete next[doc_id]; return next; });
+            message.error({ content: `抽取失败：${msg || '未知错误'}`, key: `extract_process_${targetIds.join('_')}`, duration: 8 });
+            setExtractingDocs(prev => {
+              const next = { ...prev };
+              for (const id of targetIds) delete next[id];
+              return next;
+            });
+            setJobProgress(prev => {
+              const next = { ...prev };
+              for (const id of targetIds) delete next[id];
+              return next;
+            });
+            setJobFailures(prev => {
+              const next = { ...prev };
+              for (const id of targetIds) next[id] = msg || '抽取失败';
+              return next;
+            });
             refresh();
           }
         }
@@ -119,9 +198,16 @@ export function Documents() {
         console.error('WebSocket message parsing error', e);
       }
     };
+
+    // Polling fallback: if the WebSocket drops, keep the extraction status
+    // and progress fresh by reading the job list from the backend.
+    const pollTimer = window.setInterval(() => {
+      refreshJobs();
+    }, 15000);
     
     return () => {
       ws.close();
+      window.clearInterval(pollTimer);
     };
   }, []);
 
@@ -276,7 +362,21 @@ export function Documents() {
 
   const columns: ColumnsType<DocumentItem> = [
     { title: '文件名', dataIndex: 'filename' },
-    { title: '状态', dataIndex: 'status', render: (v, record) => extractingDocs[record.id] ? <Tag color="processing">抽取中</Tag> : <Tag color={statusColor[v] || 'default'}>{statusText[v] || v}</Tag> },
+    { title: '状态', dataIndex: 'status', render: (v, record) => {
+        const progress = jobProgress[record.id];
+        if (extractingDocs[record.id]) {
+          return (
+            <Tag color="processing" icon={<LoadingOutlined />}>
+              抽取中{typeof progress === 'number' ? ` ${progress}%` : ''}
+            </Tag>
+          );
+        }
+        const failure = jobFailures[record.id];
+        if (failure) {
+          return <Tooltip title={failure}><Tag color="error">抽取失败</Tag></Tooltip>;
+        }
+        return <Tag color={statusColor[v] || 'default'}>{statusText[v] || v}</Tag>;
+      } },
     { title: '分块数', dataIndex: 'chunk_count', width: 90 },
     { title: '更新时间', dataIndex: 'updated_at', width: 190, render: (v) => v ? new Date(v).toLocaleString() : '-' },
     {

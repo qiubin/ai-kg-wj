@@ -106,5 +106,9 @@ npm run dev
 # LLM 接口配置（按 OpenAI Chat Completions 兼容格式调用）
 LLM_API_URL=https://your-openai-compatible-chat-api
 LLM_API_KEY=your-key
-LLM_MODEL=doubao-seed-2.0-pro
+LLM_MODEL=doubao-seed-2.0-lite
+LLM_REPAIR_MODEL=doubao-seed-2.1-turbo
+LLM_MODEL_LIGHT=doubao-seed-2.0-lite
 ```
+
+所有模型均以配置为准：`LLM_MODEL` 用于主抽取，`LLM_REPAIR_MODEL` 用于 JSON 修复重试（留空回退主模型），`LLM_MODEL_LIGHT` 用于标题结构复核与查询词扩展（可选）；代码中不写死任何模型名。

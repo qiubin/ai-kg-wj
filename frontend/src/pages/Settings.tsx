@@ -9,6 +9,7 @@ const LLM_FIELDS = [
   { key: 'llm_api_key', label: 'LLM API Key', placeholder: 'sk-...' },
   { key: 'llm_model', label: '主抽取模型 (llm_model)', placeholder: '填写服务商提供的模型 ID' },
   { key: 'llm_repair_model', label: 'JSON 修复模型 (llm_repair_model)', placeholder: '可选；留空时使用主抽取模型重试' },
+  { key: 'llm_model_light', label: '轻量增强模型 (llm_model_light)', placeholder: '可选；标题结构复核与查询词扩展，留空则跳过增强' },
 ];
 
 export function Settings() {
@@ -79,7 +80,7 @@ export function Settings() {
         配置 <Typography.Text code>PARSER_API_URL</Typography.Text> 后会调用云端解析 API；不配置时使用本地 fallback，方便先跑通闭环。
       </Typography.Paragraph>
       <Typography.Paragraph>
-        <Typography.Text code>LLM_API_URL</Typography.Text> 与 <Typography.Text code>EMBEDDING_API_URL</Typography.Text> 都是可选的；不配置时系统会使用本地抽取式回答和确定性 hash embedding。
+        <Typography.Text code>LLM_API_URL</Typography.Text> 与模型配置（<Typography.Text code>LLM_MODEL</Typography.Text> / <Typography.Text code>LLM_REPAIR_MODEL</Typography.Text> / <Typography.Text code>LLM_MODEL_LIGHT</Typography.Text>）都以配置为准；未配置 LLM 时抽取任务会直接报错，不会降级。
       </Typography.Paragraph>
 
       <Card title="当前生效配置概览" style={{ marginTop: 16 }} size="small">

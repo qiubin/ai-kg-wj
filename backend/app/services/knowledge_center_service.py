@@ -259,6 +259,7 @@ class KnowledgeCenterService:
                     knowledge_type TEXT DEFAULT '9999',
                     status TEXT NOT NULL,
                     message TEXT,
+                    progress INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -603,9 +604,9 @@ class KnowledgeCenterService:
                 )
             else:
                 conn.execute(
-                    "INSERT INTO knowledge_extraction_jobs(id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, status, message, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (job_id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, "running", "", now, now),
+                    "INSERT INTO knowledge_extraction_jobs(id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, status, message, progress, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (job_id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, "running", "", 0, now, now),
                 )
 
         def progress(message: str, percent: int | None = None) -> None:
@@ -615,8 +616,8 @@ class KnowledgeCenterService:
             try:
                 with self.db.connect() as conn:
                     conn.execute(
-                        "UPDATE knowledge_extraction_jobs SET message = ?, updated_at = ? WHERE id = ?",
-                        (message, utc_now(), job_id),
+                        "UPDATE knowledge_extraction_jobs SET message = ?, updated_at = ?, progress = COALESCE(?, progress) WHERE id = ?",
+                        (message, utc_now(), percent, job_id),
                     )
                 from app.core.notifier import notifier
                 loop = asyncio.get_running_loop()
@@ -702,7 +703,8 @@ class KnowledgeCenterService:
             f"retrieval-v1:{min(3, max(1, self.settings.llm_retrieval_top_k))}:"
             f"{max(1, self.settings.llm_retrieval_group_fields)}:"
             f"{self.settings.llm_retrieval_max_context_chars}:"
-            f"{self.settings.llm_extract_max_tokens}"
+            f"{self.settings.llm_extract_max_tokens}:"
+            f"evf={1 if self.settings.llm_entity_evidence_filter else 0}"
         )
         cache_key = self._cache_key(
             "k", doc_id, template_id, model, f"{content_hash}:{strategy}"
@@ -1071,6 +1073,10 @@ class KnowledgeCenterService:
 
         fields: list[FieldQuery] = []
         for index, item in enumerate(properties):
+            # The item_key field is the entity identity, already known from
+            # identification; do not spend an LLM slot (or its tokens) on it.
+            if str(item.get("id") or prop_ids[index]) == item_key:
+                continue
             base = self._field_query(item, prop_ids[index], prop_labels[index], "property",
                                      expansions.get(prop_labels[index], ""))
             fields.append(
@@ -1088,6 +1094,28 @@ class KnowledgeCenterService:
             field_top_k = content_top_k if field.kind == "content" else top_k
             evidence[field.field_id] = retriever.retrieve(field, field_top_k)
 
+        # Entity-scoped evidence filter: keep only fields whose evidence
+        # mentions the entity (whitespace-insensitive). Everything else would
+        # be answered with an empty string anyway, so skipping them cuts the
+        # per-entity call count from ceil(fields/group) to ceil(relevant/group).
+        if self.settings.llm_entity_evidence_filter:
+            name_key = re.sub(r"\s+", "", name)
+            kept: list[FieldQuery] = []
+            for field in fields:
+                matches = [
+                    chunk for chunk in (evidence.get(field.field_id) or [])
+                    if name_key in re.sub(r"\s+", "", str(chunk.content or ""))
+                    or name_key in re.sub(r"\s+", "", str(chunk.section_title or ""))
+                ]
+                if matches:
+                    kept.append(field)
+            evidence = {field.field_id: evidence[field.field_id] for field in kept}
+            logger.debug(
+                "entity evidence fields name=%s kept=%d/%d groups=%d",
+                name, len(kept), len(fields), -(-len(kept) // max(1, self.settings.llm_retrieval_group_fields)),
+            )
+            fields = kept
+
         group_size = max(1, self.settings.llm_retrieval_group_fields)
         field_groups = [
             fields[index : index + group_size] for index in range(0, len(fields), group_size)
@@ -1100,6 +1128,10 @@ class KnowledgeCenterService:
             for group in field_groups
         ])
         parsed = self._merge_knowledge(results, section_ids, prop_ids)
+        # The identity property is known without an LLM call; backfill it so
+        # the persisted record stays exactly as complete as before.
+        if any(str(p.get("id")) == item_key for p in properties):
+            parsed.setdefault("properties", {})[item_key] = name
         parsed["item_key_value"] = name
         return parsed
 
