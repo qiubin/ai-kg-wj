@@ -1,7 +1,7 @@
 import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
 import { Button, Col, Input, Row, Space, Typography, message, Modal, Form, Select, InputNumber, Tree, Collapse, Divider } from 'antd';
 import * as echarts from 'echarts';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { listKnowledgeTemplates, saveKnowledgeTemplate } from '../../api/knowledge';
 
 interface PropertyItem {
@@ -10,6 +10,94 @@ interface PropertyItem {
   order: number;
   field_type: string;
   display: string;
+  targetClassCode?: string;
+}
+
+// 当前后端/抽取使用新格式 node_classes / relation_templates；
+// 页面内部仍沿用旧版单节点编辑模型（code/name/properties/relations），
+// 这里做双向映射，旧格式（node_label/node_name/properties[field_type]）也兼容读取。
+interface PageModel {
+  code: string;
+  name: string;
+  properties: PropertyItem[];
+  relations: PropertyItem[];
+}
+
+function stripModelSuffix(name: string): string {
+  return (name || '').replace(/\s*图谱模型\s*$/, '').trim() || name || '';
+}
+
+function toPageModel(payload: any): PageModel {
+  const nc = Array.isArray(payload?.node_classes) ? payload.node_classes[0] : null;
+  if (nc) {
+    const properties: PropertyItem[] = (nc.properties || []).map((p: any) => ({
+      name: p.label || p.name || p.id || '',
+      code: p.id || p.code || '',
+      order: p.order,
+      field_type: p.type || 'string',
+      display: p.display || '展示',
+    }));
+    const relations: PropertyItem[] = (payload.relation_templates || []).map((r: any) => ({
+      name: r.relationName || r.relation_name || r.relationCode || r.relation_code || '',
+      code: r.relationCode || r.relation_code || '',
+      order: r.order,
+      field_type: 'relation',
+      display: '展示',
+      targetClassCode: r.targetClassCode || r.target_class_code || '',
+    }));
+    return {
+      code: nc.classCode || nc.class_code || '',
+      name: nc.className || nc.class_name || '',
+      properties,
+      relations,
+    };
+  }
+  // 旧格式兼容
+  const legacy: PropertyItem[] = (payload?.properties || []).map((p: any) => ({ ...p }));
+  return {
+    code: payload?.node_label || '',
+    name: payload?.node_name || '',
+    properties: legacy.filter(p => p.field_type !== 'relation'),
+    relations: legacy.filter(p => p.field_type === 'relation'),
+  };
+}
+
+function toPayload(payload: any, model: PageModel): any {
+  const nc = Array.isArray(payload?.node_classes) ? payload.node_classes[0] : null;
+  const next: any = { ...payload };
+  next.node_classes = [
+    {
+      ...(nc || {}),
+      classCode: model.code,
+      className: model.name,
+      properties: model.properties.map(p => {
+        const old = (nc?.properties || []).find((x: any) => (x.id || x.code) === p.code);
+        return {
+          ...(old || {}),
+          id: p.code,
+          label: p.name,
+          order: p.order,
+          type: p.field_type || 'string',
+          display: p.display || '展示',
+        };
+      }),
+    },
+  ];
+  next.relation_templates = model.relations.map(r => {
+    const old = (payload?.relation_templates || []).find((x: any) => (x.relationCode || x.relation_code) === r.code);
+    return {
+      ...(old || {}),
+      relationCode: r.code,
+      relationName: r.name,
+      sourceClassCode: model.code,
+      targetClassCode: r.targetClassCode || '',
+      order: r.order,
+    };
+  });
+  delete next.node_label;
+  delete next.node_name;
+  delete next.properties;
+  return next;
 }
 
 export function GraphTemplates() {
@@ -29,6 +117,11 @@ export function GraphTemplates() {
   
   const chartRef = useRef<HTMLDivElement>(null);
   const chartInstance = useRef<echarts.ECharts | null>(null);
+
+  const pageModel = useMemo<PageModel | null>(() => {
+    if (!selectedTemplate) return null;
+    return toPageModel(selectedTemplate.payload || {});
+  }, [selectedTemplate]);
 
   async function fetchTemplates() {
     setLoading(true);
@@ -61,11 +154,10 @@ export function GraphTemplates() {
 
   const openBasicEdit = () => {
     if (!selectedTemplate) return;
-    const payload = selectedTemplate.payload || {};
     setBasicMode('edit');
     basicForm.setFieldsValue({
       name: selectedTemplate.name,
-      code: payload.node_label || ''
+      code: pageModel?.code || ''
     });
     setIsBasicModalOpen(true);
   };
@@ -75,14 +167,22 @@ export function GraphTemplates() {
       const values = await basicForm.validateFields();
       if (basicMode === 'add') {
         const payload = {
-          node_label: values.code,
-          node_name: values.name,
-          properties: []
+          node_classes: [{
+            classCode: values.code,
+            className: stripModelSuffix(values.name),
+            properties: [],
+          }],
+          relation_templates: [],
         };
         await saveKnowledgeTemplate(values.name, 'graph', payload);
         message.success('新增成功');
       } else {
-        const payload = { ...selectedTemplate.payload, node_label: values.code, node_name: values.name };
+        const model = pageModel || { code: '', name: '', properties: [], relations: [] };
+        const payload = toPayload(selectedTemplate.payload || {}, {
+          ...model,
+          code: values.code,
+          name: stripModelSuffix(values.name),
+        });
         await saveKnowledgeTemplate(values.name, 'graph', payload);
         message.success('基本信息修改成功');
       }
@@ -97,14 +197,14 @@ export function GraphTemplates() {
   const openFullNodeEditor = () => {
     if (!selectedTemplate) return;
     const payload = selectedTemplate.payload || {};
-    const props = payload.properties || [];
+    const model = pageModel || { code: '', name: '', properties: [], relations: [] };
     const promptConfig = payload.prompt_config || {};
     setEditingItem({ type: 'full_node' });
     itemForm.setFieldsValue({
       name: selectedTemplate.name,
-      code: payload.node_label || '',
-      node_properties: props.filter((p: any) => p.field_type !== 'relation'),
-      node_relations: props.filter((p: any) => p.field_type === 'relation'),
+      code: model.code,
+      node_properties: model.properties,
+      node_relations: model.relations,
       prompt_system: promptConfig.system || '',
       prompt_instruction: promptConfig.instruction || '',
       few_shot_examples: promptConfig.few_shot_examples || [],
@@ -114,8 +214,9 @@ export function GraphTemplates() {
 
   const openPropOrRelEditor = (idx: number, propType: 'property' | 'relation') => {
     if (!selectedTemplate) return;
-    const payload = selectedTemplate.payload || { properties: [] };
-    const prop = payload.properties[idx];
+    const model = pageModel || { code: '', name: '', properties: [], relations: [] };
+    const list = propType === 'relation' ? model.relations : model.properties;
+    const prop = list[idx];
     setEditingItem({ type: propType, index: idx });
     itemForm.setFieldsValue(prop);
     setIsItemModalOpen(true);
@@ -135,17 +236,27 @@ export function GraphTemplates() {
   const handleItemOk = async () => {
     try {
       const values = await itemForm.validateFields();
-      const currentPayload = selectedTemplate.payload || { properties: [] };
-      let payloadToSave = { ...currentPayload };
-      if (!payloadToSave.properties) payloadToSave.properties = [];
+      const currentPayload = selectedTemplate.payload || {};
+      const model = toPageModel(currentPayload);
+      let payloadToSave: any = currentPayload;
 
       let templateNameToSave = selectedTemplate.name;
 
       if (editingItem?.type === 'full_node') {
         templateNameToSave = values.name;
-        payloadToSave.node_label = values.code;
-        payloadToSave.node_name = values.name;
-        payloadToSave.properties = [...(values.node_properties || []), ...(values.node_relations || [])];
+        const existingProps = model.properties;
+        const existingRels = model.relations;
+        model.code = values.code;
+        model.name = stripModelSuffix(values.name);
+        model.properties = (values.node_properties || []).map((p: any) => {
+          const old = existingProps.find(x => x.code === p.code);
+          return { ...(old || {}), ...p, field_type: p.field_type || 'string', display: p.display || '展示' };
+        });
+        model.relations = (values.node_relations || []).map((r: any) => {
+          const old = existingRels.find(x => x.code === r.code);
+          return { ...(old || {}), ...r, field_type: 'relation', display: r.display || '展示' };
+        });
+        payloadToSave = toPayload(currentPayload, model);
         // Build prompt_config
         const promptConfig: Record<string, unknown> = {};
         if (values.prompt_system?.trim()) promptConfig.system = values.prompt_system.trim();
@@ -161,10 +272,14 @@ export function GraphTemplates() {
           delete payloadToSave.prompt_config;
         }
       } else if ((editingItem?.type === 'property' || editingItem?.type === 'relation') && editingItem.index !== undefined) {
-        payloadToSave.properties[editingItem.index] = {
-          ...payloadToSave.properties[editingItem.index],
-          ...values
-        };
+        if (editingItem.type === 'relation') {
+          const old = model.relations[editingItem.index] || {};
+          model.relations[editingItem.index] = { ...old, ...values, field_type: 'relation' };
+        } else {
+          const old = model.properties[editingItem.index] || {};
+          model.properties[editingItem.index] = { ...old, ...values };
+        }
+        payloadToSave = toPayload(currentPayload, model);
       }
 
       await saveKnowledgeTemplate(templateNameToSave, 'graph', payloadToSave);
@@ -186,8 +301,11 @@ export function GraphTemplates() {
     
     chartInstance.current = echarts.init(chartRef.current);
     
-    const payload = selectedTemplate.payload || { properties: [] };
-    const properties: PropertyItem[] = payload.properties || [];
+    const model = pageModel || { code: '', name: '', properties: [], relations: [] };
+    const spokes = [
+      ...model.properties.map((p, i) => ({ ...p, __kind: 'property', __index: i })),
+      ...model.relations.map((r, i) => ({ ...r, __kind: 'relation', __index: i })),
+    ];
     const rootName = selectedTemplate.name || '未命名节点';
 
     const eNodes: any[] = [
@@ -203,8 +321,8 @@ export function GraphTemplates() {
 
     const eLinks: any[] = [];
 
-    properties.forEach((p, idx) => {
-      const isRelation = p.field_type === 'relation';
+    spokes.forEach((p, idx) => {
+      const isRelation = p.__kind === 'relation';
       
       // 关系：菱形 (diamond), 柔和黄绿色 或 柔和紫色
       // 属性：圆角矩形 (roundRect), 柔和蓝色
@@ -272,8 +390,8 @@ export function GraphTemplates() {
           openFullNodeEditor();
         } else if (nodeId.startsWith('prop_')) {
           const idx = parseInt(nodeId.split('_')[1], 10);
-          const isRelation = properties[idx].field_type === 'relation';
-          openPropOrRelEditor(idx, isRelation ? 'relation' : 'property');
+          const item = spokes[idx];
+          if (item) openPropOrRelEditor(item.__index, item.__kind as 'property' | 'relation');
         }
       }
     });
@@ -285,7 +403,7 @@ export function GraphTemplates() {
       chartInstance.current?.dispose();
       chartInstance.current = null;
     };
-  }, [selectedTemplate]);
+  }, [selectedTemplate, pageModel]);
 
   // 构建 Tree 数据
   const [queryName, setQueryName] = useState('');
@@ -604,6 +722,15 @@ export function GraphTemplates() {
                   </Form.Item>
                 </Col>
               </Row>
+              {editingItem?.type === 'relation' && (
+                <Form.Item
+                  name="targetClassCode"
+                  label="目标节点类别 (可选)"
+                  tooltip="关系指向的节点类型编码，如 Symptom / Drug / Check；留空表示不限"
+                >
+                  <Input placeholder="如 Symptom / Drug / Check" />
+                </Form.Item>
+              )}
             </>
           )}
         </Form>
