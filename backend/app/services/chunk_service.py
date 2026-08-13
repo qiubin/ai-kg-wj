@@ -7,7 +7,7 @@ from app.parsing.base import normalize_noise  # noqa: F401  (re-exported for cal
 
 # Bumped whenever the chunking algorithm changes materially; task_service
 # uses it to detect stale chunk sets produced by an older chunker.
-CHUNKER_VERSION = 3
+CHUNKER_VERSION = 4
 
 
 @dataclass
@@ -36,6 +36,14 @@ _HEADING_PATTERN = re.compile(
 _MAX_HEADING_LEN = 60
 # Heading lines must not end like a sentence (list items often do).
 _SENTENCE_END_RE = re.compile(r"[。！？；;]$")
+# Sentence-final punctuation anywhere in a heading line marks body text
+# ("0万人。年20"), never a section title.
+_MID_SENTENCE_END_RE = re.compile(r"[。！？；;]")
+# A line starting with a bare digit immediately followed by CJK/letter is
+# almost always a text-layer fragment ("0多万人因烟草失去生命,10预计…"),
+# not a numbered heading; real headings separate the number from the label
+# ("1.3.5 过量饮酒", "1 生活方式干预", "第三章 诊断").
+_BARE_DIGIT_CJK_RE = re.compile(r"^[0-9]+[\u4e00-\u9fff\u3040-\u30ffA-Za-z]")
 # Multi-dot numbered headings ("1.3.5 过量饮酒") are almost always real
 # headings, while single-dot numbered lines are often list items.
 _MULTI_DOT_RE = re.compile(r"^[0-9]+(\.[0-9]+)+")
@@ -101,6 +109,19 @@ def looks_like_heading(text: str) -> bool:
     stripped = str(text).strip()
     if not stripped or len(stripped) > _MAX_HEADING_LEN:
         return False
+    # Fragments of body text ("0万人。年20") contain sentence-final
+    # punctuation mid-line; real headings never do.
+    if _MID_SENTENCE_END_RE.search(stripped):
+        return False
+    # "0多万人因烟草失去生命,10预计…" starts mid-sentence: a bare digit
+    # glued to CJK/letter is not a numbered label.
+    if _BARE_DIGIT_CJK_RE.match(stripped):
+        return False
+    # Numbered headings never read like a sentence ("50.9岁)的分析显示,与
+    # 正常血压相比…"): a clause comma inside a digit-led line is body text.
+    # "1、概述" uses 、 and "1 生活方式干预" has no comma, so both stay.
+    if stripped[0].isdigit() and ("，" in stripped or "," in stripped):
+        return False
     return len(_WORD_CHAR_RE.findall(stripped)) >= 2
 
 
@@ -109,10 +130,28 @@ def heading_key(text: str) -> str:
     return re.sub(r"\s+", "", str(text)).lower()
 
 
-# Sentence/paragraph ends (strong) and mid-sentence commas (weak) used by
-# _sliding_window to cut at semantic boundaries instead of mid-word.
-_STRONG_BOUNDARY_RE = re.compile(r"[。！？；;\n]")
-_WEAK_BOUNDARY_RE = re.compile(r"[，、,.]")
+# Sentence ends are strong boundaries. A single line break inside a
+# paragraph is weak: CJK wraps anywhere, so cutting at every "\n" splits
+# words ("将增至每\n年200万人"). Only when neither sentence ends nor clause
+# punctuation are in range does the window cut at a line break.
+_STRONG_BOUNDARY_RE = re.compile(r"[。！？；;]")
+_WEAK_BOUNDARY_RE = re.compile(r"[，、,.\n]")
+
+
+def _splits_number(text: str, pos: int) -> bool:
+    """True when cutting right after `pos` would split a digit run."""
+    left = text[pos]
+    right = text[pos + 1] if pos + 1 < len(text) else ""
+    if left.isdigit() and right.isdigit():
+        return True
+    # Decimal point between digits ("1.24"): cutting at the dot separates
+    # the fractional part from the integer part.
+    return bool(
+        left == "."
+        and right.isdigit()
+        and pos > 0
+        and text[pos - 1].isdigit()
+    )
 
 
 class ChunkService:
@@ -131,13 +170,17 @@ class ChunkService:
                 blocks, doc_title, parsed.get("metadata") or {}, confirmed_headings
             )
             if chunks:
-                return chunks
+                return self._merge_small_fragments(chunks)
 
         text = parsed.get("markdown") or parsed.get("text") or ""
         pages = parsed.get("pages") or []
         if pages and len(pages) > 1:
-            return self._chunks_from_pages(pages, doc_title)
-        return self._chunks_from_text(text, doc_title, page_no=1, section_title=None, extra_metadata={})
+            return self._merge_small_fragments(self._chunks_from_pages(pages, doc_title))
+        return self._merge_small_fragments(
+            self._chunks_from_text(
+                text, doc_title, page_no=1, section_title=None, extra_metadata={}
+            )
+        )
 
     # ── blocks path (docling / docx structured output) ──
 
@@ -298,7 +341,10 @@ class ChunkService:
         def flush() -> None:
             if not buffer:
                 return
-            joined = "\n".join(buffer)
+            # Normalize the joined text once more so wrapped numbers split
+            # across block boundaries ("…8" + "0多万人…") merge back into
+            # "…80多万人…" before the window cuts at them.
+            joined = normalize_noise("\n".join(buffer))
             pieces = self._sliding_window(
                 joined, self.settings.chunk_size, self.settings.chunk_overlap
             )
@@ -626,13 +672,23 @@ class ChunkService:
                 segment = text[start : start + size]
                 # Prefer the LAST strong boundary (sentence/paragraph end)
                 # inside the second half of the window; fall back to a weak
-                # boundary (comma/space) in the last 40%. Only when neither
-                # exists does the window hard-cut (rare, overlap covers it).
+                # boundary (comma/line break) in the last 40%. Only when
+                # neither exists does the window hard-cut (rare, overlap
+                # covers it). Boundaries that would split a number are
+                # skipped so "1.24" / "2030" stay intact.
                 strong = [m.start() for m in _STRONG_BOUNDARY_RE.finditer(segment)]
                 weak = [m.start() for m in _WEAK_BOUNDARY_RE.finditer(segment)]
                 boundary = max(
-                    [p for p in strong if p >= size * 0.5]
-                    or [p for p in weak if p >= size * 0.6]
+                    [
+                        p
+                        for p in strong
+                        if p >= size * 0.5 and not _splits_number(segment, p)
+                    ]
+                    or [
+                        p
+                        for p in weak
+                        if p >= size * 0.6 and not _splits_number(segment, p)
+                    ]
                     or [-1]
                 )
                 if boundary >= 0:
@@ -642,3 +698,57 @@ class ChunkService:
                 break
             start = max(end - overlap, start + 1)
         return chunks
+
+    # Fragments shorter than this are merged back into a neighbour unless
+    # they are complete (sentence-final punctuation) or a real heading.
+    _MIN_FRAGMENT_LEN = 40
+    _FRAGMENT_END_EXEMPT = ("。", "！", "？", "；", ";", "%", "）", ")")
+
+    def _merge_small_fragments(self, chunks: list[ChunkDraft]) -> list[ChunkDraft]:
+        """Merge undersized incomplete text fragments into their neighbours.
+
+        Text-layer wrapping/interleaving leaves tiny fragments ("0万人。年20")
+        that are useless as standalone chunks; docling's HybridChunker does
+        the same via its merge_peers pass. Fragments are only merged when
+        they are short, incomplete (no sentence-final punctuation), not real
+        headings, and on the same page; tables and complete units are left
+        untouched.
+        """
+        if len(chunks) <= 1:
+            return chunks
+        merged: list[ChunkDraft] = []
+        for draft in chunks:
+            if draft.content_type == "table":
+                merged.append(draft)
+                continue
+            content = draft.content.strip()
+            if (
+                len(content) >= self._MIN_FRAGMENT_LEN
+                or content.endswith(self._FRAGMENT_END_EXEMPT)
+                or is_heading_line(content)
+            ):
+                merged.append(draft)
+                continue
+            # Try the previous chunk first; fall back to the next one.
+            target_index = len(merged) - 1
+            if (
+                target_index >= 0
+                and merged[target_index].content_type != "table"
+                and merged[target_index].page_no == draft.page_no
+            ):
+                prev = merged[target_index]
+                if not is_heading_line(prev.content.strip()):
+                    prev.content = (prev.content.rstrip() + "\n" + content).strip()
+                    continue
+            # The chunk right after the current draft in the original list.
+            next_index = len(merged) + 1
+            if (
+                next_index < len(chunks)
+                and chunks[next_index].content_type != "table"
+                and chunks[next_index].page_no == draft.page_no
+            ):
+                nxt = chunks[next_index]
+                nxt.content = (content + "\n" + nxt.content.lstrip()).strip()
+                continue
+            merged.append(draft)
+        return merged

@@ -64,7 +64,7 @@ class ParseRouter:
             )
         return "|".join(
             (
-                "parse-router-v3",
+                "parse-router-v4",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",

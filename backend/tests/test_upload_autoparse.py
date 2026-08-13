@@ -51,7 +51,7 @@ class UploadAutoParseTest(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(current["chunk_count"], 0)
             chunks = service.get_chunks(doc["id"])
             self.assertEqual(len(chunks), current["chunk_count"])
-            self.assertEqual(chunks[0]["metadata"]["chunker_version"], 3)
+            self.assertEqual(chunks[0]["metadata"]["chunker_version"], 4)
 
     async def test_duplicate_start_does_not_spawn_second_task(self):
         with tempfile.TemporaryDirectory() as tmp:

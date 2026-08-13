@@ -17,7 +17,11 @@ from app.core.config import Settings
 from app.parsing.base import BLOCK_HEADING, BLOCK_TEXT
 from app.parsing.fitz_engine import FitzEngine, FitzUnsuitableError
 from app.parsing.router import ParseRouter
-from app.services.chunk_service import ChunkService, is_heading_line
+from app.services.chunk_service import (
+    ChunkDraft,
+    ChunkService,
+    is_heading_line,
+)
 
 
 def make_settings(root: Path) -> Settings:
@@ -299,11 +303,65 @@ class ChunkServiceV3Test(unittest.TestCase):
         sections = [d.section_title for d in drafts if d.content_type == "text"]
         self.assertEqual(sections, ["1 生活方式干预"])
 
-    def test_chunker_version_is_3(self):
+    def test_chunker_version_in_metadata(self):
         blocks = [{"type": "text", "text": "正文内容。", "page_no": 1}]
         drafts = self.chunker.build_chunks({"blocks": blocks}, doc_title="指南")
-        self.assertEqual(drafts[0].metadata["chunker_version"], 3)
+        self.assertEqual(drafts[0].metadata["chunker_version"], 4)
 
+
+    def test_text_layer_fragments_are_not_headings(self):
+        for sample in [
+            "0多万人因烟草失去生命,10预计到2030年将增至每",
+            "0万人。年20",
+            "8岁以上人群高血压的知晓率、1治疗率和控制率分别",
+        ]:
+            self.assertFalse(is_heading_line(sample), sample)
+        # Real numbered headings keep working, including no-space multi-dot
+        # labels ("1.3.5过量饮酒") seen in guideline text layers.
+        self.assertTrue(is_heading_line("1.3.5 过量饮酒"))
+        self.assertTrue(is_heading_line("1.3.5过量饮酒"))
+        self.assertTrue(is_heading_line("1 生活方式干预"))
+        self.assertTrue(is_heading_line("第三章 诊断"))
+
+    def test_fragment_headings_are_demoted_to_content(self):
+        blocks = [
+            {"type": "heading", "text": "1 生活方式干预", "page_no": 3},
+            {"type": "heading", "text": "0多万人因烟草失去生命,10预计到2030年将增至每", "page_no": 3},
+            {"type": "text", "text": "每年有超过100多万人因烟草失去生命,预计到2030年将增至每年200万人。", "page_no": 3},
+        ]
+        drafts = self.chunker.build_chunks({"blocks": blocks}, doc_title="报告")
+        sections = {d.section_title for d in drafts}
+        self.assertIn("1 生活方式干预", sections)
+        self.assertNotIn("0多万人因烟草失去生命,10预计到2030年将增至每", sections)
+        contents = "".join(d.content for d in drafts)
+        self.assertIn("0多万人因烟草失去生命,10预计到2030年将增至每", contents)
+
+    def test_small_fragments_merge_into_neighbor(self):
+        frag = ChunkDraft(
+            content="0万人。年20", page_no=3, section_title="1 总论"
+        )
+        main = ChunkDraft(
+            content="我国每年有超过100多万人因烟草失去生命,预计到2030年将增至每年200万人。",
+            page_no=3,
+            section_title="1 总论",
+        )
+        merged = self.chunker._merge_small_fragments([main, frag])
+        self.assertEqual(len(merged), 1)
+        self.assertIn("0万人。年20", merged[0].content)
+
+    def test_sliding_window_avoids_mid_number_cuts(self):
+        # The only candidate boundary is the dot inside "1.24"; cutting there
+        # would split the number, so the window hard-cuts past it instead.
+        text = "字" * 60 + "1.24" + "字" * 120
+        pieces = ChunkService._sliding_window(text, 100, 20)
+        self.assertIn("1.24", pieces[0])
+
+    def test_sliding_window_prefers_clause_over_line_break(self):
+        # "将增至每\n年200万人" wraps mid-word; the window must skip the
+        # line break and cut at the later clause boundary (，) instead.
+        text = "字" * 50 + "预计到2030年将增至每\n年200万人,这个数字仍在增长" + "字" * 200
+        pieces = ChunkService._sliding_window(text, 100, 20)
+        self.assertIn("每\n年200万人", pieces[0])
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,12 +42,21 @@ _CN_HEADING_PATTERN = re.compile(
 _MAX_HEADING_LEN = 60
 # Block font size >= page median * this ratio is treated as a heading.
 _HEADING_FONT_RATIO = 1.2
+# Lines whose baselines are within this many points belong to the same
+# visual line (digit spans carry a small baseline offset from the body
+# font, e.g. "100" extracted as "1"@y+1.7 + "0多万人…"@y).
+_BASELINE_TOLERANCE = 6.0
 # Share of pages that may be two-column before the whole document is
 # considered unsuitable for the text-layer fast path. Below the bound the
 # dropped pages are almost always reference/committee sections (their
 # content is filtered by the chunker anyway); a truly two-column body
 # exceeds the bound and falls back to Docling.
 _MAX_TWO_COLUMN_PAGES_RATIO = 0.3
+# Bare number immediately followed by CJK/letter ("0多万人因烟草失去生
+# 命,10预计…", "204a5.1") marks a text-layer fragment, not a numbered
+# heading; real headings separate number from label ("1.3.5 过量饮酒",
+# "1 生活方式干预", "第三章 诊断").
+_BARE_DIGIT_CJK_RE = re.compile(r"^[0-9]+[\u4e00-\u9fff\u3040-\u30ffA-Za-z]")
 
 
 class FitzUnsuitableError(RuntimeError):
@@ -178,6 +187,9 @@ class FitzEngine(ParseEngine):
                 is_heading = (
                     len(first_line) <= _MAX_HEADING_LEN
                     and bool(_CN_HEADING_PATTERN.match(first_line))
+                    # Bare "0多万人…" fragments start mid-sentence, not with
+                    # a real numbered label; they must stay body text.
+                    and not _BARE_DIGIT_CJK_RE.match(first_line)
                 )
             out.append(
                 ParseBlock(
@@ -201,8 +213,10 @@ class FitzEngine(ParseEngine):
         Text-layer spacing artifacts are normalized ("1 . 3 . 5" -> "1.3.5")
         so downstream heading detection and retrieval see clean text.
         Cover/DOI/header areas often break one visual line into many
-        single-character lines ("2\n0\n2\n4年修订版"); lines on the same
-        baseline (within 6px) are merged back into one line.
+        single-character lines ("2\n0\n2\n4年修订版"). Lines whose
+        baselines are within tolerance are clustered into one visual line
+        and re-ordered by x, so kerned digit runs keep their reading order
+        instead of being appended in y-order.
         Returns (text, block_median_font_size). Empty text yields ("", 0).
         """
         lines = raw.get("lines", [])
@@ -230,19 +244,23 @@ class FitzEngine(ParseEngine):
         if not raw_lines:
             return "", 0.0
         raw_lines.sort(key=lambda item: (item[0], item[1]))
-        merged: list[str] = []
-        current_baseline: float | None = None
-        current_parts: list[str] = []
+        # Cluster lines into visual lines by baseline, then restore the
+        # within-line reading order by x position: kerned digit runs carry
+        # a small baseline offset ("100" extracted as "1"@x44 + "0"@x49 +
+        # "0多万人…"@x54) and would otherwise be appended in y-order,
+        # corrupting the text ("0多万人…,10预计…" instead of "100多万人…").
+        clusters: list[list[tuple[float, float, str]]] = []
         for baseline, x0, text, _ in raw_lines:
-            if current_baseline is not None and abs(baseline - current_baseline) <= 6:
-                current_parts.append(text)
+            if clusters and abs(baseline - clusters[-1][-1][0]) <= _BASELINE_TOLERANCE:
+                clusters[-1].append((baseline, x0, text))
             else:
-                if current_parts:
-                    merged.append(normalize_noise("".join(current_parts)))
-                current_baseline = baseline
-                current_parts = [text]
-        if current_parts:
-            merged.append(normalize_noise("".join(current_parts)))
+                clusters.append([(baseline, x0, text)])
+        merged: list[str] = []
+        for cluster in clusters:
+            cluster.sort(key=lambda item: (item[1], item[0]))
+            line_text = "".join(item[2] for item in cluster)
+            if line_text.strip():
+                merged.append(normalize_noise(line_text))
         block_median = statistics.median(sizes) if sizes else page_median
         return "\n".join(part for part in merged if part), block_median
 

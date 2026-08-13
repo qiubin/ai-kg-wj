@@ -25,6 +25,10 @@ BLOCK_LIST = "list"
 # PDF text layers kern digits apart ("2 0 2 4", "1 . 2 4") and pad CJK runs
 # with spaces ("《 中国 … 》"); both wreck lexical retrieval downstream.
 _DIGIT_SPACE_RE = re.compile(r"(?<=[\d.]) (?=[\d.])")
+# PDF text layers also wrap numbers across line breaks ("8\n0", "2\n0\n3\n0")
+# when a digit lands at the end of a line; these survive the space-only
+# merge above and later become mid-number cut points.
+_DIGIT_NEWLINE_RE = re.compile(r"(?<=\d)\n(?=\d)")
 _CJK_CLASS = "\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af"
 _CJK_PUNCT = "\u3000-\u303f\uff00-\uffef《》「」『』〈〉（）〔〕"
 _CJK_SPACE_RE = re.compile(
@@ -36,11 +40,13 @@ def normalize_noise(text: str) -> str:
     """Undo PDF text-layer spacing artifacts without touching real content."""
     text = str(text).replace("\r\n", "\n").replace("\r", "\n")
     # Merge spaced digits/decimals until stable: "2 0 2 4" -> "2024",
-    # "1 . 2 4" -> "1.24". Long runs collapse one space per pass.
+    # "1 . 2 4" -> "1.24", "8\n0" -> "80". Long runs collapse one break per
+    # pass; paragraph breaks ("\n\n") are never digit-adjacent so they stay.
     previous = None
     while previous != text:
         previous = text
         text = _DIGIT_SPACE_RE.sub("", text)
+        text = _DIGIT_NEWLINE_RE.sub("", text)
     text = _CJK_SPACE_RE.sub("", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)

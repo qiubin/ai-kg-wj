@@ -51,6 +51,17 @@ class NormalizeNoiseTest(unittest.TestCase):
         self.assertFalse(is_noise("高血压"))
 
 
+    def test_merges_digits_across_line_breaks(self):
+        # Wrapped numbers ("8\n0", "2\n0\n3\n0") are merged back into one
+        # run so the sliding window never cuts inside them.
+        self.assertEqual(
+            normalize_noise("每年有超过8\n0多万人"), "每年有超过80多万人"
+        )
+        self.assertEqual(normalize_noise("预计到2\n0\n3\n0年"), "预计到2030年")
+        # Paragraph breaks are never digit-adjacent, so they stay.
+        self.assertEqual(normalize_noise("第1章\n\n2节"), "第1章\n\n2节")
+
+
 class HeadingDetectionTest(unittest.TestCase):
     def test_heading_line_patterns(self):
         self.assertTrue(is_heading_line("1.3.5 过量饮酒"))
