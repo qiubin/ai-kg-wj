@@ -98,6 +98,13 @@ class Settings(BaseSettings):
     llm_retrieval_group_fields: int = 6
     llm_retrieval_max_context_chars: int = 10000
     llm_extract_max_tokens: int = 2560
+    # Graph entity identification slices the document into small segments
+    # (one LLM call per segment, names merged afterwards). Slicing covers the
+    # whole document instead of only the top-K retrieved chunks, which raises
+    # recall for long multi-section guidelines and keeps each call small.
+    llm_graph_identify_segment_chars: int = 8000
+    # Entity-dense slices can list hundreds of names; 2048 tokens truncates.
+    llm_graph_identify_max_tokens: int = 4096
     # Entity-level knowledge extraction: a field is sent to the LLM only when
     # the retrieved evidence chunks actually mention the entity. Fields with
     # no entity-scoped evidence would return empty strings anyway; pruning

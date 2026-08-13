@@ -143,7 +143,15 @@ class LLMClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        if self.settings.llm_disable_thinking and "seed-2" in (model or self.model_for()).lower():
+        # Disable reasoning for models that support the `thinking` field when
+        # LLM_DISABLE_THINKING=true. This covers both Doubao Seed 2.x and
+        # DeepSeek V4: with reasoning enabled, long extraction prompts (10k
+        # char evidence) can take 10+ minutes per call; disabled they finish
+        # in seconds. Unsupported models simply ignore the field.
+        model_name = (model or self.model_for()).lower()
+        if self.settings.llm_disable_thinking and (
+            "seed-2" in model_name or "deepseek" in model_name
+        ):
             payload["thinking"] = {"type": "disabled"}
         if json_schema is not None:
             payload["response_format"] = {"type": "json_schema", "json_schema": json_schema}

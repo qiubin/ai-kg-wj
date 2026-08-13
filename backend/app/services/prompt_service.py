@@ -49,8 +49,8 @@ DEFAULT_GRAPH_INSTRUCTION = (
     '{"nodes": [{"label": "<实体类型>", "name": "<实体名称>"}], '
     '"relationships": [{"start": "<起始实体名>", "type": "<关系类型>", "end": "<目标实体名>"}]}\n\n'
     "要求：\n"
-    "- label 必须是给定的实体类型之一\n"
-    "- type 必须是给定的关系类型之一\n"
+    "- label 必须使用实体类型定义中括号内的英文编码（如 Disease），禁止使用中文名称（如 疾病）\n"
+    "- type 必须使用关系类型定义中括号内的英文编码（如 HAS_SYMPTOM），禁止使用中文名称（如 症状）\n"
     "- relationships 中的 start/end 必须是 nodes 中已列出的实体名称\n"
     "- 不要提取文档中未明确提及的实体或关系\n"
 )

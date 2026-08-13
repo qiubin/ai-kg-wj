@@ -32,6 +32,185 @@ from app.templating import (
 
 logger = logging.getLogger("zoe-cdss")
 
+# ── graph output normalization ──────────────────────────────────────────────
+# The LLM frequently mixes className ("疾病") with classCode ("Disease") and
+# free-form Chinese relation names ("检查") with codes ("RECOMMEND_CHECK").
+# These maps canonicalize such output to the codes used by graph templates so
+# one entity type never splits into multiple labels (疾病/Disease duplicates)
+# and relations stay addressable by their template codes.
+
+GRAPH_LABEL_ALIASES: dict[str, str] = {
+    "疾病": "Disease",
+    "症状": "Symptom",
+    "药品": "Drug",
+    "药物": "Drug",
+    "检查": "Check",
+    "检查项目": "Check",
+    "检验": "LabCheck",
+    "检验项目": "LabCheck",
+    "治疗项目": "Treatment",
+    "治疗方法": "Treatment",
+    "治疗手段": "Treatment",
+    "生活方式干预": "Treatment",
+    "手术项目": "Operation",
+    "并发症": "Complication",
+    "临床指南": "CLINICAL_GUIDELINES",
+    "评估": "EVALUATION_FORM",
+    "评估表单": "EVALUATION_FORM",
+    "量表": "EVALUATION_FORM",
+    "疗程管理": "TREATMENT_MANAGEMENT",
+    "生命体征": "VITAL_SIGNS",
+    "影像学表现": "Imageology",
+    "检查方案": "EXAM_PLAN",
+    "治疗方案": "TREATMENT_PALN",
+    "质控任务规则": "QUALITY_CONTROL_RULES",
+    "填报指标": "FILL_INDICATORS",
+    "诊断入组规则": "DIAGNOSIS_RULES",
+    "诊断依据": "DIAGNOSTIC_CRITERIA",
+    "诊断ICD-10": "ICD10",
+    "手术ICD-9": "ICD9",
+    "中药处方": "TcmPrescription",
+    "中医证型": "TcmSyndrome",
+    "别名": "Alias",
+    "人群": "Crowd",
+    "发病部位": "Part",
+    "科室": "Department",
+    "药品分类": "DrugClass",
+    "相关疾病": "RelatedDisease",
+    "图谱节点标签": "NODE",
+}
+
+GRAPH_RELATION_ALIASES: dict[str, str] = {
+    "别名": "ALIAS_IS",
+    "ICD10诊断项": "HAS_ICD10",
+    "并发症": "DISEASE_HAS_COMPLICATION",
+    "症状": "HAS_SYMPTOM",
+    "生命体征": "DISEASE_HAS_VITAL_SIGNS",
+    "检查": "RECOMMEND_CHECK",
+    "检验": "RECOMMEND_LAB_CHECK",
+    "药品": "HAS_DRUG",
+    "药物": "HAS_DRUG",
+    "治疗项目": "RECOMMEND_TREATMENT",
+    "治疗方法": "RECOMMEND_TREATMENT",
+    "治疗手段": "RECOMMEND_TREATMENT",
+    "手术项目": "RECOMMEND_OPERATION",
+    "疗程管理": "DISEASE_HAS_TREATMENT_MANAGEMENT",
+    "中药处方": "TCM_PRESCRIPTION_IS",
+    "检查方案": "DISEASE_HAS_EXAM_PLAN",
+    "治疗方案": "DISEASE_HAS_TREATMENT_PALN",
+    "质控任务规则": "DISEASE_HAS_QUALITY_CONTROL_RULES",
+    "填报指标": "DISEASE_HAS_FILL_INDICATORS",
+    "诊断入组规则": "DISEASE_HAS_DIAGNOSIS_RULES",
+    "评估表单": "DISEASE_HAS_EVALUATION_FORM",
+    "评估": "DISEASE_HAS_EVALUATION_FORM",
+    "临床指南": "DISEASE_HAS_CLINICAL_GUIDELINES",
+    "影像学表现": "DISEASE_HAS_IMAGEOLOGY",
+    "相关危险因素": "DISEASE_HAS_RISK_FACTOR",
+    "致病因素": "DISEASE_HAS_RISK_FACTOR",
+}
+
+
+def _code_of(item: dict[str, Any], *keys: str) -> str:
+    """First non-empty value among keys, stripped."""
+    for key in keys:
+        value = item.get(key)
+        if value:
+            return str(value).strip()
+    return ""
+
+
+def build_graph_normalization_maps(
+    node_classes: list[dict[str, Any]],
+    relation_templates: list[dict[str, Any]],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build className→classCode / relationName→relationCode maps.
+
+    Template definitions win over the built-in aliases; the aliases fill the
+    gaps for classes/relations the current template does not declare.
+    """
+    label_map: dict[str, str] = {}
+    for nc in node_classes:
+        code = _code_of(nc, "classCode", "class_code", "code", "label")
+        name = _code_of(nc, "className", "class_name", "name")
+        if code:
+            label_map[code] = code
+            if name:
+                label_map.setdefault(name, code)
+    for name, code in GRAPH_LABEL_ALIASES.items():
+        label_map.setdefault(name, code)
+
+    rel_map: dict[str, str] = {}
+    for rt in relation_templates:
+        code = _code_of(rt, "relationCode", "relation_code", "code", "type")
+        name = _code_of(rt, "relationName", "relation_name", "name")
+        if code:
+            rel_map[code] = code
+            if name:
+                rel_map.setdefault(name, code)
+    for name, code in GRAPH_RELATION_ALIASES.items():
+        rel_map.setdefault(name, code)
+    return label_map, rel_map
+
+
+def normalize_graph_output(
+    node_classes: list[dict[str, Any]],
+    relation_templates: list[dict[str, Any]],
+    data: dict[str, Any],
+) -> dict[str, Any]:
+    """Canonicalize node labels / relation types in an LLM graph response.
+
+    Runs before merge/persist so the (label, name) dedup treats "疾病/高血压"
+    and "Disease/高血压" as the same node instead of creating duplicates.
+    """
+    label_map, rel_map = build_graph_normalization_maps(node_classes, relation_templates)
+
+    def normalize_label(value: Any) -> str:
+        label = str(value or "").strip()
+        return label_map.get(label, label)
+
+    def normalize_type(value: Any) -> str:
+        rel_type = str(value or "").strip()
+        if not rel_type:
+            return rel_type
+        if rel_type in rel_map:
+            return rel_map[rel_type]
+        # Hybrid forms the model sometimes emits: 并发症(DISEASE_HAS_COMPLICATION)
+        match = re.search(r"\(([A-Z][A-Z0-9_]*)\)\s*$", rel_type)
+        if match:
+            return match.group(1)
+        return rel_type
+
+    nodes: list[dict[str, Any]] = []
+    for node in data.get("nodes") or []:
+        if not isinstance(node, dict):
+            nodes.append(node)
+            continue
+        normalized = dict(node)
+        raw_label = str(normalized.get("label") or "").strip()
+        normalized["label"] = normalize_label(raw_label)
+        if normalized["label"] != raw_label:
+            logger.info("graph label normalized %r -> %r", raw_label, normalized["label"])
+        elif raw_label and raw_label not in label_map and node_classes:
+            # Only warn when the template defines the type system; the
+            # persist-time safety net has no template context and would
+            # otherwise flag every canonical code as unknown.
+            logger.warning("graph node label not in template/aliases, kept as-is: %r", raw_label)
+        nodes.append(normalized)
+
+    relationships: list[dict[str, Any]] = []
+    for rel in data.get("relationships") or []:
+        if not isinstance(rel, dict):
+            relationships.append(rel)
+            continue
+        normalized = dict(rel)
+        raw_type = str(normalized.get("type") or "").strip()
+        normalized["type"] = normalize_type(raw_type)
+        if normalized["type"] != raw_type:
+            logger.info("graph relation type normalized %r -> %r", raw_type, normalized["type"])
+        relationships.append(normalized)
+
+    return {"nodes": nodes, "relationships": relationships}
+
 
 class AdaptiveGate:
     """Dynamic concurrency gate.
@@ -1559,7 +1738,7 @@ class KnowledgeCenterService:
         chunks = self._retrieval_chunks(doc_id, text)
         retriever = EvidenceRetriever(chunks)
 
-        entities = await self._identify_graph_entities(retriever, node_classes, model)
+        entities = await self._identify_graph_entities(text, node_classes, model)
         # Resume support: entities already persisted for this doc (pending or
         # reviewed) are skipped, so a retry only re-runs failed segments.
         existing = self._existing_graph_entities(doc_id)
@@ -1627,52 +1806,65 @@ class KnowledgeCenterService:
 
     async def _identify_graph_entities(
         self,
-        retriever: EvidenceRetriever,
+        text: str,
         node_classes: list[dict[str, Any]],
         model: str,
     ) -> list[dict[str, str]]:
-        """List distinct entity names per node class (recall-first)."""
-        async def identify_one(nc: dict[str, Any]) -> list[dict[str, str]]:
-            class_code = str(
-                nc.get("classCode") or nc.get("class_code") or nc.get("code") or nc.get("label") or ""
-            ).strip()
-            class_name = str(
-                nc.get("className") or nc.get("class_name") or nc.get("name") or class_code
-            ).strip()
-            if not class_code:
-                return []
-            broad = FieldQuery(
-                class_code, class_name, "property",
-                f"{class_name} {class_code} 检查 检验 治疗 疾病 药物 名称 定义",
+        """List distinct entity names per node class (recall-first).
+
+        The document is sliced into small sections (see
+        ``llm_graph_identify_segment_chars``) and each slice is identified in
+        its own small, parallel LLM call; names are merged and deduplicated
+        afterwards. Slicing covers the whole document instead of only the
+        top-K retrieved chunks, which raises recall for long multi-section
+        guidelines and keeps every call small (fast, less truncation).
+        """
+        segments = [
+            segment
+            for segment in self._split_by_sections(
+                text, limit=self.settings.llm_graph_identify_segment_chars
             )
-            evidence = retriever.retrieve(broad, top_k=50)
-            source = build_evidence_text(
-                [broad], {class_code: evidence},
-                self.settings.llm_retrieval_max_context_chars,
-            )
-            system = (
-                "你是一个精确的中文医学知识图谱提取助手。你的任务是列出文档中出现的全部实体名称。\n"
-                "规则：\n"
-                "1. 只从原文中提取，名称与原文表述一致，不要改写\n"
-                "2. 去重，宁全勿漏\n"
-                "3. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
-            )
+            if segment and segment.strip()
+        ]
+
+        system = (
+            "你是一个精确的中文医学知识图谱提取助手。你的任务是列出文档片段中出现的全部实体名称。\n"
+            "规则：\n"
+            "1. 只从原文中提取，名称与原文表述一致，不要改写\n"
+            "2. 只列出属于该类型的实体名称，不要混入症状、检查项目、药物、不良反应等其他类型\n"
+            "3. 去重，宁全勿漏\n"
+            "4. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
+        )
+
+        async def identify_segment(
+            class_code: str, class_name: str, segment: str
+        ) -> list[str]:
             prompt = (
-                f"从下方文档证据中，列出所有属于「{class_name}」（{class_code}）类型的实体名称。"
-                f"如果文档包含多个，必须全部列出。\n\n"
+                f"从下方文档片段中，列出所有属于「{class_name}」（{class_code}）类型的实体名称。"
+                f"如果片段包含多个，必须全部列出。\n\n"
                 f'返回格式：{{"items": [{{"name": "实体名称"}}]}}\n\n'
-                f"文档证据：\n{source}"
+                f"文档片段：\n{segment}"
             )
-            async with self._llm_gate:
-                try:
-                    result_text = await self.llm._chat(
-                        prompt, system=system, model=model, temperature=0.0,
-                        max_tokens=2048, json_mode=True,
-                    )
-                except LLMTransientError:
-                    self._llm_gate.on_failure()
-                    raise
-            data = SchemaValidator.parse_llm_json(result_text)
+            try:
+                async with self._llm_gate:
+                    try:
+                        result_text = await self.llm._chat(
+                            prompt, system=system, model=model, temperature=0.0,
+                            max_tokens=self.settings.llm_graph_identify_max_tokens,
+                            json_mode=True,
+                        )
+                    except LLMTransientError:
+                        self._llm_gate.on_failure()
+                        raise
+                data = SchemaValidator.parse_llm_json(result_text)
+            except Exception as exc:
+                # One failed slice must not sink identification of the whole
+                # document; warn and continue with the remaining slices.
+                logger.warning(
+                    "graph entity identification failed class=%s slice_len=%s: %s",
+                    class_code, len(segment), exc,
+                )
+                return []
             candidates = data.get("items") or data.get("entities") or data.get("names") or []
             names: list[str] = []
             for candidate in candidates if isinstance(candidates, list) else []:
@@ -1682,10 +1874,40 @@ class KnowledgeCenterService:
                     name = str(candidate).strip()
                 if name:
                     names.append(name)
-            return [{"label": class_code, "name": n} for n in dict.fromkeys(names)]
+            return names
 
-        results = await self._gather_or_raise([identify_one(nc) for nc in node_classes])
-        entities = [entity for sub in results for entity in sub]
+        tasks: list[tuple[str, Any]] = []
+        for nc in node_classes:
+            class_code = str(
+                nc.get("classCode") or nc.get("class_code") or nc.get("code") or nc.get("label") or ""
+            ).strip()
+            class_name = str(
+                nc.get("className") or nc.get("class_name") or nc.get("name") or class_code
+            ).strip()
+            if not class_code:
+                continue
+            for segment in segments:
+                tasks.append((class_code, identify_segment(class_code, class_name, segment)))
+
+        results = await self._gather_bounded(
+            [coro for _, coro in tasks],
+            self.settings.llm_extract_max_concurrency,
+        )
+        names_by_class: dict[str, list[str]] = {}
+        for (class_code, _), result in zip(tasks, results):
+            if isinstance(result, BaseException):
+                logger.warning(
+                    "graph entity identification slice failed class=%s: %s",
+                    class_code, result,
+                )
+                continue
+            names_by_class.setdefault(class_code, []).extend(result)
+
+        entities = [
+            {"label": class_code, "name": name}
+            for class_code, names in names_by_class.items()
+            for name in dict.fromkeys(names)
+        ]
         if not entities:
             raise RuntimeError("LLM 图谱实体识别结果为空（不降级，请检查文档与提示词）")
         return entities
@@ -1738,6 +1960,10 @@ class KnowledgeCenterService:
                     json_mode=True, json_schema=compiled,
                 )
                 data = SchemaValidator.parse_llm_json(result_text)
+                # The model mixes className ("疾病") with classCode ("Disease")
+                # and Chinese relation names with codes; canonicalize before
+                # validation/merge so one type never splits into labels.
+                data = normalize_graph_output(node_classes, relation_templates, data)
             except LLMTransientError as exc:
                 # Network/rate-limit failures: transport retries are
                 # exhausted; shrink concurrency and fail fast (no repair).
@@ -1810,6 +2036,9 @@ class KnowledgeCenterService:
         return {"nodes": list(node_map.values()), "relationships": rels}
 
     def _persist_graph(self, doc_id: str, parsed: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        # Final safety net: canonicalize labels/types for any path that did
+        # not go through _llm_graph_segment (only built-in aliases apply here).
+        parsed = normalize_graph_output([], [], parsed)
         nodes = []
         relationships = []
         now = utc_now()
@@ -1915,12 +2144,12 @@ class KnowledgeCenterService:
             start = max(end - overlap, start + 1)
         return segments
 
-    def _split_by_sections(self, text: str) -> list[str]:
+    def _split_by_sections(self, text: str, limit: int | None = None) -> list[str]:
         """Split by markdown headings (## ...), merging small chapters so each
         segment stays under the per-call character budget. Chapters are kept
         whole whenever possible — cutting at heading boundaries preserves the
         semantic unit the template catalog maps to."""
-        limit = self.settings.llm_max_input_chars
+        limit = limit if limit else self.settings.llm_max_input_chars
         if len(text) <= limit:
             return [text]
         parts = re.split(r"(?=^##\s)", text, flags=re.MULTILINE)
