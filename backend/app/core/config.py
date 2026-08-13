@@ -8,7 +8,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 
 
 class Settings(BaseSettings):
-    app_name: str = "CDSS知识生产"
+    app_name: str = "专科知识生产"
     api_prefix: str = "/api"
     cors_origins: str = "http://localhost:5185,http://127.0.0.1:5185"
 
@@ -65,10 +65,10 @@ class Settings(BaseSettings):
     llm_connect_timeout_seconds: int = 10
     llm_pool_timeout_seconds: int = 10
     llm_write_timeout_seconds: int = 30
-    llm_read_timeout_seconds: int = 120
+    llm_read_timeout_seconds: int = 300
     # Total network attempts per call (initial + retries); 4xx except 429 are
     # never retried, 429 honours Retry-After, 5xx/network errors retry.
-    llm_network_retries: int = 1
+    llm_network_retries: int = 2
 
     # --- LLM extraction tuning (accuracy / speed) ---
     # 40000-char segments forced the model to emit near-max-length structured

@@ -68,6 +68,7 @@ async def extract_document(
     try:
         return await task_service.submit_extraction(
             doc_id=payload.doc_id,
+            doc_ids=payload.doc_ids or ([payload.doc_id] if payload.doc_id else []),
             knowledge_template_id=payload.knowledge_template_id,
             graph_template_id=payload.graph_template_id,
             knowledge_type=payload.knowledge_type,

@@ -1,8 +1,10 @@
 import asyncio
+import functools
 import hashlib
 import json
 import logging
 import re
+import threading
 import uuid
 from typing import Any, Callable
 
@@ -14,7 +16,7 @@ from app.clients.llm_client import (  # noqa: E501
 )
 from app.core.config import Settings
 from app.db.database import Database, utc_now
-from app.services.evidence_retrieval_service import (
+from app.services.evidence_retrieval_service_v2 import (
     EvidenceRetriever,
     FieldQuery,
     build_evidence_text,
@@ -92,6 +94,36 @@ class KnowledgeCenterService:
     degraded data is unreliable for CDSS knowledge production.
     """
 
+    # Merges of partially overlapping doc sets may finish in any order; the
+    # per-group lock serializes read-merge-rebuild so every rebuild is one
+    # whole group snapshot and the last job to finish wins deterministically.
+    _merge_locks: dict[str, "threading.Lock"] = {}
+    _merge_locks_guard = threading.Lock()
+
+    @classmethod
+    def _merge_group_lock(cls, merge_group: str) -> threading.Lock:
+        with cls._merge_locks_guard:
+            return cls._merge_locks.setdefault(merge_group, threading.Lock())
+
+    def _serialized_merge(method: Callable[..., Any]) -> Callable[..., Any]:
+        """Serialize `merge_documents` per merge group (decorator)."""
+
+        @functools.wraps(method)
+        def wrapper(
+            self: "KnowledgeCenterService", *args: Any, **kwargs: Any
+        ) -> Any:
+            template_id = kwargs.get("knowledge_template_id") or (
+                args[1] if len(args) > 1 else ""
+            )
+            knowledge_type = (
+                kwargs.get("knowledge_type") or (args[2] if len(args) > 2 else "9999")
+                or "9999"
+            )
+            with self._merge_group_lock(f"{template_id}:{knowledge_type}"):
+                return method(self, *args, **kwargs)
+
+        return wrapper
+
     def __init__(self, db: Database, settings: Settings, vector_service: Any = None):
         self.db = db
         self.settings = settings
@@ -110,6 +142,33 @@ class KnowledgeCenterService:
             max(1, self.settings.llm_extract_max_concurrency)
         )
         self.ensure_tables()
+
+    async def _gather_or_raise(self, coros: list[Any]) -> list[Any]:
+        """Gather every coroutine, waiting for all, then raise the first error.
+
+        Plain asyncio.gather raises immediately while the remaining tasks keep
+        running in the background; with return_exceptions=True nothing is
+        orphaned after this method returns.
+        """
+        results = await asyncio.gather(*coros, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return results
+
+    async def _gather_bounded(self, coros: list[Any], limit: int) -> list[Any]:
+        """Run coroutines in bounded batches to cap simultaneous tasks.
+
+        Entity-level extraction creates entities x field-groups tasks; batching
+        keeps the event loop and provider load bounded without changing the
+        existing adaptive LLM gate semantics.
+        """
+        limit = max(1, int(limit))
+        results: list[Any] = []
+        for start in range(0, len(coros), limit):
+            batch = coros[start : start + limit]
+            results.extend(await asyncio.gather(*batch, return_exceptions=True))
+        return results
 
     def ensure_tables(self) -> None:
         with self.db.connect() as conn:
@@ -203,6 +262,23 @@ class KnowledgeCenterService:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS knowledge_merged_items (
+                    id TEXT PRIMARY KEY,
+                    merge_group TEXT NOT NULL,
+                    merge_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content_json TEXT NOT NULL,
+                    source_doc_ids_json TEXT NOT NULL,
+                    source_count INTEGER NOT NULL DEFAULT 0,
+                    conflict_fields_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(merge_group, merge_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_merged_items_group ON knowledge_merged_items(merge_group, status);
                 """
             )
             # Ponytail migration: existing kg_nodes / kg_relationships predate the
@@ -220,6 +296,13 @@ class KnowledgeCenterService:
             if "knowledge_type" not in job_cols:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN knowledge_type TEXT DEFAULT '9999'")
             self._seed_default_templates(conn)
+            # Hot lookup paths for document-scoped queries and the merge layer.
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_items_doc ON knowledge_items(doc_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_items_template ON knowledge_items(template_id, knowledge_type)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_sections_kid ON knowledge_sections(knowledge_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_nodes_doc_status ON kg_nodes(doc_id, status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_relationships_doc_status ON kg_relationships(doc_id, status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_extraction_jobs_status ON knowledge_extraction_jobs(status, updated_at)")
 
     def _seed_default_templates(self, conn: Any) -> None:
         count = conn.execute("SELECT COUNT(*) FROM knowledge_templates").fetchone()[0]
@@ -525,7 +608,7 @@ class KnowledgeCenterService:
                     (job_id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, "running", "", now, now),
                 )
 
-        def progress(message: str) -> None:
+        def progress(message: str, percent: int | None = None) -> None:
             """Low-frequency progress update: persist job message + broadcast
             via WebSocket. Called once per completed entity/group, so the
             overhead (one UPDATE + one tiny broadcast) is negligible."""
@@ -537,13 +620,16 @@ class KnowledgeCenterService:
                     )
                 from app.core.notifier import notifier
                 loop = asyncio.get_running_loop()
-                loop.create_task(notifier.broadcast({
+                payload = {
                     "type": "extract_status",
                     "job_id": job_id,
                     "doc_id": doc_id,
                     "status": "extracting",
                     "message": message,
-                }))
+                }
+                if percent is not None:
+                    payload["progress"] = percent
+                loop.create_task(notifier.broadcast(payload))
             except RuntimeError:
                 pass
 
@@ -565,7 +651,7 @@ class KnowledgeCenterService:
                     progress=progress,
                 ))
 
-            results = await asyncio.gather(*tasks) if tasks else []
+            results = await self._gather_or_raise(tasks) if tasks else []
 
             knowledge_id = section_records = prop_records = None
             nodes, relationships = [], []
@@ -604,7 +690,7 @@ class KnowledgeCenterService:
         self, doc_id: str, title: str, knowledge_type: str,
         template_id: str, spec: dict[str, Any], text: str,
         content_hash: str, model: str,
-        progress: Callable[[str], None] | None = None,
+        progress: Callable[..., None] | None = None,
     ) -> tuple[str, list[dict[str, Any]], list[tuple[str, str, str]]]:
         """LLM knowledge extraction with cache + optional long-doc map-reduce.
 
@@ -636,7 +722,7 @@ class KnowledgeCenterService:
     async def _extract_graph_with_llm(
         self, doc_id: str, title: str, text: str, payload: dict[str, Any],
         graph_template_id: str, content_hash: str, model: str,
-        progress: Callable[[str], None] | None = None,
+        progress: Callable[..., None] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """LLM graph extraction with cache + optional long-doc map-reduce."""
         cache_key = self._cache_key("g", doc_id, graph_template_id, model, content_hash)
@@ -653,7 +739,7 @@ class KnowledgeCenterService:
     async def _llm_extract_knowledge(
         self, doc_id: str, text: str, spec: dict[str, Any], model: str,
         template_id: str | None = None,
-        progress: Callable[[str], None] | None = None,
+        progress: Callable[..., None] | None = None,
     ) -> dict[str, Any]:
         """Retrieve 2-3 focused chunks per field, then extract in small groups.
 
@@ -694,7 +780,11 @@ class KnowledgeCenterService:
             for index, item in enumerate(catalog)
         ]
         fields = [*prop_queries, *section_queries]
-        evidence = {field.field_id: retriever.retrieve(field, top_k) for field in fields}
+        content_top_k = min(6, max(3, self.settings.llm_retrieval_top_k + 2))
+        evidence = {}
+        for field in fields:
+            field_top_k = content_top_k if field.kind == "content" else top_k
+            evidence[field.field_id] = retriever.retrieve(field, field_top_k)
 
         # Document metadata is also retrieval-based instead of receiving the
         # whole document or an arbitrary prefix.
@@ -727,11 +817,13 @@ class KnowledgeCenterService:
         group_size = max(1, self.settings.llm_retrieval_group_fields)
         field_groups = [fields[index : index + group_size] for index in range(0, len(fields), group_size)]
 
+        if progress:
+            progress(f"knowledge field extraction starting ({len(field_groups)} groups)", 20)
         logger.info(
             "retrieval extraction doc=%s chunks=%s fields=%s groups=%s top_k=%s model=%s",
             doc_id, len(chunks), len(fields), len(field_groups), top_k, model,
         )
-        results = await asyncio.gather(*[
+        results = await self._gather_or_raise([
             self._extract_field_group(
                 group, evidence, template_payload, properties, catalog,
                 prop_ids, section_ids, model,
@@ -739,7 +831,7 @@ class KnowledgeCenterService:
             for group in field_groups
         ])
         if progress:
-            progress(f"知识字段抽取完成（{len(field_groups)} 组）")
+            progress(f"knowledge field extraction completed ({len(field_groups)} groups)", 60)
         parsed = self._merge_knowledge(results, section_ids, prop_ids)
 
         parsed["document_meta"] = document_meta
@@ -798,7 +890,7 @@ class KnowledgeCenterService:
     async def _llm_extract_entities(
         self, doc_id: str, text: str, spec: dict[str, Any], item_key: str, model: str,
         template_id: str | None = None,
-        progress: Callable[[str], None] | None = None,
+        progress: Callable[..., None] | None = None,
     ) -> dict[str, Any]:
         """Split the document into one knowledge item per entity.
 
@@ -851,7 +943,7 @@ class KnowledgeCenterService:
             doc_id, item_key, len(entities),
         )
         if progress:
-            progress(f"实体识别完成，共 {len(entities)} 个条目，开始逐条抽取")
+            progress(f"entity identification completed ({len(entities)} items)", 20)
 
         total = len(entities)
         done = 0
@@ -874,10 +966,14 @@ class KnowledgeCenterService:
                 result = None
             done += 1
             if progress:
-                progress(f"知识条目 {done}/{total}：{entity.get('name', '')}")
+                percent = 20 + int(50 * done / max(1, total))
+                progress(f"knowledge item {done}/{total}: {entity.get('name', '')}", percent)
             return result
 
-        item_results = await asyncio.gather(*[extract_one(entity) for entity in entities])
+        item_results = await self._gather_bounded(
+            [extract_one(entity) for entity in entities],
+            self.settings.llm_extract_max_concurrency,
+        )
         item_results = [result for result in item_results if result is not None]
         skipped = len(entities) - len(item_results)
         if skipped:
@@ -986,13 +1082,17 @@ class KnowledgeCenterService:
             fields.append(
                 FieldQuery(section_ids[index], section_labels[index], "content", f"{name} {base.query}")
             )
-        evidence = {field.field_id: retriever.retrieve(field, top_k) for field in fields}
+        content_top_k = min(6, max(3, self.settings.llm_retrieval_top_k + 2))
+        evidence = {}
+        for field in fields:
+            field_top_k = content_top_k if field.kind == "content" else top_k
+            evidence[field.field_id] = retriever.retrieve(field, field_top_k)
 
         group_size = max(1, self.settings.llm_retrieval_group_fields)
         field_groups = [
             fields[index : index + group_size] for index in range(0, len(fields), group_size)
         ]
-        results = await asyncio.gather(*[
+        results = await self._gather_or_raise([
             self._extract_field_group(
                 group, evidence, spec, properties, catalog,
                 prop_ids, section_ids, model,
@@ -1413,7 +1513,7 @@ class KnowledgeCenterService:
 
     async def _llm_extract_graph(
         self, doc_id: str, text: str, payload: dict[str, Any], model: str,
-        progress: Callable[[str], None] | None = None,
+        progress: Callable[..., None] | None = None,
     ) -> dict[str, Any]:
         """Retrieval-first graph extraction.
 
@@ -1444,7 +1544,7 @@ class KnowledgeCenterService:
             doc_id, len(node_classes), len(entities),
         )
         if progress:
-            progress(f"图谱实体识别完成，共 {len(entities)} 个，开始逐条抽取")
+            progress(f"graph entity identification completed ({len(entities)} items)", 20)
 
         total = len(entities)
         done = 0
@@ -1463,10 +1563,14 @@ class KnowledgeCenterService:
                 result = None
             done += 1
             if progress:
-                progress(f"图谱实体 {done}/{total}：{entity.get('name', '')}")
+                percent = 20 + int(50 * done / max(1, total))
+                progress(f"graph entity {done}/{total}: {entity.get('name', '')}", percent)
             return result
 
-        results = await asyncio.gather(*[extract_one(entity) for entity in entities])
+        results = await self._gather_bounded(
+            [extract_one(entity) for entity in entities],
+            self.settings.llm_extract_max_concurrency,
+        )
         results = [result for result in results if result is not None]
         skipped = len(entities) - len(results)
         if skipped:
@@ -1548,7 +1652,7 @@ class KnowledgeCenterService:
                     names.append(name)
             return [{"label": class_code, "name": n} for n in dict.fromkeys(names)]
 
-        results = await asyncio.gather(*[identify_one(nc) for nc in node_classes])
+        results = await self._gather_or_raise([identify_one(nc) for nc in node_classes])
         entities = [entity for sub in results for entity in sub]
         if not entities:
             raise RuntimeError("LLM 图谱实体识别结果为空（不降级，请检查文档与提示词）")
@@ -1996,9 +2100,166 @@ class KnowledgeCenterService:
             "kg_relationships": active_rels,
             "kg_pending_nodes": pending_nodes,
             "kg_pending_relationships": pending_rels,
+            "merged_knowledge_items": self.list_merged(page=page, page_size=page_size),
         }
 
     # ── graph template storage ──
+
+    @_serialized_merge
+    def merge_documents(
+        self,
+        doc_ids: list[str],
+        knowledge_template_id: str,
+        knowledge_type: str,
+    ) -> dict[str, Any]:
+        """Merge per-document knowledge items into one record per logical item.
+
+        Multi-document accuracy comes from provenance + conflict detection,
+        not from feeding every document into one giant prompt.  Property and
+        document-meta fields keep the first non-empty value in document order
+        and record conflicts; content sections are concatenated (duplicates
+        removed) so evidence from every source is preserved.
+        """
+        if not doc_ids:
+            raise ValueError("at least one document is required")
+        if not knowledge_template_id:
+            raise ValueError("knowledge_template_id is required for merging")
+        template = self.get_template(knowledge_template_id)
+        spec = self._pick_knowledge_spec(template["payload"], knowledge_type)
+        item_key = str(spec.get("item_key") or "").strip()
+
+        placeholders = ",".join("?" * len(doc_ids))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, doc_id, title, content_json FROM knowledge_items "
+                f"WHERE doc_id IN ({placeholders}) AND template_id = ?",
+                (*doc_ids, knowledge_template_id),
+            ).fetchall()
+
+        items_by_doc: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            items_by_doc.setdefault(row["doc_id"], []).append(dict(row))
+
+        merged: dict[str, dict[str, Any]] = {}
+
+        def merge_value(base: dict[str, str], incoming: dict[str, Any], conflicts: dict[str, list[str]], prefix: str) -> None:
+            for key, raw in (incoming or {}).items():
+                value = str(raw).strip() if raw is not None else ""
+                if not value:
+                    continue
+                existing = base.get(key)
+                if not existing:
+                    base[key] = value
+                elif existing != value:
+                    # Accumulate every distinct value so a third source with a
+                    # different value does not drop earlier conflict records.
+                    conflict_key = f"{prefix}.{key}" if prefix else str(key)
+                    seen = set(conflicts.get(conflict_key, [existing]))
+                    seen.add(value)
+                    conflicts[conflict_key] = sorted(seen)
+
+        def merge_content(base: dict[str, str], incoming: dict[str, Any]) -> None:
+            for key, raw in (incoming or {}).items():
+                value = str(raw).strip() if raw is not None else ""
+                if not value:
+                    continue
+                existing = base.get(key)
+                if not existing:
+                    base[key] = value
+                elif value not in existing:
+                    base[key] = f"{existing}\n{value}"
+
+        for doc_id in doc_ids:
+            for item in items_by_doc.get(doc_id, []):
+                content = self.db.json_loads(item.get("content_json"), {})
+                if not isinstance(content, dict):
+                    content = {}
+                key = str(content.get("item_key") or "single").strip() or "single"
+                group = merged.setdefault(
+                    key,
+                    {
+                        "properties": {},
+                        "content": {},
+                        "document_meta": {},
+                        "conflicts": {},
+                        "source_doc_ids": [],
+                        "sources": [],
+                    },
+                )
+                if doc_id not in group["source_doc_ids"]:
+                    group["source_doc_ids"].append(doc_id)
+                group["sources"].append(
+                    {"doc_id": doc_id, "title": item.get("title") or "", "knowledge_id": item.get("id")}
+                )
+                merge_value(group["properties"], content.get("properties"), group["conflicts"], "properties")
+                merge_content(group["content"], content.get("content"))
+                merge_value(group["document_meta"], content.get("document_meta"), group["conflicts"], "document_meta")
+
+        merge_group = f"{knowledge_template_id}:{knowledge_type or '9999'}"
+        now = utc_now()
+        persisted = 0
+        with self.db.connect() as conn:
+            conn.execute("DELETE FROM knowledge_merged_items WHERE merge_group = ?", (merge_group,))
+            for key, group in merged.items():
+                title = next(
+                    (source.get("title") for source in group["sources"] if source.get("title")),
+                    key,
+                )
+                content_json: dict[str, Any] = {
+                    "properties": group["properties"],
+                    "content": group["content"],
+                    "document_meta": group["document_meta"],
+                }
+                if item_key:
+                    content_json["item_key"] = key
+                conn.execute(
+                    "INSERT INTO knowledge_merged_items"
+                    "(id, merge_group, merge_key, title, content_json, source_doc_ids_json, source_count, conflict_fields_json, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                    (
+                        f"merged_{uuid.uuid4().hex[:12]}",
+                        merge_group,
+                        key,
+                        title,
+                        self.db.json_dumps(content_json),
+                        self.db.json_dumps(group["source_doc_ids"]),
+                        len(group["source_doc_ids"]),
+                        self.db.json_dumps(group["conflicts"]),
+                        now,
+                        now,
+                    ),
+                )
+                persisted += 1
+
+        return {
+            "merge_group": merge_group,
+            "merged_count": persisted,
+            "source_doc_count": len(doc_ids),
+            "conflict_count": sum(len(group["conflicts"]) for group in merged.values()),
+        }
+
+    def list_merged(
+        self,
+        merge_group: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List merged knowledge items, decoding JSON payloads."""
+        offset = (max(1, page) - 1) * page_size
+        sql = "SELECT * FROM knowledge_merged_items"
+        args: list[Any] = []
+        if merge_group:
+            sql += " WHERE merge_group = ?"
+            args.append(merge_group)
+        sql += " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
+        args.extend([page_size, offset])
+        with self.db.connect() as conn:
+            rows = [dict(row) for row in conn.execute(sql, args).fetchall()]
+        for item in rows:
+            item["content"] = self.db.json_loads(item.pop("content_json"), {})
+            item["source_doc_ids"] = self.db.json_loads(item.pop("source_doc_ids_json"), [])
+            item["conflict_fields"] = self.db.json_loads(item.pop("conflict_fields_json"), {})
+        return rows
 
     def _store_graph_template(self, template_id: str, payload: dict[str, Any]) -> None:
         now = utc_now()

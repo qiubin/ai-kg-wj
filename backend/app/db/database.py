@@ -20,9 +20,16 @@ class Database:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path)
+        conn = sqlite3.connect(self.path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
+            # SQLite defaults serialize writers with a 5s busy wait; WAL lets
+            # the background extraction heartbeat/progress writes and reads
+            # coexist instead of raising `database is locked`.
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA foreign_keys = ON")
             yield conn
             conn.commit()
         finally:
@@ -81,6 +88,9 @@ class Database:
                     description TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id, chunk_index);
+                CREATE INDEX IF NOT EXISTS idx_chunks_created_at ON chunks(created_at);
                 """
             )
 

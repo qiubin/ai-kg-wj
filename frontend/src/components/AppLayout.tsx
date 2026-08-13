@@ -56,7 +56,7 @@ export function AppLayout() {
       <Sider width={240} theme="light" className="app-sider" style={{ boxShadow: '2px 0 8px 0 rgba(29,35,41,.05)', zIndex: 10 }}>
         <div className="logo" style={{ cursor: 'pointer', background: 'transparent', color: '#0E7490', display: 'flex', alignItems: 'center', gap: 10, padding: '16px 20px' }}>
           <KnowledgeProductionIcon style={{ fontSize: 24 }} />
-          <span style={{ fontSize: 18, fontWeight: 800 }}>CDSS知识生产</span>
+          <span style={{ fontSize: 18, fontWeight: 800 }}>专科知识生产</span>
         </div>
         <Menu
           theme="light"
@@ -104,7 +104,7 @@ export function AppLayout() {
       <Layout>
         <Header className="app-header" style={{ background: '#fff', padding: 0 }}>
           <Space style={{ paddingLeft: 24 }}>
-            <Typography.Title level={5} style={{ margin: 0 }}>CDSS知识生产</Typography.Title>
+            <Typography.Title level={5} style={{ margin: 0 }}>专科知识生产</Typography.Title>
           </Space>
         </Header>
         <Content className="app-content" style={{ margin: '16px', background: '#f0f2f5' }}>

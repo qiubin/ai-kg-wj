@@ -10,3 +10,5 @@ jsonschema>=4.20.0
 # Scanned PDFs are handled by docling's built-in RapidOCR (torch, CPU-capable)
 # On Windows without MSVC, TORCHDYNAMO_DISABLE=1 is needed (set in the engine)
 docling>=2.0.0
+# Oracle rule-source backfill (zycdss.r_rules); imported lazily, only needed when ORACLE_* is configured
+oracledb>=2.5.0

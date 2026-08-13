@@ -19,7 +19,8 @@ class TemplateOut(BaseModel):
 
 
 class ExtractRequest(BaseModel):
-    doc_id: str
+    doc_id: str | None = None
+    doc_ids: list[str] = Field(default_factory=list)
     knowledge_template_id: str | None = None
     graph_template_id: str | None = None
     knowledge_type: str = "9999"
@@ -40,6 +41,7 @@ class ExtractResponse(BaseModel):
 class JobOut(BaseModel):
     id: str
     doc_id: str
+    doc_ids: list[str] = Field(default_factory=list)
     knowledge_template_id: str | None = None
     graph_template_id: str | None = None
     knowledge_type: str = "9999"
@@ -56,6 +58,7 @@ class GeneratedDataResponse(BaseModel):
     kg_relationships: list[dict[str, Any]]
     kg_pending_nodes: list[dict[str, Any]] = Field(default_factory=list)
     kg_pending_relationships: list[dict[str, Any]] = Field(default_factory=list)
+    merged_knowledge_items: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class GraphReviewRequest(BaseModel):

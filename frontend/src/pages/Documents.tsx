@@ -2,7 +2,7 @@ import { DeleteOutlined, EyeOutlined, ReloadOutlined, UploadOutlined, BuildOutli
 import { Button, Drawer, List, message, Modal, Space, Table, Tag, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert } from 'antd';
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type Key } from 'react';
 import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocument } from '../api/documents';
 import { backfillRuleSources, extractKnowledge, getExtractJob, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
@@ -31,10 +31,11 @@ export function Documents() {
   const [chunks, setChunks] = useState<ChunkItem[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [extractingDocs, setExtractingDocs] = useState<Record<string, boolean>>({});
+  const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
   
   // Extraction Modal State
   const [extractModalOpen, setExtractModalOpen] = useState(false);
-  const [extractingDoc, setExtractingDoc] = useState<DocumentItem | null>(null);
+  const [extractDocs, setExtractDocs] = useState<DocumentItem[]>([]);
   const [knowledgeTemplates, setKnowledgeTemplates] = useState<KnowledgeTemplate[]>([]);
   const [graphTemplates, setGraphTemplates] = useState<KnowledgeTemplate[]>([]);
   const [form] = Form.useForm();
@@ -97,12 +98,12 @@ export function Documents() {
           refresh();
         }
         if (data.type === 'extract_status') {
-          const { doc_id, status, message: msg } = data;
+          const { doc_id, status, message: msg, progress } = data;
           
           if (status === 'running' || status === 'parsing' || status === 'extracting') {
             setExtractingDocs(prev => ({ ...prev, [doc_id]: true }));
-            // 后端会推送实体级进度消息（如“知识条目 3/10：肝功能”），直接展示；无进度时用默认文案
-            const stage = status === 'parsing' ? '文档解析中（首次解析较慢，请耐心等待）' : (msg || 'LLM 结构化抽取中');
+            const suffix = typeof progress === 'number' ? `（${progress}%）` : '';
+            const stage = status === 'parsing' ? `文档解析中（首次解析较慢，请耐心等待）${suffix}` : ((msg || 'LLM 结构化抽取中') + suffix);
             message.loading({ content: stage, key: `extract_process_${doc_id}` });
           } else if (status === 'success') {
             message.success({ content: '抽取完成，请到「知识资产库」查看结果', key: `extract_process_${doc_id}` });
@@ -180,13 +181,24 @@ export function Documents() {
 
   // Extraction handling
   function openExtractModal(record: DocumentItem) {
-    setExtractingDoc(record);
+    setExtractDocs([record]);
+    form.resetFields();
+    setExtractModalOpen(true);
+  }
+
+  function openBulkExtractModal() {
+    const selectedDocs = docs.filter((doc) => selectedRowKeys.includes(doc.id));
+    if (selectedDocs.length === 0) {
+      message.warning('请先勾选要抽取的文档');
+      return;
+    }
+    setExtractDocs(selectedDocs);
     form.resetFields();
     setExtractModalOpen(true);
   }
 
   async function handleExtractSubmit() {
-    if (!extractingDoc) return;
+    if (extractDocs.length === 0) return;
     try {
       const values = await form.validateFields();
       if (!values.knowledge_template_id && !values.graph_template_id) {
@@ -194,30 +206,33 @@ export function Documents() {
         return;
       }
       setLoading(true);
-      
-      // Auto-parse if needed
-      if (extractingDoc.status !== 'parsed' && extractingDoc.status !== 'indexed') {
-        message.loading({ content: '正在自动解析文档...', key: 'extract_process' });
-        await parseDocument(extractingDoc.id);
+
+      for (const doc of extractDocs) {
+        if (doc.status !== 'parsed' && doc.status !== 'indexed') {
+          message.loading({ content: `正在自动解析文档：${doc.filename}`, key: 'extract_process' });
+          await parseDocument(doc.id);
+        }
       }
 
+      const docIds = extractDocs.map((doc) => doc.id);
       message.loading({ content: '正在提交抽取任务...', key: 'extract_process' });
-      const resp = await extractKnowledge({
-        doc_id: extractingDoc.id,
+      await extractKnowledge({
+        doc_ids: docIds,
         knowledge_template_id: values.knowledge_template_id,
         graph_template_id: values.graph_template_id,
-        knowledge_type: '9999'  // 单类型模板场景下不被消费；后端 schema 默认值
+        knowledge_type: '9999',
       });
-      message.success({ content: '抽取任务已提交（后台执行），完成后自动提示', key: `extract_process_${extractingDoc.id}` });
+      message.success({ content: '抽取任务已提交（后台执行），完成后自动提示', key: `extract_process_${docIds.join('_')}` });
       setExtractModalOpen(false);
+      setSelectedRowKeys([]);
       await refresh();
     } catch (error: any) {
-      message.error({ content: error?.response?.data?.detail || '抽取失败', key: `extract_process_${extractingDoc?.id}` });
+      const failKey = `extract_process_${extractDocs.map((d) => d.id).join('_')}`;
+      message.error({ content: error?.response?.data?.detail || '抽取失败', key: failKey });
     } finally {
       setLoading(false);
     }
   }
-
   // Rule source backfill handling
   function openSourceModal(record: DocumentItem) {
     setSourcingDoc(record);
@@ -321,8 +336,22 @@ export function Documents() {
           <Button icon={<UploadOutlined />}>上传文档</Button>
         </Upload>
         <Button icon={<ReloadOutlined />} onClick={refresh}>刷新</Button>
+        <Button
+          type="primary"
+          icon={<BuildOutlined />}
+          disabled={selectedRowKeys.length === 0}
+          onClick={openBulkExtractModal}
+        >
+          批量抽取（{selectedRowKeys.length}）
+        </Button>
       </Space>
-      <Table rowKey="id" loading={loading} columns={columns} dataSource={docs} />
+      <Table
+        rowKey="id"
+        loading={loading}
+        columns={columns}
+        dataSource={docs}
+        rowSelection={{ selectedRowKeys, onChange: (keys) => setSelectedRowKeys(keys) }}
+      />
       
       <Drawer title="文档切片查看" width={760} open={drawerOpen} onClose={() => setDrawerOpen(false)}>
         <List
@@ -350,7 +379,7 @@ export function Documents() {
       >
         <div style={{ marginBottom: 24 }}>
           <Typography.Text type="secondary">当前目标文档：</Typography.Text>
-          <Typography.Text strong style={{ marginLeft: 8 }}>{extractingDoc?.filename}</Typography.Text>
+          <Typography.Text strong style={{ marginLeft: 8 }}>{extractDocs.length === 1 ? extractDocs[0].filename : `${extractDocs.length} 个文档`}</Typography.Text>
         </div>
         <Form form={form} layout="vertical">
           <Form.Item name="knowledge_template_id" label="请选择知识结构模板（可选）">

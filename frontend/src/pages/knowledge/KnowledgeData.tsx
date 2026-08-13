@@ -1,4 +1,4 @@
-import { SearchOutlined, EditOutlined, DeleteOutlined, SaveOutlined, DatabaseOutlined, FileTextOutlined } from '@ant-design/icons';
+import { SearchOutlined, EditOutlined, DeleteOutlined, SaveOutlined, DatabaseOutlined, FileTextOutlined, SyncOutlined } from '@ant-design/icons';
 import { Button, Input, Table, message, Typography, Space, Drawer, Tag, Form, Descriptions, Empty, Spin, Popconfirm } from 'antd';
 import { useEffect, useState, useMemo } from 'react';
 import { deleteKnowledgeItem, getGeneratedKnowledge, listKnowledgeTemplates, KnowledgeTemplate } from '../../api/knowledge';
@@ -118,9 +118,10 @@ export function KnowledgeData() {
       render: (v: string) => v ? new Date(v).toLocaleString('zh-CN') : '—',
     },
     {
-      title: '操作', width: 180, fixed: 'right' as const,
+      title: '操作', width: 240, fixed: 'right' as const,
       render: (_: any, record: any) => (
         <Space size={4}>
+          <Button type="link" size="small" icon={<SyncOutlined />} onClick={(e) => { e.stopPropagation(); }}>同步</Button>
           <Button type="link" size="small" icon={<EditOutlined />} onClick={(e) => { e.stopPropagation(); openDetail(record); }}>
             查看详情
           </Button>

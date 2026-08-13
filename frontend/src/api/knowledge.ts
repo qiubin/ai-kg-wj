@@ -16,6 +16,7 @@ export interface GeneratedData {
   kg_relationships: any[];
   kg_pending_nodes?: any[];
   kg_pending_relationships?: any[];
+  merged_knowledge_items?: any[];
 }
 
 export async function saveKnowledgeTemplate(name: string, templateType: 'knowledge' | 'graph', payload: Record<string, unknown>) {
@@ -44,7 +45,8 @@ export async function syncGraphMetaModel() {
 }
 
 export async function extractKnowledge(payload: {
-  doc_id: string;
+  doc_id?: string;
+  doc_ids?: string[];
   knowledge_template_id?: string;
   graph_template_id?: string;
   knowledge_type?: string;
@@ -59,6 +61,7 @@ export async function extractKnowledge(payload: {
 export interface ExtractJob {
   id: string;
   doc_id: string;
+  doc_ids?: string[];
   knowledge_template_id?: string | null;
   graph_template_id?: string | null;
   knowledge_type?: string;

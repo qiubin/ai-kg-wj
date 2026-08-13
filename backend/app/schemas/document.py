@@ -36,3 +36,20 @@ class ParseResult(BaseModel):
 class ChunkListOut(BaseModel):
     total: int
     items: list[ChunkOut]
+
+
+class ChunkSearchItem(BaseModel):
+    chunk_id: str
+    doc_id: str
+    doc_title: str
+    section_title: str = ""
+    page_no: int = 0
+    chunk_index: int
+    content: str
+    score: float
+    preview: str
+
+
+class ChunkSearchOut(BaseModel):
+    total: int
+    items: list[ChunkSearchItem]

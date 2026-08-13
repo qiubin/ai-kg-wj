@@ -7,7 +7,7 @@ from app.api.deps import get_document_service
 from app.api.knowledge import get_knowledge_center_service
 from app.core.config import get_settings
 from app.db.database import get_db
-from app.schemas.document import ChunkOut, DocumentOut, ParseResult, ChunkListOut
+from app.schemas.document import ChunkOut, DocumentOut, ParseResult, ChunkListOut, ChunkSearchOut
 from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
 
@@ -53,6 +53,24 @@ def get_all_chunks(page: int = 1, page_size: int = 20, keyword: str | None = Non
     skip = (page - 1) * page_size
     chunks, total = service.list_all_chunks(skip=skip, limit=page_size, keyword=keyword)
     return {"total": total, "items": chunks}
+
+
+@router.get("/search", response_model=ChunkSearchOut)
+def search_chunks(
+    q: str,
+    page: int = 1,
+    page_size: int = 20,
+    doc_id: str | None = None,
+    service: DocumentService = Depends(get_document_service),
+):
+    """Cross-document keyword search backed by the persistent FTS5 index."""
+    if not q.strip():
+        raise HTTPException(status_code=400, detail="q is required")
+    offset = (max(1, page) - 1) * page_size
+    items, total = service.search_chunks(
+        q, limit=page_size, offset=offset, doc_id=doc_id
+    )
+    return {"total": total, "items": items}
 
 
 @router.post("/upload", response_model=DocumentOut)

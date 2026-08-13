@@ -11,6 +11,7 @@ from app.clients.parser_client import ParserClient, save_parsed_json
 from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.services.chunk_service import CHUNKER_VERSION, ChunkService, ChunkDraft
+from app.services.fts_search_service import FtsSearchService
 from app.services.structure_service import StructureService
 from app.services.sys_config_service import SysConfigService
 
@@ -258,7 +259,20 @@ class DocumentService:
                 """,
                 rows,
             )
+        FtsSearchService(self.db).index_document(doc_id)
         return len(rows)
+
+    def search_chunks(
+        self,
+        query: str,
+        limit: int = 20,
+        offset: int = 0,
+        doc_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Cross-document FTS5 search over parsed chunks."""
+        return FtsSearchService(self.db).search(
+            query, limit=limit, offset=offset, doc_id=doc_id
+        )
 
     def needs_parse(self, doc: dict[str, Any]) -> bool:
         """True when chunks are missing or were built by an older chunker."""
@@ -279,6 +293,7 @@ class DocumentService:
 
     def delete_document(self, doc_id: str) -> None:
         doc = self.get_document(doc_id)
+        FtsSearchService(self.db).remove_document(doc_id)
         with self.db.connect() as conn:
             conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
             conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))

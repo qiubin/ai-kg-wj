@@ -82,7 +82,7 @@ export function Dashboard() {
       <div style={{ marginBottom: 24 }}>
         <Typography.Title level={3} style={{ margin: 0, color: '#1f2937' }}>工作台概览</Typography.Title>
         <Typography.Text type="secondary">
-          CDSS 知识生产平台 — 共 {documents.total} 份文档，{totalNodes} 个图谱实体，{knowledge.total} 条知识档案
+          专科知识生产平台 — 共 {documents.total} 份文档，{totalNodes} 个图谱实体，{knowledge.total} 条知识档案
         </Typography.Text>
       </div>
 

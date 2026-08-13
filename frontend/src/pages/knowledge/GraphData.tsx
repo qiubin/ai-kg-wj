@@ -1,5 +1,5 @@
-import { AimOutlined, CheckCircleOutlined, DeleteOutlined, EditOutlined, MinusOutlined, PlusOutlined, SaveOutlined } from '@ant-design/icons';
-import { Badge, Button, Col, Descriptions, Drawer, Form, Input, Popconfirm, Radio, Row, Space, Table, Tag, Tabs, Tooltip, Typography, message } from 'antd';
+import { AimOutlined, CheckCircleOutlined, DeleteOutlined, EditOutlined, MinusOutlined, PlusOutlined, SaveOutlined, SyncOutlined } from '@ant-design/icons';
+import { Badge, Button, Col, Descriptions, Drawer, Form, Input, Popconfirm, Radio, Row, Select, Space, Table, Tag, Tabs, Tooltip, Typography, message } from 'antd';
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -49,8 +49,9 @@ export function GraphData() {
   const [selectedPendingNode, setSelectedPendingNode] = useState<any>(null);
   const [form] = Form.useForm();
 
-  // Node ledger: show pending + active together, filterable by status.
-  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'active'>('all');
+  // Node ledger: show pending + active together, filterable by query conditions.
+  const [inputValues, setInputValues] = useState({ keyword: '', nodeType: '', property: '', status: 'all' });
+  const [queryFilters, setQueryFilters] = useState({ keyword: '', nodeType: '', property: '', status: 'all' });
 
   const chartRef = useRef<HTMLDivElement>(null);
   const chartInstance = useRef<echarts.ECharts | null>(null);
@@ -90,11 +91,28 @@ export function GraphData() {
     return [...map.values()].sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
   }, [pendingNodes, nodes]);
 
-  const filteredAllNodes = useMemo(() => {
-    if (statusFilter === 'all') return allNodes;
-    const want = statusFilter === 'active' ? 'active' : 'pending';
-    return allNodes.filter(n => (n.status || 'pending') === want);
-  }, [allNodes, statusFilter]);
+  const searchedAllNodes = useMemo(() => {
+    return allNodes.filter(n => {
+      if (queryFilters.status !== 'all') {
+        const want = queryFilters.status === 'active' ? 'active' : 'pending';
+        if ((n.status || 'pending') !== want) return false;
+      }
+      if (queryFilters.keyword) {
+        const kw = queryFilters.keyword.toLowerCase();
+        if (!(n.name || '').toLowerCase().includes(kw) && !(n.doc_id || '').toLowerCase().includes(kw)) return false;
+      }
+      if (queryFilters.nodeType) {
+        if (!(n.label || '').toLowerCase().includes(queryFilters.nodeType.toLowerCase())) return false;
+      }
+      if (queryFilters.property) {
+        const propsStr = JSON.stringify(n.properties || {}).toLowerCase();
+        if (!propsStr.includes(queryFilters.property.toLowerCase())) return false;
+      }
+      return true;
+    });
+  }, [allNodes, queryFilters]);
+
+  const filteredAllNodes = searchedAllNodes;
 
   const filteredNodes = useMemo(() => nodes.filter(n => activeCategories.includes(n.label)), [nodes, activeCategories]);
   const filteredRelations = useMemo(() =>
@@ -288,15 +306,17 @@ export function GraphData() {
     { title: '关系数', width: 90, render: (_: any, r: any) => <Badge count={(pendingRelationsByName[r.name] || []).length} color="#0E7490" /> },
     { title: '提取时间', dataIndex: 'created_at', width: 160, render: (v: string) => <span style={{ color: '#64748B', fontSize: 12 }}>{(v || '').replace('T', ' ').slice(0, 19)}</span> },
     {
-      title: '操作', width: 220,
+      title: '操作', width: 280,
       render: (_: any, record: any) => record.status === 'active' ? (
         <Space>
+          <Button type="link" size="small" icon={<SyncOutlined />} onClick={() => {}}>同步</Button>
           <Popconfirm title={`删除节点 [${record.name}]?`} description="将同时清理所有关联关系与向量索引" onConfirm={() => handleDeleteNode(record)}>
             <Button danger type="text" size="small" icon={<DeleteOutlined />}>删除</Button>
           </Popconfirm>
         </Space>
       ) : (
         <Space>
+          <Button type="link" size="small" icon={<SyncOutlined />} onClick={() => {}}>同步</Button>
           <Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setSelectedPendingNode(record); form.setFieldsValue(record.properties || {}); setPendingDrawerOpen(true); }}>审查</Button>
           <Button type="primary" size="small" icon={<CheckCircleOutlined />} style={{ background: '#0E7490' }} onClick={() => handleApprove(record)}>入库</Button>
           <Popconfirm title="确定废弃此节点?" description="同时清理与之关联的孤立关系" onConfirm={() => handleReject(record)}>
@@ -338,17 +358,57 @@ export function GraphData() {
         {activeTab === 'audit' && (
           <div style={{ padding: 24, height: '100%', overflowY: 'auto', background: '#F8FAFC' }}>
             <div style={{ background: '#fff', borderRadius: 10, padding: 24, border: '1px solid #E2E8F0' }}>
-              <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <Space>
-                  <Typography.Title level={5} style={{ margin: 0 }}>图谱节点台账</Typography.Title>
-                  <Radio.Group size="small" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
-                    <Radio.Button value="all">全部 {allNodes.length}</Radio.Button>
-                    <Radio.Button value="pending">待审核 {pendingNodes.length}</Radio.Button>
-                    <Radio.Button value="active">已入库 {nodes.length}</Radio.Button>
-                  </Radio.Group>
+              {/* Search Bar */}
+              <div style={{ padding: '14px 16px', background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 8, marginBottom: 20 }}>
+                <Space size="middle" wrap style={{ width: '100%', justifyContent: 'flex-start' }}>
+                  <Input
+                    placeholder="请输入关键字/节点名称"
+                    style={{ width: 200 }}
+                    value={inputValues.keyword}
+                    onChange={e => setInputValues(prev => ({ ...prev, keyword: e.target.value }))}
+                    allowClear
+                  />
+                  <Input
+                    placeholder="节点类型 (如疾病/药品)"
+                    style={{ width: 180 }}
+                    value={inputValues.nodeType}
+                    onChange={e => setInputValues(prev => ({ ...prev, nodeType: e.target.value }))}
+                    allowClear
+                  />
+                  <Input
+                    placeholder="包含属性"
+                    style={{ width: 180 }}
+                    value={inputValues.property}
+                    onChange={e => setInputValues(prev => ({ ...prev, property: e.target.value }))}
+                    allowClear
+                  />
+                  <Select
+                    placeholder="状态"
+                    style={{ width: 130 }}
+                    value={inputValues.status}
+                    onChange={val => setInputValues(prev => ({ ...prev, status: val }))}
+                    options={[
+                      { value: 'all', label: '全部状态' },
+                      { value: 'pending', label: '待审核' },
+                      { value: 'active', label: '已入库' },
+                    ]}
+                  />
+                  <Button type="primary" style={{ background: '#1677ff' }} onClick={() => setQueryFilters(inputValues)}>
+                    查询
+                  </Button>
+                  <Button onClick={() => { const def = { keyword: '', nodeType: '', property: '', status: 'all' }; setInputValues(def); setQueryFilters(def); }}>
+                    重置
+                  </Button>
                 </Space>
-                <Space size="large">
-                  <Typography.Text type="secondary" style={{ fontSize: 13 }}>共 {allNodes.length} 个节点实例，{pendingRelations.length} 条待审核关系</Typography.Text>
+              </div>
+
+              {/* Table Header Controls */}
+              <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+                <Typography.Title level={5} style={{ margin: 0 }}>图谱节点台账</Typography.Title>
+                <Space size="middle">
+                  <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+                    共 {filteredAllNodes.length} 个节点实例，{pendingRelations.length} 条待审核关系
+                  </Typography.Text>
                   {pendingNodes.length > 0 && (
                     <Space>
                       <Popconfirm

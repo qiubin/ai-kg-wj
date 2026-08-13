@@ -17,8 +17,6 @@ import logging
 import re
 from typing import Any
 
-import oracledb
-
 from app.clients.llm_client import LLMClient
 from app.core.config import Settings
 from app.db.database import Database
@@ -59,7 +57,13 @@ class RuleSourceService:
             dsn = f"{head}/{tail}"
         return dsn
 
-    def _connect(self) -> oracledb.Connection:
+    def _connect(self) -> "oracledb.Connection":
+        # Lazy import: oracledb is only required when Oracle is actually configured,
+        # so environments without it (e.g. the Docker image) can still start.
+        try:
+            import oracledb
+        except ImportError:
+            raise RuntimeError("未安装 oracledb 依赖，无法连接 Oracle（请执行 pip install oracledb）") from None
         s = self.settings
         dsn = self._parse_dsn(s.oracle_url)
         if not dsn or not s.oracle_user or not s.oracle_password:
