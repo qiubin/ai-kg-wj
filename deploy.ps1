@@ -180,6 +180,9 @@ $DOCKER_COMPOSE_CMD up --build -d
 echo "==> Checking container status:"
 $DOCKER_COMPOSE_CMD ps
 
+echo "==> Cleaning up dangling Docker images to free disk space..."
+docker image prune -f || true
+
 echo "==> Service Health Check (http://localhost:5185/health):"
 sleep 3
 if command -v curl &>/dev/null; then

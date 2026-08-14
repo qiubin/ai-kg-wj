@@ -53,12 +53,20 @@ def health():
     return {"ok": True, "app": settings.app_name, "version": "1.0.0"}
 
 
+def _spa_index_response():
+    resp = FileResponse(os.path.join(_dist_dir, "index.html"))
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
+
+
 @app.get("/")
 def index():
     """Root route: serve the SPA when the dist build exists (Docker),
     otherwise return a pointer to the correct entry points for local dev."""
     if os.path.isdir(_dist_dir):
-        return FileResponse(os.path.join(_dist_dir, "index.html"))
+        return _spa_index_response()
     return {
         "app": settings.app_name,
         "message": "后端服务运行中。本地开发请访问前端页面 http://localhost:5185 "
@@ -111,4 +119,4 @@ if os.path.isdir(_dist_dir):
         file_path = os.path.join(_dist_dir, full_path)
         if full_path and os.path.isfile(file_path):
             return FileResponse(file_path)
-        return FileResponse(os.path.join(_dist_dir, "index.html"))
+        return _spa_index_response()
