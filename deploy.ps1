@@ -3,12 +3,20 @@ $ErrorActionPreference = "Stop"
 
 $SERVER = "192.168.8.94"
 $USER_NAME = "root"
-$PASSWORD = "zysoft@2025"
 $REMOTE_DIR = "/zoesoft/zoe-cdss-knowledge"
 
-$TOOLS_DIR = Join-Path $PSScriptRoot ".deploy-tools"
-$PLINK = Join-Path $TOOLS_DIR "plink.exe"
-$PSCP = Join-Path $TOOLS_DIR "pscp.exe"
+# SSH key authentication (no plaintext password; .deploy-tools is gitignored)
+$KEY_FILE = Join-Path $PSScriptRoot ".deploy-tools\deploy_key"
+if (-not (Test-Path $KEY_FILE)) {
+    throw "SSH key not found: $KEY_FILE. Generate one with ssh-keygen and install the public key into the server's authorized_keys."
+}
+$SSH_ARGS = @(
+    "-i", $KEY_FILE,
+    "-o", "BatchMode=yes",
+    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "ConnectTimeout=15"
+)
+
 $TIMESTAMP = Get-Date -Format "yyyyMMdd_HHmmss"
 $ARCHIVE_NAME = "zoe_cdss_knowledge_$TIMESTAMP.tar.gz"
 $REMOTE_SCRIPT_NAME = "deploy_zoe_$TIMESTAMP.sh"
@@ -19,22 +27,6 @@ function Write-Step {
     param([string]$Message)
     Write-Host ""
     Write-Host "==> $Message" -ForegroundColor Cyan
-}
-
-function Ensure-Tool {
-    param(
-        [string]$Path,
-        [string]$Url
-    )
-
-    if (Test-Path $Path) {
-        return
-    }
-
-    New-Item -ItemType Directory -Force -Path $TOOLS_DIR | Out-Null
-    Write-Step "Downloading $(Split-Path $Path -Leaf)"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing
 }
 
 function Run-Checked {
@@ -50,13 +42,6 @@ function Run-Checked {
 }
 
 try {
-    Write-Step "Preparing PuTTY command line tools (plink & pscp)"
-    Ensure-Tool -Path $PLINK -Url "https://the.earth.li/~sgtatham/putty/latest/w64/plink.exe"
-    Ensure-Tool -Path $PSCP -Url "https://the.earth.li/~sgtatham/putty/latest/w64/pscp.exe"
-
-    Write-Step "Trusting SSH host key for $SERVER"
-    cmd.exe /c "echo y| `"$PLINK`" -batch -ssh -l $USER_NAME -pw `"$PASSWORD`" $SERVER exit" | Out-Host
-
     Write-Step "Packing local project into $ARCHIVE_NAME"
     if (Test-Path $LOCAL_ARCHIVE) {
         Remove-Item -Force $LOCAL_ARCHIVE
@@ -74,6 +59,7 @@ try {
         "--exclude=frontend/dist",
         "--exclude=.venv",
         "--exclude=backend/.venv",
+        "--exclude=backend/.env",
         "--exclude=*.pyc",
         "--exclude=*.stackdump",
         "--exclude=output.log",
@@ -174,19 +160,51 @@ echo "==> Removing any existing app containers to prevent name conflicts..."
 $DOCKER_COMPOSE_CMD down --remove-orphans 2>/dev/null || true
 docker ps -a --format '{{.Names}}' | grep -E 'zoe-cdss-(app|knowledge)' | xargs -r docker rm -f 2>/dev/null || true
 
-echo "==> Building Docker image and starting container (Port 5185)..."
-$DOCKER_COMPOSE_CMD up --build -d
+echo "==> Cleaning up stale builds from previous interrupted deploys..."
+# NOTE: the [b] trick prevents pkill from matching this script's own command line.
+# Killing the old docker-compose build client cancels its BuildKit session,
+# so stale downloads stop hogging bandwidth/CPU.
+pkill -9 -f 'docker-compose [b]uild' 2>/dev/null || true
+sleep 1
+
+echo "==> Building Docker image (with real-time progress)..."
+$DOCKER_COMPOSE_CMD build --progress=plain
+echo "==> Starting container (Port 5185)..."
+$DOCKER_COMPOSE_CMD up -d
 
 echo "==> Checking container status:"
 $DOCKER_COMPOSE_CMD ps
 
-echo "==> Cleaning up dangling Docker images to free disk space..."
+echo "==> Cleaning up unused Docker artifacts to free disk space..."
+# Remove dangling images only (old <none> images left after a rebuild); keep tagged images
 docker image prune -f || true
+# Remove BuildKit build cache older than 7 days (requirements changes leave old pip layers)
+docker builder prune -f --filter until=168h || true
+# Do NOT use `docker system prune -a` or `--volumes`: this host also runs ES/Neo4j
+# and other services; -a may remove images they still need, --volumes may delete data.
 
-echo "==> Service Health Check (http://localhost:5185/health):"
-sleep 3
-if command -v curl &>/dev/null; then
-    curl -s http://localhost:5185/health || echo "Health check ping complete"
+echo "==> Waiting for service health (http://localhost:5185/health, up to 120s)..."
+HEALTHY=""
+for i in $(seq 1 60); do
+    if curl -fsS -m 5 http://localhost:5185/health >/dev/null 2>&1; then
+        HEALTHY="yes"
+        echo "Health check passed (after ~$((i * 2))s)."
+        break
+    fi
+    sleep 2
+done
+
+if [ -z "$HEALTHY" ]; then
+    echo "WARNING: health check did not pass within 120s. Inspecting container..."
+    docker ps -a --filter name=zoe-cdss-knowledge --format '{{.Names}} | {{.Status}} | {{.Ports}}'
+    echo "--- last 80 lines of container logs ---"
+    docker logs --tail 80 zoe-cdss-knowledge 2>&1 || true
+else
+    echo "Service response:"
+    curl -s http://localhost:5185/health
+    echo ""
+    echo "Published ports:"
+    docker port zoe-cdss-knowledge
 fi
 
 echo ""
@@ -204,11 +222,11 @@ echo "=========================================================="
     [System.IO.File]::WriteAllText($LOCAL_REMOTE_SCRIPT, $remoteScript, $utf8NoBom)
 
     Write-Step "Uploading archive and deployment script to server ($SERVER)..."
-    Run-Checked "pscp archive" { & $PSCP -batch -scp -pw $PASSWORD $LOCAL_ARCHIVE "${USER_NAME}@${SERVER}:/tmp/$ARCHIVE_NAME" }
-    Run-Checked "pscp remote script" { & $PSCP -batch -scp -pw $PASSWORD $LOCAL_REMOTE_SCRIPT "${USER_NAME}@${SERVER}:/tmp/$REMOTE_SCRIPT_NAME" }
+    Run-Checked "scp archive" { & scp @SSH_ARGS $LOCAL_ARCHIVE "${USER_NAME}@${SERVER}:/tmp/$ARCHIVE_NAME" }
+    Run-Checked "scp remote script" { & scp @SSH_ARGS $LOCAL_REMOTE_SCRIPT "${USER_NAME}@${SERVER}:/tmp/$REMOTE_SCRIPT_NAME" }
 
     Write-Step "Executing remote deployment script..."
-    Run-Checked "remote deploy" { & $PLINK -batch -ssh -l $USER_NAME -pw $PASSWORD $SERVER "sed -i 's/\r$//' /tmp/$REMOTE_SCRIPT_NAME && bash /tmp/$REMOTE_SCRIPT_NAME" }
+    Run-Checked "remote deploy" { & ssh @SSH_ARGS $USER_NAME@$SERVER "sed -i 's/\r$//' /tmp/$REMOTE_SCRIPT_NAME && bash /tmp/$REMOTE_SCRIPT_NAME" }
 
     Write-Step "Deployment Succeeded!"
 }

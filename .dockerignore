@@ -12,6 +12,7 @@ frontend/dist
 
 # 后端本地开发产物
 backend/.venv
+backend/.env
 backend/__pycache__
 backend/**/__pycache__
 backend/*.pyc
