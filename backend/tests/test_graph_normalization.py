@@ -66,7 +66,7 @@ class GraphNormalizationUnitTest(unittest.TestCase):
         )
         self.assertEqual(label_map["疾病"], "Foo")
         # Built-in aliases still fill the gaps for undeclared classes.
-        self.assertEqual(label_map["药品"], "Drug")
+        self.assertEqual(label_map["药品"], "Medication")
 
     def test_mixed_chinese_english_labels_normalize_to_one_type(self):
         node_classes = [

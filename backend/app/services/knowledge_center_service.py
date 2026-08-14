@@ -25,6 +25,7 @@ from app.services.prompt_service import PromptService
 from app.services.sys_config_service import SysConfigService
 from app.templating import (
     SchemaValidator,
+    build_v3_graph_templates,
     compile_document_meta_schema,
     compile_graph_schema,
     compile_knowledge_schema,
@@ -40,73 +41,322 @@ logger = logging.getLogger("zoe-cdss")
 # and relations stay addressable by their template codes.
 
 GRAPH_LABEL_ALIASES: dict[str, str] = {
+    # ── V3.0 目录与疾病 ──
+    "专科": "Specialty",
+    "Specialty": "Specialty",
+    "疾病大类": "DiseaseCategory",
+    "DiseaseCategory": "DiseaseCategory",
+    "疾病亚类": "DiseaseSubcategory",
+    "DiseaseSubcategory": "DiseaseSubcategory",
     "疾病": "Disease",
+    "Disease": "Disease",
+    "标准诊断": "StandardDiagnosis",
+    "StandardDiagnosis": "StandardDiagnosis",
+    "诊断ICD-10": "StandardDiagnosis",
+    "ICD10": "StandardDiagnosis",
+    "ICD10诊断项": "StandardDiagnosis",
+    "手术ICD-9": "Procedure",
+    "ICD9": "Procedure",
+
+    # ── V3.0 医学事实 ──
+    "疾病定义": "Definition",
+    "Definition": "Definition",
+    "定义明细": "DefinitionComponent",
+    "DefinitionComponent": "DefinitionComponent",
+    "病因": "Etiology",
+    "Etiology": "Etiology",
+    "病理生理": "Pathophysiology",
+    "Pathophysiology": "Pathophysiology",
+    "流行病学": "Epidemiology",
+    "Epidemiology": "Epidemiology",
     "症状": "Symptom",
-    "药品": "Drug",
-    "药物": "Drug",
-    "检查": "Check",
-    "检查项目": "Check",
-    "检验": "LabCheck",
-    "检验项目": "LabCheck",
-    "治疗项目": "Treatment",
-    "治疗方法": "Treatment",
-    "治疗手段": "Treatment",
-    "生活方式干预": "Treatment",
-    "手术项目": "Operation",
+    "Symptom": "Symptom",
+    "体征": "Sign",
+    "Sign": "Sign",
+    "生命体征": "VitalSignItem",
+    "VitalSignItem": "VitalSignItem",
+    "VITAL_SIGNS": "VitalSignItem",
+    "危险因素": "RiskFactor",
+    "RiskFactor": "RiskFactor",
+    "致病因素": "RiskFactor",
     "并发症": "Complication",
-    "临床指南": "CLINICAL_GUIDELINES",
+    "Complication": "Complication",
+    "鉴别诊断": "DifferentialDiagnosis",
+    "DifferentialDiagnosis": "DifferentialDiagnosis",
+    "风险分层": "RiskStratification",
+    "RiskStratification": "RiskStratification",
+    "预后": "Prognosis",
+    "Prognosis": "Prognosis",
+    "预防": "Prevention",
+    "Prevention": "Prevention",
+    "随访": "FollowUp",
+    "FollowUp": "FollowUp",
+    "禁忌": "Contraindication",
+    "禁忌症": "Contraindication",
+    "Contraindication": "Contraindication",
+
+    # ── V3.0 检查、检验、治疗和动作 ──
+    "检查方案": "ExamPlan",
+    "EXAM_PLAN": "ExamPlan",
+    "ExamPlan": "ExamPlan",
+    "检查项目": "ExamItem",
+    "检查": "ExamItem",
+    "ExamItem": "ExamItem",
+    "Check": "ExamItem",
+    "Exam": "ExamItem",
+    "检查发现": "ExamObservation",
+    "ExamObservation": "ExamObservation",
+    "ExamIndicator": "ExamObservation",
+    "检验项目": "LabItem",
+    "检验": "LabItem",
+    "LabItem": "LabItem",
+    "LabCheck": "LabItem",
+    "LabTest": "LabItem",
+    "检验细项": "LabSubitem",
+    "LabSubitem": "LabSubitem",
+    "检验标本": "LabSample",
+    "LabSample": "LabSample",
+    "治疗方案": "TreatmentPlan",
+    "TreatmentPlan": "TreatmentPlan",
+    "TREATMENT_PALN": "TreatmentPlan",
+    "药品": "Medication",
+    "药物": "Medication",
+    "Medication": "Medication",
+    "Drug": "Medication",
+    "药品项目": "Medication",
+    "药品分类": "DrugClass",
+    "手术": "Procedure",
+    "操作": "Procedure",
+    "手术/操作": "Procedure",
+    "手术项目": "Procedure",
+    "Procedure": "Procedure",
+    "Operation": "Procedure",
+    "StandardProcedure": "Procedure",
+    "治疗项目": "TreatmentItem",
+    "治疗方法": "TreatmentItem",
+    "治疗手段": "TreatmentItem",
+    "生活方式干预": "TreatmentItem",
+    "TreatmentItem": "TreatmentItem",
+    "Treatment": "TreatmentItem",
+
+    # ── V3.0 来源、证据、推荐与别名 ──
+    "指南": "Guideline",
+    "临床指南": "Guideline",
+    "教材": "Guideline",
+    "共识": "Guideline",
+    "说明书": "Guideline",
+    "Guideline": "Guideline",
+    "CLINICAL_GUIDELINES": "Guideline",
+    "来源章节": "SourceSection",
+    "SourceSection": "SourceSection",
+    "证据": "Evidence",
+    "证据片段": "Evidence",
+    "Evidence": "Evidence",
+    "临床规则": "ClinicalRule",
+    "ClinicalRule": "ClinicalRule",
+    "诊断入组规则": "ClinicalRule",
+    "DIAGNOSIS_RULES": "ClinicalRule",
+    "质控任务规则": "ClinicalRule",
+    "QUALITY_CONTROL_RULES": "ClinicalRule",
+    "推荐陈述": "RecommendationStatement",
+    "RecommendationStatement": "RecommendationStatement",
+    "术语别名": "MedicalTermAlias",
+    "MedicalTermAlias": "MedicalTermAlias",
+    "别名": "MedicalTermAlias",
+    "Alias": "MedicalTermAlias",
+
+    # ── V3.0 专病差异扩展 ──
+    "基因": "Gene",
+    "Gene": "Gene",
+    "基因变异": "GeneticVariant",
+    "GeneticVariant": "GeneticVariant",
+    "遗传模式": "InheritancePattern",
+    "InheritancePattern": "InheritancePattern",
+    "家族史": "FamilyHistory",
+    "FamilyHistory": "FamilyHistory",
+    "影像学表现": "ImagingPattern",
+    "ImagingPattern": "ImagingPattern",
+    "Imageology": "ImagingPattern",
+    "器械/装置": "Device",
+    "器械": "Device",
+    "Device": "Device",
+    "阈值规则": "ThresholdRule",
+    "ThresholdRule": "ThresholdRule",
+
+    # ── 历史与辅助兼容 ──
     "评估": "EVALUATION_FORM",
     "评估表单": "EVALUATION_FORM",
     "量表": "EVALUATION_FORM",
     "疗程管理": "TREATMENT_MANAGEMENT",
-    "生命体征": "VITAL_SIGNS",
-    "影像学表现": "Imageology",
-    "检查方案": "EXAM_PLAN",
-    "治疗方案": "TREATMENT_PALN",
-    "质控任务规则": "QUALITY_CONTROL_RULES",
     "填报指标": "FILL_INDICATORS",
-    "诊断入组规则": "DIAGNOSIS_RULES",
-    "诊断依据": "DIAGNOSTIC_CRITERIA",
-    "诊断ICD-10": "ICD10",
-    "手术ICD-9": "ICD9",
     "中药处方": "TcmPrescription",
     "中医证型": "TcmSyndrome",
-    "别名": "Alias",
     "人群": "Crowd",
     "发病部位": "Part",
     "科室": "Department",
-    "药品分类": "DrugClass",
     "相关疾病": "RelatedDisease",
     "图谱节点标签": "NODE",
 }
 
 GRAPH_RELATION_ALIASES: dict[str, str] = {
-    "别名": "ALIAS_IS",
-    "ICD10诊断项": "HAS_ICD10",
-    "并发症": "DISEASE_HAS_COMPLICATION",
-    "症状": "HAS_SYMPTOM",
-    "生命体征": "DISEASE_HAS_VITAL_SIGNS",
+    # ── V3.0 目录与诊断关系 ──
+    "has_category": "has_category",
+    "专科包含疾病大类": "has_category",
+    "has_subcategory": "has_subcategory",
+    "大类包含疾病亚类": "has_subcategory",
+    "has_disease": "has_disease",
+    "大类包含疾病诊断": "has_disease",
+    "亚类包含疾病诊断": "has_disease",
+    "has_clinical_subtype": "has_clinical_subtype",
+    "待分型诊断包含具体分型": "has_clinical_subtype",
+    "has_standard_diagnosis": "has_standard_diagnosis",
+    "疾病绑定标准诊断": "has_standard_diagnosis",
+    "has_alias": "has_alias",
+    "疾病别名": "has_alias",
+    "症状别名": "has_alias",
+    "体征别名": "has_alias",
+    "检查项目别名": "has_alias",
+    "检查发现别名": "has_alias",
+    "检验项目别名": "has_alias",
+    "检验细项别名": "has_alias",
+    "药品别名": "has_alias",
+    "手术/操作别名": "has_alias",
+    "治疗项目别名": "has_alias",
+
+    # ── V3.0 医学事实关系 ──
+    "has_definition": "has_definition",
+    "有疾病定义": "has_definition",
+    "has_definition_component": "has_definition_component",
+    "定义拆解明细": "has_definition_component",
+    "has_etiology": "has_etiology",
+    "有病因": "has_etiology",
+    "has_pathophysiology": "has_pathophysiology",
+    "有病理生理": "has_pathophysiology",
+    "has_epidemiology": "has_epidemiology",
+    "有流行病学": "has_epidemiology",
+    "has_symptom": "has_symptom",
+    "有症状": "has_symptom",
+    "HAS_SYMPTOM": "has_symptom",
+    "has_sign": "has_sign",
+    "有体征": "has_sign",
+    "has_risk_factor": "has_risk_factor",
+    "有危险因素": "has_risk_factor",
+    "相关危险因素": "has_risk_factor",
+    "致病因素": "has_risk_factor",
+    "DISEASE_HAS_RISK_FACTOR": "has_risk_factor",
+    "has_complication": "has_complication",
+    "有并发症": "has_complication",
+    "DISEASE_HAS_COMPLICATION": "has_complication",
+    "has_differential_diagnosis": "has_differential_diagnosis",
+    "有鉴别诊断对象": "has_differential_diagnosis",
+    "has_differential_rule": "has_differential_rule",
+    "有鉴别规则": "has_differential_rule",
+    "has_risk_stratification": "has_risk_stratification",
+    "有风险分层": "has_risk_stratification",
+    "has_followup": "has_followup",
+    "有随访": "has_followup",
+    "has_prognosis": "has_prognosis",
+    "有预后": "has_prognosis",
+    "has_prevention": "has_prevention",
+    "有预防": "has_prevention",
+
+    # ── V3.0 检查与检验关系 ──
+    "has_exam_plan": "has_exam_plan",
+    "疾病有检查方案": "has_exam_plan",
+    "DISEASE_HAS_EXAM_PLAN": "has_exam_plan",
+    "includes_exam_item": "includes_exam_item",
+    "检查方案包含检查项目": "includes_exam_item",
+    "exam_item_has_observation": "exam_item_has_observation",
+    "has_exam_item": "has_exam_item",
+    "疾病有检查项目": "has_exam_item",
+    "has_lab_item": "has_lab_item",
+    "疾病有检验项目": "has_lab_item",
+    "has_exam_observation": "has_exam_observation",
+    "疾病有检查发现": "has_exam_observation",
+    "has_lab_subitem": "has_lab_subitem",
+    "疾病有检验细项": "has_lab_subitem",
+    "has_medication": "has_medication",
+    "疾病有推荐药物": "has_medication",
+    "has_procedure": "has_procedure",
+    "疾病有推荐手术": "has_procedure",
+    "has_treatment_item": "has_treatment_item",
+    "疾病有治疗项目": "has_treatment_item",
+    "has_diagnostic_criteria": "has_diagnostic_criteria",
+    "有诊断标准": "has_diagnostic_criteria",
+    "疾病有诊断标准": "has_diagnostic_criteria",
+    "has_diagnostic_component": "has_diagnostic_component",
+    "诊断标准明细": "has_diagnostic_component",
+    "has_clinical_rule": "has_clinical_rule",
+    "疾病有临床规则": "has_clinical_rule",
+    "has_threshold_rule": "has_threshold_rule",
+    "疾病有阈值规则": "has_threshold_rule",
+    "has_clinical_pathway": "has_clinical_pathway",
+    "疾病有专病路径": "has_clinical_pathway",
+    "based_on_guideline": "based_on_guideline",
+    "疾病基于指南": "based_on_guideline",
+    "检查项目产生检查发现": "exam_item_has_observation",
+    "has_lab_plan": "has_lab_plan",
+    "疾病有检验方案": "has_lab_plan",
+    "includes_lab_item": "includes_lab_item",
+    "检验方案包含检验项目": "includes_lab_item",
+    "lab_item_has_subitem": "lab_item_has_subitem",
+    "检验项目包含检验细项": "lab_item_has_subitem",
+    "uses_lab_sample": "uses_lab_sample",
+    "检验细项使用标本": "uses_lab_sample",
+
+    # ── V3.0 治疗和正式推荐关系 ──
+    "has_treatment_plan": "has_treatment_plan",
+    "疾病有治疗方案": "has_treatment_plan",
+    "DISEASE_HAS_TREATMENT_PALN": "has_treatment_plan",
+    "includes_medication": "includes_medication",
+    "方案包含药品": "includes_medication",
+    "includes_procedure": "includes_procedure",
+    "方案包含手术/操作": "includes_procedure",
+    "includes_treatment_item": "includes_treatment_item",
+    "方案包含其他治疗项目": "includes_treatment_item",
+    "recommends_action": "recommends_action",
+    "规则触发正式推荐": "recommends_action",
+    "recommends_medication": "recommends_medication",
+    "推荐药品": "recommends_medication",
+    "recommends_procedure": "recommends_procedure",
+    "推荐手术/操作": "recommends_procedure",
+    "recommends_treatment_item": "recommends_treatment_item",
+    "推荐治疗项目": "recommends_treatment_item",
+    "has_contraindication": "has_contraindication",
+    "推荐有禁忌或排除条件": "has_contraindication",
+
+    # ── V3.0 来源与证据关系 ──
+    "has_source_section": "has_source_section",
+    "文献包含章节": "has_source_section",
+    "has_evidence": "has_evidence",
+    "章节包含证据片段": "has_evidence",
+    "supported_by_evidence": "supported_by_evidence",
+    "知识有证据支撑": "supported_by_evidence",
+    "uses_primary_evidence": "uses_primary_evidence",
+    "推荐使用主证据": "uses_primary_evidence",
+    "uses_supporting_evidence": "uses_supporting_evidence",
+    "推荐使用支持证据": "uses_supporting_evidence",
+    "uses_primary_guideline": "uses_primary_guideline",
+    "推荐主依据文献": "uses_primary_guideline",
+
+    # ── 历史兼容映射 ──
+    "ALIAS_IS": "ALIAS_IS",
+    "HAS_ICD10": "HAS_ICD10",
+    "DISEASE_HAS_VITAL_SIGNS": "DISEASE_HAS_VITAL_SIGNS",
+    "RECOMMEND_CHECK": "RECOMMEND_CHECK",
+    "RECOMMEND_LAB_CHECK": "RECOMMEND_LAB_CHECK",
+    "HAS_DRUG": "HAS_DRUG",
+    "HAS_SYMPTOM": "HAS_SYMPTOM",
+    "DISEASE_HAS_COMPLICATION": "DISEASE_HAS_COMPLICATION",
+    "RECOMMEND_TREATMENT": "RECOMMEND_TREATMENT",
+    "RECOMMEND_OPERATION": "RECOMMEND_OPERATION",
+    "DISEASE_HAS_TREATMENT_MANAGEMENT": "DISEASE_HAS_TREATMENT_MANAGEMENT",
+    "DISEASE_HAS_QUALITY_CONTROL_RULES": "DISEASE_HAS_QUALITY_CONTROL_RULES",
+    "DISEASE_HAS_FILL_INDICATORS": "DISEASE_HAS_FILL_INDICATORS",
+    "DISEASE_HAS_DIAGNOSIS_RULES": "DISEASE_HAS_DIAGNOSIS_RULES",
+    "DISEASE_HAS_CLINICAL_GUIDELINES": "DISEASE_HAS_CLINICAL_GUIDELINES",
+    "DISEASE_HAS_IMAGEOLOGY": "DISEASE_HAS_IMAGEOLOGY",
     "检查": "RECOMMEND_CHECK",
-    "检验": "RECOMMEND_LAB_CHECK",
-    "药品": "HAS_DRUG",
-    "药物": "HAS_DRUG",
-    "治疗项目": "RECOMMEND_TREATMENT",
-    "治疗方法": "RECOMMEND_TREATMENT",
-    "治疗手段": "RECOMMEND_TREATMENT",
-    "手术项目": "RECOMMEND_OPERATION",
-    "疗程管理": "DISEASE_HAS_TREATMENT_MANAGEMENT",
-    "中药处方": "TCM_PRESCRIPTION_IS",
-    "检查方案": "DISEASE_HAS_EXAM_PLAN",
-    "治疗方案": "DISEASE_HAS_TREATMENT_PALN",
-    "质控任务规则": "DISEASE_HAS_QUALITY_CONTROL_RULES",
-    "填报指标": "DISEASE_HAS_FILL_INDICATORS",
-    "诊断入组规则": "DISEASE_HAS_DIAGNOSIS_RULES",
-    "评估表单": "DISEASE_HAS_EVALUATION_FORM",
-    "评估": "DISEASE_HAS_EVALUATION_FORM",
-    "临床指南": "DISEASE_HAS_CLINICAL_GUIDELINES",
-    "影像学表现": "DISEASE_HAS_IMAGEOLOGY",
-    "相关危险因素": "DISEASE_HAS_RISK_FACTOR",
-    "致病因素": "DISEASE_HAS_RISK_FACTOR",
 }
 
 
@@ -505,7 +755,7 @@ class KnowledgeCenterService:
                         {"id": "diseasePosition", "label": "常见发病部位"},
                         {"id": "heredity", "label": "是否遗传"},
                         {"id": "contagion", "label": "是否传染"},
-                        {"id": "spreadChannel", "label": "传播途径"}
+                        {"id": "spreadChannel", "label": "传播途径"},
                     ],
                     "catalog": [
                         {"id": "summary", "label": "概述"},
@@ -518,9 +768,9 @@ class KnowledgeCenterService:
                         {"id": "treatment", "label": "治疗"},
                         {"id": "concurrentDisease", "label": "并发疾病"},
                         {"id": "prevention", "label": "预防"},
-                        {"id": "prognosis", "label": "预后"}
-                    ]
-                }
+                        {"id": "prognosis", "label": "预后"},
+                    ],
+                },
             },
             "tpl_drug": {
                 "name": "药品说明书模板",
@@ -532,7 +782,7 @@ class KnowledgeCenterService:
                         {"id": "productName", "label": "商品名"},
                         {"id": "engName", "label": "英文名"},
                         {"id": "otcFlag", "label": "是否OTC"},
-                        {"id": "bestBeforeDate", "label": "有效期"}
+                        {"id": "bestBeforeDate", "label": "有效期"},
                     ],
                     "catalog": [
                         {"id": "summary", "label": "概述", "required": True},
@@ -548,9 +798,9 @@ class KnowledgeCenterService:
                         {"id": "oldManUseDrug", "label": "老人用药"},
                         {"id": "drugPharmacology", "label": "药理作用"},
                         {"id": "storage", "label": "贮藏"},
-                        {"id": "manufacturer", "label": "生产企业"}
-                    ]
-                }
+                        {"id": "manufacturer", "label": "生产企业"},
+                    ],
+                },
             },
             "tpl_symptom": {
                 "name": "症状知识模板",
@@ -566,9 +816,9 @@ class KnowledgeCenterService:
                         {"id": "diagnosticIdentify", "label": "鉴别诊断"},
                         {"id": "mitigationMethods", "label": "缓解方法"},
                         {"id": "commonDisease", "label": "常见疾病"},
-                        {"id": "symptomaticDrugs", "label": "对症药品"}
-                    ]
-                }
+                        {"id": "symptomaticDrugs", "label": "对症药品"},
+                    ],
+                },
             },
             "tpl_treatment": {
                 "name": "治疗/处置知识模板",
@@ -580,9 +830,9 @@ class KnowledgeCenterService:
                         {"id": "objective", "label": "目的"},
                         {"id": "preparationOfMaterials", "label": "用物准备"},
                         {"id": "operatingProcedures", "label": "操作程序"},
-                        {"id": "mattersNeedAttention", "label": "注意事项"}
-                    ]
-                }
+                        {"id": "mattersNeedAttention", "label": "注意事项"},
+                    ],
+                },
             },
             "tpl_surgery": {
                 "name": "手术知识模板",
@@ -598,9 +848,9 @@ class KnowledgeCenterService:
                         {"id": "anaesthesiaWay", "label": "麻醉方式"},
                         {"id": "operativeSteps", "label": "手术步骤"},
                         {"id": "afterOpeCare", "label": "术后护理"},
-                        {"id": "complication", "label": "并发症"}
-                    ]
-                }
+                        {"id": "complication", "label": "并发症"},
+                    ],
+                },
             },
             "tpl_lab_test": {
                 "name": "检验说明书模板",
@@ -610,16 +860,16 @@ class KnowledgeCenterService:
                     "properties": [
                         {"id": "engName", "label": "英文缩写"},
                         {"id": "sexLimit", "label": "性别限制"},
-                        {"id": "resultClass", "label": "结果类型"}
+                        {"id": "resultClass", "label": "结果类型"},
                     ],
                     "catalog": [
                         {"id": "summary", "label": "概述", "required": True},
                         {"id": "sampleGather", "label": "标本采集", "required": True},
                         {"id": "referenceScope", "label": "参考范围"},
                         {"id": "clinicalMean", "label": "临床意义"},
-                        {"id": "mattersNeedAttention", "label": "注意事项"}
-                    ]
-                }
+                        {"id": "mattersNeedAttention", "label": "注意事项"},
+                    ],
+                },
             },
             "tpl_general": {
                 "name": "通用知识模板",
@@ -629,40 +879,16 @@ class KnowledgeCenterService:
                     "properties": [
                         {"id": "guideType", "label": "分类"},
                         {"id": "guideAuthor", "label": "作者"},
-                        {"id": "publishTime", "label": "发布时间"}
+                        {"id": "publishTime", "label": "发布时间"},
                     ],
                     "catalog": [
                         {"id": "abstract", "label": "摘要"},
                         {"id": "summary", "label": "概述"},
                         {"id": "mainBody", "label": "正文"},
-                        {"id": "references", "label": "参考文献"}
-                    ]
-                }
-            }
-        }
-
-        preset_graph = {
-            "tpl_graph_cdss": {
-                "name": "CDSS 医疗知识图谱模板",
-                "template_type": "graph",
-                "payload": {
-                    "node_classes": [
-                        {"classCode": "Disease", "className": "疾病", "properties": [{"id": "alias", "label": "别名"}]},
-                        {"classCode": "Symptom", "className": "症状", "properties": []},
-                        {"classCode": "Drug", "className": "药品", "properties": []},
-                        {"classCode": "Treatment", "className": "治疗手段", "properties": []},
-                        {"classCode": "Exam", "className": "检查项目", "properties": []},
-                        {"classCode": "Department", "className": "科室", "properties": []}
+                        {"id": "references", "label": "参考文献"},
                     ],
-                    "relation_templates": [
-                        {"relationCode": "HAS_SYMPTOM", "relationName": "常见症状", "sourceClassCode": "Disease", "targetClassCode": "Symptom"},
-                        {"relationCode": "TREAT_WITH_DRUG", "relationName": "治疗药物", "sourceClassCode": "Disease", "targetClassCode": "Drug"},
-                        {"relationCode": "TREAT_WITH_METHOD", "relationName": "治疗手段", "sourceClassCode": "Disease", "targetClassCode": "Treatment"},
-                        {"relationCode": "NEED_EXAM", "relationName": "相关检查", "sourceClassCode": "Disease", "targetClassCode": "Exam"},
-                        {"relationCode": "BELONGS_TO_DEPT", "relationName": "就诊科室", "sourceClassCode": "Disease", "targetClassCode": "Department"}
-                    ]
-                }
-            }
+                },
+            },
         }
 
         for tpl_id, item in preset_knowledge.items():
@@ -672,14 +898,21 @@ class KnowledgeCenterService:
                 (tpl_id, item["name"], item["template_type"], json.dumps(item["payload"], ensure_ascii=False), now, now),
             )
 
-        for tpl_id, item in preset_graph.items():
+        v3_graph_templates = build_v3_graph_templates()
+        for item in v3_graph_templates:
+            tpl_id = item["id"]
+            name = item["name"]
+            payload = {
+                "node_classes": item["node_classes"],
+                "relation_templates": item["relation_templates"],
+            }
             conn.execute(
                 "INSERT INTO knowledge_templates(id, name, template_type, payload_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (tpl_id, item["name"], item["template_type"], json.dumps(item["payload"], ensure_ascii=False), now, now),
+                "VALUES (?, ?, 'graph', ?, ?, ?)",
+                (tpl_id, name, json.dumps(payload, ensure_ascii=False), now, now),
             )
-            node_classes = item["payload"]["node_classes"]
-            relation_templates = item["payload"]["relation_templates"]
+            node_classes = item["node_classes"]
+            relation_templates = item["relation_templates"]
             for nc in node_classes:
                 conn.execute(
                     "INSERT INTO kg_node_classes(id, template_id, class_code, class_name, payload_json, created_at) "
@@ -744,6 +977,7 @@ class KnowledgeCenterService:
         with self.db.connect() as conn:
             conn.execute("DELETE FROM knowledge_templates WHERE id = ?", (template_id,))
             conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (template_id,))
+            conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (template_id,))
 
     # ── extraction ──
 
@@ -913,7 +1147,12 @@ class KnowledgeCenterService:
                 doc_id, text, payload, model, progress=progress
             )
             self._cache_put(cache_key, parsed)
-        return self._persist_graph(doc_id, parsed)
+        return self._persist_graph(
+            doc_id,
+            parsed,
+            payload.get("node_classes", []),
+            payload.get("relation_templates", []),
+        )
 
     # ── extraction internals (cache, chunking, json_schema) ──
 
@@ -2035,10 +2274,16 @@ class KnowledgeCenterService:
                     rels.append(rel)
         return {"nodes": list(node_map.values()), "relationships": rels}
 
-    def _persist_graph(self, doc_id: str, parsed: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _persist_graph(
+        self,
+        doc_id: str,
+        parsed: dict[str, Any],
+        node_classes: list[dict[str, Any]] | None = None,
+        relation_templates: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         # Final safety net: canonicalize labels/types for any path that did
-        # not go through _llm_graph_segment (only built-in aliases apply here).
-        parsed = normalize_graph_output([], [], parsed)
+        # not go through _llm_graph_segment (prioritizing current template definitions).
+        parsed = normalize_graph_output(node_classes or [], relation_templates or [], parsed)
         nodes = []
         relationships = []
         now = utc_now()
@@ -2458,6 +2703,7 @@ class KnowledgeCenterService:
 
         merge_group = f"{knowledge_template_id}:{knowledge_type or '9999'}"
         now = utc_now()
+
         persisted = 0
         with self.db.connect() as conn:
             conn.execute("DELETE FROM knowledge_merged_items WHERE merge_group = ?", (merge_group,))

@@ -2,7 +2,7 @@ import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
 import { Button, Col, Input, Row, Space, Typography, message, Modal, Form, Select, InputNumber, Tree, Collapse, Divider } from 'antd';
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { listKnowledgeTemplates, saveKnowledgeTemplate } from '../../api/knowledge';
+import { listKnowledgeTemplates, saveKnowledgeTemplate, updateKnowledgeTemplate, deleteKnowledgeTemplate } from '../../api/knowledge';
 
 interface PropertyItem {
   name: string;
@@ -123,16 +123,17 @@ export function GraphTemplates() {
     return toPageModel(selectedTemplate.payload || {});
   }, [selectedTemplate]);
 
-  async function fetchTemplates() {
+  async function fetchTemplates(selectId?: string) {
     setLoading(true);
     try {
       const data = await listKnowledgeTemplates('graph');
       setTemplates(data);
-      if (data.length > 0 && !selectedTemplate) {
-        setSelectedTemplate(data[0]);
-      } else if (selectedTemplate) {
-        const updated = data.find(t => t.id === selectedTemplate.id);
-        if (updated) setSelectedTemplate(updated);
+      if (data.length > 0) {
+        const targetId = selectId || selectedTemplate?.id;
+        const target = targetId ? data.find(t => t.id === targetId) : data[0];
+        setSelectedTemplate(target || data[0]);
+      } else {
+        setSelectedTemplate(null);
       }
     } catch (error) {
       message.error('加载图谱模板失败');
@@ -174,8 +175,10 @@ export function GraphTemplates() {
           }],
           relation_templates: [],
         };
-        await saveKnowledgeTemplate(values.name, 'graph', payload);
+        const created = await saveKnowledgeTemplate(values.name, 'graph', payload);
         message.success('新增成功');
+        setIsBasicModalOpen(false);
+        fetchTemplates(created.id);
       } else {
         const model = pageModel || { code: '', name: '', properties: [], relations: [] };
         const payload = toPayload(selectedTemplate.payload || {}, {
@@ -183,11 +186,11 @@ export function GraphTemplates() {
           code: values.code,
           name: stripModelSuffix(values.name),
         });
-        await saveKnowledgeTemplate(values.name, 'graph', payload);
+        await updateKnowledgeTemplate(selectedTemplate.id, values.name, 'graph', payload);
         message.success('基本信息修改成功');
+        setIsBasicModalOpen(false);
+        fetchTemplates(selectedTemplate.id);
       }
-      setIsBasicModalOpen(false);
-      fetchTemplates();
     } catch (error: any) {
       message.error('保存失败，请检查表单');
     }
@@ -222,13 +225,20 @@ export function GraphTemplates() {
     setIsItemModalOpen(true);
   };
 
-  const handleDeleteTemplate = async () => {
+  const handleDeleteTemplate = () => {
     if (!selectedTemplate) return;
     Modal.confirm({
       title: '确认删除',
       content: `确定要删除模板 "${selectedTemplate.name}" 吗？`,
       onOk: async () => {
-        message.warning('当前为MVP版本，删除功能未在后端暴露，建议联系管理员清理数据库。');
+        try {
+          await deleteKnowledgeTemplate(selectedTemplate.id);
+          message.success('删除成功');
+          setSelectedTemplate(null);
+          fetchTemplates();
+        } catch (error) {
+          message.error('删除失败');
+        }
       }
     });
   };
@@ -282,10 +292,10 @@ export function GraphTemplates() {
         payloadToSave = toPayload(currentPayload, model);
       }
 
-      await saveKnowledgeTemplate(templateNameToSave, 'graph', payloadToSave);
-      message.success('全量保存成功');
+      await updateKnowledgeTemplate(selectedTemplate.id, templateNameToSave, 'graph', payloadToSave);
+      message.success('保存成功');
       setIsItemModalOpen(false);
-      fetchTemplates();
+      fetchTemplates(selectedTemplate.id);
     } catch (error: any) {
       message.error('保存失败，请检查表单');
     }
