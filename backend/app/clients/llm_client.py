@@ -147,10 +147,13 @@ class LLMClient:
         # LLM_DISABLE_THINKING=true. This covers both Doubao Seed 2.x and
         # DeepSeek V4: with reasoning enabled, long extraction prompts (10k
         # char evidence) can take 10+ minutes per call; disabled they finish
-        # in seconds. Unsupported models simply ignore the field.
+        # in seconds. Ark-code (the coding endpoint's flagship) also supports
+        # it and burns most of the output budget on reasoning otherwise —
+        # leaving the heading-review JSON truncated (finish_reason=length).
+        # Unsupported models simply ignore the field.
         model_name = (model or self.model_for()).lower()
         if self.settings.llm_disable_thinking and (
-            "seed-2" in model_name or "deepseek" in model_name
+            "seed-2" in model_name or "deepseek" in model_name or "ark-code" in model_name
         ):
             payload["thinking"] = {"type": "disabled"}
         if json_schema is not None:

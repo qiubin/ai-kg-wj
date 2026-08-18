@@ -39,13 +39,18 @@ class StructureService:
         self.llm = llm
 
     async def confirm_headings(
-        self, parsed: dict[str, Any], timeout_seconds: int = 25
+        self, parsed: dict[str, Any], timeout_seconds: int = 120
     ) -> dict[str, str] | None:
         """Return a mapping of heading key -> candidate text for confirmed
         chapter headings (keys are whitespace-insensitive).
 
         None means no review is available; callers keep deterministic
         heading behaviour in that case.
+
+        The default timeout is generous (120s): a 150-candidate listing with
+        json output regularly takes 20-65s from high-latency servers, and the
+        previous 25s budget made the review intermittently time out, silently
+        degrading chunk sections back to the deterministic splitter.
         """
         model = self.llm.light_model()
         if not model:

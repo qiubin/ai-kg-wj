@@ -9,8 +9,10 @@ COPY frontend/ ./
 RUN npm run build
 
 # ----- 第二阶段：Python FastAPI 后端（内置前端静态资源） -----
-# python:3.13-slim 钉住 digest（与服务器上已缓存镜像一致），避免浮动 tag 变化
-FROM python:3.13-slim@sha256:ffb752e139c0a19692a43af8d8523b274222dd68eebad5d583b45c2201c6e30a
+# python:3.12-slim 钉住 digest，与本地开发环境对齐（Python 3.12）：
+# 只有 3.12 有 PyMuPDF 1.24.7 / docling 2.119.0 的 ARM64 轮子，能让线上解析输出
+# 与本地完全一致；Python 3.13 无 PyMuPDF 1.24.7 轮子，无法复现本地结果。
+FROM python:3.12-slim@sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa7036991a2a63c4a
 WORKDIR /app
 
 # Debian 换阿里云源并安装系统依赖（curl 供 docker healthcheck 使用）
@@ -30,6 +32,14 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple -r re
 # 复制后端代码与前端构建产物
 COPY backend/ ./
 COPY --from=frontend-builder /frontend/dist ./dist
+
+# Docling 布局模型离线固化：服务器无法访问 huggingface.co（境内直连超时），
+# 因此把 ONNX 布局模型随镜像打包进 HF 缓存，运行期以离线模式直接读取本地缓存。
+# hf_cache/ 由本地开发机下载好随部署包上传（见 .gitignore，不提交 git）。
+COPY hf_cache/ /root/.cache/huggingface/
+ENV HF_HOME=/root/.cache/huggingface
+ENV HF_HUB_OFFLINE=1
+ENV TRANSFORMERS_OFFLINE=1
 
 # 创建持久化数据目录（对应 docker-compose 的 volume 挂载）
 RUN mkdir -p /app/data

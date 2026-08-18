@@ -253,6 +253,14 @@ class DoclingEngine(ParseEngine):
         pipeline_options.do_table_structure = False
         pipeline_options.document_timeout = timeout_seconds
         try:
+            # Verify the native dependency *here*: docling's onnxruntime engine
+            # imports onnxruntime lazily at convert() time, so importing only
+            # OnnxRuntimeObjectDetectionEngineOptions succeeds even when
+            # onnxruntime is missing — the failure then surfaces mid-conversion
+            # as "No module named 'onnxruntime'". Checking the dependency up
+            # front makes the PyTorch fallback actually work.
+            import onnxruntime  # noqa: F401
+
             from docling.models.inference_engines.object_detection.onnxruntime_engine import (  # noqa: E501
                 OnnxRuntimeObjectDetectionEngineOptions,
             )
@@ -261,7 +269,9 @@ class DoclingEngine(ParseEngine):
                 engine_options=OnnxRuntimeObjectDetectionEngineOptions(),
             )
         except ImportError:
-            pass  # onnxruntime not installed -> stock PyTorch engine
+            logger.warning(
+                "onnxruntime not installed; docling falls back to the PyTorch layout engine"
+            )
         return DocumentConverter(
             format_options={
                 InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)

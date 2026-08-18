@@ -47,31 +47,41 @@ try {
         Remove-Item -Force $LOCAL_ARCHIVE
     }
 
+    # Stage a clean copy before tar: a directory with a locked ACL (e.g.
+    # .pytest_cache) makes the tar pass abort with "Cannot stat: Permission
+    # denied" even when it is excluded, because bsdtar still stats it during
+    # traversal. robocopy skips such entries by name, so the archive is built
+    # from a tree that never contains the problematic path.
+    $STAGING = Join-Path $env:TEMP "zoe_deploy_stage"
+    if (Test-Path $STAGING) {
+        Remove-Item -Recurse -Force $STAGING
+    }
+    New-Item -ItemType Directory -Force -Path $STAGING | Out-Null
+    $robocopyArgs = @(
+        $PSScriptRoot, $STAGING, "/E",
+        "/XD", ".git", ".idea", ".claude", ".pytest_cache", "__pycache__",
+              ".deploy-tools", "node_modules", "frontend/dist", ".venv", "backend/.venv",
+              "tmp_tests",
+        "/XF", "*.pyc", "*.stackdump", "output.log", ".env", "deploy.bat", "deploy.ps1",
+              "deploy_run*.log", "verify5184*.log", "server*.log", "_fitz_debug.txt",
+        "/NFL", "/NDL", "/NJH", "/NP", "/R:0", "/W:0"
+    )
+    & robocopy @robocopyArgs | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        throw "robocopy staging failed with exit code $LASTEXITCODE"
+    }
+
     $tarArgs = @(
-        "--exclude=.git",
-        "--exclude=.idea",
-        "--exclude=.claude",
-        "--exclude=.pytest_cache",
-        "--exclude=__pycache__",
-        "--exclude=.deploy-tools",
-        "--exclude=node_modules",
-        "--exclude=frontend/node_modules",
-        "--exclude=frontend/dist",
-        "--exclude=.venv",
-        "--exclude=backend/.venv",
-        "--exclude=backend/.env",
-        "--exclude=*.pyc",
-        "--exclude=*.stackdump",
-        "--exclude=output.log",
-        "--exclude=deploy.bat",
-        "--exclude=deploy.ps1",
         "-czf",
         $LOCAL_ARCHIVE,
         "-C",
-        $PSScriptRoot,
+        $STAGING,
         "."
     )
     Run-Checked "tar archive creation" { & tar @tarArgs }
+    if (Test-Path $STAGING) {
+        Remove-Item -Recurse -Force $STAGING
+    }
 
     Write-Step "Verifying archive size: $([math]::Round(((Get-Item $LOCAL_ARCHIVE).Length / 1MB), 2)) MB"
 

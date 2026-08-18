@@ -4,7 +4,10 @@ python-multipart>=0.0.9
 pydantic-settings>=2.4.0
 httpx>=0.27.0
 python-docx>=1.1.0
-PyMuPDF>=1.24.0,<2.0
+# 钉住与本地开发环境（Python 3.12）一致的版本：PyMuPDF 不同小版本的 get_text("dict")
+# 输出差异会改变 fitz 双栏启发式与文字提取结果；docling 布局行为也随版本变化。
+# 线上容器已回退到 Python 3.12，这两个版本均有 ARM64 轮子，解析输出与本地一致。
+PyMuPDF==1.24.7
 jsonschema>=4.20.0
 # ---- PyTorch CPU-only（ARM64 服务器）----
 # 必须钉住版本：torch>=2.11 在 PyPI 上会强制安装整套 CUDA 13 库
@@ -16,6 +19,10 @@ torchvision==0.25.0
 # PDF structure parsing (required, no fallback): layout/table/reading order
 # Scanned PDFs are handled by docling's built-in RapidOCR (torch, CPU-capable)
 # On Windows without MSVC, TORCHDYNAMO_DISABLE=1 is needed (set in the engine)
-docling>=2.0.0
+docling==2.119.0
+# Docling 默认选用 ONNX 布局引擎（比 PyTorch 引擎快 2-4 倍）；缺少该依赖时
+# docling 的 onnxruntime 引擎会在 convert() 阶段才报 "No module named 'onnxruntime'"
+# 导致 PDF 回补失败。钉住 ARM64 CPU 可用的版本。
+onnxruntime==1.29.0
 # Oracle rule-source backfill (zycdss.r_rules); imported lazily, only needed when ORACLE_* is configured
 oracledb>=2.5.0
