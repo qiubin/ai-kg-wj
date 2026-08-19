@@ -6,6 +6,7 @@ import {
   NodeIndexOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SafetyCertificateOutlined,
   SaveOutlined,
   SearchOutlined,
   ShareAltOutlined,
@@ -100,6 +101,14 @@ const getCatColor = (cat: string) => {
 };
 
 const formatTime = (v?: string) => (v ? String(v).replace('T', ' ').slice(0, 19) : '—');
+
+// 质量标记 -> 可读文案（L1 自动门禁产出的可疑原因）
+const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
+  props_empty: '模板声明属性全部为空',
+  low_fill: '属性填充率过低',
+  label_not_in_template: '实体类别不在图谱模板声明中',
+  isolated_disease_node: '孤立疾病实体（无图谱关联关系）',
+};
 
 function CatPill({ value, labelMap }: { value: string; labelMap?: Record<string, string> }) {
   const displayText = labelMap?.[value] || DEFAULT_LABEL_MAP[value] || value;
@@ -224,6 +233,78 @@ export function GraphData() {
     }));
   }, [templates, allNodes, labelToNameMap]);
 
+  // Expected properties mapped by class label / code from graph templates
+  const expectedPropsMap = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    templates.forEach(t => {
+      const payload = (t.payload || {}) as any;
+      const nodeClasses = payload.node_classes || payload.nodeClasses || [];
+      if (Array.isArray(nodeClasses)) {
+        nodeClasses.forEach((nc: any) => {
+          const code = nc.classCode || nc.class_code || nc.code || nc.label;
+          if (code) {
+            const props = (nc.properties || []).map((p: any) => p.code || p.id || p.name).filter(Boolean);
+            map[code] = props;
+            if (nc.className) map[nc.className] = props;
+            if (nc.name) map[nc.name] = props;
+          }
+        });
+      }
+    });
+    return map;
+  }, [templates]);
+
+  // Combined relations map by node name
+  const relationsByNodeName = useMemo(() => {
+    const map: Record<string, any[]> = {};
+    [...pendingRelations, ...relations].forEach((r: any) => {
+      (map[r.start_node_name] ||= []).push({ ...r, direction: 'outbound', target: r.end_node_name });
+      (map[r.end_node_name] ||= []).push({ ...r, direction: 'inbound', target: r.start_node_name });
+    });
+    return map;
+  }, [pendingRelations, relations]);
+
+  const getNodeCoverage = (node: any) => {
+    const label = (node?.label || '').trim().toLowerCase();
+    const isDisease = label === 'disease' || label === '疾病';
+    const rels = relationsByNodeName[node?.name] || [];
+    const relCount = rels.length;
+
+    if (isDisease) {
+      // 疾病类型：重度考量图谱拓扑关系（关系权重 70%，属性权重 30%）
+      let relScore = 0;
+      if (relCount >= 3) relScore = 70;
+      else if (relCount === 2) relScore = 55;
+      else if (relCount === 1) relScore = 40;
+      else relScore = 0;
+
+      const expected = expectedPropsMap[node?.label] || [];
+      let propScore = 0;
+      if (expected.length > 0) {
+        const filled = expected.filter(k => String(node?.properties?.[k] ?? '').trim()).length;
+        propScore = Math.round((filled / expected.length) * 30);
+      } else {
+        propScore = Object.keys(node?.properties || {}).length > 0 ? 30 : 15;
+      }
+      return relScore + propScore;
+    }
+
+    // 非疾病类型（症状、药品、检查、病因等）：按模板声明属性计算
+    const expected = expectedPropsMap[node?.label] || [];
+    if (expected.length > 0) {
+      const filled = expected.filter(k => String(node?.properties?.[k] ?? '').trim()).length;
+      return Math.round((filled / expected.length) * 100);
+    }
+    const propsCount = Object.keys(node?.properties || {}).length;
+    return propsCount > 0 || relCount > 0 ? 100 : 50;
+  };
+
+  const avgNodeCoverage = useMemo(() => {
+    if (allNodes.length === 0) return 100;
+    const sum = allNodes.reduce((acc, n) => acc + getNodeCoverage(n), 0);
+    return Math.round(sum / allNodes.length);
+  }, [allNodes, expectedPropsMap, relationsByNodeName]);
+
   const filteredAllNodes = useMemo(() => {
     return allNodes.filter(n => {
       if (queryFilters.status === 'synced' && !n.is_synced) return false;
@@ -241,16 +322,6 @@ export function GraphData() {
       return true;
     });
   }, [allNodes, queryFilters, docMap]);
-
-  // Combined relations map by node name
-  const relationsByNodeName = useMemo(() => {
-    const map: Record<string, any[]> = {};
-    [...pendingRelations, ...relations].forEach((r: any) => {
-      (map[r.start_node_name] ||= []).push({ ...r, direction: 'outbound', target: r.end_node_name });
-      (map[r.end_node_name] ||= []).push({ ...r, direction: 'inbound', target: r.start_node_name });
-    });
-    return map;
-  }, [pendingRelations, relations]);
 
   // Open Drawer to review/edit any node
   const openNodeDrawer = (record: any) => {
@@ -445,7 +516,7 @@ export function GraphData() {
   const columns = [
     {
       title: '同步状态',
-      width: 105,
+      width: 100,
       render: (_: any, r: any) => (
         r.is_synced ? (
           <Tag color="blue" bordered={false} style={{ borderRadius: 99 }}>已同步</Tag>
@@ -457,21 +528,87 @@ export function GraphData() {
     {
       title: '实体名称',
       dataIndex: 'name',
-      width: 180,
+      width: 170,
       ellipsis: true,
       render: (v: string) => <Typography.Text strong style={{ fontSize: 14 }}>{v}</Typography.Text>,
     },
     {
       title: '类别',
       dataIndex: 'label',
-      width: 130,
+      width: 120,
       render: (v: string) => <CatPill value={v || ''} labelMap={labelToNameMap} />,
+    },
+    {
+      title: '质量分',
+      width: 115,
+      sorter: (a: any, b: any) => getNodeCoverage(a) - getNodeCoverage(b),
+      render: (_: any, r: any) => {
+        const score = getNodeCoverage(r);
+        const flags: string[] = Array.isArray(r.quality_flags)
+          ? r.quality_flags
+          : (() => { try { return JSON.parse(r.quality_flags || '[]'); } catch { return []; } })();
+        const flagText = flags.map(f => GRAPH_QUALITY_FLAG_LABELS[f] || f).join('；');
+        const color = score >= 80 ? '#10B981' : score >= 50 ? '#F59E0B' : '#EF4444';
+        const bg = score >= 80 ? '#ECFDF5' : score >= 50 ? '#FFFBEB' : '#FEF2F2';
+        const border = score >= 80 ? '#A7F3D0' : score >= 50 ? '#FDE68A' : '#FECACA';
+
+        const expected = expectedPropsMap[r.label] || [];
+        const filled = expected.length > 0
+          ? expected.filter(k => String(r.properties?.[k] ?? '').trim()).length
+          : Object.values(r.properties || {}).filter(v => String(v ?? '').trim()).length;
+        const total = expected.length > 0 ? expected.length : Object.keys(r.properties || {}).length;
+
+        const isDisease = (r.label || '').trim().toLowerCase() === 'disease' || (r.label || '').trim() === '疾病';
+        const rels = relationsByNodeName[r.name] || [];
+        const relCount = rels.length;
+
+        return (
+          <Tooltip
+            title={
+              <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>节点质量分：{score}%</div>
+                {isDisease ? (
+                  <>
+                    <div>• 拓扑关系：已连 {relCount} 条（关系权重 70%）</div>
+                    <div>• 模板属性：已填 {filled}/{total} 项（属性权重 30%）</div>
+                  </>
+                ) : (
+                  <>
+                    <div>• 模板属性：已填 {filled}/{total} 项</div>
+                    {relCount > 0 && <div>• 拓扑关系：已连 {relCount} 条</div>}
+                  </>
+                )}
+                {flagText && <div style={{ color: '#FCA5A5', marginTop: 4 }}>⚠️ 提示：{flagText}</div>}
+              </div>
+            }
+          >
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '2px 10px',
+                borderRadius: 99,
+                background: bg,
+                border: `1px solid ${border}`,
+                color: color,
+                fontWeight: 600,
+                fontSize: 12,
+                cursor: 'default',
+              }}
+            >
+              <span style={{ width: 6, height: 6, borderRadius: '50%', background: color }} />
+              {score}%
+            </span>
+          </Tooltip>
+        );
+      },
     },
     {
       title: '源文档',
       dataIndex: 'doc_id',
       ellipsis: true,
-      width: 210,
+      width: 200,
       render: (docId: string) => {
         const doc = docMap[docId];
         return doc ? (
@@ -488,13 +625,13 @@ export function GraphData() {
     },
     {
       title: '关系数',
-      width: 90,
+      width: 85,
       render: (_: any, r: any) => <Badge count={(relationsByNodeName[r.name] || []).length} color="#0E7490" />,
     },
     {
       title: '提取时间',
       dataIndex: 'created_at',
-      width: 160,
+      width: 155,
       render: (v: string) => <span style={{ color: '#64748B', fontSize: 12 }}>{formatTime(v)}</span>,
     },
     {
@@ -544,8 +681,9 @@ export function GraphData() {
 
   const stats = [
     { title: '图谱节点总数', value: allNodes.length, color: '#16A34A', icon: <NodeIndexOutlined /> },
-    { title: '已同步业务库', value: syncedNodesCount, color: '#0E7490', icon: <CloudUploadOutlined /> },
+    { title: '平均质量分', value: `${avgNodeCoverage}%`, color: '#10B981', icon: <SafetyCertificateOutlined /> },
     { title: '图谱关系总数', value: relations.length + pendingRelations.length, color: '#6366F1', icon: <ShareAltOutlined /> },
+    { title: '已同步业务库', value: syncedNodesCount, color: '#0E7490', icon: <CloudUploadOutlined /> },
     { title: '来源文档', value: docs.length, color: '#8B5CF6', icon: <FileTextOutlined /> },
   ];
 
@@ -712,11 +850,18 @@ export function GraphData() {
                         <Descriptions.Item label={<span style={{ color: '#64748B' }}>抽取时间</span>}>
                           {formatTime(selectedNode.created_at)}
                         </Descriptions.Item>
-                        <Descriptions.Item label={<span style={{ color: '#64748B' }}>节点 ID</span>}>
-                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>{selectedNode.id}</Typography.Text>
+                        <Descriptions.Item label={<span style={{ color: '#64748B' }}>质量分</span>}>
+                          {(() => {
+                            const score = getNodeCoverage(selectedNode);
+                            const color = score >= 80 ? 'green' : score >= 50 ? 'orange' : 'red';
+                            return <Tag color={color} bordered={false} style={{ borderRadius: 99, fontWeight: 600 }}>{score}%</Tag>;
+                          })()}
                         </Descriptions.Item>
                         <Descriptions.Item label={<span style={{ color: '#64748B' }}>同步状态</span>}>
                           {selectedNode.is_synced ? <Tag color="blue">已同步</Tag> : <Tag color="default">未同步</Tag>}
+                        </Descriptions.Item>
+                        <Descriptions.Item label={<span style={{ color: '#64748B' }}>节点 ID</span>}>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>{selectedNode.id}</Typography.Text>
                         </Descriptions.Item>
                       </Descriptions>
                     </div>
@@ -753,6 +898,9 @@ export function GraphData() {
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
                         <Typography.Title level={5} style={{ margin: 0, color: '#0F172A' }}>
                           节点属性键值对
+                          <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400, marginLeft: 8 }}>
+                            （已填充 {Object.values(selectedNode.properties || {}).filter(v => String(v ?? '').trim()).length} 项）
+                          </Typography.Text>
                         </Typography.Title>
                       </div>
 

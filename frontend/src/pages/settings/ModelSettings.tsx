@@ -1,9 +1,8 @@
-import { Button, Card, Form, Input, Typography, message } from 'antd';
+import { Button, Card, Divider, Form, Input, InputNumber, Select, Typography, message } from 'antd';
 import { useEffect, useState } from 'react';
 import { getLLMConfigs, saveLLMConfigs } from '../../api/sysConfig';
-import { getConfig } from '../../api/config';
 
-const LLM_FIELDS = [
+const LLM_BASE_FIELDS = [
   { key: 'llm_api_url', label: 'LLM API URL', type: 'input', placeholder: '例如: https://api.openai.com/v1/chat/completions' },
   { key: 'llm_api_key', label: 'LLM API Key', type: 'input', placeholder: 'sk-...' },
   { key: 'llm_model', label: '主抽取模型', type: 'input', placeholder: '填写服务商提供的模型 ID' },
@@ -16,7 +15,7 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
   const [savingLlm, setSavingLlm] = useState(false);
   const [effectiveLlm, setEffectiveLlm] = useState<Record<string, string>>({});
 
-  useEffect(() => {
+  const loadConfigs = () => {
     getLLMConfigs().then((data) => {
       const merged: Record<string, string> = { ...data.effective };
       for (const key of Object.keys(data.configs)) {
@@ -27,6 +26,10 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
       llmForm.setFieldsValue(merged);
       setEffectiveLlm(data.effective);
     }).catch(() => message.error('模型配置读取失败'));
+  };
+
+  useEffect(() => {
+    loadConfigs();
   }, []);
 
   const handleSaveLLM = async () => {
@@ -34,22 +37,25 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
     try {
       const values = await llmForm.validateFields();
       const configs: Record<string, string> = {};
-      for (const field of LLM_FIELDS) {
-        configs[field.key] = values[field.key]?.trim() || '';
-      }
-      await saveLLMConfigs(configs);
-      message.success('模型配置保存成功');
       
-      // Refresh to ensure we get updated effective
-      const data = await getLLMConfigs();
-      const merged: Record<string, string> = { ...data.effective };
-      for (const key of Object.keys(data.configs)) {
-        if (data.configs[key]) {
-          merged[key] = data.configs[key];
+      const allKeys = [
+        ...LLM_BASE_FIELDS.map((f) => f.key),
+        'llm_min_evidence_coverage',
+        'llm_min_quality_score',
+        'llm_entity_identify_mode',
+        'llm_extract_max_tokens',
+        'llm_retrieval_group_fields',
+      ];
+
+      for (const key of allKeys) {
+        if (values[key] !== undefined && values[key] !== null) {
+          configs[key] = String(values[key]).trim();
         }
       }
-      llmForm.setFieldsValue(merged);
-      setEffectiveLlm(data.effective);
+
+      await saveLLMConfigs(configs);
+      message.success('模型与抽取配置保存成功');
+      loadConfigs();
     } catch {
       message.error('保存失败');
     } finally {
@@ -59,16 +65,20 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
 
   return (
     <div style={{ maxWidth: 900 }}>
-      {showTitle && <Typography.Title level={3}>模型配置</Typography.Title>}
+      {showTitle && <Typography.Title level={3}>模型与抽取配置</Typography.Title>}
       <Card style={{ marginTop: showTitle ? 16 : 0 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
           <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-            配置文档抽取使用的 LLM API、主模型和可选的 JSON 修复模型。
+            配置文档抽取使用的 LLM API、模型选型、质量门禁与抽取参数。修改后即时生效。
           </Typography.Paragraph>
           <Button type="primary" loading={savingLlm} onClick={handleSaveLLM}>保存配置</Button>
         </div>
+
         <Form form={llmForm} layout="vertical">
-          {LLM_FIELDS.map((field) => {
+          <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 12 }}>
+            🤖 模型连接与服务
+          </Typography.Title>
+          {LLM_BASE_FIELDS.map((field) => {
             const effectiveVal = effectiveLlm[field.key];
             const displayPlaceholder = effectiveVal ? `当前生效: ${effectiveVal}` : field.placeholder;
 
@@ -82,6 +92,48 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
               </Form.Item>
             );
           })}
+
+          <Divider style={{ margin: '24px 0 16px' }} />
+
+          <Typography.Title level={5} style={{ marginBottom: 12 }}>
+            🛡️ 抽取质量门禁与策略调优
+          </Typography.Title>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <Form.Item
+              name="llm_min_evidence_coverage"
+              label="前置证据覆盖率门禁 (0.0 ~ 1.0)"
+              extra="低于此覆盖率的实体跳过 LLM 调用，0 次组抽取（推荐 0.6 ~ 0.75）"
+            >
+              <Input placeholder={effectiveLlm.llm_min_evidence_coverage ? `当前生效: ${effectiveLlm.llm_min_evidence_coverage}` : '默认: 0.6'} />
+            </Form.Item>
+
+            <Form.Item
+              name="llm_min_quality_score"
+              label="落库质量分下限 (0.0 ~ 1.0)"
+              extra="抽取完成后最终填充率低于此值不入审核队列（推荐 0.6 ~ 0.7）"
+            >
+              <Input placeholder={effectiveLlm.llm_min_quality_score ? `当前生效: ${effectiveLlm.llm_min_quality_score}` : '默认: 0.6'} />
+            </Form.Item>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <Form.Item
+              name="llm_extract_max_tokens"
+              label="单次抽取最大 Token 预算"
+              extra="单次大模型输出上限，防止长正文被截断（推荐 4096）"
+            >
+              <Input placeholder={effectiveLlm.llm_extract_max_tokens ? `当前生效: ${effectiveLlm.llm_extract_max_tokens}` : '默认: 4096'} />
+            </Form.Item>
+
+            <Form.Item
+              name="llm_retrieval_group_fields"
+              label="单次抽取字段分组数"
+              extra="每次请求包含的字段数量，3~4 可降低单次响应体积（推荐 4）"
+            >
+              <Input placeholder={effectiveLlm.llm_retrieval_group_fields ? `当前生效: ${effectiveLlm.llm_retrieval_group_fields}` : '默认: 4'} />
+            </Form.Item>
+          </div>
         </Form>
       </Card>
     </div>

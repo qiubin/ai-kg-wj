@@ -5,6 +5,7 @@ from pathlib import Path
 
 from app.core.config import Settings
 from app.db.database import Database, utc_now
+from app.services.evidence_retrieval_service_v2 import EvidenceRetriever
 from app.services.knowledge_center_service import KnowledgeCenterService
 
 # ── Fake LLM responses (deterministic, no network) ──
@@ -202,22 +203,10 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(data["knowledge_items"]), 1)
             item = data["knowledge_items"][0]
             self.assertEqual(item["content"]["content"]["symptom"], "多饮、多尿")
-            # Review gate: extraction lands as pending; nothing is active yet.
-            self.assertEqual(item["status"], "pending")
-            self.assertEqual(data["kg_nodes"], [])
-            self.assertTrue(any(node["name"] == "糖尿病" for node in data["kg_pending_nodes"]))
-            self.assertTrue(any(rel["relation_type"] == "RECOMMEND_DRUG" for rel in data["kg_pending_relationships"]))
-
-            # Approve both knowledge and graph; only then rows become active.
-            approved_k = service.approve_pending_knowledge(doc_id)
-            self.assertGreaterEqual(approved_k["approved_items"], 1)
-            approved_g = await service.approve_pending_graph(doc_id)
-            self.assertGreaterEqual(approved_g["approved_nodes"], 4)
-
-            data2 = service.list_generated()
-            self.assertEqual(data2["knowledge_items"][0]["status"], "active")
-            self.assertTrue(any(node["name"] == "糖尿病" for node in data2["kg_nodes"]))
-            self.assertTrue(any(rel["relation_type"] == "RECOMMEND_DRUG" for rel in data2["kg_relationships"]))
+            # 质量分合格直接生效为 active（免审核直通）
+            self.assertEqual(item["status"], "active")
+            self.assertTrue(any(node["name"] == "糖尿病" for node in data["kg_nodes"]))
+            self.assertTrue(any(rel["relation_type"] == "RECOMMEND_DRUG" for rel in data["kg_relationships"]))
 
     async def test_extract_without_llm_config_raises(self):
         """Extraction must fail loudly when no LLM API is configured — no regex fallback."""
@@ -398,7 +387,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_update_knowledge_item(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, db = self.make_service_impl(tmp)
-            install_fake_llm(service, knowledge_response=KNOWLEDGE_LLM_SINGLE, entity_names=["糖尿病"])
+            install_fake_llm(service, knowledge_response=KNOWLEDGE_LLM_RESPONSE, entity_names=["糖尿病"])
             doc_id = self.seed_document(db)
             kt, _ = self.save_templates(service)
             await service.extract_document(doc_id=doc_id, knowledge_template_id=kt["id"], graph_template_id=None, knowledge_type="1")
@@ -488,6 +477,232 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
                 relation_name="一线推荐降压药",
             )
             self.assertEqual(rel_upd["relation_name"], "一线推荐降压药")
+
+    async def test_entity_pre_gate_low_evidence_coverage_skips_llm(self):
+        """Entities with evidence coverage < llm_min_evidence_coverage must be skipped without LLM calls."""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            service.settings.llm_min_evidence_coverage = 0.6
+            service.settings.llm_min_quality_score = 0.6
+            now = utc_now()
+            doc_id = "doc_multi_exam"
+            with db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO documents(id, filename, title, mime_type, status, file_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (doc_id, "exam.md", "检验指南", "text/markdown", "parsed", "exam.md", now, now),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("chunk_exam1", doc_id, "检验指南", "项目：血常规\n概述：血常规是基础血液检验项目。", 1, "概述", 0, "{}", now),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("chunk_exam2", doc_id, "检验指南", "项目：血常规\n标本类型：静脉血\n参考范围：4.0-10.0\n检查方法：血液细胞分析仪", 1, "标本与方法", 1, "{}", now),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("chunk_exam3", doc_id, "检验指南", "项目：血常规\n临床意义：用于判断感染及贫血。", 1, "临床意义", 2, "{}", now),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("chunk_exam4", doc_id, "检验指南", "项目：尿常规\n概述：尿液基础检验\n标本类型：新鲜尿液\n检查方法：试纸条法\n参考范围：阴性\n临床意义：泌尿系疾病筛查", 2, "尿常规", 3, "{}", now),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("chunk_exam5", doc_id, "检验指南", "项目：便常规\n概述：粪便基础检验\n标本类型：新鲜粪便\n检查方法：显微镜法\n参考范围：未见异常\n临床意义：消化道出血筛查", 3, "便常规", 4, "{}", now),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("chunk_exam6", doc_id, "检验指南", "附注说明：复杂血液系统疑似病例可由专家评估后结合骨髓穿刺进一步排查诊断。", 4, "附注说明", 5, "{}", now),
+                )
+
+            template = service.save_template(
+                name="检验项目模板",
+                template_type="knowledge",
+                payload={
+                    "comment": "用于检验项目抽取",
+                    "item_key": "examName",
+                    "properties": [
+                        {"id": "examName", "label": "检验名称"},
+                        {"id": "sample", "label": "标本类型"},
+                        {"id": "refRange", "label": "参考范围"},
+                        {"id": "method", "label": "检查方法"},
+                    ],
+                    "catalog": [
+                        {"id": "summary", "label": "概述"},
+                        {"id": "clinical_sig", "label": "临床意义"},
+                    ],
+                },
+            )
+
+            field_group_calls: list[str] = []
+
+            async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+                if "列出所有" in user or "识别出所有" in user or "实体的名称" in user or "核心" in user or "重点阐述" in user:
+                    return json.dumps({"items": [{"name": "血常规"}, {"name": "骨髓穿刺"}]}, ensure_ascii=False)
+                field_group_calls.append(user)
+                return json.dumps(
+                    {
+                        "properties": {"sample": "静脉血", "refRange": "4.0-10.0", "method": "血液细胞分析仪"},
+                        "content": {"summary": "血常规是基础检验", "clinical_sig": "用于感染诊断"},
+                    },
+                    ensure_ascii=False,
+                )
+
+            service.llm._chat = fake_chat  # type: ignore[method-assign]
+
+            res = await service.extract_document(
+                doc_id=doc_id,
+                knowledge_template_id=template["id"],
+                graph_template_id=None,
+                knowledge_type="2",
+            )
+
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["knowledge_count"], 1)
+
+            # Check that only "血常规" got persisted
+            data = service.list_generated()
+            items = data["knowledge_items"]
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["title"], "血常规")
+
+            # Check that field group calls were only made for 血常规, not 骨髓穿刺
+            self.assertTrue(any("血常规" in c for c in field_group_calls))
+            self.assertFalse(any("骨髓穿刺" in c for c in field_group_calls))
+
+    async def test_post_gate_low_quality_score_filters_pending_items(self):
+        """Single items with quality score < llm_min_quality_score must not be persisted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            service.settings.llm_min_quality_score = 0.6
+
+            doc_id = self.seed_document(db)
+            template = service.save_template(
+                name="疾病模板",
+                template_type="knowledge",
+                payload={
+                    "comment": "疾病",
+                    "properties": [
+                        {"id": "p1", "label": "属性1"},
+                        {"id": "p2", "label": "属性2"},
+                        {"id": "p3", "label": "属性3"},
+                    ],
+                    "catalog": [
+                        {"id": "c1", "label": "章节1"},
+                        {"id": "c2", "label": "章节2"},
+                        {"id": "c3", "label": "章节3"},
+                    ],
+                },
+            )
+
+            # Return only 1 property out of 6 fields (score = 1/6 / 2 = ~16% < 60%)
+            async def sparse_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+                return json.dumps({"properties": {"p1": "少量值"}, "content": {}}, ensure_ascii=False)
+
+            service.llm._chat = sparse_chat  # type: ignore[method-assign]
+
+            res = await service.extract_document(
+                doc_id=doc_id,
+                knowledge_template_id=template["id"],
+                graph_template_id=None,
+                knowledge_type="1",
+            )
+
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["knowledge_count"], 0)
+            data = service.list_generated()
+            self.assertEqual(data["knowledge_items"], [])
+
+    async def test_all_entities_skipped_by_quality_gate_marks_job_success(self):
+        """When all identified entities have low coverage, job finishes as success with explanatory message."""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            service.settings.llm_min_evidence_coverage = 0.6
+
+            now = utc_now()
+            doc_id = "doc_low_all"
+            text = "附注：复杂情况下可结合骨髓穿刺或腰椎穿刺辅助排查。"
+            with db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO documents(id, filename, title, mime_type, status, file_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (doc_id, "sparse.md", "散落记录", "text/markdown", "parsed", "sparse.md", now, now),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("chunk_sparse", doc_id, "散落记录", text, 1, "sparse", 0, "{}", now),
+                )
+
+            template = service.save_template(
+                name="检验项目模板",
+                template_type="knowledge",
+                payload={
+                    "comment": "检验",
+                    "item_key": "examName",
+                    "properties": [
+                        {"id": "examName", "label": "检验名称"},
+                        {"id": "sample", "label": "标本类型"},
+                        {"id": "refRange", "label": "参考范围"},
+                        {"id": "method", "label": "检查方法"},
+                    ],
+                    "catalog": [
+                        {"id": "summary", "label": "概述"},
+                        {"id": "clinical_sig", "label": "临床意义"},
+                    ],
+                },
+            )
+
+            async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+                return json.dumps({"items": [{"name": "骨髓穿刺"}, {"name": "腰椎穿刺"}]}, ensure_ascii=False)
+
+            service.llm._chat = fake_chat  # type: ignore[method-assign]
+
+            res = await service.extract_document(
+                doc_id=doc_id,
+                knowledge_template_id=template["id"],
+                graph_template_id=None,
+                knowledge_type="2",
+            )
+
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["knowledge_count"], 0)
+
+            with service.db.connect() as conn:
+                job = conn.execute("SELECT status, message FROM knowledge_extraction_jobs WHERE doc_id = ?", (doc_id,)).fetchone()
+            self.assertEqual(job["status"], "success")
+            self.assertIn("无合格条目", job["message"])
+
+    async def test_dynamic_sys_config_overrides_and_core_only_mode(self):
+        """Verify dynamic config from sys_configs overrides defaults and core_only prompt is selected."""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            service.sys_config.save_configs_batch({
+                "llm_entity_identify_mode": "core_only",
+                "llm_min_evidence_coverage": "0.75",
+                "llm_retrieval_group_fields": "3",
+            })
+
+            # Check _get_config values
+            self.assertEqual(service._get_config("llm_entity_identify_mode"), "core_only")
+            self.assertEqual(service._get_config("llm_min_evidence_coverage"), 0.75)
+            self.assertEqual(service._get_config("llm_retrieval_group_fields"), 3)
+
+            # Test prompt in _identify_entities contains core entity prompt
+            captured_prompts: list[tuple[str, str]] = []
+            async def fake_identify_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+                captured_prompts.append((system, user))
+                return json.dumps({"items": [{"name": "高血压"}]}, ensure_ascii=False)
+
+            service.llm._chat = fake_identify_chat  # type: ignore[method-assign]
+            chunks = [{"content": "高血压指南", "section_title": "概述", "page_no": 1, "chunk_index": 0}]
+            retriever = EvidenceRetriever(chunks)
+            spec = {"properties": [{"id": "disease_name", "label": "疾病名称"}]}
+
+            entities = await service._identify_entities(retriever, spec, "disease_name", "fake-model")
+            self.assertEqual(len(entities), 1)
+            self.assertEqual(entities[0]["name"], "高血压")
+            self.assertTrue(any("主要对象进行详细阐述的核心实体" in s for s, u in captured_prompts))
+            self.assertTrue(any("重点阐述的核心「疾病名称」主体名称" in u for s, u in captured_prompts))
 
 
 if __name__ == "__main__":

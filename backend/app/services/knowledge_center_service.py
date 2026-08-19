@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import threading
+import time
 import uuid
 from typing import Any, Callable
 
@@ -20,6 +21,7 @@ from app.services.evidence_retrieval_service_v2 import (
     EvidenceRetriever,
     FieldQuery,
     build_evidence_text,
+    _terms,
 )
 from app.services.prompt_service import PromptService
 from app.services.sys_config_service import SysConfigService
@@ -648,8 +650,8 @@ class KnowledgeCenterService:
         self.db = db
         self.settings = settings
         self.vector_service = vector_service
-        sys_config = SysConfigService(db)
-        self.llm = LLMClient(settings, sys_config)
+        self.sys_config = SysConfigService(db)
+        self.llm = LLMClient(settings, self.sys_config)
         self.prompt_service = PromptService(db)
         self.extract_cache: dict[str, dict[str, Any]] = {}
         # Per-template synonym expansions for evidence retrieval queries
@@ -662,6 +664,26 @@ class KnowledgeCenterService:
             max(1, self.settings.llm_extract_max_concurrency)
         )
         self.ensure_tables()
+
+    def _get_config(self, key: str, default: Any = None) -> Any:
+        fallback = getattr(self.settings, key, default) if default is not None else getattr(self.settings, key, None)
+        if hasattr(self, "sys_config") and self.sys_config:
+            val = self.sys_config.get_config(key)
+            if val is not None and str(val).strip() != "":
+                if isinstance(fallback, float):
+                    try:
+                        return float(val)
+                    except ValueError:
+                        pass
+                elif isinstance(fallback, int):
+                    try:
+                        return int(val)
+                    except ValueError:
+                        pass
+                elif isinstance(fallback, bool):
+                    return str(val).lower() in ("true", "1", "yes")
+                return val
+        return fallback
 
     async def _gather_or_raise(self, coros: list[Any]) -> list[Any]:
         """Gather every coroutine, waiting for all, then raise the first error.
@@ -677,18 +699,21 @@ class KnowledgeCenterService:
         return results
 
     async def _gather_bounded(self, coros: list[Any], limit: int) -> list[Any]:
-        """Run coroutines in bounded batches to cap simultaneous tasks.
+        """Run coroutines bounded by an asyncio.Semaphore sliding window.
 
-        Entity-level extraction creates entities x field-groups tasks; batching
-        keeps the event loop and provider load bounded without changing the
-        existing adaptive LLM gate semantics.
+        Avoids static batching barriers where slow calls block independent tasks.
         """
         limit = max(1, int(limit))
-        results: list[Any] = []
-        for start in range(0, len(coros), limit):
-            batch = coros[start : start + limit]
-            results.extend(await asyncio.gather(*batch, return_exceptions=True))
-        return results
+        if not coros:
+            return []
+        semaphore = asyncio.Semaphore(limit)
+
+        async def _run_with_sem(coro: Any) -> Any:
+            async with semaphore:
+                return await coro
+
+        tasks = [asyncio.create_task(_run_with_sem(coro)) for coro in coros]
+        return await asyncio.gather(*tasks, return_exceptions=True)
 
     def ensure_tables(self) -> None:
         with self.db.connect() as conn:
@@ -802,7 +827,14 @@ class KnowledgeCenterService:
                     UNIQUE(merge_group, merge_key)
                 );
 
+                CREATE TABLE IF NOT EXISTS extraction_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    result_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_merged_items_group ON knowledge_merged_items(merge_group, status);
+                CREATE INDEX IF NOT EXISTS idx_extraction_cache_created ON extraction_cache(created_at);
                 """
             )
             # Ponytail migration: existing kg_nodes / kg_relationships predate the
@@ -831,6 +863,11 @@ class KnowledgeCenterService:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN quality_score REAL NOT NULL DEFAULT 1.0")
                 if "quality_flags" not in cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN quality_flags TEXT NOT NULL DEFAULT '[]'")
+
+            # 自动激活所有历史 pending 状态的知识条目与图谱节点/关系
+            conn.execute("UPDATE knowledge_items SET status='active' WHERE status='pending'")
+            conn.execute("UPDATE kg_nodes SET status='active' WHERE status='pending'")
+            conn.execute("UPDATE kg_relationships SET status='active' WHERE status='pending'")
                     
             # knowledge_extraction_jobs may predate knowledge_type (background
             # task orchestration); add it idempotently.
@@ -1153,10 +1190,25 @@ class KnowledgeCenterService:
                     (job_id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, "running", "", 0, now, now),
                 )
 
+        _last_progress_time = 0.0
+        _last_progress_pct = -1
+
         def progress(message: str, percent: int | None = None) -> None:
-            """Low-frequency progress update: persist job message + broadcast
-            via WebSocket. Called once per completed entity/group, so the
-            overhead (one UPDATE + one tiny broadcast) is negligible."""
+            """Throttled progress update: persist job message + broadcast
+            via WebSocket. Avoids high-frequency DB UPDATE and WebSocket churn."""
+            nonlocal _last_progress_time, _last_progress_pct
+            now_ts = time.perf_counter()
+            is_terminal = percent in (0, 100) or message.endswith("completed") or message.startswith("items=")
+            pct_changed = percent is not None and (percent - _last_progress_pct >= 5 or percent < _last_progress_pct)
+            time_elapsed = (now_ts - _last_progress_time) >= 1.5
+
+            if not (is_terminal or pct_changed or time_elapsed):
+                return
+
+            _last_progress_time = now_ts
+            if percent is not None:
+                _last_progress_pct = percent
+
             try:
                 with self.db.connect() as conn:
                     conn.execute(
@@ -1203,18 +1255,27 @@ class KnowledgeCenterService:
             knowledge_count = 0
             if idx_knowledge is not None:
                 knowledge_id, section_records, prop_records = results[idx_knowledge]
-                knowledge_count = (
-                    len(knowledge_id) if isinstance(knowledge_id, list) else 1
-                )
+                if isinstance(knowledge_id, list):
+                    knowledge_count = len(knowledge_id)
+                elif knowledge_id is not None:
+                    knowledge_count = 1
+                else:
+                    knowledge_count = 0
             if idx_graph is not None:
                 nodes, relationships = results[idx_graph]
+
+            sec_count = len(section_records or [])
+            if idx_knowledge is not None and knowledge_count == 0 and not nodes:
+                job_msg = "items=0 sections=0 (无合格条目，已按质量门禁过滤)"
+            else:
+                job_msg = f"items={knowledge_count} sections={sec_count}"
 
             with self.db.connect() as conn:
                 conn.execute(
                     "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
                     (
                         "success",
-                        f"items={knowledge_count} sections={len(section_records or [])}",
+                        job_msg,
                         utc_now(), job_id,
                     ),
                 )
@@ -1248,7 +1309,9 @@ class KnowledgeCenterService:
             f"{max(1, self.settings.llm_retrieval_group_fields)}:"
             f"{self.settings.llm_retrieval_max_context_chars}:"
             f"{self.settings.llm_extract_max_tokens}:"
-            f"evf={1 if self.settings.llm_entity_evidence_filter else 0}"
+            f"evf={1 if self.settings.llm_entity_evidence_filter else 0}:"
+            f"cov={self.settings.llm_min_evidence_coverage}:"
+            f"minq={self.settings.llm_min_quality_score}"
         )
         cache_key = self._cache_key(
             "k", doc_id, template_id, model, f"{content_hash}:{strategy}"
@@ -1365,7 +1428,7 @@ class KnowledgeCenterService:
                     meta_input, template_payload, doc_schema, model
                 )
 
-        group_size = max(1, self.settings.llm_retrieval_group_fields)
+        group_size = max(1, int(self._get_config("llm_retrieval_group_fields", 4)))
         field_groups = [fields[index : index + group_size] for index in range(0, len(fields), group_size)]
 
         if progress:
@@ -1460,10 +1523,11 @@ class KnowledgeCenterService:
         retriever = EvidenceRetriever(chunks)
         top_k = max(1, min(3, self.settings.llm_retrieval_top_k))
 
-        # Document metadata: shared by every entity item (one call).
-        document_meta: dict[str, Any] = {}
-        doc_schema = compile_document_meta_schema(spec)
-        if doc_schema:
+        # Document metadata, entity identification, and expanded queries run in parallel
+        async def _run_doc_meta() -> dict[str, Any]:
+            doc_schema = compile_document_meta_schema(spec)
+            if not doc_schema:
+                return {}
             meta_items = spec.get("document_fields") or []
             meta_queries = [
                 self._field_query(
@@ -1483,12 +1547,24 @@ class KnowledgeCenterService:
                 self.settings.llm_retrieval_max_context_chars,
             )
             async with self._llm_gate:
-                document_meta = await self._llm_document_meta(
+                return await self._llm_document_meta(
                     meta_input, spec, doc_schema, model
                 )
 
-        entities = await self._identify_entities(retriever, spec, item_key, model)
-        expansions = await self._expanded_queries(template_id, [*prop_labels, *section_labels])
+        async def _run_identify() -> list[dict[str, str]]:
+            return await self._identify_entities(retriever, spec, item_key, model)
+
+        async def _run_expansions() -> dict[str, str]:
+            return await self._expanded_queries(template_id, [*prop_labels, *section_labels])
+
+        meta_res, entities, expansions = await self._gather_or_raise([
+            _run_doc_meta(),
+            _run_identify(),
+            _run_expansions(),
+        ])
+        document_meta: dict[str, Any] = meta_res if isinstance(meta_res, dict) else {}
+        expansions = expansions if isinstance(expansions, dict) else {}
+        entities = entities if isinstance(entities, list) else []
         logger.info(
             "entity extraction doc=%s item_key=%s entities=%d",
             doc_id, item_key, len(entities),
@@ -1498,19 +1574,24 @@ class KnowledgeCenterService:
 
         total = len(entities)
         done = 0
+        failed_count = 0
+        pre_skipped_count = 0
 
         async def extract_one(entity: dict[str, str]) -> dict[str, Any] | None:
             """Extract one entity; a single failure must not sink the whole
             document (isolation): the entity is skipped with a log entry and
             the remaining entities still persist."""
-            nonlocal done
+            nonlocal done, failed_count, pre_skipped_count
             try:
                 result = await self._extract_entity(
                     retriever, spec, item_key, entity, model,
                     prop_ids, prop_labels, section_ids, section_labels, top_k,
                     expansions,
                 )
+                if result is None:
+                    pre_skipped_count += 1
             except Exception as exc:
+                failed_count += 1
                 logger.warning(
                     "entity extraction failed name=%s: %s", entity.get("name"), exc,
                 )
@@ -1528,13 +1609,16 @@ class KnowledgeCenterService:
         item_results = [result for result in item_results if result is not None]
         skipped = len(entities) - len(item_results)
         if skipped:
-            logger.warning(
-                "entity extraction skipped %d/%d entities (failed individually)",
-                skipped, len(entities),
+            logger.info(
+                "entity extraction skipped %d/%d entities (pre_skipped=%d, failed=%d)",
+                skipped, len(entities), pre_skipped_count, failed_count,
             )
         if not item_results:
-            raise RuntimeError("所有实体抽取均失败（不降级）")
-        return {"items": item_results, "document_meta": document_meta}
+            if failed_count > 0 and pre_skipped_count == 0:
+                raise RuntimeError("所有实体抽取均异常失败（不降级）")
+            logger.info("所有实体均因证据覆盖率低于阈值被跳过（共 %d 个）", pre_skipped_count)
+            return {"items": [], "document_meta": document_meta, "pre_skipped_count": pre_skipped_count}
+        return {"items": item_results, "document_meta": document_meta, "pre_skipped_count": pre_skipped_count}
 
     async def _identify_entities(
         self,
@@ -1563,24 +1647,41 @@ class KnowledgeCenterService:
         source = build_evidence_text(
             [broad], {item_key: evidence}, self.settings.llm_retrieval_max_context_chars
         )
-        system = (
-            "你是一个精确的中文医学知识提取助手。你的任务是列出文档中出现的全部实体名称。\n"
-            "规则：\n"
-            "1. 只从原文中提取，名称与原文表述一致，不要改写\n"
-            "2. 去重，宁全勿漏\n"
-            "3. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
-        )
-        prompt = (
-            f"从下方文档证据中，列出所有「{label}」实体的名称。"
-            f"如果文档包含多个{label}，必须全部列出。\n\n"
-            f'返回格式：{{"items": [{{"name": "实体名称"}}]}}\n\n'
-            f"文档证据：\n{source}"
-        )
+        mode = str(self._get_config("llm_entity_identify_mode", "core_only")).strip().lower()
+        if mode == "core_only":
+            system = (
+                "你是一个精确的中文医学知识提取助手。你的任务是只提取文档作为主要对象进行详细阐述的核心实体名称。\n"
+                "规则：\n"
+                "1. 只提取文档主体深入阐述的核心主要实体（通常 1~3 个），不要提取仅在鉴别诊断、并发症、伴随疾病中顺带提及的次要实体\n"
+                "2. 只从原文中提取，名称与原文表述一致，不要改写\n"
+                "3. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
+            )
+            prompt = (
+                f"从下方文档证据中，提取本篇文档重点阐述的核心「{label}」主体名称。"
+                f"不要提取仅在鉴别诊断或并发症中顺带提及的次要实体。\n\n"
+                f'返回格式：{{"items": [{{"name": "实体名称"}}]}}\n\n'
+                f"文档证据：\n{source}"
+            )
+        else:
+            system = (
+                "你是一个精确的中文医学知识提取助手。你的任务是列出文档中出现的全部实体名称。\n"
+                "规则：\n"
+                "1. 只从原文中提取，名称与原文表述一致，不要改写\n"
+                "2. 去重，宁全勿漏\n"
+                "3. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
+            )
+            prompt = (
+                f"从下方文档证据中，列出所有「{label}」实体的名称。"
+                f"如果文档包含多个{label}，必须全部列出。\n\n"
+                f'返回格式：{{"items": [{{"name": "实体名称"}}]}}\n\n'
+                f"文档证据：\n{source}"
+            )
+        max_tokens = int(self._get_config("llm_graph_identify_max_tokens", 4096))
         async with self._llm_gate:
             try:
                 result_text = await self.llm._chat(
                     prompt, system=system, model=model, temperature=0.0,
-                    max_tokens=2048, json_mode=True,
+                    max_tokens=max_tokens, json_mode=True,
                 )
             except LLMTransientError:
                 self._llm_gate.on_failure()
@@ -1651,21 +1752,47 @@ class KnowledgeCenterService:
             name_key = re.sub(r"\s+", "", name)
             kept: list[FieldQuery] = []
             for field in fields:
-                matches = [
-                    chunk for chunk in (evidence.get(field.field_id) or [])
-                    if name_key in re.sub(r"\s+", "", str(chunk.content or ""))
-                    or name_key in re.sub(r"\s+", "", str(chunk.section_title or ""))
-                ]
+                field_terms = [t for t in _terms(field.query) if t != name and t not in name]
+                label_key = re.sub(r"\s+", "", field.label)
+                matches = []
+                for chunk in (evidence.get(field.field_id) or []):
+                    c_text = re.sub(r"\s+", "", f"{chunk.section_title or ''}{chunk.content or ''}")
+                    if name_key in c_text:
+                        if not field_terms or (label_key and label_key in c_text) or any(t in c_text for t in field_terms):
+                            matches.append(chunk)
                 if matches:
                     kept.append(field)
             evidence = {field.field_id: evidence[field.field_id] for field in kept}
+
+            # Pre-gate: compute evidence coverage against template-declared items
+            has_item_key_prop = any(str(p.get("id")) == item_key for p in properties)
+            kept_props = sum(1 for f in kept if f.kind == "property") + (1 if has_item_key_prop else 0)
+            kept_sections = sum(1 for f in kept if f.kind == "content")
+            rates: list[float] = []
+            if prop_ids:
+                rates.append(kept_props / len(prop_ids))
+            if section_ids:
+                rates.append(kept_sections / len(section_ids))
+            evidence_coverage = round(sum(rates) / len(rates), 3) if rates else (len(kept) / max(1, len(fields)))
+
+            group_fields_cfg = max(1, int(self._get_config("llm_retrieval_group_fields", 4)))
             logger.debug(
-                "entity evidence fields name=%s kept=%d/%d groups=%d",
-                name, len(kept), len(fields), -(-len(kept) // max(1, self.settings.llm_retrieval_group_fields)),
+                "entity evidence fields name=%s kept=%d/%d coverage=%.2f groups=%d",
+                name, len(kept), len(fields), evidence_coverage,
+                -(-len(kept) // group_fields_cfg),
             )
+
+            min_evidence_coverage = float(self._get_config("llm_min_evidence_coverage", 0.6))
+            if min_evidence_coverage > 0 and evidence_coverage < min_evidence_coverage:
+                logger.info(
+                    "entity evidence coverage below threshold name=%s coverage=%.2f < %.2f (kept=%d/%d), skipping LLM extraction",
+                    name, evidence_coverage, min_evidence_coverage, len(kept), len(fields),
+                )
+                return None
+
             fields = kept
 
-        group_size = max(1, self.settings.llm_retrieval_group_fields)
+        group_size = max(1, int(self._get_config("llm_retrieval_group_fields", 4)))
         field_groups = [
             fields[index : index + group_size] for index in range(0, len(fields), group_size)
         ]
@@ -1795,7 +1922,7 @@ class KnowledgeCenterService:
             try:
                 result_text = await self.llm._chat(
                     prompt, system=system, model=attempt_model, temperature=0.0,
-                    max_tokens=2048, json_mode=True, json_schema=doc_schema,
+                    max_tokens=self.settings.llm_extract_max_tokens, json_mode=True, json_schema=doc_schema,
                 )
                 parsed = SchemaValidator.parse_llm_json(result_text)
             except LLMTransientError as exc:
@@ -1977,25 +2104,57 @@ class KnowledgeCenterService:
         label: str,
         props: dict[str, Any],
         expected_map: dict[str, list[str]],
+        rel_count: int = 0,
     ) -> tuple[float, list[str]]:
-        """Score one graph node: fill rate over template-declared properties
-        plus suspicion flags for the review queue."""
+        """Score one graph node.
+        - For 'Disease'/'疾病': Emphasizes topological relationships heavily (70% weight on relations, 30% on template props).
+        - For other entity types (symptom, drug, inspection, etc.): Evaluated by template properties fill rate directly.
+        """
         flags: list[str] = []
-        expected = expected_map.get(label)
-        if expected is None:
-            # Label not declared by the graph template (cross-class output).
-            return 0.5, ["label_not_in_template"]
-        if not expected:
-            return 1.0, flags
-        filled = sum(
-            1 for code in expected if str((props or {}).get(code) or "").strip()
-        )
-        score = round(filled / len(expected), 3)
-        if filled == 0:
-            flags.append("props_empty")
-        elif score < 0.3:
-            flags.append("low_fill")
-        return score, flags
+        is_disease = (label or "").strip().lower() in ("disease", "疾病")
+
+        if is_disease:
+            # Relationship connection score (max 0.70)
+            if rel_count >= 3:
+                rel_score = 0.70
+            elif rel_count == 2:
+                rel_score = 0.55
+            elif rel_count == 1:
+                rel_score = 0.40
+            else:
+                rel_score = 0.0
+                flags.append("isolated_disease_node")
+
+            # Template property score (max 0.30)
+            expected = expected_map.get(label)
+            if expected:
+                filled = sum(
+                    1 for code in expected if str((props or {}).get(code) or "").strip()
+                )
+                prop_score = (filled / len(expected)) * 0.30
+                if filled == 0 and rel_count == 0:
+                    flags.append("props_empty")
+            else:
+                prop_score = 0.30 if props else 0.15
+
+            score = round(rel_score + prop_score, 3)
+            return score, flags
+        else:
+            # Non-disease: follow template properties directly
+            expected = expected_map.get(label)
+            if expected is None:
+                return (1.0 if (props or rel_count > 0) else 0.5), flags
+            if not expected:
+                return 1.0, flags
+            filled = sum(
+                1 for code in expected if str((props or {}).get(code) or "").strip()
+            )
+            score = round(filled / len(expected), 3)
+            if filled == 0:
+                flags.append("props_empty")
+            elif score < 0.3:
+                flags.append("low_fill")
+            return score, flags
 
     def _knowledge_quality(
         self,
@@ -2067,6 +2226,14 @@ class KnowledgeCenterService:
         quality_score, quality_flags = self._knowledge_quality(
             spec, title, title, clean_props, clean_content
         )
+        min_quality_score = float(self._get_config("llm_min_quality_score", 0.6))
+        if min_quality_score > 0 and quality_score < min_quality_score:
+            logger.info(
+                "knowledge item quality score below threshold doc_id=%s title=%s score=%.2f < %.2f, skipping persistence",
+                doc_id, title, quality_score, min_quality_score,
+            )
+            return None, [], []
+
         with self.db.connect() as conn:
             conn.execute("DELETE FROM knowledge_items WHERE doc_id = ?", (doc_id,))
             content_json = {"properties": clean_props, "catalog": catalog, "content": clean_content}
@@ -2078,7 +2245,7 @@ class KnowledgeCenterService:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (knowledge_id, doc_id, title, knowledge_type, template_id,
                  self.db.json_dumps(content_json),
-                 "pending", quality_score, self.db.json_dumps(quality_flags),
+                 "active", quality_score, self.db.json_dumps(quality_flags),
                  now, now),
             )
             for section in sections:
@@ -2120,6 +2287,7 @@ class KnowledgeCenterService:
         sections_out: list[dict[str, Any]] = []
         prop_records: list[tuple[str, str, str]] = []
 
+        min_quality_score = float(self._get_config("llm_min_quality_score", 0.6))
         with self.db.connect() as conn:
             for item in items:
                 clean_props = item.get("properties") or {}
@@ -2129,6 +2297,13 @@ class KnowledgeCenterService:
                 quality_score, quality_flags = self._knowledge_quality(
                     spec, item_title, title, clean_props, clean_content
                 )
+
+                if min_quality_score > 0 and quality_score < min_quality_score:
+                    logger.info(
+                        "entity knowledge item quality score below threshold title=%s score=%.2f < %.2f, skipping persistence",
+                        item_title, quality_score, min_quality_score,
+                    )
+                    continue
 
                 content_json: dict[str, Any] = {
                     "properties": clean_props,
@@ -2152,7 +2327,7 @@ class KnowledgeCenterService:
                     # Re-extracted content must be re-reviewed before it can be
                     # synced to the business DB again.
                     conn.execute(
-                        "UPDATE knowledge_items SET title = ?, content_json = ?, status = 'pending', "
+                        "UPDATE knowledge_items SET title = ?, content_json = ?, status = 'active', "
                         "quality_score = ?, quality_flags = ?, updated_at = ? "
                         "WHERE id = ?",
                         (item_title, self.db.json_dumps(content_json),
@@ -2169,7 +2344,7 @@ class KnowledgeCenterService:
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (knowledge_id, doc_id, item_title, knowledge_type,
                          template_id, self.db.json_dumps(content_json),
-                         "pending", quality_score, self.db.json_dumps(quality_flags), now, now),
+                         "active", quality_score, self.db.json_dumps(quality_flags), now, now),
                     )
 
                 for i, sid in enumerate(section_ids):
@@ -2202,12 +2377,11 @@ class KnowledgeCenterService:
         self, doc_id: str, text: str, payload: dict[str, Any], model: str,
         progress: Callable[..., None] | None = None,
     ) -> dict[str, Any]:
-        """Retrieval-first graph extraction.
+        """Retrieval-first graph extraction with batching and relation pruning.
 
-        Identifies candidate entities per node class (recall-first), then
-        extracts each entity with a small focused context (evidence chunks
-        scoped by entity name). Individual entity failures are isolated and
-        skipped; there is no all-or-nothing 35-segment map-reduce anymore.
+        Identifies candidate entities across node classes in parallel segments,
+        filters candidates against evidence presence, and extracts entities in
+        small batches (3-5 entities per LLM call) with pruned relation templates.
         """
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
@@ -2226,6 +2400,22 @@ class KnowledgeCenterService:
                 doc_id, skipped_existing,
             )
         entities = todo
+
+        # Pre-gate: filter out entities with 0 evidence mentions in chunks
+        if self.settings.llm_entity_evidence_filter and chunks:
+            kept_entities = []
+            for entity in entities:
+                name = entity["name"]
+                name_key = re.sub(r"\s+", "", name)
+                test_query = FieldQuery(f"{entity['label']}:{name}", name, "property", name)
+                test_chunks = retriever.retrieve(test_query, top_k=3)
+                if any(name_key in re.sub(r"\s+", "", f"{c.section_title or ''}{c.content or ''}") for c in test_chunks):
+                    kept_entities.append(entity)
+                else:
+                    logger.debug("graph entity skipped due to no evidence mentions: %s", name)
+            if kept_entities:
+                entities = kept_entities
+
         logger.info(
             "graph entity identification doc=%s classes=%s entities=%d",
             doc_id, len(node_classes), len(entities),
@@ -2235,27 +2425,31 @@ class KnowledgeCenterService:
 
         total = len(entities)
         done = 0
+        batch_size = max(1, int(self._get_config("llm_graph_batch_size", 4)))
+        batches = [entities[i : i + batch_size] for i in range(0, len(entities), batch_size)]
 
-        async def extract_one(entity: dict[str, str]) -> dict[str, Any] | None:
+        async def extract_batch(batch: list[dict[str, str]]) -> dict[str, Any] | None:
             nonlocal done
             try:
-                result = await self._extract_graph_entity(
-                    retriever, payload, node_classes, relation_templates, entity, model
+                result = await self._extract_graph_entities_batch(
+                    retriever, payload, node_classes, relation_templates, batch, model
                 )
             except Exception as exc:
+                names = ", ".join(e.get("name", "") for e in batch)
                 logger.warning(
-                    "graph entity extraction failed label=%s name=%s: %s",
-                    entity.get("label"), entity.get("name"), exc,
+                    "graph entity batch extraction failed names=[%s]: %s",
+                    names, exc,
                 )
                 result = None
-            done += 1
+            done += len(batch)
             if progress:
                 percent = 20 + int(50 * done / max(1, total))
-                progress(f"graph entity {done}/{total}: {entity.get('name', '')}", percent)
+                first_name = batch[0].get("name", "") if batch else ""
+                progress(f"graph entities {min(done, total)}/{total}: {first_name}等", percent)
             return result
 
         results = await self._gather_bounded(
-            [extract_one(entity) for entity in entities],
+            [extract_batch(batch) for batch in batches],
             self.settings.llm_extract_max_concurrency,
         )
         results = [result for result in results if result is not None]
@@ -2286,14 +2480,11 @@ class KnowledgeCenterService:
         node_classes: list[dict[str, Any]],
         model: str,
     ) -> list[dict[str, str]]:
-        """List distinct entity names per node class (recall-first).
+        """List distinct entity names per node class across segments in parallel.
 
-        The document is sliced into small sections (see
-        ``llm_graph_identify_segment_chars``) and each slice is identified in
-        its own small, parallel LLM call; names are merged and deduplicated
-        afterwards. Slicing covers the whole document instead of only the
-        top-K retrieved chunks, which raises recall for long multi-section
-        guidelines and keeps every call small (fast, less truncation).
+        Extracts all node classes in a single batched prompt per segment
+        using the light model when available, reducing LLM calls by
+        len(node_classes)x.
         """
         segments = [
             segment
@@ -2302,31 +2493,26 @@ class KnowledgeCenterService:
             )
             if segment and segment.strip()
         ]
+        if not segments:
+            segments = [text] if text and text.strip() else []
 
-        system = (
-            "你是一个精确的中文医学知识图谱提取助手。你的任务是列出文档片段中出现的全部实体名称。\n"
-            "规则：\n"
-            "1. 只从原文中提取，名称与原文表述一致，不要改写\n"
-            "2. 只列出属于该类型的实体名称，不要混入症状、检查项目、药物、不良反应等其他类型\n"
-            "3. 去重，宁全勿漏\n"
-            "4. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
-        )
+        identify_model = self.llm.light_model() or model
+        mode = str(self._get_config("llm_entity_identify_mode", "core_only")).strip().lower()
+        max_entities = int(self._get_config("llm_graph_max_entities", 40))
 
-        async def identify_segment(
-            class_code: str, class_name: str, segment: str
-        ) -> list[str]:
-            prompt = (
-                f"从下方文档片段中，列出所有属于「{class_name}」（{class_code}）类型的实体名称。"
-                f"如果片段包含多个，必须全部列出。\n\n"
-                f'返回格式：{{"items": [{{"name": "实体名称"}}]}}\n\n'
-                f"文档片段：\n{segment}"
+        async def identify_segment(segment: str) -> dict[str, list[str]]:
+            system, prompt = self.prompt_service.build_graph_multi_class_identify_prompt(
+                node_classes=node_classes,
+                segment=segment,
+                mode=mode,
             )
+            max_tokens = int(self._get_config("llm_graph_identify_max_tokens", 2560))
             try:
                 async with self._llm_gate:
                     try:
                         result_text = await self.llm._chat(
-                            prompt, system=system, model=model, temperature=0.0,
-                            max_tokens=self.settings.llm_graph_identify_max_tokens,
+                            prompt, system=system, model=identify_model, temperature=0.0,
+                            max_tokens=max_tokens,
                             json_mode=True,
                         )
                     except LLMTransientError:
@@ -2334,59 +2520,125 @@ class KnowledgeCenterService:
                         raise
                 data = SchemaValidator.parse_llm_json(result_text)
             except Exception as exc:
-                # One failed slice must not sink identification of the whole
-                # document; warn and continue with the remaining slices.
                 logger.warning(
-                    "graph entity identification failed class=%s slice_len=%s: %s",
-                    class_code, len(segment), exc,
+                    "graph entity identification slice failed len=%s: %s",
+                    len(segment), exc,
                 )
-                return []
-            candidates = data.get("items") or data.get("entities") or data.get("names") or []
-            names: list[str] = []
-            for candidate in candidates if isinstance(candidates, list) else []:
-                if isinstance(candidate, dict):
-                    name = str(candidate.get("name") or candidate.get("value") or "").strip()
-                else:
-                    name = str(candidate).strip()
-                if name:
-                    names.append(name)
-            return names
+                return {}
 
-        tasks: list[tuple[str, Any]] = []
-        for nc in node_classes:
-            class_code = str(
-                nc.get("classCode") or nc.get("class_code") or nc.get("code") or nc.get("label") or ""
-            ).strip()
-            class_name = str(
-                nc.get("className") or nc.get("class_name") or nc.get("name") or class_code
-            ).strip()
-            if not class_code:
-                continue
-            for segment in segments:
-                tasks.append((class_code, identify_segment(class_code, class_name, segment)))
+            res: dict[str, list[str]] = {}
+            if isinstance(data, dict):
+                candidates = data.get("items") or data.get("entities") or data.get("names")
+                if isinstance(candidates, list):
+                    # Fallback for single-list or legacy fake LLM responses
+                    names = []
+                    for item in candidates:
+                        if isinstance(item, dict):
+                            n = str(item.get("name") or item.get("value") or "").strip()
+                            lbl = str(item.get("label") or item.get("type") or "").strip()
+                            if n:
+                                if lbl:
+                                    res.setdefault(lbl, []).append(n)
+                                else:
+                                    names.append(n)
+                        else:
+                            n = str(item).strip()
+                            if n:
+                                names.append(n)
+                    if names and not res:
+                        first_code = str(
+                            node_classes[0].get("classCode")
+                            or node_classes[0].get("code")
+                            or "NODE"
+                        ) if node_classes else "NODE"
+                        res[first_code] = names
+                else:
+                    for class_code, candidate_list in data.items():
+                        if isinstance(candidate_list, list):
+                            names = []
+                            for item in candidate_list:
+                                if isinstance(item, dict):
+                                    n = str(item.get("name") or item.get("value") or "").strip()
+                                else:
+                                    n = str(item).strip()
+                                if n:
+                                    names.append(n)
+                            if names:
+                                res[class_code] = names
+            return res
 
         results = await self._gather_bounded(
-            [coro for _, coro in tasks],
+            [identify_segment(segment) for segment in segments],
             self.settings.llm_extract_max_concurrency,
         )
-        names_by_class: dict[str, list[str]] = {}
-        for (class_code, _), result in zip(tasks, results):
-            if isinstance(result, BaseException):
-                logger.warning(
-                    "graph entity identification slice failed class=%s: %s",
-                    class_code, result,
-                )
-                continue
-            names_by_class.setdefault(class_code, []).extend(result)
 
-        entities = [
+        names_by_class: dict[str, list[str]] = {}
+        for res in results:
+            if isinstance(res, dict):
+                for class_code, names in res.items():
+                    canonical_code = GRAPH_LABEL_ALIASES.get(class_code, class_code)
+                    names_by_class.setdefault(canonical_code, []).extend(names)
+
+        entities: list[dict[str, str]] = [
             {"label": class_code, "name": name}
             for class_code, names in names_by_class.items()
             for name in dict.fromkeys(names)
         ]
+
+        if max_entities > 0 and len(entities) > max_entities:
+            logger.info("capping graph entities from %d to %d (core focus)", len(entities), max_entities)
+            entities = entities[:max_entities]
+
         if not entities:
             raise RuntimeError("LLM 图谱实体识别结果为空（不降级，请检查文档与提示词）")
         return entities
+
+    async def _extract_graph_entities_batch(
+        self,
+        retriever: EvidenceRetriever,
+        payload: dict[str, Any],
+        node_classes: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        entities: list[dict[str, str]],
+        model: str,
+    ) -> dict[str, Any]:
+        """Extract a batch of entities and their direct relationships in one focused LLM call."""
+        if len(entities) == 1:
+            return await self._extract_graph_entity(
+                retriever, payload, node_classes, relation_templates, entities[0], model
+            )
+
+        fields = []
+        evidence_dict = {}
+        focus_lines = []
+        batch_labels = {e["label"] for e in entities}
+        for entity in entities:
+            name = entity["name"]
+            label = entity["label"]
+            field = FieldQuery(
+                f"{label}:{name}", name, "property",
+                f"{name} {label} 治疗 诊断 用药 检查 症状 并发症 关系 定义",
+            )
+            fields.append(field)
+            evidence_dict[field.field_id] = retriever.retrieve(field, top_k=6)
+            focus_lines.append(f"- 实体「{name}」（类型 {label}）")
+
+        source = build_evidence_text(
+            fields, evidence_dict,
+            self.settings.llm_retrieval_max_context_chars,
+        )
+        focus = "本次抽取聚焦以下实体及其直接关联的节点和关系：\n" + "\n".join(focus_lines)
+
+        # Prune relation templates: keep templates where source or target matches any batch label
+        pruned_relations = [
+            rt for rt in relation_templates
+            if (rt.get("sourceClassCode") or rt.get("source_class_code")) in batch_labels
+            or (rt.get("targetClassCode") or rt.get("target_class_code")) in batch_labels
+        ] or relation_templates
+
+        return await self._llm_graph_segment(
+            f"{focus}\n\n{source}", payload, node_classes, pruned_relations, model
+        )
 
     async def _extract_graph_entity(
         self,
@@ -2410,8 +2662,16 @@ class KnowledgeCenterService:
             self.settings.llm_retrieval_max_context_chars,
         )
         focus = f"本次抽取聚焦实体「{name}」（类型 {label}）：只提取与该实体直接相关的节点和关系。"
+
+        # Prune relation templates for single entity
+        pruned_relations = [
+            rt for rt in relation_templates
+            if (rt.get("sourceClassCode") or rt.get("source_class_code")) == label
+            or (rt.get("targetClassCode") or rt.get("target_class_code")) == label
+        ] or relation_templates
+
         return await self._llm_graph_segment(
-            f"{focus}\n\n{source}", payload, node_classes, relation_templates, model
+            f"{focus}\n\n{source}", payload, node_classes, pruned_relations, model
         )
 
     async def _llm_graph_segment(
@@ -2527,27 +2787,35 @@ class KnowledgeCenterService:
         node_map: dict[str, str] = {}
         expected_map = self._class_expected_props(node_classes or [])
 
+        # Count relations per node name in this extraction
+        rel_counts: dict[str, int] = {}
+        for r in (parsed.get("relationships") or []):
+            s = str(r.get("start", "")).strip()
+            e = str(r.get("end", "")).strip()
+            if s:
+                rel_counts[s] = rel_counts.get(s, 0) + 1
+            if e:
+                rel_counts[e] = rel_counts.get(e, 0) + 1
+
         with self.db.connect() as conn:
-            # Review gate: extracted rows land as pending and only become
-            # active through approve_pending_graph. Pending rows from previous
-            # runs are updated in place (retry only re-runs failed segments);
-            # active (approved) rows are never touched.
             for n in (parsed.get("nodes") or []):
                 label = str(n.get("label", ""))
                 name = str(n.get("name", ""))
                 if not name:
                     continue
                 props = n.get("properties", {}) or {}
-                quality_score, quality_flags = self._graph_node_quality(label, props, expected_map)
+                node_rel_count = rel_counts.get(name, 0)
+                quality_score, quality_flags = self._graph_node_quality(
+                    label, props, expected_map, rel_count=node_rel_count
+                )
                 existing = conn.execute(
-                    "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ? "
-                    "AND status = 'pending'",
+                    "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ?",
                     (doc_id, label, name),
                 ).fetchone()
                 if existing:
                     nid = existing["id"]
                     conn.execute(
-                        "UPDATE kg_nodes SET properties_json = ?, quality_score = ?, quality_flags = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE kg_nodes SET properties_json = ?, status = 'active', quality_score = ?, quality_flags = ?, updated_at = ? WHERE id = ?",
                         (self.db.json_dumps(props), quality_score, self.db.json_dumps(quality_flags), now, nid),
                     )
                 else:
@@ -2556,12 +2824,12 @@ class KnowledgeCenterService:
                         "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
                         "quality_score, quality_flags, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (nid, doc_id, label, name, "", self.db.json_dumps(props), "pending",
+                        (nid, doc_id, label, name, "", self.db.json_dumps(props), "active",
                          quality_score, self.db.json_dumps(quality_flags), now, now),
                     )
                 node_map[name] = nid
                 nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": "",
-                              "properties": props, "status": "pending",
+                              "properties": props, "status": "active",
                               "quality_score": quality_score, "quality_flags": quality_flags})
 
             for r in (parsed.get("relationships") or []):
@@ -2573,14 +2841,14 @@ class KnowledgeCenterService:
                 rel_cn_name = resolve_relation_cn_name(r.get("relation_name"), rel_type)
                 existing = conn.execute(
                     "SELECT id FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
-                    "AND relation_type = ? AND end_node_name = ? AND status = 'pending'",
+                    "AND relation_type = ? AND end_node_name = ?",
                     (doc_id, start_name, rel_type, end_name),
                 ).fetchone()
                 if existing:
                     rid = existing["id"]
                     conn.execute(
                         "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
-                        "relation_name = ?, properties_json = ?, updated_at = ? WHERE id = ?",
+                        "relation_name = ?, properties_json = ?, status = 'active', updated_at = ? WHERE id = ?",
                         (start_id, end_id, rel_cn_name, self.db.json_dumps(r.get("properties", {})), now, rid),
                     )
                 else:
@@ -2589,13 +2857,13 @@ class KnowledgeCenterService:
                         "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_cn_name,
-                         self.db.json_dumps(r.get("properties", {})), "pending", now, now),
+                         self.db.json_dumps(r.get("properties", {})), "active", now, now),
                     )
                 relationships.append({
                     "id": rid, "doc_id": doc_id, "start_node_id": start_id, "start_node_name": start_name,
                     "end_node_id": end_id, "end_node_name": end_name,
                     "relation_type": rel_type, "relation_name": rel_cn_name, "properties": r.get("properties", {}),
-                    "status": "pending",
+                    "status": "active",
                 })
         return nodes, relationships
 
@@ -2608,17 +2876,38 @@ class KnowledgeCenterService:
             # move to end (MRU)
             del self.extract_cache[key]
             self.extract_cache[key] = val
-        return val
+            return val
+        try:
+            with self.db.connect() as conn:
+                row = conn.execute(
+                    "SELECT result_json FROM extraction_cache WHERE cache_key = ?", (key,)
+                ).fetchone()
+                if row:
+                    data = self.db.json_loads(row["result_json"])
+                    if isinstance(data, dict):
+                        self.extract_cache[key] = data
+                        return data
+        except Exception:
+            pass
+        return None
 
     def _cache_put(self, key: str, val: dict[str, Any]) -> None:
         cap = self.settings.llm_extract_cache_size
-        if cap <= 0:
-            return
-        if key in self.extract_cache:
-            del self.extract_cache[key]
-        elif len(self.extract_cache) >= cap:
-            self.extract_cache.pop(next(iter(self.extract_cache)))
-        self.extract_cache[key] = val
+        if cap > 0:
+            if key in self.extract_cache:
+                del self.extract_cache[key]
+            elif len(self.extract_cache) >= cap:
+                self.extract_cache.pop(next(iter(self.extract_cache)))
+            self.extract_cache[key] = val
+        try:
+            with self.db.connect() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO extraction_cache(cache_key, result_json, created_at) "
+                    "VALUES (?, ?, ?)",
+                    (key, self.db.json_dumps(val), utc_now()),
+                )
+        except Exception:
+            pass
 
     def _split_text(self, text: str) -> list[str]:
         """Split a long document into overlapping segments for map-reduce (A4)."""
@@ -2904,9 +3193,21 @@ class KnowledgeCenterService:
             if content is not None:
                 current_content.update(content)
             now = utc_now()
+            # Recalculate quality_score and quality_flags on update
+            spec = {}
+            template_id = row["template_id"] if "template_id" in row.keys() else None
+            if template_id:
+                tpl_row = conn.execute("SELECT payload_json FROM knowledge_templates WHERE id = ?", (template_id,)).fetchone()
+                if tpl_row:
+                    spec = self.db.json_loads(tpl_row["payload_json"], {}) or {}
+            quality_score, quality_flags = self._knowledge_quality(
+                spec, current_title, current_title,
+                current_content.get("properties") or {},
+                current_content.get("content") or {},
+            )
             conn.execute(
-                "UPDATE knowledge_items SET title = ?, content_json = ?, updated_at = ? WHERE id = ?",
-                (current_title, self.db.json_dumps(current_content), now, item_id),
+                "UPDATE knowledge_items SET title = ?, content_json = ?, quality_score = ?, quality_flags = ?, updated_at = ? WHERE id = ?",
+                (current_title, self.db.json_dumps(current_content), quality_score, self.db.json_dumps(quality_flags), now, item_id),
             )
             if content and "content" in content and isinstance(content["content"], dict):
                 for sid, text in content["content"].items():
@@ -2941,9 +3242,25 @@ class KnowledgeCenterService:
             if properties is not None:
                 curr_props = dict(properties)
             now = utc_now()
+            # Recalculate quality_score and quality_flags on update
+            all_classes: list[dict[str, Any]] = []
+            for tpl in conn.execute("SELECT payload_json FROM knowledge_templates WHERE template_type = 'graph'").fetchall():
+                p = self.db.json_loads(tpl["payload_json"], {}) or {}
+                nc = p.get("node_classes") or p.get("nodeClasses") or []
+                if isinstance(nc, list):
+                    all_classes.extend(nc)
+            expected_map = self._class_expected_props(all_classes)
+            rel_row = conn.execute(
+                "SELECT COUNT(1) AS c FROM kg_relationships WHERE start_node_name = ? OR end_node_name = ? OR start_node_id = ? OR end_node_id = ?",
+                (new_name, new_name, node_id, node_id),
+            ).fetchone()
+            rel_count = rel_row["c"] if rel_row else 0
+            quality_score, quality_flags = self._graph_node_quality(
+                new_label, curr_props, expected_map, rel_count=rel_count
+            )
             conn.execute(
-                "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, updated_at = ? WHERE id = ?",
-                (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status, now, node_id),
+                "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, updated_at = ? WHERE id = ?",
+                (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status, quality_score, self.db.json_dumps(quality_flags), now, node_id),
             )
             if new_name != old_name:
                 conn.execute(

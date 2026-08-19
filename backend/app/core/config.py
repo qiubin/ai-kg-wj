@@ -74,7 +74,7 @@ class Settings(BaseSettings):
     # thinking={"type":"disabled"} makes them answer directly; quality impact
     # is minimal for deterministic JSON extraction. Only applied to models
     # whose name contains "seed-2" so other providers are unaffected.
-    llm_disable_thinking: bool = False
+    llm_disable_thinking: bool = True
 
     # --- LLM extraction tuning (accuracy / speed) ---
     # 40000-char segments forced the model to emit near-max-length structured
@@ -90,11 +90,11 @@ class Settings(BaseSettings):
     llm_extract_overlap: int = 2000    # overlap between segments when splitting long docs
     llm_extract_cache_size: int = 100  # in-memory extraction cache entries (0 disables)
     # Concurrent LLM extraction calls per document (provider rate limits).
-    llm_extract_max_concurrency: int = 3
+    llm_extract_max_concurrency: int = 8
     # Retrieval-first extraction: Top-K evidence chunks for each template field.
     llm_retrieval_top_k: int = 3
     # Fields per LLM call; 6 balances call count against per-call context size
-    # (22-field templates drop from 6 groups to 4).
+    # and prevents output token overflow on rich medical documents.
     llm_retrieval_group_fields: int = 6
     llm_retrieval_max_context_chars: int = 10000
     llm_extract_max_tokens: int = 2560
@@ -104,13 +104,28 @@ class Settings(BaseSettings):
     # recall for long multi-section guidelines and keeps each call small.
     llm_graph_identify_segment_chars: int = 8000
     # Entity-dense slices can list hundreds of names; 2048 tokens truncates.
-    llm_graph_identify_max_tokens: int = 4096
+    llm_graph_identify_max_tokens: int = 2560
     # Entity-level knowledge extraction: a field is sent to the LLM only when
     # the retrieved evidence chunks actually mention the entity. Fields with
     # no entity-scoped evidence would return empty strings anyway; pruning
     # them cuts per-entity LLM calls (and prompt size) dramatically on
     # entity-heavy documents (e.g. 疾病知识: 23 fields -> only the relevant few).
     llm_entity_evidence_filter: bool = True
+    # Minimum evidence coverage (kept fields / total template fields) required to
+    # proceed with LLM extraction for an entity. Entities with coverage below this
+    # are skipped upfront without initiating any LLM calls.
+    llm_min_evidence_coverage: float = 0.6
+    # Minimum quality score required for extracted knowledge items to land in the
+    # pending review queue. Items scoring below this are skipped to prevent low-quality
+    # noise from entering the review queue.
+    llm_min_quality_score: float = 0.6
+    # Entity identification mode: "core_only" (focus strictly on main primary entities covered in detail)
+    # or "all" (recall-first, list all entities mentioned).
+    llm_entity_identify_mode: str = "core_only"
+    # Max graph entities to extract per document (caps long-tail noise).
+    llm_graph_max_entities: int = 40
+    # Number of graph entities to extract in one batched LLM call.
+    llm_graph_batch_size: int = 4
     # Number of documents allowed to run LLM extraction concurrently.
     # 2 with the adaptive concurrency gate + 429 backoff keeps provider
     # rate-limit safety while doubling single-user throughput.

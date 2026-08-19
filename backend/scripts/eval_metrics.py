@@ -63,14 +63,21 @@ def main(days: int = 7) -> None:
         active_rels = conn.execute(
             "SELECT COUNT(*) FROM kg_relationships WHERE status='active'"
         ).fetchone()[0]
-        items = conn.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0]
+        ki_stats = conn.execute(
+            "SELECT COUNT(*), AVG(quality_score), "
+            "SUM(CASE WHEN quality_score < 0.6 THEN 1 ELSE 0 END) "
+            "FROM knowledge_items"
+        ).fetchone()
+        items = ki_stats[0]
+        avg_quality = ki_stats[1] or 0.0
+        low_quality = ki_stats[2] or 0
 
     print(f"=== 抽取评测基线（最近 {days} 天）===")
     print(f"任务总数: {total} | 成功: {ok} ({ok / max(total, 1):.0%}) | 失败: {failed}")
     if durations:
         print(f"任务耗时: P50={percentile(durations, 0.5):.0f}s P95={percentile(durations, 0.95):.0f}s "
               f"P99={percentile(durations, 0.99):.0f}s")
-    print(f"知识条目: {items}")
+    print(f"知识条目: 总数={items} (平均质量分={avg_quality:.1%}, 低质量<60%={low_quality})")
     print(f"图谱节点: pending={nodes} active={active_nodes}")
     print(f"图谱关系: pending={rels} active={active_rels}")
     print()

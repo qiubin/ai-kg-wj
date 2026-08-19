@@ -32,6 +32,8 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
             upload_dir=root / "uploads",
             parsed_dir=root / "parsed",
             sqlite_path=root / "sqlite" / "test.db",
+            llm_model="fake-model",
+            llm_api_url="http://fake.test",
         )
         return LLMClient(settings, FakeSysConfig())
 

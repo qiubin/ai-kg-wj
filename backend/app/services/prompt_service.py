@@ -57,28 +57,27 @@ DEFAULT_GRAPH_INSTRUCTION = (
 )
 
 DEFAULT_RULE_SOURCE_SYSTEM = (
-    "你是一个精确的中文医学文档溯源助手。你的任务是从医学文档中定位每条规则结论的依据内容，并提取出处信息。\n"
-    "规则：\n"
-    "1. 只从原文中提取信息，不要编造或推测原文没有的内容\n"
-    "2. 规则清单中的 ruleId / nodeId 必须原样返回，不要改动\n"
-    "3. 每条规则可能附带 ruleDetails（规则明细条件，如\"诊断项等于…，且患者性别等于…\"），"
-    "它们是规则的业务含义描述，请结合它们更精确地在文档中定位支持该规则的原文依据\n"
-    "4. sourceName 为来源文档名称（如：《xxx指南（2022版）》）\n"
-    "5. publishTime 为发布时间（如：2022 或 2022-03）\n"
-    "6. sourceText 为支持该规则结论的原文片段（完整的一句话或一段话，不超过200字）\n"
-    "7. 文档中找不到某条规则的依据时，该条目的 sourceName / publishTime / sourceText 均为空字符串\n"
-    "8. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
+    "你是一个专业的中文医学文档溯源助手。你的任务是从医学指南/规范文档中，为每条 CDSS 规则定位支持、推荐或相关的原文出处依据，并提取出处信息。\n"
+    "提取原则：\n"
+    "1. 语义与背景关联匹配（宽松匹配）：规则通常是高度精简的逻辑条件（如诊断项、禁忌类型、适用人群、用药禁忌等），指南中很难出现逐字完全一致的句子。只要文档中包含该疾病、药物、禁忌人群、临床诊断或治疗建议相关的依据、推荐说明或医学背景段落，均应作为出处提取。\n"
+    "2. 规则清单中的 ruleId / nodeId 必须原样返回，不要改动。\n"
+    "3. 规则明细 ruleDetails（规则条件描述，如诊断、性别、用药、禁忌类型等）是辅助理解规则业务范围的线索，结合它们在文档中定位最相关的段落。\n"
+    "4. sourceName 为来源文档名称（如：《xxx指南（2024年修订版）》或文档标题/期刊名称）。\n"
+    "5. publishTime 为发布时间（如：2024 或 2024-07）。\n"
+    "6. sourceText 为支持该规则、疾病禁忌或相关诊疗建议的原文段落（完整的一两句话或段落，一般不超过250字）。\n"
+    "7. 仅在文档完全与该规则的主题疾病/药品/禁忌场景毫无任何关联时，才留空字符串。\n"
+    "8. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字。"
 )
 
 DEFAULT_RULE_SOURCE_INSTRUCTION = (
-    "根据下方文档，为每条规则结论提取出处信息，严格按 JSON 格式返回。\n\n"
+    "根据下方文档，为每条规则结论提取出处依据信息，严格按 JSON 格式返回。\n\n"
     "返回结构（注意：外层只有一层花括号）：\n"
     '{"results": [{"ruleId": "<规则ID>", "nodeId": "<结果节点ID>", "sourceName": "<来源文档>", "publishTime": "<发布时间>", "sourceText": "<来源上下文>"}]}\n\n'
     "要求：\n"
-    "- 每条规则必须返回一个条目（与规则清单一一对应）\n"
-    "- 优先依据规则明细 ruleDetails（规则条件描述）在文档中匹配对应的结论依据\n"
-    "- 文档中找不到依据时，sourceName / publishTime / sourceText 均为空字符串\n"
-    "- 所有值必须来源于原文，无法确定时留空字符串\n"
+    "- 每条规则必须返回一个条目（与规则清单一一对应）。\n"
+    "- 采用语义相关匹配原则：规则是提炼后的条件，文档中可能以诊疗建议、用药禁忌、人群说明、指南推荐等形式表述，提取最贴近的支撑原文。\n"
+    "- 仅当文档完全不涉及该规则主题时，sourceName / publishTime / sourceText 留空字符串。\n"
+    "- sourceText 必须来源于原文，不可主观杜撰。\n"
 )
 
 
@@ -266,6 +265,52 @@ class PromptService:
 
         user_prompt = "\n\n".join(parts)
         return system, user_prompt
+
+    def build_graph_multi_class_identify_prompt(
+        self,
+        node_classes: list[dict[str, Any]],
+        segment: str,
+        mode: str = "core_only",
+    ) -> tuple[str, str]:
+        """Assemble a single prompt to identify entities across all node classes in one call."""
+        class_lines = []
+        for nc in node_classes:
+            code = str(nc.get("classCode") or nc.get("class_code") or nc.get("code") or nc.get("label") or "").strip()
+            name = str(nc.get("className") or nc.get("class_name") or nc.get("name") or code).strip()
+            if code:
+                class_lines.append(f"- {name}（{code}）")
+        classes_str = "\n".join(class_lines)
+
+        if mode == "core_only":
+            system = (
+                "你是一个精确的中文医学知识图谱实体识别助手。你的任务是从文档片段中，提取作为主要对象详细阐述的核心实体名称。\n"
+                "规则：\n"
+                "1. 只提取文档片段深入阐述的核心主要实体，不要提取仅在背景说明、鉴别诊断中偶然提及的次要词\n"
+                "2. 严格按类型分类，名称必须与原文表述完全一致，不要自行改写\n"
+                "3. 只返回 JSON 对象，键为实体类型英文编码，值为该类型的实体名称数组，不要使用 markdown 代码块，不要包含额外文字"
+            )
+            prompt = (
+                f"从下方文档片段中，提取重点阐述的核心医学实体名称。\n\n"
+                f"目标实体类型定义：\n{classes_str}\n\n"
+                f'返回格式（示例）：{{"Disease": ["实体1"], "Medication": ["实体2"]}}\n'
+                f"（无相关实体的类型可留空数组或省略）\n\n"
+                f"文档片段：\n{segment}"
+            )
+        else:
+            system = (
+                "你是一个精确的中文医学知识图谱实体识别助手。你的任务是列出文档片段中出现的所有实体名称。\n"
+                "规则：\n"
+                "1. 从原文中提取，名称与原文表述一致，不要改写\n"
+                "2. 严格按类型归类，去重，宁全勿漏\n"
+                "3. 只返回 JSON 对象，键为实体类型英文编码，值为实体名称数组，不要使用 markdown 代码块"
+            )
+            prompt = (
+                f"从下方文档片段中，列出所有属于目标类型的实体名称。\n\n"
+                f"目标实体类型定义：\n{classes_str}\n\n"
+                f'返回格式（示例）：{{"Disease": ["实体1"], "Medication": ["实体2"]}}\n\n'
+                f"文档片段：\n{segment}"
+            )
+        return system, prompt
 
     def build_document_meta_prompt(
         self,

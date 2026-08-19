@@ -6,6 +6,7 @@ import {
   ExclamationCircleOutlined,
   FileTextOutlined,
   ReloadOutlined,
+  SafetyCertificateOutlined,
   SaveOutlined,
   SearchOutlined,
   TagOutlined,
@@ -40,8 +41,6 @@ import {
   listKnowledgeTemplates,
   syncKnowledgeToBusiness,
   updateKnowledgeItem,
-  approveKnowledgeItems,
-  rejectKnowledgeItems,
   KnowledgeSyncResult,
   KnowledgeTemplate,
 } from '../../api/knowledge';
@@ -120,8 +119,39 @@ export function KnowledgeData() {
   const docMap = useMemo(() => Object.fromEntries(docs.map(d => [d.id, d])), [docs]);
   const tplMap = useMemo(() => Object.fromEntries(templates.map(t => [t.id, t])), [templates]);
 
+  // Helper to extract declared properties and catalog sections from template specification
+  const getTemplateSpec = (templateId?: string, knowledgeType?: string) => {
+    const tpl = templateId ? tplMap[templateId] : undefined;
+    const payload = (tpl?.payload || {}) as any;
+    const candidates = [payload, payload[knowledgeType || '']];
+    const propsArr: any[] =
+      candidates
+        .map(c => (c && Array.isArray(c.properties) ? c.properties : null))
+        .find(arr => arr && arr.length > 0) || [];
+    const catalogArr: any[] =
+      candidates
+        .map(c => (c && Array.isArray(c.catalog) ? c.catalog : null))
+        .find(arr => arr && arr.length > 0) || [];
+
+    const propIds = propsArr.map(p => String(p?.id || p?.code || p?.name || '')).filter(Boolean);
+    const secIds = catalogArr.map(c => String(c?.id || c?.code || c?.name || '')).filter(Boolean);
+
+    return {
+      properties: propsArr,
+      catalog: catalogArr,
+      propIds,
+      secIds,
+    };
+  };
+
   const syncedCount = useMemo(() => {
     return items.filter(it => it.is_synced).length;
+  }, [items]);
+
+  const avgCoverage = useMemo(() => {
+    if (items.length === 0) return 100;
+    const sum = items.reduce((acc, it) => acc + (typeof it.quality_score === 'number' ? it.quality_score : 1), 0);
+    return Math.round((sum / items.length) * 100);
   }, [items]);
 
   const filtered = useMemo(() => {
@@ -209,25 +239,6 @@ export function KnowledgeData() {
     }
   }
 
-  // 审核：通过/拒绝待审核知识条目
-  async function handleReview(item: any, action: 'approve' | 'reject') {
-    try {
-      if (action === 'approve') {
-        const res = await approveKnowledgeItems(item.doc_id, [item.id]);
-        message.success(`已通过「${item.title}」（${res.approved_items} 条）`);
-        setItems(prev => prev.map(it => (it.id === item.id ? { ...it, status: 'active' } : it)));
-      } else {
-        const res = await rejectKnowledgeItems(item.doc_id, [item.id]);
-        message.success(`已拒绝并删除「${item.title}」（含 ${res.deleted_sections} 个段落）`);
-        setItems(prev => prev.filter(x => x.id !== item.id));
-        setSelectedRowKeys(prev => prev.filter(k => k !== item.id));
-        setDrawerOpen(false);
-      }
-    } catch (err: any) {
-      message.error(`审核失败：${err?.response?.data?.detail || err?.message || err}`);
-    }
-  }
-
   // Sync core method
   async function executeSync(itemIds?: string[]) {
     setSyncing(true);
@@ -311,10 +322,10 @@ export function KnowledgeData() {
     {
       title: '知识条目',
       dataIndex: 'title',
-      width: 260,
+      width: 240,
       ellipsis: true,
       render: (v: string, record: any) => (
-        <Space direction="vertical" size={2} style={{ maxWidth: 240 }}>
+        <Space direction="vertical" size={2} style={{ maxWidth: 220 }}>
           <Typography.Text strong ellipsis style={{ fontSize: 14 }}>{v || '—'}</Typography.Text>
           {record?.content?.item_key ? (
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -327,7 +338,7 @@ export function KnowledgeData() {
     {
       title: '源文档',
       dataIndex: 'doc_id',
-      width: 220,
+      width: 210,
       ellipsis: true,
       render: (docId: string) => {
         const doc = docMap[docId];
@@ -346,7 +357,7 @@ export function KnowledgeData() {
     {
       title: '模板',
       dataIndex: 'template_id',
-      width: 170,
+      width: 150,
       ellipsis: true,
       render: (tid: string) =>
         tplMap[tid] ? (
@@ -358,33 +369,66 @@ export function KnowledgeData() {
         ),
     },
     {
-      title: '审核状态',
-      width: 130,
+      title: '质量分',
+      width: 115,
+      sorter: (a: any, b: any) => (a.quality_score ?? 1) - (b.quality_score ?? 1),
       render: (_: any, r: any) => {
+        const score = typeof r.quality_score === 'number' ? Math.round(r.quality_score * 100) : 100;
         const flags: string[] = Array.isArray(r.quality_flags)
           ? r.quality_flags
           : (() => { try { return JSON.parse(r.quality_flags || '[]'); } catch { return []; } })();
         const flagText = flags.map(f => QUALITY_FLAG_LABELS[f] || f).join('；');
-        const score = typeof r.quality_score === 'number' ? Math.round(r.quality_score * 100) : null;
-        if (r.status === 'pending') {
-          return (
-            <Tooltip title={flagText ? `质量分 ${score ?? '—'}% · ${flagText}` : `质量分 ${score ?? '—'}%`}>
-              <Tag color="orange" bordered={false} style={{ borderRadius: 99 }}>
-                待审核{score !== null ? ` ${score}%` : ''}
-              </Tag>
-            </Tooltip>
-          );
-        }
+        const color = score >= 80 ? '#10B981' : score >= 50 ? '#F59E0B' : '#EF4444';
+        const bg = score >= 80 ? '#ECFDF5' : score >= 50 ? '#FFFBEB' : '#FEF2F2';
+        const border = score >= 80 ? '#A7F3D0' : score >= 50 ? '#FDE68A' : '#FECACA';
+
+        const spec = getTemplateSpec(r.template_id, r.knowledge_type);
+        const propTotal = spec.propIds.length > 0 ? spec.propIds.length : Object.keys(r.content?.properties || {}).length;
+        const propFilled = spec.propIds.length > 0
+          ? spec.propIds.filter(pid => String(r.content?.properties?.[pid] ?? '').trim()).length
+          : Object.values(r.content?.properties || {}).filter(v => String(v ?? '').trim()).length;
+
+        const secTotal = spec.secIds.length > 0 ? spec.secIds.length : Object.keys(r.content?.content || {}).length;
+        const secFilled = spec.secIds.length > 0
+          ? spec.secIds.filter(sid => String(r.content?.content?.[sid] ?? '').trim()).length
+          : Object.values(r.content?.content || {}).filter(v => String(v ?? '').trim()).length;
+
         return (
-          <Tooltip title={flagText || undefined}>
-            <Tag color="green" bordered={false} style={{ borderRadius: 99 }}>已通过</Tag>
+          <Tooltip
+            title={
+              <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>知识质量分：{score}%</div>
+                {propTotal > 0 && <div>• 模板属性：已填 {propFilled}/{propTotal} 项</div>}
+                {secTotal > 0 && <div>• 结构内容：已填 {secFilled}/{secTotal} 项</div>}
+                {flagText && <div style={{ color: '#FCA5A5', marginTop: 4 }}>⚠️ 提示：{flagText}</div>}
+              </div>
+            }
+          >
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '2px 10px',
+                borderRadius: 99,
+                background: bg,
+                border: `1px solid ${border}`,
+                color: color,
+                fontWeight: 600,
+                fontSize: 12,
+                cursor: 'default',
+              }}
+            >
+              <span style={{ width: 6, height: 6, borderRadius: '50%', background: color }} />
+              {score}%
+            </span>
           </Tooltip>
         );
       },
     },
     {
       title: '同步状态',
-      width: 105,
+      width: 100,
       render: (_: any, r: any) =>
         r.is_synced ? (
           <Tag color="blue" bordered={false} style={{ borderRadius: 99 }}>已同步</Tag>
@@ -395,38 +439,18 @@ export function KnowledgeData() {
     {
       title: '抽取时间',
       dataIndex: 'created_at',
-      width: 160,
+      width: 155,
       render: (v: string) => <span style={{ color: '#64748B', fontSize: 13 }}>{formatTime(v)}</span>,
     },
     {
       title: '操作',
-      width: 200,
+      width: 170,
       fixed: 'right' as const,
       render: (_: any, record: any) => (
         <Space size={2}>
           <Button type="link" size="small" icon={<EditOutlined />} onClick={(e) => { e.stopPropagation(); openDetail(record); }}>
             详情
           </Button>
-          {record.status === 'pending' && (
-            <>
-              <Button type="link" size="small" style={{ color: '#16A34A' }} onClick={(e) => { e.stopPropagation(); handleReview(record, 'approve'); }}>
-                通过
-              </Button>
-              <Popconfirm
-                title={`拒绝并删除「${record.title}」？`}
-                description="拒绝后该条目及其段落将被移除，不可恢复"
-                okText="拒绝"
-                okType="danger"
-                cancelText="取消"
-                onConfirm={(e) => { e?.stopPropagation?.(); handleReview(record, 'reject'); }}
-                onCancel={(e) => e?.stopPropagation?.()}
-              >
-                <Button type="link" size="small" danger onClick={(e) => e.stopPropagation()}>
-                  拒绝
-                </Button>
-              </Popconfirm>
-            </>
-          )}
           <Popconfirm
             title={`同步「${record.title}」到业务库？`}
             description="将单条写入 zycdss.k_knowledge（幂等更新）"
@@ -484,10 +508,10 @@ export function KnowledgeData() {
         </div>
       </div>
 
-      {/* Stats (4 columns with sync context) */}
-      <Row gutter={16} style={{ marginBottom: 16 }}>
-        <Col span={6}>
-          <Card size="small" styles={{ body: { padding: '14px 20px' } }}>
+      {/* Stats (5 columns with coverage and sync context) */}
+      <Row gutter={12} style={{ marginBottom: 16 }}>
+        <Col style={{ flex: '1 1 0', minWidth: 160 }}>
+          <Card size="small" styles={{ body: { padding: '14px 18px' } }}>
             <Statistic
               title="结构化知识条目"
               value={items.length}
@@ -496,8 +520,18 @@ export function KnowledgeData() {
             />
           </Card>
         </Col>
-        <Col span={6}>
-          <Card size="small" styles={{ body: { padding: '14px 20px' } }}>
+        <Col style={{ flex: '1 1 0', minWidth: 160 }}>
+          <Card size="small" styles={{ body: { padding: '14px 18px' } }}>
+            <Statistic
+              title="平均质量分"
+              value={`${avgCoverage}%`}
+              prefix={<SafetyCertificateOutlined style={{ color: '#10B981' }} />}
+              valueStyle={{ color: '#0F172A', fontWeight: 600 }}
+            />
+          </Card>
+        </Col>
+        <Col style={{ flex: '1 1 0', minWidth: 160 }}>
+          <Card size="small" styles={{ body: { padding: '14px 18px' } }}>
             <Statistic
               title="已同步业务库"
               value={syncedCount}
@@ -507,8 +541,8 @@ export function KnowledgeData() {
             />
           </Card>
         </Col>
-        <Col span={6}>
-          <Card size="small" styles={{ body: { padding: '14px 20px' } }}>
+        <Col style={{ flex: '1 1 0', minWidth: 160 }}>
+          <Card size="small" styles={{ body: { padding: '14px 18px' } }}>
             <Statistic
               title="来源文档"
               value={docs.length}
@@ -517,8 +551,8 @@ export function KnowledgeData() {
             />
           </Card>
         </Col>
-        <Col span={6}>
-          <Card size="small" styles={{ body: { padding: '14px 20px' } }}>
+        <Col style={{ flex: '1 1 0', minWidth: 160 }}>
+          <Card size="small" styles={{ body: { padding: '14px 18px' } }}>
             <Statistic
               title="知识模板"
               value={templates.length}
@@ -650,6 +684,13 @@ export function KnowledgeData() {
                 <Descriptions.Item label={<span style={{ color: '#64748B' }}>模板</span>}>
                   {tplMap[selected.template_id]?.name || selected.template_id || '—'}
                 </Descriptions.Item>
+                <Descriptions.Item label={<span style={{ color: '#64748B' }}>质量分</span>}>
+                  {(() => {
+                    const score = typeof selected.quality_score === 'number' ? Math.round(selected.quality_score * 100) : 100;
+                    const color = score >= 80 ? 'green' : score >= 50 ? 'orange' : 'red';
+                    return <Tag color={color} bordered={false} style={{ borderRadius: 99, fontWeight: 600 }}>{score}%</Tag>;
+                  })()}
+                </Descriptions.Item>
                 <Descriptions.Item label={<span style={{ color: '#64748B' }}>条目 ID</span>}>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>{selected.id}</Typography.Text>
                 </Descriptions.Item>
@@ -660,7 +701,7 @@ export function KnowledgeData() {
             {Object.keys(properties).length > 0 && (
               <div style={{ marginBottom: 24 }}>
                 <Typography.Title level={5} style={{ margin: '0 0 12px' }}>
-                  模板属性 <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>（{Object.keys(properties).length} 项，可编辑）</Typography.Text>
+                  模板属性 <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>（已填充 {Object.values(properties).filter(v => String(v ?? '').trim()).length}/{Object.keys(properties).length} 项，可编辑）</Typography.Text>
                 </Typography.Title>
                 <Form layout="vertical" form={propForm}>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
