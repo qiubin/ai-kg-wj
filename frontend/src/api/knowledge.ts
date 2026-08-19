@@ -17,6 +17,11 @@ export interface GeneratedData {
   kg_pending_nodes?: any[];
   kg_pending_relationships?: any[];
   merged_knowledge_items?: any[];
+  sync_stats?: {
+    synced_knowledge_count?: number;
+    synced_nodes_count?: number;
+    synced_relationships_count?: number;
+  };
 }
 
 export async function saveKnowledgeTemplate(name: string, templateType: 'knowledge' | 'graph', payload: Record<string, unknown>) {
@@ -25,12 +30,12 @@ export async function saveKnowledgeTemplate(name: string, templateType: 'knowled
 }
 
 export async function updateKnowledgeTemplate(id: string, name: string, templateType: 'knowledge' | 'graph', payload: Record<string, unknown>) {
-  const { data } = await api.put(`/knowledge/templates/${id}`, { name, template_type: templateType, payload });
+  const { data } = await api.put('/knowledge/templates/' + id, { name, template_type: templateType, payload });
   return data as KnowledgeTemplate;
 }
 
 export async function deleteKnowledgeTemplate(id: string) {
-  const { data } = await api.delete(`/knowledge/templates/${id}`);
+  const { data } = await api.delete('/knowledge/templates/' + id);
   return data;
 }
 
@@ -78,12 +83,12 @@ export async function listExtractJobs(limit = 20) {
 }
 
 export async function getExtractJob(jobId: string) {
-  const { data } = await api.get(`/knowledge/extract/jobs/${jobId}`);
+  const { data } = await api.get('/knowledge/extract/jobs/' + jobId);
   return data as ExtractJob;
 }
 
 export async function retryExtractJob(jobId: string) {
-  const { data } = await api.post(`/knowledge/extract/jobs/${jobId}/retry`);
+  const { data } = await api.post('/knowledge/extract/jobs/' + jobId + '/retry');
   return data;
 }
 
@@ -110,17 +115,97 @@ export async function rejectGraph(docId: string, nodeIds?: string[]) {
   return data;
 }
 
+export async function updateKnowledgeItem(itemId: string, payload: { title?: string; content?: Record<string, any> }) {
+  const { data } = await api.put('/knowledge/items/' + itemId, payload);
+  return data;
+}
+
 export async function deleteKnowledgeItem(itemId: string) {
-  const { data } = await api.delete(`/knowledge/items/${itemId}`);
+  const { data } = await api.delete('/knowledge/items/' + itemId);
+  return data;
+}
+
+export async function updateKgNode(nodeId: string, payload: { name?: string; label?: string; code?: string; properties?: Record<string, any>; status?: string }) {
+  const { data } = await api.put('/knowledge/kg/nodes/' + nodeId, payload);
   return data;
 }
 
 export async function deleteKgNode(nodeId: string) {
-  const { data } = await api.delete(`/knowledge/kg/nodes/${nodeId}`);
+  const { data } = await api.delete('/knowledge/kg/nodes/' + nodeId);
+  return data;
+}
+
+export async function createKgRelationship(payload: {
+  doc_id?: string;
+  start_node_id: string;
+  start_node_name: string;
+  end_node_id: string;
+  end_node_name: string;
+  relation_type: string;
+  relation_name: string;
+  properties?: Record<string, any>;
+  status?: string;
+}) {
+  const { data } = await api.post('/knowledge/kg/relationships', payload);
+  return data;
+}
+
+export async function updateKgRelationship(relId: string, payload: { relation_name?: string; relation_type?: string; properties?: Record<string, any>; status?: string }) {
+  const { data } = await api.put('/knowledge/kg/relationships/' + relId, payload);
   return data;
 }
 
 export async function deleteKgRelationship(relId: string) {
-  const { data } = await api.delete(`/knowledge/kg/relationships/${relId}`);
+  const { data } = await api.delete('/knowledge/kg/relationships/' + relId);
   return data;
+}
+
+// ── 业务库同步（需求2 / 需求3）──
+
+export interface KnowledgeSyncResult {
+  target: string;
+  batch_id?: string | null;
+  status: string;
+  message: string;
+  total: number;
+  inserted: number;
+  updated: number;
+  skipped: number;
+  failed: { id: string; title?: string; reason: string }[];
+  preview: any[];
+}
+
+export interface GraphSyncResult {
+  target: string;
+  batch_id?: string | null;
+  status: string;
+  message: string;
+  total_nodes: number;
+  inserted_nodes: number;
+  updated_nodes: number;
+  total_relationships: number;
+  inserted_relationships: number;
+  updated_relationships: number;
+  failed: { id: string; name?: string; reason: string }[];
+  preview: { nodes?: any[]; relationships?: any[] };
+}
+
+/** 需求2：知识数据同步 -- 结构化知识条目 -> zycdss.k_knowledge */
+export async function syncKnowledgeToBusiness(payload: {
+  item_ids?: string[];
+  doc_id?: string;
+  dry_run?: boolean;
+}) {
+  const { data } = await api.post('/knowledge/sync-business/knowledge', payload);
+  return data as KnowledgeSyncResult;
+}
+
+/** 需求3：图谱数据同步 -- 图谱节点实例 -> zycdss.neo4j_node / neo4j_relationship */
+export async function syncGraphToBusiness(payload: {
+  node_ids?: string[];
+  doc_id?: string;
+  dry_run?: boolean;
+}) {
+  const { data } = await api.post('/knowledge/sync-business/graph', payload);
+  return data as GraphSyncResult;
 }

@@ -2,7 +2,6 @@ from fastapi import APIRouter, Depends
 
 from app.core.config import get_settings
 from app.db.database import get_db
-from app.services.sys_config_service import SysConfigService
 
 router = APIRouter(prefix="/config", tags=["config"])
 
@@ -10,17 +9,15 @@ router = APIRouter(prefix="/config", tags=["config"])
 @router.get("")
 def get_config(db=Depends(get_db)):
     settings = get_settings()
-    sys_config = SysConfigService(db)
-    
-    llm_api_url = sys_config.get_config("llm_api_url", settings.llm_api_url)
-    llm_model = sys_config.get_config("llm_model", settings.llm_model)
-
     return {
         "app_name": settings.app_name,
+        "parser_engine": "云端解析服务 (PARSER_API_URL)" if settings.parser_api_url else "本地解析引擎 (Docling + PyMuPDF)",
         "parser_api_configured": bool(settings.parser_api_url),
-        "llm_api_configured": bool(llm_api_url),
-        "llm_model": llm_model,
-        "default_top_k": settings.default_top_k,
+        "file_base_url": settings.file_base_url or "未配置（回退为本地文件路径）",
         "chunk_size": settings.chunk_size,
+        "chunk_overlap": settings.chunk_overlap,
+        "default_top_k": settings.default_top_k,
+        "data_dir": str(settings.data_dir),
+        "upload_dir": str(settings.upload_dir),
     }
 

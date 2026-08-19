@@ -60,6 +60,7 @@ class GeneratedDataResponse(BaseModel):
     kg_pending_nodes: list[dict[str, Any]] = Field(default_factory=list)
     kg_pending_relationships: list[dict[str, Any]] = Field(default_factory=list)
     merged_knowledge_items: list[dict[str, Any]] = Field(default_factory=list)
+    sync_stats: dict[str, Any] = Field(default_factory=dict)
 
 
 class GraphReviewRequest(BaseModel):
@@ -81,3 +82,80 @@ class RuleSourceBackfillResponse(BaseModel):
     skipped: int
     failed: list[dict[str, Any]]
     field_counts: dict[str, int]
+
+
+class KnowledgeSyncRequest(BaseModel):
+    """知识数据同步到业务库 zycdss.k_knowledge 的请求。"""
+
+    item_ids: list[str] | None = None  # 指定条目；缺省按 doc_id 或全部
+    doc_id: str | None = None
+    dry_run: bool = False
+
+
+class GraphSyncRequest(BaseModel):
+    """图谱数据同步到业务库 neo4j_node / neo4j_relationship 的请求。"""
+
+    node_ids: list[str] | None = None  # 指定节点；缺省按 doc_id 或全部 active
+    doc_id: str | None = None
+    dry_run: bool = False
+
+
+class KnowledgeSyncResponse(BaseModel):
+    target: str
+    batch_id: str | None = None
+    status: str
+    message: str
+    total: int
+    inserted: int
+    updated: int
+    skipped: int
+    failed: list[dict[str, Any]] = Field(default_factory=list)
+    preview: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class GraphSyncResponse(BaseModel):
+    target: str
+    batch_id: str | None = None
+    status: str
+    message: str
+    total_nodes: int
+    inserted_nodes: int
+    updated_nodes: int
+    total_relationships: int
+    inserted_relationships: int
+    updated_relationships: int
+    failed: list[dict[str, Any]] = Field(default_factory=list)
+    preview: dict[str, Any] = Field(default_factory=dict)
+
+
+class KnowledgeItemUpdate(BaseModel):
+    title: str | None = None
+    content: dict[str, Any] | None = None
+
+
+class KgNodeUpdate(BaseModel):
+    name: str | None = None
+    label: str | None = None
+    code: str | None = None
+    properties: dict[str, Any] | None = None
+    status: str | None = None
+
+
+class KgRelationshipUpdate(BaseModel):
+    relation_name: str | None = None
+    relation_type: str | None = None
+    properties: dict[str, Any] | None = None
+    status: str | None = None
+
+
+class KgRelationshipCreate(BaseModel):
+    doc_id: str | None = None
+    start_node_id: str
+    start_node_name: str
+    end_node_id: str
+    end_node_name: str
+    relation_type: str
+    relation_name: str
+    properties: dict[str, Any] = Field(default_factory=dict)
+    status: str = "pending"
+

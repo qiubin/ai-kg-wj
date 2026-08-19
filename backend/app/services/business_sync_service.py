@@ -1,0 +1,970 @@
+"""Business-library sync service (业务库同步).
+
+Pushes locally generated artefacts into the CDSS business Oracle database:
+
+- 需求2 知识数据同步: knowledge_items -> zycdss.k_knowledge
+  CONTENT 存放模板渲染数据 {"properties": [...], "catalog": [...], "content": {...}}，
+  与业务库现有行结构保持一致。
+- 需求3 图谱数据同步: kg_nodes / kg_relationships
+  -> zycdss.neo4j_node / zycdss.neo4j_relationship (图谱节点实例)
+
+Conventions (verified against the live business DB):
+- k_knowledge.ID        32 位 UUID hex（大写）；
+  TYPE/CHILD_TYPE/KNOWLEDGE_CLASS 按本地 knowledge_type 映射（见 KNOWLEDGE_TYPE_MAP）；
+  KNOWLEDGE_TYPE 恒为 '15'；VERSION 'V1.0'；VALID_FLAG 1；IS_START 0；SORT_NO 90。
+- neo4j_node.ID / neo4j_relationship.ID 为雪花 ID（业务侧应用生成，非序列），
+  本服务用独立 worker id 生成，避免与业务侧冲突；
+  VERSION 'MANUAL'；SYNC_STATUS 1；AUDIT_FLAG 0；VALID_FLAG 1；CLASS_CODE 'MANUAL'；
+  每次同步共用一个 BATCH_ID（UUID）。
+- 幂等：优先查本地 business_sync_log 取已同步业务 ID（转 UPDATE）；
+  无记录时按业务键查库（k_knowledge: NAME+TYPE+CHILD_TYPE；node: LABEL+NAME；
+  relationship: LABEL+START_ID+END_ID），命中则复用 ID 转 UPDATE，否则 INSERT。
+
+The Oracle connection is page-configured (系统设置 -> 数据库配置, sys_configs)
+and shared with RuleSourceService via app.db.oracle.
+"""
+
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from typing import Any
+
+from app.core.config import Settings
+from app.db.database import Database, utc_now
+from app.db.oracle import config_from_mapping, connect as oracle_connect
+from app.services.knowledge_center_service import KnowledgeCenterService
+from app.services.sys_config_service import SysConfigService
+
+logger = logging.getLogger("zoe-cdss")
+
+# 关系类型英中文映射字典 (neo4j_relationship NAME 中文支持)
+RELATION_TYPE_CN_MAP: dict[str, str] = {
+    # 临床疾病与诊断
+    "has_symptom": "症状",
+    "has_sign": "体征",
+    "has_vital_sign_item": "生命体征",
+    "has_clinical_subtype": "临床亚型",
+    "has_standard_diagnosis": "标准诊断",
+    "has_alias": "别名",
+    "has_definition": "疾病定义",
+    "has_definition_component": "定义拆解明细",
+    "has_etiology": "病因",
+    "has_pathophysiology": "病理生理",
+    "has_epidemiology": "流行病学",
+    "has_risk_factor": "危险因素",
+    "has_complication": "并发症",
+    "has_differential_diagnosis": "鉴别诊断",
+    "has_differential_rule": "鉴别规则",
+    "has_diagnostic_criteria": "诊断标准",
+    "has_diagnostic_component": "诊断标准明细",
+    "has_risk_stratification": "风险分层",
+    "has_prognosis": "预后",
+    "has_prevention": "预防",
+    "has_followup": "随访",
+    "has_contraindication": "禁忌",
+    # 检查与检验
+    "has_exam_plan": "检查方案",
+    "has_exam_item": "检查项目",
+    "has_exam_observation": "检查发现",
+    "exam_item_has_observation": "检查发现",
+    "includes_exam_item": "包含检查项目",
+    "has_lab_plan": "检验方案",
+    "has_lab_item": "检验项目",
+    "has_lab_subitem": "检验细项",
+    "lab_item_has_subitem": "包含检验细项",
+    "includes_lab_item": "包含检验项目",
+    "uses_lab_sample": "使用标本",
+    # 治疗与药物
+    "has_treatment_plan": "治疗方案",
+    "has_treatment_item": "治疗项目",
+    "has_medication": "推荐药物",
+    "has_procedure": "推荐手术",
+    "recommends_medication": "推荐药品",
+    "recommends_procedure": "推荐手术",
+    "recommends_treatment_item": "推荐治疗项目",
+    "recommends_action": "推荐措施",
+    "includes_medication": "包含药品",
+    "includes_procedure": "包含手术/操作",
+    "includes_treatment_item": "包含治疗项目",
+    # 规则与指南
+    "has_clinical_rule": "临床规则",
+    "has_threshold_rule": "阈值规则",
+    "has_clinical_pathway": "专病路径",
+    "based_on_guideline": "依据指南",
+    "supported_by_evidence": "证据支撑",
+    "uses_primary_guideline": "主依据指南",
+    "uses_primary_evidence": "主依据证据",
+    "uses_supporting_evidence": "支持证据",
+    "has_source_section": "文献章节",
+    "has_evidence": "证据片段",
+    # 分类层级
+    "has_category": "专科大类",
+    "has_subcategory": "疾病亚类",
+    "has_disease": "包含疾病",
+    # 通用概念与扩展
+    "has_department": "所属科室",
+    "has_body_part": "发病部位",
+    "has_cause": "病因",
+    "has_target_population": "易发人群",
+    "has_side_effect": "不良反应",
+    "related_to": "关联",
+}
+
+
+def resolve_relation_cn_name(relation_name: str | None, relation_type: str | None) -> str:
+    """Resolve Chinese name for neo4j_relationship.NAME."""
+    if relation_name and re.search(r"[\u4e00-\u9fa5]", relation_name):
+        return relation_name.strip()
+    if relation_name:
+        key = relation_name.strip().lower()
+        if key in RELATION_TYPE_CN_MAP:
+            return RELATION_TYPE_CN_MAP[key]
+    if relation_type:
+        key = relation_type.strip().lower()
+        if key in RELATION_TYPE_CN_MAP:
+            return RELATION_TYPE_CN_MAP[key]
+    if relation_name and relation_name.strip():
+        return relation_name.strip()
+    if relation_type and relation_type.strip():
+        return relation_type.strip()
+    return "关联"
+
+
+# 需求2 类型映射：本地 knowledge_type -> (TYPE, CHILD_TYPE, KNOWLEDGE_CLASS)
+KNOWLEDGE_TYPE_MAP: dict[str, tuple[str, str | None, str | None]] = {
+    "1": ("1", None, None),      # 疾病
+    "3": ("3", None, None),      # 治疗
+    "6": ("6", None, "6"),       # 药品
+    "9": ("9", None, None),      # 症状
+    "11": ("11", None, None),    # 手术
+    "8-1": ("8", "8-1", None),   # 检验
+    "8-2": ("8", "8-2", None),   # 检查
+}
+BUSINESS_KNOWLEDGE_TYPE = "15"  # 知识类型：专科知识生产平台产出
+DEFAULT_SORT_NO = 90
+DEFAULT_OPERATOR = "112"  # CREATE_OPERATOR，可由 sys_configs.business_sync_operator 覆盖
+
+TEMPLATE_NAME_TYPE_MAP: dict[str, tuple[str, str | None, str | None]] = {
+    "检验检查说明书-检查": ("8", "8-2", None),
+    "检验检查说明书-检验": ("8", "8-1", None),
+    "检查知识": ("8", "8-2", None),
+    "检验知识": ("8", "8-1", None),
+    "检查说明书": ("8", "8-2", None),
+    "检验说明书": ("8", "8-1", None),
+    "药品说明书": ("6", None, "6"),
+    "症状知识": ("9", None, None),
+    "手术知识": ("11", None, None),
+    "治疗知识": ("3", None, None),
+    "疾病知识": ("1", None, None),
+}
+
+# 溯源/来源字段的候选 section id（取第一个非空值作为 k_knowledge.SOURCE）
+_SOURCE_SECTION_IDS = ("laiyuan", "source", "来源")
+
+
+class Snowflake:
+    """Minimal snowflake ID generator matching the business ID shape.
+
+    41 bits timestamp (twitter epoch) | 10 bits worker | 12 bits sequence.
+    Worker id 899 keeps generated IDs disjoint from the CDSS app's pool.
+    """
+
+    EPOCH = 1288834974657
+    WORKER_ID = 899
+
+    def __init__(self) -> None:
+        self._last = -1
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def next_id(self) -> int:
+        with self._lock:
+            now = int(time.time() * 1000)
+            if now < self._last:
+                now = self._last
+            if now == self._last:
+                self._seq = (self._seq + 1) & 0xFFF
+                if self._seq == 0:
+                    while now <= self._last:
+                        time.sleep(0.001)
+                        now = int(time.time() * 1000)
+            else:
+                self._seq = 0
+            self._last = now
+            return ((now - self.EPOCH) << 22) | (self.WORKER_ID << 12) | self._seq
+
+
+_snowflake = Snowflake()
+
+
+def spell_code(name: str) -> str:
+    """拼音首字母码（SPELL_CODE），如 肺通气功能 -> FTQGN。
+
+    非py拼音环境（未安装 pypinyin）返回空串，由调用方置 NULL。
+    """
+    try:
+        from pypinyin import Style, lazy_pinyin
+    except ImportError:
+        return ""
+    parts = lazy_pinyin(name or "", style=Style.FIRST_LETTER, errors="default")
+    return "".join(p for p in parts if p).upper()
+
+
+class BusinessSyncService:
+    """Sync local knowledge / graph data into the zycdss business Oracle DB."""
+
+    def __init__(self, db: Database, settings: Settings):
+        self.db = db
+        self.settings = settings
+        self.sys_config = SysConfigService(db)
+        KnowledgeCenterService(db, settings).ensure_tables()
+        self._ensure_tables()
+        # template payload cache (template_id -> {name, payload})
+        self._tpl_cache: dict[str, dict[str, Any]] = {}
+
+    def _ensure_tables(self) -> None:
+        with self.db.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS business_sync_log (
+                    local_id TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    business_table TEXT NOT NULL,
+                    business_id TEXT NOT NULL,
+                    batch_id TEXT,
+                    synced_at TEXT NOT NULL,
+                    PRIMARY KEY (local_id, entity_type)
+                );
+                CREATE INDEX IF NOT EXISTS idx_business_sync_log_entity
+                    ON business_sync_log(entity_type, business_id);
+                """
+            )
+
+    # ── Oracle helpers ──
+
+    def _connect(self) -> "oracledb.Connection":
+        config = config_from_mapping(self.sys_config.get_all_configs())
+        return oracle_connect(config)
+
+    def _operator(self) -> str:
+        cfg = self.sys_config.get_all_configs() or {}
+        return str(cfg.get("business_sync_operator") or DEFAULT_OPERATOR).strip() or DEFAULT_OPERATOR
+
+    # ── shared: sync log ──
+
+    def _load_sync_log(self, entity_type: str, local_ids: list[str]) -> dict[str, str]:
+        if not local_ids:
+            return {}
+        placeholders = ",".join("?" * len(local_ids))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT local_id, business_id FROM business_sync_log "
+                f"WHERE entity_type = ? AND local_id IN ({placeholders})",
+                (entity_type, *local_ids),
+            ).fetchall()
+        return {r["local_id"]: r["business_id"] for r in rows}
+
+    def _record_sync_log(self, entity_type: str, entries: list[tuple[str, str, str]], batch_id: str) -> None:
+        """entries: (local_id, business_table, business_id)"""
+        if not entries:
+            return
+        now = utc_now()
+        with self.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO business_sync_log(local_id, entity_type, business_table, business_id, batch_id, synced_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(local_id, entity_type) DO UPDATE SET "
+                "business_table=excluded.business_table, business_id=excluded.business_id, "
+                "batch_id=excluded.batch_id, synced_at=excluded.synced_at",
+                [(lid, entity_type, table, bid, batch_id, now) for lid, table, bid in entries],
+            )
+
+    def _get_template_info(self, template_id: str) -> dict[str, Any]:
+        if not template_id:
+            return {"name": "", "payload": {}}
+        if template_id not in self._tpl_cache:
+            with self.db.connect() as conn:
+                row = conn.execute(
+                    "SELECT name, payload_json FROM knowledge_templates WHERE id = ?", (template_id,)
+                ).fetchone()
+            if row:
+                payload = self.db.json_loads(row["payload_json"] if row else None, {}) or {}
+                self._tpl_cache[template_id] = {
+                    "name": str(row["name"] or ""),
+                    "payload": payload if isinstance(payload, dict) else {},
+                }
+            else:
+                self._tpl_cache[template_id] = {"name": "", "payload": {}}
+        return self._tpl_cache[template_id]
+
+    def _resolve_knowledge_type_mapping(
+        self, item: dict[str, Any]
+    ) -> tuple[str, str | None, str | None] | None:
+        """根据条目的 knowledge_type 或关联模板名称推断业务库 (TYPE, CHILD_TYPE, KNOWLEDGE_CLASS)。"""
+        ktype = str(item.get("knowledge_type") or "").strip()
+
+        # 1. 直接匹配标准类型字典
+        if ktype in KNOWLEDGE_TYPE_MAP:
+            return KNOWLEDGE_TYPE_MAP[ktype]
+
+        # 2. 若为 9999 或自定义类型，结合模板名称及备注进行智能推导
+        template_id = item.get("template_id")
+        if template_id:
+            tpl_info = self._get_template_info(template_id)
+            tpl_name = tpl_info.get("name", "").strip()
+            comment = str(tpl_info.get("payload", {}).get("comment") or "").strip()
+            for text in (tpl_name, comment):
+                if not text:
+                    continue
+                if text in TEMPLATE_NAME_TYPE_MAP:
+                    return TEMPLATE_NAME_TYPE_MAP[text]
+                if text.endswith("-检查") or text.endswith("检查"):
+                    return ("8", "8-2", None)
+                if text.endswith("-检验") or text.endswith("检验"):
+                    return ("8", "8-1", None)
+                if "药品" in text:
+                    return ("6", None, "6")
+                if "症状" in text:
+                    return ("9", None, None)
+                if "手术" in text:
+                    return ("11", None, None)
+                if "治疗" in text:
+                    return ("3", None, None)
+                if "疾病" in text:
+                    return ("1", None, None)
+
+        return None
+
+    # ── 需求2: knowledge_items -> zycdss.k_knowledge ──
+
+    def sync_knowledge(
+        self,
+        item_ids: list[str] | None = None,
+        doc_id: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Push local knowledge items into zycdss.k_knowledge.
+
+        Scope: item_ids list, or all items of one document, or everything.
+        """
+        items = self._load_knowledge_items(item_ids, doc_id)
+        if not items:
+            return self._knowledge_result(0, 0, 0, 0, [], "本地无匹配的知识条目")
+
+        operator = self._operator()
+        log_map = self._load_sync_log("knowledge", [it["id"] for it in items])
+        rows: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        for item in items:
+            mapping = self._resolve_knowledge_type_mapping(item)
+            if mapping is None:
+                skipped.append(
+                    {"id": item["id"], "title": item["title"],
+                     "reason": f"knowledge_type={item['knowledge_type']} 未配置业务库类型映射，跳过"}
+                )
+                continue
+            rows.append(self._build_knowledge_row(item, mapping, log_map.get(item["id"]), operator))
+
+        if dry_run:
+            return self._knowledge_result(
+                total=len(items), inserted=sum(1 for r in rows if r["op"] == "insert"),
+                updated=sum(1 for r in rows if r["op"] == "update"),
+                skipped=len(skipped), failed=skipped,
+                preview=[self._preview_row(r) for r in rows[:5]],
+                message="dry-run 预检完成（未写库）",
+                batch_id=None,
+            )
+
+        inserted = updated = 0
+        failed: list[dict[str, str]] = list(skipped)
+        log_entries: list[tuple[str, str, str]] = []
+        batch_id = str(uuid.uuid4())
+        try:
+            conn = self._connect()
+        except Exception as exc:
+            raise RuntimeError(f"业务库连接失败: {exc}") from exc
+        try:
+            cur = conn.cursor()
+            for row in rows:
+                try:
+                    existing_id = row["id"] if row["op"] == "update" else self._find_knowledge(cur, row)
+                    if existing_id:
+                        row["id"] = str(existing_id)
+                        self._update_knowledge(cur, row)
+                        updated += 1
+                    else:
+                        self._insert_knowledge(cur, row)
+                        inserted += 1
+                    log_entries.append((row["local_id"], "zycdss.k_knowledge", row["id"]))
+                except Exception as exc:
+                    logger.exception("sync knowledge %s failed", row.get("local_id"))
+                    failed.append({"id": row["local_id"], "title": row["name"], "reason": str(exc)})
+            conn.commit()
+        finally:
+            conn.close()
+        self._record_sync_log("knowledge", log_entries, batch_id)
+        return self._knowledge_result(
+            total=len(items), inserted=inserted, updated=updated,
+            skipped=len(skipped), failed=failed, batch_id=batch_id,
+        )
+
+    def _knowledge_result(
+        self, total: int, inserted: int, updated: int, skipped: int,
+        failed: list[dict[str, str]], message: str = "知识同步完成",
+        preview: list[dict[str, Any]] | None = None, batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "target": "zycdss.k_knowledge",
+            "batch_id": batch_id,
+            "status": "success",
+            "message": message,
+            "total": total,
+            "inserted": inserted,
+            "updated": updated,
+            "skipped": skipped,
+            "failed": failed,
+            "preview": preview or [],
+        }
+
+    def _load_knowledge_items(
+        self, item_ids: list[str] | None, doc_id: str | None
+    ) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            if item_ids:
+                placeholders = ",".join("?" * len(item_ids))
+                rows = conn.execute(
+                    f"SELECT * FROM knowledge_items WHERE id IN ({placeholders})",
+                    list(item_ids),
+                ).fetchall()
+            elif doc_id:
+                rows = conn.execute(
+                    "SELECT * FROM knowledge_items WHERE doc_id = ? ORDER BY created_at", (doc_id,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM knowledge_items ORDER BY created_at"
+                ).fetchall()
+            items = []
+            for row in rows:
+                item = dict(row)
+                item["content"] = self.db.json_loads(item.pop("content_json"), {}) or {}
+                doc = conn.execute("SELECT title FROM documents WHERE id = ?", (item["doc_id"],)).fetchone()
+                item["doc_title"] = doc["title"] if doc else ""
+                items.append(item)
+        return items
+
+    def _build_knowledge_row(
+        self, item: dict[str, Any], mapping: tuple[str, str | None, str | None],
+        known_business_id: str | None, operator: str,
+    ) -> dict[str, Any]:
+        biz_type, child_type, knowledge_class = mapping
+        content = self._render_business_content(item)
+        return {
+            "local_id": item["id"],
+            "id": known_business_id or uuid.uuid4().hex.upper(),
+            "op": "update" if known_business_id else "insert",
+            "name": item["title"] or "",
+            "type": biz_type,
+            "child_type": child_type,
+            "knowledge_class": knowledge_class,
+            "knowledge_type": BUSINESS_KNOWLEDGE_TYPE,
+            "content": content,
+            "version": "V1.0",
+            "source": self._extract_source(item),
+            "spell": spell_code(item["title"] or ""),
+            "sort_no": DEFAULT_SORT_NO,
+            "operator": operator,
+        }
+
+    def _render_business_content(self, item: dict[str, Any]) -> str:
+        """Render the local content_json into the business CONTENT shape.
+
+        Business rows store {"properties": [定义列表], "catalog": [定义列表],
+        "content": {section_id: 文本}}；本地 properties 是 {id: 值}，
+        渲染时把值并回属性定义（额外字段，前端读取不受影响）。
+        """
+        content = item.get("content") or {}
+        prop_values = content.get("properties") or {}
+        catalog = content.get("catalog") or []
+        sections = content.get("content") or {}
+
+        prop_defs = self._template_property_defs(item)
+        properties: list[dict[str, Any]] = []
+        for prop in prop_defs:
+            pid = str(prop.get("id") or "").strip()
+            if not pid:
+                continue
+            entry = dict(prop)
+            value = prop_values.get(pid)
+            if value not in (None, ""):
+                entry["value"] = str(value)
+            properties.append(entry)
+        # 本地有值但模板定义缺失的属性，补成 {id, label, value} 兜底
+        defined = {str(p.get("id")) for p in properties}
+        for pid, value in (prop_values or {}).items():
+            if str(pid) not in defined and value not in (None, ""):
+                properties.append({"id": str(pid), "label": str(pid), "value": str(value)})
+
+        return self.db.json_dumps({"properties": properties, "catalog": catalog, "content": sections})
+
+    def _template_property_defs(self, item: dict[str, Any]) -> list[dict[str, Any]]:
+        template_id = item.get("template_id")
+        if not template_id:
+            return []
+        tpl_info = self._get_template_info(template_id)
+        payload = tpl_info.get("payload", {})
+        spec = KnowledgeCenterService._pick_knowledge_spec(
+            payload, str(item.get("knowledge_type") or "")
+        )
+        props = spec.get("properties")
+        return props if isinstance(props, list) else []
+
+    def _extract_source(self, item: dict[str, Any]) -> str:
+        """k_knowledge.SOURCE：优先内容里的“来源”，其次文档元信息，最后文档标题。"""
+        content = item.get("content") or {}
+        sections = content.get("content") or {}
+        for sid in _SOURCE_SECTION_IDS:
+            for key, value in sections.items():
+                if str(key).lower() == sid and str(value or "").strip():
+                    return str(value).strip()
+        meta = content.get("document_meta") or {}
+        for key in ("sourceName", "source", "organ", "title"):
+            value = str(meta.get(key) or "").strip()
+            if value:
+                return value
+        return str(item.get("doc_title") or "").strip()
+
+    def _find_knowledge(self, cur: Any, row: dict[str, Any]) -> str | None:
+        """Dedup on (NAME, TYPE, CHILD_TYPE); returns an existing business ID."""
+        cur.execute(
+            "SELECT ID FROM zycdss.k_knowledge "
+            "WHERE NAME = :1 AND TYPE = :2 AND NVL(CHILD_TYPE, '~') = NVL(:3, '~') "
+            "AND ROWNUM = 1",
+            (row["name"], row["type"], row["child_type"]),
+        )
+        found = cur.fetchone()
+        return str(found[0]) if found else None
+
+    def _insert_knowledge(self, cur: Any, row: dict[str, Any]) -> None:
+        cur.execute(
+            "INSERT INTO zycdss.k_knowledge "
+            "(ID, NAME, TYPE, CONTENT, VERSION, SOURCE, VALID_FLAG, SPELL_CODE, "
+            " SORT_NO, CREATE_TIME, CREATE_OPERATOR, REMARK, CHILD_TYPE, IS_START, "
+            " KNOWLEDGE_CLASS, KNOWLEDGE_TYPE) "
+            "VALUES (:1, :2, :3, :4, :5, :6, 1, :7, :8, SYSDATE, :9, :10, :11, 0, :12, :13)",
+            (
+                row["id"], row["name"], row["type"], row["content"], row["version"],
+                row["source"], row["spell"] or None, row["sort_no"], row["operator"],
+                None, row["child_type"], row["knowledge_class"], row["knowledge_type"],
+            ),
+        )
+
+    def _update_knowledge(self, cur: Any, row: dict[str, Any]) -> None:
+        cur.execute(
+            "UPDATE zycdss.k_knowledge SET NAME = :1, CONTENT = :2, VERSION = :3, "
+            "SOURCE = :4, SPELL_CODE = :5, CHILD_TYPE = :6, KNOWLEDGE_CLASS = :7, "
+            "KNOWLEDGE_TYPE = :8, VALID_FLAG = 1, MODIFY_TIME = SYSDATE, "
+            "MODIFY_OPERATOR = :9 WHERE ID = :10",
+            (
+                row["name"], row["content"], row["version"], row["source"],
+                row["spell"] or None, row["child_type"], row["knowledge_class"],
+                row["knowledge_type"], row["operator"], row["id"],
+            ),
+        )
+
+    @staticmethod
+    def _preview_row(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": row["id"], "name": row["name"], "type": row["type"],
+            "child_type": row["child_type"], "knowledge_class": row["knowledge_class"],
+            "knowledge_type": row["knowledge_type"], "source": row["source"],
+            "spell_code": row["spell"], "op": row["op"],
+        }
+
+    # ── 需求3: kg_nodes / kg_relationships -> neo4j_node / neo4j_relationship ──
+
+    def sync_graph(
+        self,
+        node_ids: list[str] | None = None,
+        doc_id: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Push graph node instances (+ their associated relationships) to Oracle."""
+        nodes, rels = self._load_graph_data(node_ids, doc_id)
+        if not nodes and not rels:
+            return self._graph_result(0, 0, 0, 0, 0, 0, [], "本地无匹配的图谱数据")
+
+        operator = self._operator()
+        node_log = self._load_sync_log("kg_node", [n["id"] for n in nodes])
+        rel_log = self._load_sync_log("kg_relationship", [r["id"] for r in rels])
+        batch_id = str(uuid.uuid4())
+        # local node id -> label（关系端点标签用，一次性预加载）
+        label_map = {n["id"]: n["label"] for n in nodes}
+
+        # local node id -> business snowflake id (session mapping, includes reused)
+        id_map: dict[str, int] = {}
+
+        if dry_run:
+            node_rows = []
+            for node in nodes:
+                bid, op = self._plan_node(node, node_log.get(node["id"]))
+                id_map[node["id"]] = int(bid)
+                node_rows.append({"local_id": node["id"], "business_id": bid, "label": node["label"],
+                                  "name": node["name"], "op": op})
+            rel_rows = [
+                {"local_id": r["id"], "label": r["relation_type"], "name": r["relation_name"],
+                 "start": r["start_node_name"], "end": r["end_node_name"], "op": "insert"}
+                for r in rels
+            ]
+            return self._graph_result(
+                total_nodes=len(nodes), inserted_nodes=sum(x["op"] == "insert" for x in node_rows),
+                updated_nodes=sum(x["op"] == "update" for x in node_rows),
+                total_rels=len(rels), inserted_rels=len(rel_rows), updated_rels=0,
+                failed=[], message="dry-run 预检完成（未写库）", batch_id=None,
+                preview={"nodes": node_rows[:5], "relationships": rel_rows[:5]},
+            )
+
+        inserted_nodes = updated_nodes = inserted_rels = updated_rels = 0
+        failed: list[dict[str, str]] = []
+        node_log_entries: list[tuple[str, str, str]] = []
+        rel_log_entries: list[tuple[str, str, str]] = []
+        try:
+            conn = self._connect()
+        except Exception as exc:
+            raise RuntimeError(f"业务库连接失败: {exc}") from exc
+        try:
+            cur = conn.cursor()
+            # 1) nodes first (relationships reference node IDs)
+            for node in nodes:
+                try:
+                    known = node_log.get(node["id"])
+                    if known:
+                        bid = int(known)
+                        self._update_neo_node(cur, node, bid, batch_id, operator)
+                        updated_nodes += 1
+                    else:
+                        bid = self._find_neo_node(cur, node)
+                        if bid is not None:
+                            self._update_neo_node(cur, node, bid, batch_id, operator)
+                            updated_nodes += 1
+                        else:
+                            bid = _snowflake.next_id()
+                            self._insert_neo_node(cur, node, bid, batch_id, operator)
+                            inserted_nodes += 1
+                    id_map[node["id"]] = bid
+                    node_log_entries.append((node["id"], "zycdss.neo4j_node", str(bid)))
+                except Exception as exc:
+                    logger.exception("sync kg_node %s failed", node.get("id"))
+                    failed.append({"id": node["id"], "name": node.get("name"), "reason": str(exc)})
+            # 2) relationships (only when both endpoints were resolved)
+            for rel in rels:
+                try:
+                    start_bid = id_map.get(rel["start_node_id"])
+                    end_bid = id_map.get(rel["end_node_id"])
+                    if start_bid is None or end_bid is None:
+                        failed.append({"id": rel["id"], "name": rel["relation_name"],
+                                       "reason": "端点节点不在本次同步范围，跳过关系"})
+                        continue
+                    endpoints = self._rel_endpoints(rel, label_map)
+                    known = rel_log.get(rel["id"])
+                    if known:
+                        rid = int(known)
+                        self._update_neo_rel(cur, rel, rid, start_bid, end_bid, endpoints, batch_id, operator)
+                        updated_rels += 1
+                    else:
+                        rid = self._find_neo_rel(cur, rel, start_bid, end_bid)
+                        if rid is not None:
+                            self._update_neo_rel(cur, rel, rid, start_bid, end_bid, endpoints, batch_id, operator)
+                            updated_rels += 1
+                        else:
+                            rid = _snowflake.next_id()
+                            self._insert_neo_rel(cur, rel, rid, start_bid, end_bid, endpoints, batch_id, operator)
+                            inserted_rels += 1
+                    rel_log_entries.append((rel["id"], "zycdss.neo4j_relationship", str(rid)))
+                except Exception as exc:
+                    logger.exception("sync kg_relationship %s failed", rel.get("id"))
+                    failed.append({"id": rel["id"], "name": rel.get("relation_name"), "reason": str(exc)})
+            conn.commit()
+        finally:
+            conn.close()
+        self._record_sync_log("kg_node", node_log_entries, batch_id)
+        self._record_sync_log("kg_relationship", rel_log_entries, batch_id)
+        return self._graph_result(
+            total_nodes=len(nodes), inserted_nodes=inserted_nodes, updated_nodes=updated_nodes,
+            total_rels=len(rels), inserted_rels=inserted_rels, updated_rels=updated_rels,
+            failed=failed, batch_id=batch_id,
+        )
+
+    def _plan_node(self, node: dict[str, Any], known: str | None) -> tuple[str, str]:
+        if known:
+            return known, "update"
+        return str(_snowflake.next_id()), "insert"
+
+    def _graph_result(
+        self, total_nodes: int, inserted_nodes: int, updated_nodes: int,
+        total_rels: int, inserted_rels: int, updated_rels: int,
+        failed: list[dict[str, str]], message: str = "图谱同步完成",
+        batch_id: str | None = None, preview: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "target": "zycdss.neo4j_node / zycdss.neo4j_relationship",
+            "batch_id": batch_id,
+            "status": "success",
+            "message": message,
+            "total_nodes": total_nodes, "inserted_nodes": inserted_nodes, "updated_nodes": updated_nodes,
+            "total_relationships": total_rels,
+            "inserted_relationships": inserted_rels, "updated_relationships": updated_rels,
+            "failed": failed,
+            "preview": preview or {},
+        }
+
+    def _load_graph_data(
+        self, node_ids: list[str] | None, doc_id: str | None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Load graph nodes and their associated downward relationships.
+
+        - If node_ids is specified: Treat the selected nodes as head/root nodes,
+          traverse relations downwards (outbound), auto-include child components/targets,
+          and avoid pulling in unrelated parent entities or other independent disease head nodes.
+        - If doc_id is specified: Load nodes and relationships for that document, auto-including
+          any external endpoints.
+        - Otherwise (full sync): Load all nodes and all relationships.
+        """
+        with self.db.connect() as conn:
+            if node_ids:
+                placeholders = ",".join("?" * len(node_ids))
+                head_rows = conn.execute(
+                    f"SELECT * FROM kg_nodes WHERE id IN ({placeholders})",
+                    list(node_ids),
+                ).fetchall()
+                nodes = [dict(r) for r in head_rows]
+                node_by_id = {n["id"]: n for n in nodes}
+                head_ids = set(node_by_id.keys())
+
+                # Downward BFS queue: start from selected head nodes, traverse outgoing edges
+                queue = list(nodes)
+                visited_node_ids = set(node_by_id.keys())
+                visited_rel_ids: set[str] = set()
+                synced_rels: list[dict[str, Any]] = []
+
+                while queue:
+                    curr_nodes = queue
+                    queue = []
+                    curr_ids = [n["id"] for n in curr_nodes]
+                    curr_names = [n["name"] for n in curr_nodes if n.get("name")]
+
+                    ph_ids = ",".join("?" * len(curr_ids))
+                    sql = f"SELECT * FROM kg_relationships WHERE start_node_id IN ({ph_ids})"
+                    params = list(curr_ids)
+                    if curr_names:
+                        ph_names = ",".join("?" * len(curr_names))
+                        sql += f" OR start_node_name IN ({ph_names})"
+                        params += list(curr_names)
+
+                    rel_rows = conn.execute(sql, params).fetchall()
+                    for r in rel_rows:
+                        rel = dict(r)
+                        if rel["id"] in visited_rel_ids:
+                            continue
+
+                        # Align start_node_id if missing or mismatch
+                        if not rel.get("start_node_id") or rel["start_node_id"] not in node_by_id:
+                            sname = rel.get("start_node_name")
+                            matched_start = next((n for n in nodes if n["name"] == sname), None)
+                            if matched_start:
+                                rel["start_node_id"] = matched_start["id"]
+
+                        # Resolve target node
+                        eid = rel.get("end_node_id")
+                        ename = rel.get("end_node_name")
+                        target_node = None
+                        if eid and eid in node_by_id:
+                            target_node = node_by_id[eid]
+                        elif ename and any(n["name"] == ename for n in nodes):
+                            target_node = next(n for n in nodes if n["name"] == ename)
+                        else:
+                            extra = None
+                            if eid:
+                                extra = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (eid,)).fetchone()
+                            if not extra and ename:
+                                extra = conn.execute("SELECT * FROM kg_nodes WHERE name = ? LIMIT 1", (ename,)).fetchone()
+                            if extra is not None:
+                                target_node = dict(extra)
+
+                        if not target_node:
+                            continue
+
+                        # If target node is another independent Disease head entity (and not explicitly selected by user),
+                        # do NOT sync that other disease head node into this tree.
+                        target_label = target_node.get("label", "")
+                        if target_label in ("Disease", "标准诊断", "疾病") and target_node["id"] not in head_ids:
+                            continue
+
+                        if not eid or eid != target_node["id"]:
+                            rel["end_node_id"] = target_node["id"]
+
+                        visited_rel_ids.add(rel["id"])
+                        synced_rels.append(rel)
+
+                        if target_node["id"] not in visited_node_ids:
+                            visited_node_ids.add(target_node["id"])
+                            node_by_id[target_node["id"]] = target_node
+                            nodes.append(target_node)
+                            # Continue downward traversal for child sub-components (e.g. 治疗方案 -> 药品)
+                            queue.append(target_node)
+
+                return nodes, synced_rels
+
+            elif doc_id:
+                node_rows = conn.execute(
+                    "SELECT * FROM kg_nodes WHERE doc_id = ?", (doc_id,)
+                ).fetchall()
+                nodes = [dict(r) for r in node_rows]
+                node_by_id = {n["id"]: n for n in nodes}
+                rel_rows = conn.execute(
+                    "SELECT * FROM kg_relationships WHERE doc_id = ?", (doc_id,)
+                ).fetchall()
+                rels = []
+                for r in rel_rows:
+                    rel = dict(r)
+                    for endpoint_id, endpoint_name in (("start_node_id", "start_node_name"), ("end_node_id", "end_node_name")):
+                        eid = rel.get(endpoint_id)
+                        ename = rel.get(endpoint_name)
+                        if eid and eid in node_by_id:
+                            continue
+                        if ename and any(n["name"] == ename for n in nodes):
+                            matched = next(n for n in nodes if n["name"] == ename)
+                            if not eid or eid != matched["id"]:
+                                rel[endpoint_id] = matched["id"]
+                            continue
+                        extra = None
+                        if eid:
+                            extra = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (eid,)).fetchone()
+                        if not extra and ename:
+                            extra = conn.execute("SELECT * FROM kg_nodes WHERE name = ? LIMIT 1", (ename,)).fetchone()
+                        if extra is not None:
+                            node = dict(extra)
+                            node_by_id[node["id"]] = node
+                            if not eid:
+                                rel[endpoint_id] = node["id"]
+                            nodes.append(node)
+                    rels.append(rel)
+                return nodes, rels
+
+            else:
+                node_rows = conn.execute("SELECT * FROM kg_nodes").fetchall()
+                nodes = [dict(r) for r in node_rows]
+                node_by_id = {n["id"]: n for n in nodes}
+                rel_rows = conn.execute("SELECT * FROM kg_relationships").fetchall()
+                rels = []
+                for r in rel_rows:
+                    rel = dict(r)
+                    for endpoint_id, endpoint_name in (("start_node_id", "start_node_name"), ("end_node_id", "end_node_name")):
+                        eid = rel.get(endpoint_id)
+                        ename = rel.get(endpoint_name)
+                        if (not eid or eid not in node_by_id) and ename:
+                            matched = next((n for n in nodes if n["name"] == ename), None)
+                            if matched:
+                                rel[endpoint_id] = matched["id"]
+                    rels.append(rel)
+                return nodes, rels
+
+    def _node_properties(self, node: dict[str, Any]) -> str:
+        props = self.db.json_loads(node.get("properties_json"), {}) or {}
+        if not isinstance(props, dict):
+            props = {}
+        props.setdefault("name", node.get("name") or "")
+        if not props.get("spellShort"):
+            short = spell_code(node.get("name") or "")
+            if short:
+                props["spellShort"] = short
+        if node.get("code") and not props.get("code"):
+            props["code"] = node["code"]
+        return self.db.json_dumps(props)
+
+    def _find_neo_node(self, cur: Any, node: dict[str, Any]) -> int | None:
+        cur.execute(
+            "SELECT ID FROM zycdss.neo4j_node WHERE LABEL = :1 AND NAME = :2 AND VALID_FLAG = 1 "
+            "AND ROWNUM = 1",
+            (node["label"], node["name"]),
+        )
+        found = cur.fetchone()
+        return int(found[0]) if found else None
+
+    def _insert_neo_node(self, cur: Any, node: dict[str, Any], bid: int, batch_id: str, operator: str) -> None:
+        cur.execute(
+            "INSERT INTO zycdss.neo4j_node "
+            "(ID, LABEL, NAME, PROPERTIES, AUDIT_FLAG, AUDIT_OPERATOR, VERSION, "
+            " SYNC_STATUS, VALID_FLAG, CREATE_TIME, CREATE_OPERATOR, BATCH_ID, CLASS_CODE) "
+            "VALUES (:1, :2, :3, :4, 0, :5, 'MANUAL', 1, 1, SYSDATE, :6, :7, 'MANUAL')",
+            (bid, node["label"], node["name"], self._node_properties(node), operator, operator, batch_id),
+        )
+
+    def _update_neo_node(self, cur: Any, node: dict[str, Any], bid: int, batch_id: str, operator: str) -> None:
+        cur.execute(
+            "UPDATE zycdss.neo4j_node SET LABEL = :1, NAME = :2, PROPERTIES = :3, "
+            "SYNC_STATUS = 1, VALID_FLAG = 1, BATCH_ID = :4, MODIFY_TIME = SYSDATE, "
+            "MODIFY_OPERATOR = :5 WHERE ID = :6",
+            (node["label"], node["name"], self._node_properties(node), batch_id, operator, bid),
+        )
+
+    def _find_neo_rel(self, cur: Any, rel: dict[str, Any], start_bid: int, end_bid: int) -> int | None:
+        cur.execute(
+            "SELECT ID FROM zycdss.neo4j_relationship "
+            "WHERE LABEL = :1 AND START_ID = :2 AND END_ID = :3 AND VALID_FLAG = 1 "
+            "AND ROWNUM = 1",
+            (rel["relation_type"], start_bid, end_bid),
+        )
+        found = cur.fetchone()
+        return int(found[0]) if found else None
+
+    def _insert_neo_rel(
+        self, cur: Any, rel: dict[str, Any], rid: int, start_bid: int, end_bid: int,
+        endpoints: tuple[str, str, str, str], batch_id: str, operator: str,
+    ) -> None:
+        start_label, start_name, end_label, end_name = endpoints
+        rel_cn_name = resolve_relation_cn_name(rel.get("relation_name"), rel.get("relation_type"))
+        cur.execute(
+            "INSERT INTO zycdss.neo4j_relationship "
+            "(ID, LABEL, NAME, PROPERTIES, START_ID, START_LABEL, START_NAME, "
+            " END_ID, END_LABEL, END_NAME, VERSION, SYNC_STATUS, VALID_FLAG, "
+            " CREATE_TIME, CREATE_OPERATOR, BATCH_ID) "
+            "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, 'MANUAL', 1, 1, "
+            " SYSDATE, :11, :12)",
+            (
+                rid, rel["relation_type"], rel_cn_name,
+                rel.get("properties_json") or "{}", start_bid, start_label, start_name,
+                end_bid, end_label, end_name, operator, batch_id,
+            ),
+        )
+
+    def _update_neo_rel(
+        self, cur: Any, rel: dict[str, Any], rid: int, start_bid: int, end_bid: int,
+        endpoints: tuple[str, str, str, str], batch_id: str, operator: str,
+    ) -> None:
+        start_label, start_name, end_label, end_name = endpoints
+        rel_cn_name = resolve_relation_cn_name(rel.get("relation_name"), rel.get("relation_type"))
+        cur.execute(
+            "UPDATE zycdss.neo4j_relationship SET LABEL = :1, NAME = :2, PROPERTIES = :3, "
+            "START_ID = :4, START_LABEL = :5, START_NAME = :6, END_ID = :7, END_LABEL = :8, "
+            "END_NAME = :9, SYNC_STATUS = 1, VALID_FLAG = 1, BATCH_ID = :10, "
+            "MODIFY_TIME = SYSDATE, MODIFY_OPERATOR = :11 WHERE ID = :12",
+            (
+                rel["relation_type"], rel_cn_name,
+                rel.get("properties_json") or "{}", start_bid, start_label, start_name,
+                end_bid, end_label, end_name, batch_id, operator, rid,
+            ),
+        )
+
+    @staticmethod
+    def _rel_endpoints(
+        rel: dict[str, Any], label_map: dict[str, str]
+    ) -> tuple[str, str, str, str]:
+        """(start_label, start_name, end_label, end_name) from the preloaded map."""
+        return (
+            label_map.get(rel["start_node_id"], ""), rel["start_node_name"],
+            label_map.get(rel["end_node_id"], ""), rel["end_node_name"],
+        )

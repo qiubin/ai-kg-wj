@@ -529,7 +529,7 @@ export function Documents() {
           />
         )}
         <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 0, fontSize: 12 }}>
-          以规则为锚点，从本文档提取 sourceName / publishTime / sourceText（sourceUrl 取文档存储路径），已有值的字段不会覆盖。
+          以规则及其明细（r_rules_detail.content，规则条件原文）作为提示词锚点，从本文档提取 sourceName / publishTime / sourceText（sourceUrl 取文档存储路径），已有值的字段不会覆盖。
         </Typography.Paragraph>
         {sourceResult && (
           <Alert

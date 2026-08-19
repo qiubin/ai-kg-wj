@@ -11,7 +11,7 @@ const LLM_FIELDS = [
   { key: 'llm_model_light', label: '轻量增强模型（可选）', type: 'input', placeholder: '标题结构复核与查询词扩展；留空则跳过增强' },
 ];
 
-export function ModelSettings() {
+export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
   const [llmForm] = Form.useForm();
   const [savingLlm, setSavingLlm] = useState(false);
   const [effectiveLlm, setEffectiveLlm] = useState<Record<string, string>>({});
@@ -59,8 +59,8 @@ export function ModelSettings() {
 
   return (
     <div style={{ maxWidth: 900 }}>
-      <Typography.Title level={3}>模型配置</Typography.Title>
-      <Card style={{ marginTop: 16 }}>
+      {showTitle && <Typography.Title level={3}>模型配置</Typography.Title>}
+      <Card style={{ marginTop: showTitle ? 16 : 0 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
           <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
             配置文档抽取使用的 LLM API、主模型和可选的 JSON 修复模型。

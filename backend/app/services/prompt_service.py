@@ -60,11 +60,13 @@ DEFAULT_RULE_SOURCE_SYSTEM = (
     "规则：\n"
     "1. 只从原文中提取信息，不要编造或推测原文没有的内容\n"
     "2. 规则清单中的 ruleId / nodeId 必须原样返回，不要改动\n"
-    "3. sourceName 为来源文档名称（如：《xxx指南（2022版）》）\n"
-    "4. publishTime 为发布时间（如：2022 或 2022-03）\n"
-    "5. sourceText 为支持该规则结论的原文片段（完整的一句话或一段话，不超过200字）\n"
-    "6. 文档中找不到某条规则的依据时，该条目的 sourceName / publishTime / sourceText 均为空字符串\n"
-    "7. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
+    "3. 每条规则可能附带 ruleDetails（规则明细条件，如\"诊断项等于…，且患者性别等于…\"），"
+    "它们是规则的业务含义描述，请结合它们更精确地在文档中定位支持该规则的原文依据\n"
+    "4. sourceName 为来源文档名称（如：《xxx指南（2022版）》）\n"
+    "5. publishTime 为发布时间（如：2022 或 2022-03）\n"
+    "6. sourceText 为支持该规则结论的原文片段（完整的一句话或一段话，不超过200字）\n"
+    "7. 文档中找不到某条规则的依据时，该条目的 sourceName / publishTime / sourceText 均为空字符串\n"
+    "8. 只返回 JSON 对象，不要使用 markdown 代码块，不要包含额外文字"
 )
 
 DEFAULT_RULE_SOURCE_INSTRUCTION = (
@@ -73,6 +75,7 @@ DEFAULT_RULE_SOURCE_INSTRUCTION = (
     '{"results": [{"ruleId": "<规则ID>", "nodeId": "<结果节点ID>", "sourceName": "<来源文档>", "publishTime": "<发布时间>", "sourceText": "<来源上下文>"}]}\n\n'
     "要求：\n"
     "- 每条规则必须返回一个条目（与规则清单一一对应）\n"
+    "- 优先依据规则明细 ruleDetails（规则条件描述）在文档中匹配对应的结论依据\n"
     "- 文档中找不到依据时，sourceName / publishTime / sourceText 均为空字符串\n"
     "- 所有值必须来源于原文，无法确定时留空字符串\n"
 )

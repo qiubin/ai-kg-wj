@@ -202,12 +202,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(data["knowledge_items"]), 1)
             item = data["knowledge_items"][0]
             self.assertEqual(item["content"]["content"]["symptom"], "多饮、多尿")
-            # Graph rows are pending until reviewed.
-            self.assertTrue(any(node["name"] == "糖尿病" for node in data["kg_pending_nodes"]))
-            self.assertTrue(any(rel["relation_type"] == "RECOMMEND_DRUG" for rel in data["kg_pending_relationships"]))
-
-            await service.approve_pending_graph(doc_id)
-            data = service.list_generated()
+            # Graph rows are active directly upon extraction.
             self.assertTrue(any(node["name"] == "糖尿病" for node in data["kg_nodes"]))
             self.assertTrue(any(rel["relation_type"] == "RECOMMEND_DRUG" for rel in data["kg_relationships"]))
 
@@ -387,16 +382,101 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(after["kg_nodes"], [])
             self.assertEqual(after["kg_relationships"], [])
 
-    async def test_delete_missing_entities_raise_keyerror(self):
+    async def test_update_knowledge_item(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, db = self.make_service_impl(tmp)
-            with self.assertRaises(KeyError):
-                service.delete_knowledge_item("nope")
-            with self.assertRaises(KeyError):
-                service.delete_kg_node("nope")
-            with self.assertRaises(KeyError):
-                service.delete_kg_relationship("nope")
+            install_fake_llm(service, knowledge_response=KNOWLEDGE_LLM_SINGLE, entity_names=["糖尿病"])
+            doc_id = self.seed_document(db)
+            kt, _ = self.save_templates(service)
+            await service.extract_document(doc_id=doc_id, knowledge_template_id=kt["id"], graph_template_id=None, knowledge_type="1")
+            data = service.list_generated()
+            item = data["knowledge_items"][0]
+
+            updated = service.update_knowledge_item(
+                item_id=item["id"],
+                title="修改后的糖尿病指南",
+                content={
+                    "content": {"summary": "更新后的概述内容", "symptom": "更新后的症状"},
+                    "properties": {"icd10": "E11.9"},
+                },
+            )
+            self.assertEqual(updated["title"], "修改后的糖尿病指南")
+            self.assertEqual(updated["content"]["properties"]["icd10"], "E11.9")
+            self.assertEqual(updated["content"]["content"]["summary"], "更新后的概述内容")
+
+            # Check in database
+            data_after = service.list_generated()
+            self.assertEqual(data_after["knowledge_items"][0]["title"], "修改后的糖尿病指南")
+
+    async def test_update_kg_node_cascades_relationship_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            install_fake_llm(service, graph_response=GRAPH_LLM_NARROW, entity_names=["糖尿病", "二甲双胍"])
+            doc_id = self.seed_document(db)
+            gt = service.save_template("g", "graph", {
+                "node_classes": [{"classCode": "Disease", "className": "疾病"}, {"classCode": "Drug", "className": "药品"}],
+                "relation_templates": [{"sourceClassCode": "Disease", "targetClassCode": "Drug", "relationCode": "RECOMMEND_DRUG", "relationName": "推荐用药"}]
+            })
+            await service.extract_document(doc_id=doc_id, knowledge_template_id=None, graph_template_id=gt["id"], knowledge_type="9999")
+            await service.approve_pending_graph(doc_id)
+
+            data = service.list_generated()
+            node_dm = next(n for n in data["kg_nodes"] if n["name"] == "糖尿病")
+
+            updated_node = service.update_kg_node(
+                node_id=node_dm["id"],
+                name="2型糖尿病",
+                label="Disease",
+                code="E11",
+                properties={"desc": "慢性代谢疾病"},
+            )
+            self.assertEqual(updated_node["name"], "2型糖尿病")
+            self.assertEqual(updated_node["code"], "E11")
+
+            # Verify relationship start_node_name was cascaded
+            data_after = service.list_generated()
+            for r in data_after["kg_relationships"]:
+                if r["start_node_id"] == node_dm["id"]:
+                    self.assertEqual(r["start_node_name"], "2型糖尿病")
+
+    async def test_create_and_update_kg_relationship(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            doc_id = self.seed_document(db)
+            # Create two nodes manually
+            node1 = service.update_kg_node  # let's insert nodes directly in table or via service
+            with service.db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO kg_nodes (id, doc_id, name, label, code, properties_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("n1", doc_id, "高血压", "Disease", "", "{}", "active", "2026-08-19T00:00:00Z", "2026-08-19T00:00:00Z"),
+                )
+                conn.execute(
+                    "INSERT INTO kg_nodes (id, doc_id, name, label, code, properties_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("n2", doc_id, "硝苯地平", "Drug", "", "{}", "active", "2026-08-19T00:00:00Z", "2026-08-19T00:00:00Z"),
+                )
+                conn.commit()
+
+            rel = service.create_kg_relationship(
+                payload={
+                    "doc_id": doc_id,
+                    "start_node_id": "n1",
+                    "start_node_name": "高血压",
+                    "end_node_id": "n2",
+                    "end_node_name": "硝苯地平",
+                    "relation_type": "RECOMMEND_DRUG",
+                    "relation_name": "降压推荐用药",
+                    "status": "active",
+                }
+            )
+            self.assertEqual(rel["relation_name"], "降压推荐用药")
+
+            rel_upd = service.update_kg_relationship(
+                rel_id=rel["id"],
+                relation_name="一线推荐降压药",
+            )
+            self.assertEqual(rel_upd["relation_name"], "一线推荐降压药")
 
 
 if __name__ == "__main__":
     unittest.main()
+

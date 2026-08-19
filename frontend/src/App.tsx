@@ -9,8 +9,7 @@ import { GraphTemplates } from './pages/knowledge/GraphTemplates';
 import { KnowledgeData } from './pages/knowledge/KnowledgeData';
 import { KnowledgeTemplates } from './pages/knowledge/KnowledgeTemplates';
 
-import { EnvSettings } from './pages/settings/EnvSettings';
-import { ModelSettings } from './pages/settings/ModelSettings';
+import { SystemSettings } from './pages/settings/SystemSettings';
 
 export default function App() {
   return (
@@ -38,10 +37,13 @@ export default function App() {
 
         {/* 系统设置 */}
         <Route path="settings">
-          <Route index element={<Navigate to="model" replace />} />
-          <Route path="model" element={<ModelSettings />} />
-          <Route path="env" element={<EnvSettings />} />
+          <Route index element={<Navigate to="config" replace />} />
+          <Route path="config" element={<SystemSettings />} />
           <Route path="database" element={<DatabaseExplorer />} />
+          {/* 旧路由兼容重定向 */}
+          <Route path="model" element={<Navigate to="/settings/config?tab=model" replace />} />
+          <Route path="database-config" element={<Navigate to="/settings/config?tab=database" replace />} />
+          <Route path="env" element={<Navigate to="/settings/config?tab=env" replace />} />
         </Route>
       </Route>
     </Routes>

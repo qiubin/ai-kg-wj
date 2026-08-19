@@ -85,7 +85,7 @@ export function AppLayout() {
               label: '知识资产库',
               children: [
                 { key: 'knowledge-data/graph', icon: <NodeIndexOutlined />, label: <Link to="/knowledge-data/graph">图谱节点实例</Link> },
-                { key: 'knowledge-data/structured', icon: <DatabaseOutlined />, label: <Link to="/knowledge-data/structured">结构化档案库</Link> }
+                { key: 'knowledge-data/structured', icon: <DatabaseOutlined />, label: <Link to="/knowledge-data/structured">结构化知识</Link> }
               ]
             },
             { 
@@ -93,8 +93,7 @@ export function AppLayout() {
               icon: <SettingOutlined />, 
               label: '系统设置',
               children: [
-                { key: 'settings/model', icon: <SettingOutlined />, label: <Link to="/settings/model">模型配置</Link> },
-                { key: 'settings/env', icon: <SettingOutlined />, label: <Link to="/settings/env">环境变量</Link> },
+                { key: 'settings/config', icon: <SettingOutlined />, label: <Link to="/settings/config">系统配置</Link> },
                 { key: 'settings/database', icon: <DatabaseOutlined />, label: <Link to="/settings/database">表数据与查询</Link> }
               ]
             }

@@ -29,8 +29,10 @@ FLOW_TEMPLATE = {
 
 
 class FakeCursor:
-    def __init__(self, rows):
-        self.rows = rows
+    """Cursor over queued result sets: each execute+fetch consumes the next."""
+
+    def __init__(self, conn):
+        self.conn = conn
         self.executed = []
         self.rowcount = 0
 
@@ -39,16 +41,22 @@ class FakeCursor:
         return self
 
     def fetchall(self):
-        return self.rows
+        return self.conn.next_rows()
 
     def __iter__(self):
-        return iter(self.rows)
+        return iter(self.conn.next_rows())
 
 
 class FakeOracleConn:
-    def __init__(self, rows):
-        self.cursor_obj = FakeCursor(rows)
+    def __init__(self, result_sets):
+        self._result_sets = [list(rs) for rs in result_sets]
+        self.cursor_obj = FakeCursor(self)
         self.commits = 0
+
+    def next_rows(self):
+        if self._result_sets:
+            return self._result_sets.pop(0)
+        return []
 
     def cursor(self):
         return self.cursor_obj
@@ -144,7 +152,7 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
     def test_fetch_rules_builds_scope_sql(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings, db, doc_service, service = self.make_service(tmp)
-            fake = FakeOracleConn([make_rule()])
+            fake = FakeOracleConn([[make_rule()]])
             with patch.object(service, "_connect", return_value=fake):
                 service.fetch_rules(rule_ids=["r1", "r2"], class_id="c1")
             sql, params = fake.cursor_obj.executed[0]
@@ -152,6 +160,24 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("ID IN (:1, :2)", sql)
             self.assertIn("CLASS_ID = :3", sql)
             self.assertEqual(params, ["r1", "r2", "c1"])
+
+    def test_fetch_rules_loads_rule_details(self):
+        """r_rules_detail.CONTENT（规则条件原文）作为提示词挂到 rule['details']。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            settings, db, doc_service, service = self.make_service(tmp)
+            detail_rows = [
+                ("rule-1", "诊断项等于子宫肿物，且患者性别等于男，禁忌类别等于绝对禁忌"),
+                ("rule-1", "检查项等于腮腺动态显像"),
+            ]
+            fake = FakeOracleConn([[make_rule()], detail_rows])
+            with patch.object(service, "_connect", return_value=fake):
+                rules = service.fetch_rules(rule_ids=["rule-1"])
+            detail_sql, detail_params = fake.cursor_obj.executed[1]
+            self.assertIn("zycdss.r_rules_detail", detail_sql)
+            self.assertIn("VALID_FLAG = 1", detail_sql)
+            self.assertEqual(detail_params, ["rule-1"])
+            self.assertEqual(len(rules), 1)
+            self.assertEqual(rules[0]["details"], [r[1] for r in detail_rows])
 
     def test_fetch_rules_requires_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -166,9 +192,15 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
             # result 节点已有 sourceName，其余字段缺失
             flow = json.loads(json.dumps(FLOW_TEMPLATE))
             flow["nodeList"][1]["data"]["sourceName"] = "《已有指南》"
-            fake = FakeOracleConn([make_rule(flow_content=json.dumps(flow, ensure_ascii=False))])
+            detail_text = "诊断项等于子宫肿物，且患者性别等于男，禁忌类别等于绝对禁忌"
+            fake = FakeOracleConn([
+                [make_rule(flow_content=json.dumps(flow, ensure_ascii=False))],
+                [("rule-1", detail_text)],
+            ])
+            captured_prompt = {}
 
             async def fake_chat(user, system="", model=None, temperature=0.2, max_tokens=2048, json_mode=False, json_schema=None):
+                captured_prompt["user"] = user
                 return json.dumps(
                     {
                         "results": [
@@ -188,6 +220,10 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
                 with patch.object(service.llm, "_chat", side_effect=fake_chat):
                     result = await service.backfill(doc_id="doc-1", rule_ids=["rule-1"])
 
+            # 规则明细作为提示词锚点进入 LLM prompt
+            self.assertIn(detail_text, captured_prompt.get("user", ""))
+            self.assertIn("ruleDetails", captured_prompt.get("user", ""))
+
             self.assertEqual(result["status"], "success")
             self.assertEqual(result["total"], 1)
             self.assertEqual(result["updated"], 1)
@@ -199,7 +235,9 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fake.commits, 1)
 
             # 写回内容校验：已有值未被覆盖、缺失字段补齐、sourceUrl=file_path
-            sql, params = fake.cursor_obj.executed[1]
+            # executed[0]=规则查询 executed[1]=明细查询 executed[2]=写回 UPDATE
+            sql, params = fake.cursor_obj.executed[2]
+            self.assertTrue(sql.startswith("UPDATE zycdss.r_rules"))
             self.assertEqual(params[1], "rule-1")
             written = json.loads(params[0])
             node_data = written["nodeList"][1]["data"]
@@ -217,7 +255,7 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
             flow = json.loads(json.dumps(FLOW_TEMPLATE))
             for field in ("sourceName", "publishTime", "sourceText", "sourceUrl"):
                 flow["nodeList"][1]["data"][field] = f"已有-{field}"
-            fake = FakeOracleConn([make_rule(flow_content=json.dumps(flow, ensure_ascii=False))])
+            fake = FakeOracleConn([[make_rule(flow_content=json.dumps(flow, ensure_ascii=False))]])
             with patch.object(service, "_connect", return_value=fake):
                 with patch.object(service.llm, "_chat") as mock_chat:
                     result = await service.backfill(doc_id="doc-1", rule_ids=["rule-1"])
@@ -230,7 +268,7 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings, db, doc_service, service = self.make_service(tmp)
             self.seed_document(db)
-            fake = FakeOracleConn([make_rule(flow_content="not-json{{{")])
+            fake = FakeOracleConn([[make_rule(flow_content="not-json{{{")]])
             with patch.object(service, "_connect", return_value=fake):
                 with patch.object(service.llm, "_chat") as mock_chat:
                     result = await service.backfill(doc_id="doc-1", rule_ids=["rule-1"])

@@ -9,12 +9,21 @@ from app.schemas.knowledge import (
     ExtractResponse,
     GeneratedDataResponse,
     GraphReviewRequest,
+    GraphSyncRequest,
+    GraphSyncResponse,
     JobOut,
+    KgNodeUpdate,
+    KgRelationshipCreate,
+    KgRelationshipUpdate,
+    KnowledgeItemUpdate,
+    KnowledgeSyncRequest,
+    KnowledgeSyncResponse,
     RuleSourceBackfillRequest,
     RuleSourceBackfillResponse,
     TemplateCreate,
     TemplateOut,
 )
+from app.services.business_sync_service import BusinessSyncService
 from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.rule_source_service import RuleSourceService
@@ -29,6 +38,10 @@ def get_knowledge_center_service() -> KnowledgeCenterService:
 
 def get_rule_source_service() -> RuleSourceService:
     return RuleSourceService(get_db(), get_settings(), DocumentService(get_db(), get_settings()))
+
+
+def get_business_sync_service() -> BusinessSyncService:
+    return BusinessSyncService(get_db(), get_settings())
 
 
 @router.post("/templates", response_model=TemplateOut)
@@ -143,10 +156,79 @@ async def rule_source_backfill(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@router.post("/sync-business/knowledge", response_model=KnowledgeSyncResponse)
+def sync_knowledge_to_business(
+    payload: KnowledgeSyncRequest,
+    service: BusinessSyncService = Depends(get_business_sync_service),
+):
+    """需求2：知识数据同步 —— 结构化知识条目 -> zycdss.k_knowledge。"""
+    try:
+        return service.sync_knowledge(
+            item_ids=payload.item_ids,
+            doc_id=payload.doc_id,
+            dry_run=payload.dry_run,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/sync-business/graph", response_model=GraphSyncResponse)
+def sync_graph_to_business(
+    payload: GraphSyncRequest,
+    service: BusinessSyncService = Depends(get_business_sync_service),
+):
+    """需求3：图谱数据同步 —— 图谱节点实例 -> zycdss.neo4j_node / neo4j_relationship。"""
+    try:
+        return service.sync_graph(
+            node_ids=payload.node_ids,
+            doc_id=payload.doc_id,
+            dry_run=payload.dry_run,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.put("/items/{item_id}")
+@router.post("/items/{item_id}")
+def update_knowledge_item(
+    item_id: str,
+    payload: KnowledgeItemUpdate,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    try:
+        return service.update_knowledge_item(item_id, title=payload.title, content=payload.content)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.delete("/items/{item_id}")
 def delete_knowledge_item(item_id: str, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):
     try:
         return service.delete_knowledge_item(item_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.put("/kg/nodes/{node_id}")
+@router.post("/kg/nodes/{node_id}")
+def update_kg_node(
+    node_id: str,
+    payload: KgNodeUpdate,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    try:
+        return service.update_kg_node(
+            node_id=node_id,
+            name=payload.name,
+            label=payload.label,
+            code=payload.code,
+            properties=payload.properties,
+            status=payload.status,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -159,9 +241,40 @@ def delete_kg_node(node_id: str, service: KnowledgeCenterService = Depends(get_k
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.post("/kg/relationships")
+def create_kg_relationship(
+    payload: KgRelationshipCreate,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    try:
+        return service.create_kg_relationship(payload.model_dump())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/kg/relationships/{rel_id}")
+@router.post("/kg/relationships/{rel_id}")
+def update_kg_relationship(
+    rel_id: str,
+    payload: KgRelationshipUpdate,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    try:
+        return service.update_kg_relationship(
+            rel_id=rel_id,
+            relation_name=payload.relation_name,
+            relation_type=payload.relation_type,
+            properties=payload.properties,
+            status=payload.status,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.delete("/kg/relationships/{rel_id}")
 def delete_kg_relationship(rel_id: str, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):
     try:
         return service.delete_kg_relationship(rel_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+

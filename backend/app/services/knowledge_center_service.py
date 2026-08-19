@@ -359,6 +359,97 @@ GRAPH_RELATION_ALIASES: dict[str, str] = {
     "检查": "RECOMMEND_CHECK",
 }
 
+RELATION_TYPE_CN_MAP: dict[str, str] = {
+    # 临床疾病与诊断
+    "has_symptom": "症状",
+    "has_sign": "体征",
+    "has_vital_sign_item": "生命体征",
+    "has_clinical_subtype": "临床亚型",
+    "has_standard_diagnosis": "标准诊断",
+    "has_alias": "别名",
+    "has_definition": "疾病定义",
+    "has_definition_component": "定义拆解明细",
+    "has_etiology": "病因",
+    "has_pathophysiology": "病理生理",
+    "has_epidemiology": "流行病学",
+    "has_risk_factor": "危险因素",
+    "has_complication": "并发症",
+    "has_differential_diagnosis": "鉴别诊断",
+    "has_differential_rule": "鉴别规则",
+    "has_diagnostic_criteria": "诊断标准",
+    "has_diagnostic_component": "诊断标准明细",
+    "has_risk_stratification": "风险分层",
+    "has_prognosis": "预后",
+    "has_prevention": "预防",
+    "has_followup": "随访",
+    "has_contraindication": "禁忌",
+    # 检查与检验
+    "has_exam_plan": "检查方案",
+    "has_exam_item": "检查项目",
+    "has_exam_observation": "检查发现",
+    "exam_item_has_observation": "检查发现",
+    "includes_exam_item": "包含检查项目",
+    "has_lab_plan": "检验方案",
+    "has_lab_item": "检验项目",
+    "has_lab_subitem": "检验细项",
+    "lab_item_has_subitem": "包含检验细项",
+    "includes_lab_item": "包含检验项目",
+    "uses_lab_sample": "使用标本",
+    # 治疗与药物
+    "has_treatment_plan": "治疗方案",
+    "has_treatment_item": "治疗项目",
+    "has_medication": "推荐药物",
+    "has_procedure": "推荐手术",
+    "recommends_medication": "推荐药品",
+    "recommends_procedure": "推荐手术",
+    "recommends_treatment_item": "推荐治疗项目",
+    "recommends_action": "推荐措施",
+    "includes_medication": "包含药品",
+    "includes_procedure": "包含手术/操作",
+    "includes_treatment_item": "包含治疗项目",
+    # 规则与指南
+    "has_clinical_rule": "临床规则",
+    "has_threshold_rule": "阈值规则",
+    "has_clinical_pathway": "专病路径",
+    "based_on_guideline": "依据指南",
+    "supported_by_evidence": "证据支撑",
+    "uses_primary_guideline": "主依据指南",
+    "uses_primary_evidence": "主依据证据",
+    "uses_supporting_evidence": "支持证据",
+    "has_source_section": "文献章节",
+    "has_evidence": "证据片段",
+    # 分类层级
+    "has_category": "专科大类",
+    "has_subcategory": "疾病亚类",
+    "has_disease": "包含疾病",
+    # 通用概念与扩展
+    "has_department": "所属科室",
+    "has_body_part": "发病部位",
+    "has_cause": "病因",
+    "has_target_population": "易发人群",
+    "has_side_effect": "不良反应",
+    "related_to": "关联",
+}
+
+
+def resolve_relation_cn_name(relation_name: str | None, relation_type: str | None) -> str:
+    """Resolve Chinese name for a relationship."""
+    if relation_name and re.search(r"[\u4e00-\u9fa5]", relation_name):
+        return relation_name.strip()
+    if relation_name:
+        key = relation_name.strip().lower()
+        if key in RELATION_TYPE_CN_MAP:
+            return RELATION_TYPE_CN_MAP[key]
+    if relation_type:
+        key = relation_type.strip().lower()
+        if key in RELATION_TYPE_CN_MAP:
+            return RELATION_TYPE_CN_MAP[key]
+    if relation_name and relation_name.strip():
+        return relation_name.strip()
+    if relation_type and relation_type.strip():
+        return relation_type.strip()
+    return "关联"
+
 
 def _code_of(item: dict[str, Any], *keys: str) -> str:
     """First non-empty value among keys, stripped."""
@@ -997,6 +1088,25 @@ class KnowledgeCenterService:
         text, title = self._document_text(doc_id)
         knowledge_template = self.get_template(knowledge_template_id) if knowledge_template_id else None
         graph_template = self.get_template(graph_template_id) if graph_template_id else None
+
+        # Auto-infer knowledge_type from template name if default 9999
+        if knowledge_type == "9999" and knowledge_template:
+            tpl_name = str(knowledge_template.get("name") or "")
+            if tpl_name.endswith("-检查") or tpl_name.endswith("检查") or "检查" in tpl_name:
+                knowledge_type = "8-2"
+            elif tpl_name.endswith("-检验") or tpl_name.endswith("检验") or "检验" in tpl_name:
+                knowledge_type = "8-1"
+            elif "药品" in tpl_name:
+                knowledge_type = "6"
+            elif "症状" in tpl_name:
+                knowledge_type = "9"
+            elif "手术" in tpl_name:
+                knowledge_type = "11"
+            elif "治疗" in tpl_name:
+                knowledge_type = "3"
+            elif "疾病" in tpl_name:
+                knowledge_type = "1"
+
         knowledge_spec = self._pick_knowledge_spec(knowledge_template["payload"], knowledge_type) if knowledge_template else {}
 
         # Cache key: doc content + template + requested model. In-memory cache,
@@ -2299,14 +2409,13 @@ class KnowledgeCenterService:
                 if not name:
                     continue
                 existing = conn.execute(
-                    "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ? "
-                    "AND status = 'pending'",
+                    "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ?",
                     (doc_id, label, name),
                 ).fetchone()
                 if existing:
                     nid = existing["id"]
                     conn.execute(
-                        "UPDATE kg_nodes SET properties_json = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE kg_nodes SET properties_json = ?, status = 'active', updated_at = ? WHERE id = ?",
                         (self.db.json_dumps(n.get("properties", {})), now, nid),
                     )
                 else:
@@ -2314,10 +2423,10 @@ class KnowledgeCenterService:
                     conn.execute(
                         "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (nid, doc_id, label, name, "", self.db.json_dumps(n.get("properties", {})), "pending", now, now),
+                        (nid, doc_id, label, name, "", self.db.json_dumps(n.get("properties", {})), "active", now, now),
                     )
                 node_map[name] = nid
-                nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": "", "properties": n.get("properties", {})})
+                nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": "", "properties": n.get("properties", {}), "status": "active"})
 
             for r in (parsed.get("relationships") or []):
                 start_name = str(r.get("start", ""))
@@ -2327,14 +2436,14 @@ class KnowledgeCenterService:
                 end_id = node_map.get(end_name, "")
                 existing = conn.execute(
                     "SELECT id FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
-                    "AND relation_type = ? AND end_node_name = ? AND status = 'pending'",
+                    "AND relation_type = ? AND end_node_name = ?",
                     (doc_id, start_name, rel_type, end_name),
                 ).fetchone()
                 if existing:
                     rid = existing["id"]
                     conn.execute(
                         "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
-                        "relation_name = ?, properties_json = ?, updated_at = ? WHERE id = ?",
+                        "relation_name = ?, properties_json = ?, status = 'active', updated_at = ? WHERE id = ?",
                         (start_id, end_id, rel_type, self.db.json_dumps(r.get("properties", {})), now, rid),
                     )
                 else:
@@ -2343,12 +2452,13 @@ class KnowledgeCenterService:
                         "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_type,
-                         self.db.json_dumps(r.get("properties", {})), "pending", now, now),
+                         self.db.json_dumps(r.get("properties", {})), "active", now, now),
                     )
                 relationships.append({
                     "id": rid, "doc_id": doc_id, "start_node_id": start_id, "start_node_name": start_name,
                     "end_node_id": end_id, "end_node_name": end_name,
                     "relation_type": rel_type, "relation_name": rel_type, "properties": r.get("properties", {}),
+                    "status": "active",
                 })
         return nodes, relationships
 
@@ -2576,9 +2686,127 @@ class KnowledgeCenterService:
         deleted_vectors = self.vector_service.delete_by_ids([rel_id]) if self.vector_service else 0
         return {"deleted_kg_relationships": int(d), "deleted_vectors": int(deleted_vectors)}
 
+    def update_knowledge_item(self, item_id: str, title: str | None = None, content: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Knowledge item not found: {item_id}")
+            current_title = title if title is not None else row["title"]
+            current_content = self.db.json_loads(row["content_json"], {}) or {}
+            if content is not None:
+                current_content.update(content)
+            now = utc_now()
+            conn.execute(
+                "UPDATE knowledge_items SET title = ?, content_json = ?, updated_at = ? WHERE id = ?",
+                (current_title, self.db.json_dumps(current_content), now, item_id),
+            )
+            if content and "content" in content and isinstance(content["content"], dict):
+                for sid, text in content["content"].items():
+                    conn.execute(
+                        "UPDATE knowledge_sections SET content = ? WHERE knowledge_id = ? AND section_id = ?",
+                        (str(text), item_id, str(sid)),
+                    )
+            updated_row = dict(conn.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,)).fetchone())
+            updated_row["content"] = self.db.json_loads(updated_row.pop("content_json"), {})
+            return updated_row
+
+    def update_kg_node(
+        self,
+        node_id: str,
+        name: str | None = None,
+        label: str | None = None,
+        code: str | None = None,
+        properties: dict[str, Any] | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (node_id,)).fetchone()
+            if not row:
+                raise KeyError(f"KG node not found: {node_id}")
+            old_name = row["name"]
+            new_name = name.strip() if name is not None and name.strip() else row["name"]
+            new_label = label.strip() if label is not None and label.strip() else row["label"]
+            new_code = code if code is not None else row["code"]
+            new_status = status if status is not None else row["status"]
+
+            curr_props = self.db.json_loads(row["properties_json"], {}) or {}
+            if properties is not None:
+                curr_props = dict(properties)
+            now = utc_now()
+            conn.execute(
+                "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, updated_at = ? WHERE id = ?",
+                (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status, now, node_id),
+            )
+            if new_name != old_name:
+                conn.execute(
+                    "UPDATE kg_relationships SET start_node_name = ?, updated_at = ? WHERE start_node_id = ? OR start_node_name = ?",
+                    (new_name, now, node_id, old_name),
+                )
+                conn.execute(
+                    "UPDATE kg_relationships SET end_node_name = ?, updated_at = ? WHERE end_node_id = ? OR end_node_name = ?",
+                    (new_name, now, node_id, old_name),
+                )
+            updated_row = dict(conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (node_id,)).fetchone())
+            updated_row["properties"] = self.db.json_loads(updated_row.pop("properties_json"), {})
+            return updated_row
+
+    def update_kg_relationship(
+        self,
+        rel_id: str,
+        relation_name: str | None = None,
+        relation_type: str | None = None,
+        properties: dict[str, Any] | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone()
+            if not row:
+                raise KeyError(f"KG relationship not found: {rel_id}")
+            new_name = relation_name.strip() if relation_name is not None and relation_name.strip() else row["relation_name"]
+            new_type = relation_type.strip() if relation_type is not None and relation_type.strip() else row["relation_type"]
+            new_status = status if status is not None else row["status"]
+            curr_props = self.db.json_loads(row["properties_json"], {}) or {}
+            if properties is not None:
+                curr_props = dict(properties)
+            now = utc_now()
+            conn.execute(
+                "UPDATE kg_relationships SET relation_name = ?, relation_type = ?, properties_json = ?, status = ?, updated_at = ? WHERE id = ?",
+                (new_name, new_type, self.db.json_dumps(curr_props), new_status, now, rel_id),
+            )
+            updated_row = dict(conn.execute("SELECT * FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone())
+            updated_row["properties"] = self.db.json_loads(updated_row.pop("properties_json"), {})
+            return updated_row
+
+    def create_kg_relationship(self, payload: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now()
+        rel_id = f"rel_{uuid.uuid4().hex[:12]}"
+        with self.db.connect() as conn:
+            conn.execute(
+                "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    rel_id,
+                    payload.get("doc_id"),
+                    payload["start_node_id"],
+                    payload["start_node_name"],
+                    payload["end_node_id"],
+                    payload["end_node_name"],
+                    payload.get("relation_type") or "RELATED_TO",
+                    payload.get("relation_name") or payload.get("relation_type") or "关联",
+                    self.db.json_dumps(payload.get("properties") or {}),
+                    payload.get("status") or "pending",
+                    now,
+                    now,
+                ),
+            )
+            row = dict(conn.execute("SELECT * FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone())
+            row["properties"] = self.db.json_loads(row.pop("properties_json"), {})
+            return row
+
+
     # ── listing / search ──
 
-    def list_generated(self, page: int = 1, page_size: int = 50) -> dict[str, list[dict[str, Any]]]:
+    def list_generated(self, page: int = 1, page_size: int = 50) -> dict[str, Any]:
         offset = (max(1, page) - 1) * page_size
         with self.db.connect() as conn:
             knowledge_items = [dict(row) for row in conn.execute("SELECT * FROM knowledge_items ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
@@ -2587,6 +2815,30 @@ class KnowledgeCenterService:
             active_rels = [dict(row) for row in conn.execute("SELECT * FROM kg_relationships WHERE status = 'active' ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             pending_nodes = [dict(row) for row in conn.execute("SELECT * FROM kg_nodes WHERE status = 'pending' ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             pending_rels = [dict(row) for row in conn.execute("SELECT * FROM kg_relationships WHERE status = 'pending' ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
+            
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS business_sync_log (
+                        local_id TEXT NOT NULL,
+                        entity_type TEXT NOT NULL,
+                        business_table TEXT NOT NULL,
+                        business_id TEXT NOT NULL,
+                        batch_id TEXT,
+                        synced_at TEXT NOT NULL,
+                        PRIMARY KEY (local_id, entity_type)
+                    )
+                    """
+                )
+                sync_rows = conn.execute("SELECT local_id, entity_type, synced_at FROM business_sync_log").fetchall()
+                sync_log_map = {(r["local_id"], r["entity_type"]): r["synced_at"] for r in sync_rows}
+                synced_knowledge_count = sum(1 for r in sync_rows if r["entity_type"] == "knowledge")
+                synced_nodes_count = sum(1 for r in sync_rows if r["entity_type"] == "kg_node")
+                synced_rels_count = sum(1 for r in sync_rows if r["entity_type"] == "kg_relationship")
+            except Exception:
+                sync_log_map = {}
+                synced_knowledge_count = synced_nodes_count = synced_rels_count = 0
+
         for item in knowledge_items:
             content = self.db.json_loads(item.pop("content_json"), {})
             if not isinstance(content, dict):
@@ -2595,10 +2847,17 @@ class KnowledgeCenterService:
             content.setdefault("catalog", [])
             content.setdefault("content", {})
             item["content"] = content
+            item["is_synced"] = (item["id"], "knowledge") in sync_log_map
+            item["synced_at"] = sync_log_map.get((item["id"], "knowledge"))
         for node in (*active_nodes, *pending_nodes):
             node["properties"] = self.db.json_loads(node.pop("properties_json"), {})
+            node["is_synced"] = (node["id"], "kg_node") in sync_log_map
+            node["synced_at"] = sync_log_map.get((node["id"], "kg_node"))
         for rel in (*active_rels, *pending_rels):
             rel["properties"] = self.db.json_loads(rel.pop("properties_json"), {})
+            rel["is_synced"] = (rel["id"], "kg_relationship") in sync_log_map
+            rel["synced_at"] = sync_log_map.get((rel["id"], "kg_relationship"))
+
         return {
             "knowledge_items": knowledge_items,
             "knowledge_sections": sections,
@@ -2607,6 +2866,11 @@ class KnowledgeCenterService:
             "kg_pending_nodes": pending_nodes,
             "kg_pending_relationships": pending_rels,
             "merged_knowledge_items": self.list_merged(page=page, page_size=page_size),
+            "sync_stats": {
+                "synced_knowledge_count": synced_knowledge_count,
+                "synced_nodes_count": synced_nodes_count,
+                "synced_relationships_count": synced_rels_count,
+            },
         }
 
     # ── graph template storage ──

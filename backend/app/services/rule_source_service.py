@@ -1,14 +1,19 @@
 """Rule source backfill service.
 
-Reads CDSS rules (zycdss.r_rules) within a user-specified scope, uses the LLM
-with the rules as anchors to extract source/origin info (sourceName,
-publishTime, sourceText, sourceUrl) from a parsed document, and writes back
-only the *missing* fields into `type=="result"` node data of FLOW_CONTENT.
+Reads CDSS rules (zycdss.r_rules) within a user-specified scope, loads each
+rule's detail rows (zycdss.r_rules_detail.CONTENT, the rule condition text)
+as extra prompt anchors, uses the LLM to extract source/origin info
+(sourceName, publishTime, sourceText, sourceUrl) from a parsed document, and
+writes back only the *missing* fields into `type=="result"` node data of
+FLOW_CONTENT.
 
 Guarantees:
 - Never overwrites existing values (per-field "fill-if-missing").
 - Only touches rules in the given scope (rule IDs array or CLASS_ID).
 - Only updates rules with VALID_FLAG = 1.
+- Rule detail CONTENT rows (e.g. "诊断项等于子宫肿物，且患者性别等于男…")
+  are injected into the LLM prompt so extraction anchors on the precise
+  rule logic, not just the rule name.
 - sourceUrl is taken from the uploaded document's stored file path.
 """
 
@@ -20,6 +25,7 @@ from typing import Any
 from app.clients.llm_client import LLMClient
 from app.core.config import Settings
 from app.db.database import Database
+from app.db.oracle import config_from_mapping, connect as oracle_connect
 from app.services.document_service import DocumentService
 from app.services.prompt_service import PromptService
 from app.services.sys_config_service import SysConfigService
@@ -38,15 +44,21 @@ class RuleSourceService:
         self.db = db
         self.settings = settings
         self.document_service = document_service
-        sys_config = SysConfigService(db)
-        self.llm = LLMClient(settings, sys_config)
+        self.sys_config = SysConfigService(db)
+        self.llm = LLMClient(settings, self.sys_config)
         self.prompt_service = PromptService(db)
 
     # ── Oracle helpers ──
+    # The Oracle connection is page-configured (系统设置 → 数据库配置) and stored
+    # in sys_configs; it is deliberately NOT read from env vars.
 
     @staticmethod
     def _parse_dsn(oracle_url: str | None) -> str | None:
-        """Convert jdbc:oracle:thin:@host:port:SID into an oracledb Easy Connect DSN."""
+        """Convert jdbc:oracle:thin:@host:port:SID into an oracledb Easy Connect DSN.
+
+        Legacy helper kept for reference/tests; the live connection reads the
+        structured host/port/service settings from sys_configs instead.
+        """
         if not oracle_url:
             return None
         m = re.search(r"@(.+)$", oracle_url.strip())
@@ -58,17 +70,9 @@ class RuleSourceService:
         return dsn
 
     def _connect(self) -> "oracledb.Connection":
-        # Lazy import: oracledb is only required when Oracle is actually configured,
-        # so environments without it (e.g. the Docker image) can still start.
-        try:
-            import oracledb
-        except ImportError:
-            raise RuntimeError("未安装 oracledb 依赖，无法连接 Oracle（请执行 pip install oracledb）") from None
-        s = self.settings
-        dsn = self._parse_dsn(s.oracle_url)
-        if not dsn or not s.oracle_user or not s.oracle_password:
-            raise ValueError("未配置 Oracle 连接（oracle_url / oracle_user / oracle_password）")
-        return oracledb.connect(user=s.oracle_user, password=s.oracle_password, dsn=dsn)
+        """Connect to the Oracle database using the page-configured settings."""
+        config = config_from_mapping(self.sys_config.get_all_configs())
+        return oracle_connect(config)
 
     def fetch_rules(self, rule_ids: list[str] | None = None, class_id: str | None = None) -> list[dict[str, Any]]:
         """Load rules in scope with VALID_FLAG = 1."""
@@ -100,7 +104,32 @@ class RuleSourceService:
                         "flow_content": row[3].read() if row[3] is not None else None,
                     }
                 )
+            # Rule details (r_rules_detail.CONTENT) are the rule condition texts
+            # ("把content作为提示词"): fetch them per rule and feed to the LLM as
+            # additional anchor context during source extraction.
+            if rules:
+                detail_map = self._fetch_rule_details(cur, [r["id"] for r in rules])
+                for rule in rules:
+                    rule["details"] = detail_map.get(rule["id"]) or []
         return rules
+
+    @staticmethod
+    def _fetch_rule_details(cur: Any, rule_ids: list[str]) -> dict[str, list[str]]:
+        """Load VALID_FLAG=1 detail CONTENT rows grouped by RULE_ID."""
+        placeholders = ", ".join(f":{i + 1}" for i in range(len(rule_ids)))
+        cur.execute(
+            "SELECT RULE_ID, CONTENT FROM zycdss.r_rules_detail "
+            f"WHERE VALID_FLAG = 1 AND RULE_ID IN ({placeholders})",
+            list(rule_ids),
+        )
+        detail_map: dict[str, list[str]] = {}
+        for rule_id, content in cur:
+            if content is None:
+                continue
+            text = str(content).strip()
+            if text:
+                detail_map.setdefault(str(rule_id), []).append(text)
+        return detail_map
 
     def update_rule_flow_content(self, rule_id: str, flow_content: str) -> None:
         with self._connect() as conn:
@@ -262,6 +291,8 @@ class RuleSourceService:
                     "ruleId": rule["id"],
                     "ruleName": rule["rule_name"] or "",
                     "classId": rule["class_id"] or "",
+                    # 规则明细（r_rules_detail.CONTENT，规则条件原文）作为提示词锚点。
+                    "ruleDetails": [d for d in (rule.get("details") or []) if d],
                     "nodes": nodes,
                 }
             )

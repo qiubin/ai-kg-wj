@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from app.db.database import get_db
+from app.db.oracle import ORACLE_KEYS, config_from_mapping, connect as oracle_connect
 from app.services.sys_config_service import SysConfigService
 
 router = APIRouter(prefix="/sys_configs", tags=["sys_configs"])
@@ -32,3 +33,40 @@ def save_llm_configs(payload: SysConfigSave, service: SysConfigService = Depends
     """Save/update LLM configurations."""
     service.save_configs_batch(payload.configs)
     return {"success": True, "saved_keys": list(payload.configs.keys())}
+
+
+@router.get("/database")
+def get_database_config(service: SysConfigService = Depends(get_sys_config_service)):
+    """Get the page-configured database (Oracle) connection settings."""
+    all_configs = service.get_all_configs()
+    configs = {key: all_configs.get(key, "") for key in ORACLE_KEYS}
+    return {"configs": configs}
+
+
+@router.put("/database")
+def save_database_config(payload: SysConfigSave, service: SysConfigService = Depends(get_sys_config_service)):
+    """Save/update the database (Oracle) connection settings from the UI page."""
+    configs = {key: value for key, value in payload.configs.items() if key in ORACLE_KEYS}
+    service.save_configs_batch(configs)
+    return {"success": True, "saved_keys": list(configs.keys())}
+
+
+@router.post("/database/test")
+def test_database_config(payload: SysConfigSave, service: SysConfigService = Depends(get_sys_config_service)):
+    """Test the Oracle connection.
+
+    Merges the form values (payload) over the currently saved settings, so the
+    page can verify an in-progress edit without saving it first.
+    """
+    merged = {**service.get_all_configs(), **payload.configs}
+    config = config_from_mapping(merged)
+    if not config.is_complete:
+        return {"success": False, "message": "连接参数不完整：需要 主机 / 端口 / 服务名 / 用户名"}
+    try:
+        with oracle_connect(config) as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT 1 FROM DUAL")
+            cur.fetchone()
+        return {"success": True, "message": f"连接成功（{config.dsn}）"}
+    except Exception as exc:
+        return {"success": False, "message": f"连接失败: {exc}"}

@@ -1,13 +1,17 @@
 import {
+  CloudUploadOutlined,
   DatabaseOutlined,
   DeleteOutlined,
   EditOutlined,
+  ExclamationCircleOutlined,
   FileTextOutlined,
+  ReloadOutlined,
   SaveOutlined,
   SearchOutlined,
   TagOutlined,
 } from '@ant-design/icons';
 import {
+  Alert,
   Button,
   Card,
   Col,
@@ -16,8 +20,10 @@ import {
   Empty,
   Form,
   Input,
+  Modal,
   Popconfirm,
   Row,
+  Select,
   Space,
   Spin,
   Statistic,
@@ -32,6 +38,9 @@ import {
   deleteKnowledgeItem,
   getGeneratedKnowledge,
   listKnowledgeTemplates,
+  syncKnowledgeToBusiness,
+  updateKnowledgeItem,
+  KnowledgeSyncResult,
   KnowledgeTemplate,
 } from '../../api/knowledge';
 import { listDocuments } from '../../api/documents';
@@ -44,59 +53,137 @@ export function KnowledgeData() {
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [templates, setTemplates] = useState<KnowledgeTemplate[]>([]);
   const [loading, setLoading] = useState(false);
-  const [search, setSearch] = useState('');
+
+  // Search & Filter state
+  const [inputFilters, setInputFilters] = useState({
+    keyword: '',
+    itemKey: '',
+    docId: undefined as string | undefined,
+    templateId: undefined as string | undefined,
+  });
+  const [queryFilters, setQueryFilters] = useState({
+    keyword: '',
+    itemKey: '',
+    docId: undefined as string | undefined,
+    templateId: undefined as string | undefined,
+  });
+
+  // Table selection
+  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+
+  // Drawer state
   const [selected, setSelected] = useState<any>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [savingItem, setSavingItem] = useState(false);
   const [form] = Form.useForm();
+  const [propForm] = Form.useForm();
+
+  // Sync state
+  const [syncing, setSyncing] = useState(false);
+  const [syncResult, setSyncResult] = useState<KnowledgeSyncResult | null>(null);
+  const [syncStats, setSyncStats] = useState<{ synced_knowledge_count?: number }>({});
+
+  async function fetchData() {
+    setLoading(true);
+    try {
+      const [gen, docList, tpl] = await Promise.all([
+        getGeneratedKnowledge(),
+        listDocuments(),
+        listKnowledgeTemplates('knowledge'),
+      ]);
+      setItems(gen.knowledge_items || []);
+      setDocs(docList);
+      setTemplates(tpl);
+      setSyncStats(gen.sync_stats || {});
+    } catch {
+      message.error('加载知识数据失败');
+    } finally {
+      setLoading(false);
+    }
+  }
 
   useEffect(() => {
-    (async () => {
-      setLoading(true);
-      try {
-        const [gen, docList, tpl] = await Promise.all([
-          getGeneratedKnowledge(),
-          listDocuments(),
-          listKnowledgeTemplates('knowledge'),
-        ]);
-        setItems(gen.knowledge_items || []);
-        setDocs(docList);
-        setTemplates(tpl);
-      } catch {
-        message.error('加载知识数据失败');
-      } finally {
-        setLoading(false);
-      }
-    })();
+    fetchData();
   }, []);
 
   const docMap = useMemo(() => Object.fromEntries(docs.map(d => [d.id, d])), [docs]);
   const tplMap = useMemo(() => Object.fromEntries(templates.map(t => [t.id, t])), [templates]);
 
+  const syncedCount = useMemo(() => {
+    return items.filter(it => it.is_synced).length || syncStats.synced_knowledge_count || 0;
+  }, [items, syncStats]);
+
   const filtered = useMemo(() => {
-    if (!search.trim()) return items;
-    const q = search.toLowerCase();
     return items.filter(it => {
-      const doc = docMap[it.doc_id];
-      return (
-        (it.title || '').toLowerCase().includes(q) ||
-        (doc?.filename || '').toLowerCase().includes(q) ||
-        (it.knowledge_type || '').toLowerCase().includes(q) ||
-        (tplMap[it.template_id]?.name || '').toLowerCase().includes(q)
-      );
+      if (queryFilters.docId && it.doc_id !== queryFilters.docId) return false;
+      if (queryFilters.templateId && it.template_id !== queryFilters.templateId) return false;
+      if (queryFilters.itemKey) {
+        const ik = (it.content?.item_key || '').toLowerCase();
+        if (!ik.includes(queryFilters.itemKey.toLowerCase())) return false;
+      }
+      if (queryFilters.keyword) {
+        const q = queryFilters.keyword.toLowerCase();
+        const doc = docMap[it.doc_id];
+        const matchTitle = (it.title || '').toLowerCase().includes(q);
+        const matchDoc = (doc?.filename || '').toLowerCase().includes(q);
+        const matchType = (it.knowledge_type || '').toLowerCase().includes(q);
+        const matchTpl = (tplMap[it.template_id]?.name || '').toLowerCase().includes(q);
+        if (!matchTitle && !matchDoc && !matchType && !matchTpl) return false;
+      }
+      return true;
     });
-  }, [items, search, docMap, tplMap]);
+  }, [items, queryFilters, docMap, tplMap]);
+
+  function handleQuery() {
+    setQueryFilters({ ...inputFilters });
+  }
+
+  function handleReset() {
+    const def = { keyword: '', itemKey: '', docId: undefined, templateId: undefined };
+    setInputFilters(def);
+    setQueryFilters(def);
+  }
 
   function openDetail(item: any) {
     setSelected(item);
-    form.setFieldsValue((item.content || {}).content || {});
+    const content = item.content || {};
+    form.setFieldsValue({
+      title: item.title || '',
+      ...(content.content || {}),
+    });
+    propForm.setFieldsValue(content.properties || {});
     setDrawerOpen(true);
   }
 
-  function handleSave() {
-    form.validateFields().then(() => {
-      message.success('已保存（当前版本仅前端暂存，未写入后端）');
+  async function handleSave() {
+    if (!selected) return;
+    try {
+      setSavingItem(true);
+      const values = await form.validateFields();
+      const propValues = propForm.getFieldsValue();
+      const { title, ...sections } = values;
+
+      const updatedContent = {
+        ...(selected.content || {}),
+        content: sections,
+        properties: propValues,
+      };
+
+      await updateKnowledgeItem(selected.id, {
+        title: title || selected.title,
+        content: updatedContent,
+      });
+
+      message.success('知识条目保存成功');
       setDrawerOpen(false);
-    });
+
+      // Update state locally
+      setItems(prev => prev.map(it => (it.id === selected.id ? { ...it, title: title || it.title, content: updatedContent } : it)));
+    } catch (err: any) {
+      message.error(`保存失败：${err?.response?.data?.detail || err?.message || err}`);
+    } finally {
+      setSavingItem(false);
+    }
   }
 
   async function handleDeleteItem(item: any) {
@@ -105,8 +192,88 @@ export function KnowledgeData() {
       message.success(`已删除「${item.title}」（清理 ${result.deleted_sections} 个段落 / ${result.deleted_vectors} 条向量）`);
       setDrawerOpen(false);
       setItems(prev => prev.filter(x => x.id !== item.id));
+      setSelectedRowKeys(prev => prev.filter(k => k !== item.id));
     } catch (err: any) {
       message.error(`删除失败：${err?.response?.data?.detail || err?.message || err}`);
+    }
+  }
+
+  // Sync core method
+  async function executeSync(itemIds?: string[]) {
+    setSyncing(true);
+    try {
+      message.loading({ content: '正在同步知识数据到业务库…', key: 'biz_sync', duration: 0 });
+      const res = await syncKnowledgeToBusiness(itemIds ? { item_ids: itemIds } : {});
+      setSyncResult(res);
+      message.destroy('biz_sync');
+      message.success(`同步完成：新增 ${res.inserted} / 更新 ${res.updated} / 跳过 ${res.skipped}`);
+      setSelectedRowKeys([]);
+      await fetchData();
+    } catch (err: any) {
+      message.destroy('biz_sync');
+      message.error(`同步失败：${err?.response?.data?.detail || err?.message || err}`);
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  // Sync handler for the toolbar "同步" button: "选几条同步几条就行，执行的时候提醒是否有全量同步"
+  function handleToolbarSync() {
+    if (selectedRowKeys.length > 0) {
+      Modal.confirm({
+        title: <Space><CloudUploadOutlined style={{ color: '#0E7490' }} /><span>【批量同步】确认同步勾选条目？</span></Space>,
+        icon: <ExclamationCircleOutlined style={{ color: '#0E7490' }} />,
+        content: (
+          <div style={{ marginTop: 8 }}>
+            <p>您已勾选 <b>{selectedRowKeys.length}</b> 条结构化知识条目。</p>
+            <p style={{ color: '#64748B', fontSize: 13 }}>将写入业务库 <code>zycdss.k_knowledge</code>（按 名称+类型 幂等去重，已有则更新）。</p>
+          </div>
+        ),
+        okText: `确认同步 (${selectedRowKeys.length} 条)`,
+        cancelText: '取消',
+        okButtonProps: { style: { background: '#0E7490' } },
+        onOk: () => executeSync(selectedRowKeys as string[]),
+      });
+    } else if (filtered.length < items.length && filtered.length > 0) {
+      Modal.confirm({
+        title: <Space><CloudUploadOutlined style={{ color: '#0E7490' }} /><span>【条件筛选同步】确认同步当前筛选条目？</span></Space>,
+        icon: <ExclamationCircleOutlined style={{ color: '#0E7490' }} />,
+        content: (
+          <div style={{ marginTop: 8 }}>
+            <p>当前未勾选特定条目，将同步当前筛选匹配的 <b>{filtered.length}</b> 条知识条目。</p>
+            <p style={{ color: '#64748B', fontSize: 13 }}>目标表：<code>zycdss.k_knowledge</code></p>
+          </div>
+        ),
+        okText: `确认同步筛选 (${filtered.length} 条)`,
+        cancelText: '取消',
+        okButtonProps: { style: { background: '#0E7490' } },
+        onOk: () => executeSync(filtered.map(x => x.id)),
+      });
+    } else {
+      if (items.length === 0) {
+        message.warning('当前无任何知识数据');
+        return;
+      }
+      Modal.confirm({
+        title: <Space><CloudUploadOutlined style={{ color: '#D97706' }} /><span>【全量同步提醒】确定全量同步所有知识条目？</span></Space>,
+        icon: <ExclamationCircleOutlined style={{ color: '#D97706' }} />,
+        content: (
+          <div style={{ marginTop: 8 }}>
+            <Alert
+              type="warning"
+              showIcon
+              message="注意：您正在触发全量同步"
+              description={`本次将全量同步全部 ${items.length} 条结构化知识到业务库。系统将遍历库中所有条目进行幂等写入与更新。`}
+              style={{ marginBottom: 12 }}
+            />
+            <p style={{ color: '#64748B', fontSize: 13 }}>目标表：<code>zycdss.k_knowledge</code></p>
+          </div>
+        ),
+        okText: `确认执行全量同步 (${items.length} 条)`,
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        onOk: () => executeSync(),
+      });
     }
   }
 
@@ -161,20 +328,42 @@ export function KnowledgeData() {
         ),
     },
     {
+      title: '同步状态',
+      width: 105,
+      render: (_: any, r: any) =>
+        r.is_synced ? (
+          <Tag color="blue" bordered={false} style={{ borderRadius: 99 }}>已同步</Tag>
+        ) : (
+          <Tag color="default" bordered={false} style={{ borderRadius: 99 }}>未同步</Tag>
+        ),
+    },
+    {
       title: '抽取时间',
       dataIndex: 'created_at',
-      width: 180,
+      width: 160,
       render: (v: string) => <span style={{ color: '#64748B', fontSize: 13 }}>{formatTime(v)}</span>,
     },
     {
       title: '操作',
-      width: 150,
+      width: 200,
       fixed: 'right' as const,
       render: (_: any, record: any) => (
-        <Space size={0}>
+        <Space size={2}>
           <Button type="link" size="small" icon={<EditOutlined />} onClick={(e) => { e.stopPropagation(); openDetail(record); }}>
             详情
           </Button>
+          <Popconfirm
+            title={`同步「${record.title}」到业务库？`}
+            description="将单条写入 zycdss.k_knowledge（幂等更新）"
+            okText="同步"
+            cancelText="取消"
+            onConfirm={(e) => { e?.stopPropagation?.(); executeSync([record.id]); }}
+            onCancel={(e) => e?.stopPropagation?.()}
+          >
+            <Button type="link" size="small" icon={<CloudUploadOutlined />} style={{ color: '#0E7490' }} onClick={(e) => e.stopPropagation()}>
+              同步
+            </Button>
+          </Popconfirm>
           <Popconfirm
             title={`删除「${record.title}」?`}
             description="将同时清理该条目下的所有段落与向量索引"
@@ -215,33 +404,36 @@ export function KnowledgeData() {
       {/* Page header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 16, flexWrap: 'wrap', gap: 12 }}>
         <div>
-          <Typography.Title level={4} style={{ margin: 0 }}>结构化档案库</Typography.Title>
-          <Typography.Text type="secondary">查看与管理从源文档中抽取出的结构化知识条目</Typography.Text>
+          <Typography.Title level={4} style={{ margin: 0 }}>结构化知识</Typography.Title>
+          <Typography.Text type="secondary">查看与管理从源文档中抽取出的结构化知识条目，支持查询筛选、编辑与业务库同步</Typography.Text>
         </div>
-        <Input
-          placeholder="搜索标题 / 文档 / 模板…"
-          prefix={<SearchOutlined style={{ color: '#9CA3AF' }} />}
-          style={{ width: 300, borderRadius: 99 }}
-          value={search}
-          onChange={e => setSearch(e.target.value)}
-          allowClear
-        />
       </div>
 
-      {/* Stats */}
+      {/* Stats (4 columns with sync context) */}
       <Row gutter={16} style={{ marginBottom: 16 }}>
-        <Col span={8}>
-          <Card size="small" styles={{ body: { padding: '16px 20px' } }}>
+        <Col span={6}>
+          <Card size="small" styles={{ body: { padding: '14px 20px' } }}>
             <Statistic
-              title="知识条目"
+              title="结构化知识条目"
               value={items.length}
               prefix={<DatabaseOutlined style={{ color: '#0E7490' }} />}
               valueStyle={{ color: '#0F172A', fontWeight: 600 }}
             />
           </Card>
         </Col>
-        <Col span={8}>
-          <Card size="small" styles={{ body: { padding: '16px 20px' } }}>
+        <Col span={6}>
+          <Card size="small" styles={{ body: { padding: '14px 20px' } }}>
+            <Statistic
+              title="已同步业务库"
+              value={syncedCount}
+              prefix={<CloudUploadOutlined style={{ color: '#16A34A' }} />}
+              valueStyle={{ color: '#16A34A', fontWeight: 600 }}
+              suffix={<span style={{ fontSize: 13, color: '#64748B', fontWeight: 400 }}>/ {items.length}</span>}
+            />
+          </Card>
+        </Col>
+        <Col span={6}>
+          <Card size="small" styles={{ body: { padding: '14px 20px' } }}>
             <Statistic
               title="来源文档"
               value={docs.length}
@@ -250,8 +442,8 @@ export function KnowledgeData() {
             />
           </Card>
         </Col>
-        <Col span={8}>
-          <Card size="small" styles={{ body: { padding: '16px 20px' } }}>
+        <Col span={6}>
+          <Card size="small" styles={{ body: { padding: '14px 20px' } }}>
             <Statistic
               title="知识模板"
               value={templates.length}
@@ -261,6 +453,50 @@ export function KnowledgeData() {
           </Card>
         </Col>
       </Row>
+
+      {/* Query Filter Toolbar: 同步按钮置于重置之后 */}
+      <div style={{ padding: '14px 16px', background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 12, marginBottom: 16 }}>
+        <Space size="middle" wrap style={{ width: '100%' }}>
+          <Input
+            placeholder="关键字 / 条目名称"
+            prefix={<SearchOutlined style={{ color: '#9CA3AF' }} />}
+            style={{ width: 220, borderRadius: 99 }}
+            value={inputFilters.keyword}
+            onChange={e => setInputFilters(prev => ({ ...prev, keyword: e.target.value }))}
+            onPressEnter={handleQuery}
+            allowClear
+          />
+          <Select
+            placeholder="知识模板"
+            style={{ width: 180 }}
+            value={inputFilters.templateId}
+            onChange={val => setInputFilters(prev => ({ ...prev, templateId: val }))}
+            allowClear
+            options={templates.map(t => ({ value: t.id, label: t.name }))}
+          />
+          <Button type="primary" style={{ background: '#0E7490', borderRadius: 99 }} onClick={handleQuery}>
+            查询
+          </Button>
+          <Button style={{ borderRadius: 99 }} icon={<ReloadOutlined />} onClick={handleReset}>
+            重置
+          </Button>
+          <Button
+            type="primary"
+            icon={<CloudUploadOutlined />}
+            style={{ background: '#0E7490', borderRadius: 99 }}
+            loading={syncing}
+            disabled={items.length === 0}
+            onClick={handleToolbarSync}
+          >
+            {selectedRowKeys.length > 0 ? `同步 (已选 ${selectedRowKeys.length} 条)` : '同步'}
+          </Button>
+          {selectedRowKeys.length > 0 && (
+            <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+              已选择 <b style={{ color: '#0E7490' }}>{selectedRowKeys.length}</b> 项
+            </Typography.Text>
+          )}
+        </Space>
+      </div>
 
       {/* Table card */}
       <Card
@@ -283,6 +519,10 @@ export function KnowledgeData() {
               rowKey="id"
               columns={columns}
               dataSource={filtered}
+              rowSelection={{
+                selectedRowKeys,
+                onChange: (keys) => setSelectedRowKeys(keys),
+              }}
               className="borderless-table"
               pagination={{
                 defaultPageSize: 10,
@@ -291,13 +531,13 @@ export function KnowledgeData() {
               }}
               size="middle"
               onRow={(record) => ({ onClick: () => openDetail(record), style: { cursor: 'pointer' } })}
-              scroll={{ y: 'calc(100vh - 420px)' }}
+              scroll={{ y: 'calc(100vh - 440px)' }}
             />
           )}
         </Spin>
       </Card>
 
-      {/* Detail drawer */}
+      {/* Detail drawer (with actual persistence) */}
       <Drawer
         title={
           <Space size={8}>
@@ -306,11 +546,17 @@ export function KnowledgeData() {
             {selected?.content?.item_key ? <Tag color="cyan" bordered={false} style={{ borderRadius: 99 }}>实体条目</Tag> : null}
           </Space>
         }
-        width={760}
+        width={780}
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         extra={
-          <Button type="primary" icon={<SaveOutlined />} style={{ background: '#0E7490' }} onClick={handleSave}>
+          <Button
+            type="primary"
+            icon={<SaveOutlined />}
+            style={{ background: '#0E7490', borderRadius: 99 }}
+            loading={savingItem}
+            onClick={handleSave}
+          >
             保存修改
           </Button>
         }
@@ -335,22 +581,26 @@ export function KnowledgeData() {
               </Descriptions>
             </div>
 
-            {/* Properties */}
+            {/* Properties (editable) */}
             {Object.keys(properties).length > 0 && (
               <div style={{ marginBottom: 24 }}>
                 <Typography.Title level={5} style={{ margin: '0 0 12px' }}>
-                  模板属性 <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>（{Object.keys(properties).length} 项）</Typography.Text>
+                  模板属性 <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>（{Object.keys(properties).length} 项，可编辑）</Typography.Text>
                 </Typography.Title>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                  {Object.entries(properties).map(([pid, value]) => (
-                    <div key={pid} style={{ background: '#F0F9FF', border: '1px solid #E0F2FE', borderRadius: 10, padding: '10px 14px' }}>
-                      <div style={{ fontSize: 12, color: '#0284C7', marginBottom: 2, fontWeight: 500 }}>
-                        {tplPropertyLabels[pid] || pid}
-                      </div>
-                      <div style={{ fontSize: 13, color: '#0F172A', lineHeight: 1.6 }}>{String(value)}</div>
-                    </div>
-                  ))}
-                </div>
+                <Form layout="vertical" form={propForm}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                    {Object.entries(properties).map(([pid]) => (
+                      <Form.Item
+                        key={pid}
+                        name={pid}
+                        label={<span style={{ fontSize: 12, color: '#0284C7', fontWeight: 500 }}>{tplPropertyLabels[pid] || pid}</span>}
+                        style={{ marginBottom: 8, background: '#F0F9FF', border: '1px solid #E0F2FE', borderRadius: 10, padding: '10px 14px' }}
+                      >
+                        <Input.TextArea autoSize={{ minRows: 1, maxRows: 3 }} style={{ borderRadius: 6, fontSize: 13 }} />
+                      </Form.Item>
+                    ))}
+                  </div>
+                </Form>
               </div>
             )}
 
@@ -358,6 +608,10 @@ export function KnowledgeData() {
             <div>
               <Typography.Title level={5} style={{ margin: '0 0 12px' }}>结构化内容</Typography.Title>
               <Form layout="vertical" form={form}>
+                <Form.Item name="title" label={<span style={{ fontWeight: 600 }}>条目标题</span>} rules={[{ required: true, message: '请输入条目标题' }]}>
+                  <Input style={{ borderRadius: 8 }} />
+                </Form.Item>
+
                 {catalog.length > 0
                   ? catalog.map((item: any, idx: number) => {
                       const sid = String(item.id || `section_${idx}`);
@@ -396,6 +650,63 @@ export function KnowledgeData() {
           </div>
         )}
       </Drawer>
+
+      {/* 业务库同步结果弹窗 */}
+      <Modal
+        open={!!syncResult}
+        title={<Space><CloudUploadOutlined style={{ color: '#0E7490' }} />知识同步结果</Space>}
+        footer={<Button onClick={() => setSyncResult(null)}>知道了</Button>}
+        onCancel={() => setSyncResult(null)}
+        width={620}
+      >
+        {syncResult && (
+          <div>
+            <Alert
+              type={syncResult.failed.length > 0 ? 'warning' : 'success'}
+              showIcon
+              message={syncResult.message}
+              description={
+                <div>
+                  <div>目标表：{syncResult.target}｜批次：{syncResult.batch_id || '-'}</div>
+                  <div>
+                    条目 {syncResult.total} ｜ 新增 {syncResult.inserted} ｜ 更新 {syncResult.updated} ｜ 跳过 {syncResult.skipped} ｜ 失败 {syncResult.failed.length}
+                  </div>
+                </div>
+              }
+            />
+            {syncResult.failed.length > 0 && (
+              <div style={{ marginTop: 12, maxHeight: 200, overflowY: 'auto' }}>
+                {syncResult.failed.map((f, i) => (
+                  <div key={i} style={{ fontSize: 12, marginBottom: 4 }}>
+                    <Typography.Text type="danger">[{f.title || f.id}]</Typography.Text>：{f.reason}
+                  </div>
+                ))}
+              </div>
+            )}
+            {syncResult.preview.length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>同步预览（前 {syncResult.preview.length} 条）：</Typography.Text>
+                <Table
+                  size="small"
+                  rowKey="id"
+                  pagination={false}
+                  style={{ marginTop: 8 }}
+                  dataSource={syncResult.preview}
+                  columns={[
+                    { title: '名称', dataIndex: 'name', ellipsis: true },
+                    { title: 'TYPE', dataIndex: 'type', width: 70 },
+                    { title: 'CHILD_TYPE', dataIndex: 'child_type', width: 100 },
+                    { title: 'CLASS', dataIndex: 'knowledge_class', width: 70 },
+                    { title: '拼音码', dataIndex: 'spell_code', width: 110, ellipsis: true },
+                    { title: '操作', dataIndex: 'op', width: 70 },
+                  ]}
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }
+
