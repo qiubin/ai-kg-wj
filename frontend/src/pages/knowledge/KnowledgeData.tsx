@@ -486,6 +486,20 @@ export function KnowledgeData() {
   const catalog: any[] = content.catalog || [];
   const properties: Record<string, string> = content.properties || {};
 
+  const selectedSpec = useMemo(() => {
+    return getTemplateSpec(selected?.template_id, selected?.knowledge_type);
+  }, [selected, tplMap]);
+
+  const selectedPropTotal = selectedSpec.propIds.length > 0 ? selectedSpec.propIds.length : Object.keys(properties).length;
+  const selectedPropFilled = selectedSpec.propIds.length > 0
+    ? selectedSpec.propIds.filter(pid => String(properties[pid] ?? '').trim()).length
+    : Object.values(properties).filter(v => String(v ?? '').trim()).length;
+
+  const selectedSecTotal = selectedSpec.secIds.length > 0 ? selectedSpec.secIds.length : (catalog.length || Object.keys(sections).length);
+  const selectedSecFilled = selectedSpec.secIds.length > 0
+    ? selectedSpec.secIds.filter(sid => String(sections[sid] ?? '').trim()).length
+    : Object.values(sections).filter(v => String(v ?? '').trim()).length;
+
   const tplPropertyLabels = useMemo(() => {
     const tpl = selected ? tplMap[selected.template_id] : undefined;
     const payload = (tpl?.payload || {}) as any;
@@ -701,7 +715,7 @@ export function KnowledgeData() {
             {Object.keys(properties).length > 0 && (
               <div style={{ marginBottom: 24 }}>
                 <Typography.Title level={5} style={{ margin: '0 0 12px' }}>
-                  模板属性 <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>（已填充 {Object.values(properties).filter(v => String(v ?? '').trim()).length}/{Object.keys(properties).length} 项，可编辑）</Typography.Text>
+                  模板属性 <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>（已填充 {selectedPropFilled}/{selectedPropTotal} 项，可编辑）</Typography.Text>
                 </Typography.Title>
                 <Form layout="vertical" form={propForm}>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
@@ -722,7 +736,9 @@ export function KnowledgeData() {
 
             {/* Catalog sections (editable) */}
             <div>
-              <Typography.Title level={5} style={{ margin: '0 0 12px' }}>结构化内容</Typography.Title>
+              <Typography.Title level={5} style={{ margin: '0 0 12px' }}>
+                结构化内容 <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>（已填充 {selectedSecFilled}/{selectedSecTotal} 章节，可编辑）</Typography.Text>
+              </Typography.Title>
               <Form layout="vertical" form={form}>
                 <Form.Item name="title" label={<span style={{ fontWeight: 600 }}>条目标题</span>} rules={[{ required: true, message: '请输入条目标题' }]}>
                   <Input style={{ borderRadius: 8 }} />
