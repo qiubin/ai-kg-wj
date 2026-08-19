@@ -202,9 +202,22 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(data["knowledge_items"]), 1)
             item = data["knowledge_items"][0]
             self.assertEqual(item["content"]["content"]["symptom"], "多饮、多尿")
-            # Graph rows are active directly upon extraction.
-            self.assertTrue(any(node["name"] == "糖尿病" for node in data["kg_nodes"]))
-            self.assertTrue(any(rel["relation_type"] == "RECOMMEND_DRUG" for rel in data["kg_relationships"]))
+            # Review gate: extraction lands as pending; nothing is active yet.
+            self.assertEqual(item["status"], "pending")
+            self.assertEqual(data["kg_nodes"], [])
+            self.assertTrue(any(node["name"] == "糖尿病" for node in data["kg_pending_nodes"]))
+            self.assertTrue(any(rel["relation_type"] == "RECOMMEND_DRUG" for rel in data["kg_pending_relationships"]))
+
+            # Approve both knowledge and graph; only then rows become active.
+            approved_k = service.approve_pending_knowledge(doc_id)
+            self.assertGreaterEqual(approved_k["approved_items"], 1)
+            approved_g = await service.approve_pending_graph(doc_id)
+            self.assertGreaterEqual(approved_g["approved_nodes"], 4)
+
+            data2 = service.list_generated()
+            self.assertEqual(data2["knowledge_items"][0]["status"], "active")
+            self.assertTrue(any(node["name"] == "糖尿病" for node in data2["kg_nodes"]))
+            self.assertTrue(any(rel["relation_type"] == "RECOMMEND_DRUG" for rel in data2["kg_relationships"]))
 
     async def test_extract_without_llm_config_raises(self):
         """Extraction must fail loudly when no LLM API is configured — no regex fallback."""

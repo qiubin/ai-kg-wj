@@ -343,22 +343,23 @@ class BusinessSyncServiceTest(unittest.TestCase):
     def test_sync_graph_all_nodes_and_relationships(self):
         with tempfile.TemporaryDirectory() as tmp:
             db, service = self.make_service(tmp)
-            # In seed: n-1, n-2, n-3 (3 nodes), r-1 (1 relation)
-            fake = FakeOracleConn([None, None, None, None])  # 3 nodes + 1 rel
+            # In seed: n-1, n-2 active + n-3 pending (审核闸门：pending 不同步), r-1 (1 relation)
+            fake = FakeOracleConn([None, None, None])  # 2 active nodes + 1 rel
             with patch.object(service, "_connect", return_value=fake):
                 result = service.sync_graph()
             self.assertEqual(result["status"], "success")
-            self.assertEqual(result["inserted_nodes"], 3)
+            self.assertEqual(result["inserted_nodes"], 2)
             self.assertEqual(result["inserted_relationships"], 1)
             self.assertEqual(fake.commits, 1)
 
             inserts = [(sql, p) for sql, p in fake.cursor_obj.executed
                        if sql.startswith("INSERT INTO zycdss.neo4j_node")]
-            self.assertEqual(len(inserts), 3)
+            self.assertEqual(len(inserts), 2)
             labels = {p[1] for _, p in inserts}
             self.assertEqual(labels, {"Disease", "Symptom"})
             names = {p[2] for _, p in inserts}
-            self.assertEqual(names, {"糖尿病", "多饮", "待审核症状"})
+            self.assertEqual(names, {"糖尿病", "多饮"})
+            self.assertNotIn("待审核症状", names)
 
             # PROPERTIES CLOB 带 name 与 spellShort
             disease_row = next(p for _, p in inserts if p[1] == "Disease")
@@ -372,17 +373,45 @@ class BusinessSyncServiceTest(unittest.TestCase):
                 if sql.startswith("INSERT INTO zycdss.neo4j_relationship")
             )
             self.assertEqual(rel_params[1], "HAS_SYMPTOM")   # LABEL
-            self.assertEqual(rel_params[2], "症状")          # NAME
+            self.assertEqual(rel_params[2], "症状")          # NAME (Chinese)
+
+    def test_sync_graph_translates_english_relation_to_chinese_name(self):
+        """When kg_relationships has English relation_name (e.g. has_medication), sync writes Chinese into neo4j_relationship.NAME."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+            with db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("n-med-1", "doc-1", "Medication", "二甲双胍", "", "{}", "active", NOW, NOW),
+                )
+                conn.execute(
+                    "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
+                    "relation_type, relation_name, properties_json, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("r-med-1", "doc-1", "n-1", "糖尿病", "n-med-1", "二甲双胍", "has_medication", "has_medication", "{}", "active", NOW, NOW),
+                )
+            fake = FakeOracleConn([None, None, None])
+            with patch.object(service, "_connect", return_value=fake):
+                result = service.sync_graph(node_ids=["n-1"])
+
+            self.assertEqual(result["status"], "success")
+            rel_inserts = [p for sql, p in fake.cursor_obj.executed
+                           if sql.startswith("INSERT INTO zycdss.neo4j_relationship")]
+            med_rel = next(p for p in rel_inserts if p[1] == "has_medication")
+            self.assertEqual(med_rel[1], "has_medication")   # LABEL
+            self.assertEqual(med_rel[2], "推荐药物")          # NAME in Chinese!
 
     def test_sync_graph_reuses_existing_node_and_rel(self):
         with tempfile.TemporaryDirectory() as tmp:
             db, service = self.make_service(tmp)
             # n-1 命中已有业务节点(111)，n-2 未命中 -> 插入；r-1 命中已有关系(999)
-            fake = FakeOracleConn([("111",), None, None, ("999",)])
+            # （n-3 为 pending，审核闸门拦截，不参与同步）
+            fake = FakeOracleConn([("111",), None, ("999",)])
             with patch.object(service, "_connect", return_value=fake):
                 result = service.sync_graph()
             self.assertEqual(result["updated_nodes"], 1)
-            self.assertEqual(result["inserted_nodes"], 2)
+            self.assertEqual(result["inserted_nodes"], 1)
             self.assertEqual(result["updated_relationships"], 1)
             self.assertEqual(result["inserted_relationships"], 0)
             rel_updates = [p for sql, p in fake.cursor_obj.executed
@@ -394,9 +423,9 @@ class BusinessSyncServiceTest(unittest.TestCase):
             db, service = self.make_service(tmp)
             with patch.object(service, "_connect", side_effect=AssertionError("should not connect")):
                 result = service.sync_graph(dry_run=True)
-            self.assertEqual(result["inserted_nodes"], 3)
+            self.assertEqual(result["inserted_nodes"], 2)
             self.assertEqual(result["total_relationships"], 1)
-            self.assertEqual(len(result["preview"]["nodes"]), 3)
+            self.assertEqual(len(result["preview"]["nodes"]), 2)
 
     def test_sync_knowledge_doc_scope(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -46,13 +46,14 @@ DEFAULT_GRAPH_SYSTEM = (
 DEFAULT_GRAPH_INSTRUCTION = (
     "从下方文档中提取实体和关系，严格按 JSON 格式返回。\n\n"
     "返回结构（注意：外层只有一层花括号）：\n"
-    '{"nodes": [{"label": "<实体类型>", "name": "<实体名称>"}], '
+    '{"nodes": [{"label": "<实体类型>", "name": "<实体名称>", "properties": {"<属性编码>": "<属性值>"}}], '
     '"relationships": [{"start": "<起始实体名>", "type": "<关系类型>", "end": "<目标实体名>"}]}\n\n'
     "要求：\n"
     "- label 必须使用实体类型定义中括号内的英文编码（如 Disease），禁止使用中文名称（如 疾病）\n"
     "- type 必须使用关系类型定义中括号内的英文编码（如 HAS_SYMPTOM），禁止使用中文名称（如 症状）\n"
     "- relationships 中的 start/end 必须是 nodes 中已列出的实体名称\n"
     "- 不要提取文档中未明确提及的实体或关系\n"
+    "- properties 只使用实体类型定义中列出的属性编码，只填原文中明确出现的信息，找不到的一律留空字符串，禁止编造\n"
 )
 
 DEFAULT_RULE_SOURCE_SYSTEM = (
@@ -383,6 +384,12 @@ class PromptService:
         if not node_classes:
             return ""
 
+        # Platform-managed fields the LLM must never output.
+        system_props = {
+            "id", "code", "name", "entityType", "status", "schema_version",
+            "source", "valid_from", "valid_to", "display_name",
+        }
+
         lines = ["实体类型定义："]
         for nc in node_classes:
             code = nc.get("classCode") or nc.get("class_code") or nc.get("code") or ""
@@ -395,6 +402,15 @@ class PromptService:
                 line += f"：{definition}"
             if examples:
                 line += f"。例如：{examples}"
+            extractable = []
+            for p in nc.get("properties") or []:
+                prop_code = str(p.get("code") or p.get("id") or "")
+                if not prop_code or prop_code in system_props:
+                    continue
+                prop_label = p.get("label") or p.get("name") or prop_code
+                extractable.append(f"{prop_label}({prop_code})")
+            if extractable:
+                line += "。可填属性：" + "、".join(extractable[:15])
             lines.append(line)
 
         return "\n".join(lines)

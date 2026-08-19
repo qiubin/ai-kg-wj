@@ -538,10 +538,9 @@ export function GraphData() {
     },
   ];
 
-  // Stats cards with business sync context
   const syncedNodesCount = useMemo(() => {
-    return allNodes.filter(n => n.is_synced).length || syncStats.synced_nodes_count || 0;
-  }, [allNodes, syncStats]);
+    return allNodes.filter(n => n.is_synced).length;
+  }, [allNodes]);
 
   const stats = [
     { title: '图谱节点总数', value: allNodes.length, color: '#16A34A', icon: <NodeIndexOutlined /> },

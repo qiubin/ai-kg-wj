@@ -16,6 +16,7 @@ from app.schemas.knowledge import (
     KgRelationshipCreate,
     KgRelationshipUpdate,
     KnowledgeItemUpdate,
+    KnowledgeReviewRequest,
     KnowledgeSyncRequest,
     KnowledgeSyncResponse,
     RuleSourceBackfillRequest,
@@ -136,6 +137,18 @@ def reject_graph(payload: GraphReviewRequest, service: KnowledgeCenterService = 
     return service.reject_pending_graph(payload.doc_id, payload.node_ids)
 
 
+@router.post("/items/approve")
+def approve_knowledge(payload: KnowledgeReviewRequest, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):
+    """Approve pending knowledge items (per doc, optionally per item ids)."""
+    return service.approve_pending_knowledge(payload.doc_id, payload.item_ids)
+
+
+@router.post("/items/reject")
+def reject_knowledge(payload: KnowledgeReviewRequest, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):
+    """Discard pending knowledge items (per doc, optionally per item ids)."""
+    return service.reject_pending_knowledge(payload.doc_id, payload.item_ids)
+
+
 @router.post("/rules/source-backfill", response_model=RuleSourceBackfillResponse)
 async def rule_source_backfill(
     payload: RuleSourceBackfillRequest,
@@ -147,6 +160,7 @@ async def rule_source_backfill(
             doc_id=payload.doc_id,
             rule_ids=payload.rule_ids,
             class_id=payload.class_id,
+            overwrite=payload.overwrite,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

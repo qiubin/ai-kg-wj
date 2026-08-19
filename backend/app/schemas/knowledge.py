@@ -68,10 +68,16 @@ class GraphReviewRequest(BaseModel):
     node_ids: list[str] | None = None  # If None, applies to all pending for the doc.
 
 
+class KnowledgeReviewRequest(BaseModel):
+    doc_id: str
+    item_ids: list[str] | None = None  # If None, applies to all pending for the doc.
+
+
 class RuleSourceBackfillRequest(BaseModel):
     doc_id: str
     rule_ids: list[str] | None = None
     class_id: str | None = None
+    overwrite: bool = False
 
 
 class RuleSourceBackfillResponse(BaseModel):

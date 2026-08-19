@@ -120,6 +120,31 @@ def compile_graph_schema(
     if rels:
         rel_props["type"]["enum"] = rels
 
+    # Node attributes: union of extractable property codes declared by every
+    # node class (platform-managed identity/lifecycle fields are excluded).
+    # Optional per node — the model fills only what the source text supports.
+    system_props = {
+        "id", "code", "name", "entityType", "status", "schema_version",
+        "source", "valid_from", "valid_to", "display_name",
+    }
+    prop_union: dict[str, Any] = {}
+    for nc in node_classes:
+        for p in nc.get("properties") or []:
+            prop_code = str(p.get("code") or p.get("id") or "")
+            if not prop_code or prop_code in system_props:
+                continue
+            prop_union.setdefault(prop_code, {
+                "type": "string",
+                "description": str(p.get("label") or p.get("name") or prop_code) + "，原文没有则留空",
+            })
+    if prop_union:
+        node_props["properties"] = {
+            "type": "object",
+            "properties": prop_union,
+            "additionalProperties": False,
+            "description": "实体属性，只填原文中明确出现的信息，找不到留空字符串",
+        }
+
     schema = {
         "type": "object",
         "properties": {

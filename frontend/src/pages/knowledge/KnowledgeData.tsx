@@ -40,6 +40,8 @@ import {
   listKnowledgeTemplates,
   syncKnowledgeToBusiness,
   updateKnowledgeItem,
+  approveKnowledgeItems,
+  rejectKnowledgeItems,
   KnowledgeSyncResult,
   KnowledgeTemplate,
 } from '../../api/knowledge';
@@ -47,6 +49,15 @@ import { listDocuments } from '../../api/documents';
 import type { DocumentItem } from '../../types';
 
 const formatTime = (v?: string) => (v ? new Date(v).toLocaleString('zh-CN', { hour12: false }) : '—');
+
+// 质量标记 -> 可读文案（L1 自动门禁产出的可疑原因）
+const QUALITY_FLAG_LABELS: Record<string, string> = {
+  low_fill: '字段填充率过低',
+  doc_level_fallback: '疑似文档级兜底（标题=文档名，未按实体拆分）',
+  select_out_of_dict: '枚举字段取值不在字典内',
+  props_empty: '模板声明的属性全部为空',
+  label_not_in_template: '实体类型不在图谱模板声明内',
+};
 
 export function KnowledgeData() {
   const [items, setItems] = useState<any[]>([]);
@@ -110,8 +121,8 @@ export function KnowledgeData() {
   const tplMap = useMemo(() => Object.fromEntries(templates.map(t => [t.id, t])), [templates]);
 
   const syncedCount = useMemo(() => {
-    return items.filter(it => it.is_synced).length || syncStats.synced_knowledge_count || 0;
-  }, [items, syncStats]);
+    return items.filter(it => it.is_synced).length;
+  }, [items]);
 
   const filtered = useMemo(() => {
     return items.filter(it => {
@@ -195,6 +206,25 @@ export function KnowledgeData() {
       setSelectedRowKeys(prev => prev.filter(k => k !== item.id));
     } catch (err: any) {
       message.error(`删除失败：${err?.response?.data?.detail || err?.message || err}`);
+    }
+  }
+
+  // 审核：通过/拒绝待审核知识条目
+  async function handleReview(item: any, action: 'approve' | 'reject') {
+    try {
+      if (action === 'approve') {
+        const res = await approveKnowledgeItems(item.doc_id, [item.id]);
+        message.success(`已通过「${item.title}」（${res.approved_items} 条）`);
+        setItems(prev => prev.map(it => (it.id === item.id ? { ...it, status: 'active' } : it)));
+      } else {
+        const res = await rejectKnowledgeItems(item.doc_id, [item.id]);
+        message.success(`已拒绝并删除「${item.title}」（含 ${res.deleted_sections} 个段落）`);
+        setItems(prev => prev.filter(x => x.id !== item.id));
+        setSelectedRowKeys(prev => prev.filter(k => k !== item.id));
+        setDrawerOpen(false);
+      }
+    } catch (err: any) {
+      message.error(`审核失败：${err?.response?.data?.detail || err?.message || err}`);
     }
   }
 
@@ -328,6 +358,31 @@ export function KnowledgeData() {
         ),
     },
     {
+      title: '审核状态',
+      width: 130,
+      render: (_: any, r: any) => {
+        const flags: string[] = Array.isArray(r.quality_flags)
+          ? r.quality_flags
+          : (() => { try { return JSON.parse(r.quality_flags || '[]'); } catch { return []; } })();
+        const flagText = flags.map(f => QUALITY_FLAG_LABELS[f] || f).join('；');
+        const score = typeof r.quality_score === 'number' ? Math.round(r.quality_score * 100) : null;
+        if (r.status === 'pending') {
+          return (
+            <Tooltip title={flagText ? `质量分 ${score ?? '—'}% · ${flagText}` : `质量分 ${score ?? '—'}%`}>
+              <Tag color="orange" bordered={false} style={{ borderRadius: 99 }}>
+                待审核{score !== null ? ` ${score}%` : ''}
+              </Tag>
+            </Tooltip>
+          );
+        }
+        return (
+          <Tooltip title={flagText || undefined}>
+            <Tag color="green" bordered={false} style={{ borderRadius: 99 }}>已通过</Tag>
+          </Tooltip>
+        );
+      },
+    },
+    {
       title: '同步状态',
       width: 105,
       render: (_: any, r: any) =>
@@ -352,6 +407,26 @@ export function KnowledgeData() {
           <Button type="link" size="small" icon={<EditOutlined />} onClick={(e) => { e.stopPropagation(); openDetail(record); }}>
             详情
           </Button>
+          {record.status === 'pending' && (
+            <>
+              <Button type="link" size="small" style={{ color: '#16A34A' }} onClick={(e) => { e.stopPropagation(); handleReview(record, 'approve'); }}>
+                通过
+              </Button>
+              <Popconfirm
+                title={`拒绝并删除「${record.title}」？`}
+                description="拒绝后该条目及其段落将被移除，不可恢复"
+                okText="拒绝"
+                okType="danger"
+                cancelText="取消"
+                onConfirm={(e) => { e?.stopPropagation?.(); handleReview(record, 'reject'); }}
+                onCancel={(e) => e?.stopPropagation?.()}
+              >
+                <Button type="link" size="small" danger onClick={(e) => e.stopPropagation()}>
+                  拒绝
+                </Button>
+              </Popconfirm>
+            </>
+          )}
           <Popconfirm
             title={`同步「${record.title}」到业务库？`}
             description="将单条写入 zycdss.k_knowledge（幂等更新）"

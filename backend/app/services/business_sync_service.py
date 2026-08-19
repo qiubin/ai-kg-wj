@@ -436,16 +436,16 @@ class BusinessSyncService:
             if item_ids:
                 placeholders = ",".join("?" * len(item_ids))
                 rows = conn.execute(
-                    f"SELECT * FROM knowledge_items WHERE id IN ({placeholders})",
+                    f"SELECT * FROM knowledge_items WHERE status = 'active' AND id IN ({placeholders})",
                     list(item_ids),
                 ).fetchall()
             elif doc_id:
                 rows = conn.execute(
-                    "SELECT * FROM knowledge_items WHERE doc_id = ? ORDER BY created_at", (doc_id,)
+                    "SELECT * FROM knowledge_items WHERE status = 'active' AND doc_id = ? ORDER BY created_at", (doc_id,)
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM knowledge_items ORDER BY created_at"
+                    "SELECT * FROM knowledge_items WHERE status = 'active' ORDER BY created_at"
                 ).fetchall()
             items = []
             for row in rows:
@@ -737,7 +737,7 @@ class BusinessSyncService:
             if node_ids:
                 placeholders = ",".join("?" * len(node_ids))
                 head_rows = conn.execute(
-                    f"SELECT * FROM kg_nodes WHERE id IN ({placeholders})",
+                    f"SELECT * FROM kg_nodes WHERE status = 'active' AND id IN ({placeholders})",
                     list(node_ids),
                 ).fetchall()
                 nodes = [dict(r) for r in head_rows]
@@ -757,12 +757,16 @@ class BusinessSyncService:
                     curr_names = [n["name"] for n in curr_nodes if n.get("name")]
 
                     ph_ids = ",".join("?" * len(curr_ids))
-                    sql = f"SELECT * FROM kg_relationships WHERE start_node_id IN ({ph_ids})"
+                    sql = (
+                        f"SELECT * FROM kg_relationships WHERE status = 'active' "
+                        f"AND (start_node_id IN ({ph_ids})"
+                    )
                     params = list(curr_ids)
                     if curr_names:
                         ph_names = ",".join("?" * len(curr_names))
                         sql += f" OR start_node_name IN ({ph_names})"
                         params += list(curr_names)
+                    sql += ")"
 
                     rel_rows = conn.execute(sql, params).fetchall()
                     for r in rel_rows:
@@ -788,9 +792,9 @@ class BusinessSyncService:
                         else:
                             extra = None
                             if eid:
-                                extra = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (eid,)).fetchone()
+                                extra = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active' AND id = ?", (eid,)).fetchone()
                             if not extra and ename:
-                                extra = conn.execute("SELECT * FROM kg_nodes WHERE name = ? LIMIT 1", (ename,)).fetchone()
+                                extra = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active' AND name = ? LIMIT 1", (ename,)).fetchone()
                             if extra is not None:
                                 target_node = dict(extra)
 
@@ -820,12 +824,12 @@ class BusinessSyncService:
 
             elif doc_id:
                 node_rows = conn.execute(
-                    "SELECT * FROM kg_nodes WHERE doc_id = ?", (doc_id,)
+                    "SELECT * FROM kg_nodes WHERE status = 'active' AND doc_id = ?", (doc_id,)
                 ).fetchall()
                 nodes = [dict(r) for r in node_rows]
                 node_by_id = {n["id"]: n for n in nodes}
                 rel_rows = conn.execute(
-                    "SELECT * FROM kg_relationships WHERE doc_id = ?", (doc_id,)
+                    "SELECT * FROM kg_relationships WHERE status = 'active' AND doc_id = ?", (doc_id,)
                 ).fetchall()
                 rels = []
                 for r in rel_rows:
@@ -842,9 +846,9 @@ class BusinessSyncService:
                             continue
                         extra = None
                         if eid:
-                            extra = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (eid,)).fetchone()
+                            extra = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active' AND id = ?", (eid,)).fetchone()
                         if not extra and ename:
-                            extra = conn.execute("SELECT * FROM kg_nodes WHERE name = ? LIMIT 1", (ename,)).fetchone()
+                            extra = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active' AND name = ? LIMIT 1", (ename,)).fetchone()
                         if extra is not None:
                             node = dict(extra)
                             node_by_id[node["id"]] = node
@@ -855,10 +859,10 @@ class BusinessSyncService:
                 return nodes, rels
 
             else:
-                node_rows = conn.execute("SELECT * FROM kg_nodes").fetchall()
+                node_rows = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active'").fetchall()
                 nodes = [dict(r) for r in node_rows]
                 node_by_id = {n["id"]: n for n in nodes}
-                rel_rows = conn.execute("SELECT * FROM kg_relationships").fetchall()
+                rel_rows = conn.execute("SELECT * FROM kg_relationships WHERE status = 'active'").fetchall()
                 rels = []
                 for r in rel_rows:
                     rel = dict(r)

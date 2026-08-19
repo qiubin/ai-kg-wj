@@ -710,6 +710,9 @@ class KnowledgeCenterService:
                     knowledge_type TEXT NOT NULL,
                     template_id TEXT,
                     content_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    quality_score REAL NOT NULL DEFAULT 1.0,
+                    quality_flags TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -811,6 +814,24 @@ class KnowledgeCenterService:
             for table in ("kg_nodes", "kg_relationships"):
                 conn.execute(f"UPDATE {table} SET status='active' WHERE status IS NULL OR status=''")
 
+            # Review-gate migration: knowledge items and graph nodes gain a
+            # review status + quality scoring. Legacy rows stay 'active' so
+            # previously approved data keeps working; new extractions land as
+            # 'pending' and must pass review before business sync.
+            ki_cols = {row["name"] for row in conn.execute("PRAGMA table_info(knowledge_items)").fetchall()}
+            if "status" not in ki_cols:
+                conn.execute("ALTER TABLE knowledge_items ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+            if "quality_score" not in ki_cols:
+                conn.execute("ALTER TABLE knowledge_items ADD COLUMN quality_score REAL NOT NULL DEFAULT 1.0")
+            if "quality_flags" not in ki_cols:
+                conn.execute("ALTER TABLE knowledge_items ADD COLUMN quality_flags TEXT NOT NULL DEFAULT '[]'")
+            for table in ("kg_nodes", "kg_relationships"):
+                cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "quality_score" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN quality_score REAL NOT NULL DEFAULT 1.0")
+                if "quality_flags" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN quality_flags TEXT NOT NULL DEFAULT '[]'")
+                    
             # knowledge_extraction_jobs may predate knowledge_type (background
             # task orchestration); add it idempotently.
             job_cols = {row["name"] for row in conn.execute("PRAGMA table_info(knowledge_extraction_jobs)").fetchall()}
@@ -1923,6 +1944,97 @@ class KnowledgeCenterService:
                     merged_content[k] = v
         return {"properties": merged_props, "content": merged_content}
 
+    # ── L1 quality gate (review filtering) ──
+
+    # Node-class property codes managed by the platform itself (identity /
+    # lifecycle fields); the LLM never fills them, so they are excluded from
+    # completeness scoring and from the extraction schema.
+    GRAPH_NODE_SYSTEM_PROPS = {
+        "id", "code", "name", "entityType", "status", "schema_version",
+        "source", "valid_from", "valid_to", "display_name",
+    }
+
+    @staticmethod
+    def _class_expected_props(
+        node_classes: list[dict[str, Any]],
+    ) -> dict[str, list[str]]:
+        """label -> extractable property codes declared by the template."""
+        expected: dict[str, list[str]] = {}
+        for nc in node_classes or []:
+            label = str(nc.get("classCode") or nc.get("code") or nc.get("label") or "")
+            if not label:
+                continue
+            codes: list[str] = []
+            for p in nc.get("properties") or []:
+                code = str(p.get("code") or p.get("id") or "")
+                if code and code not in KnowledgeCenterService.GRAPH_NODE_SYSTEM_PROPS:
+                    codes.append(code)
+            expected[label] = codes
+        return expected
+
+    def _graph_node_quality(
+        self,
+        label: str,
+        props: dict[str, Any],
+        expected_map: dict[str, list[str]],
+    ) -> tuple[float, list[str]]:
+        """Score one graph node: fill rate over template-declared properties
+        plus suspicion flags for the review queue."""
+        flags: list[str] = []
+        expected = expected_map.get(label)
+        if expected is None:
+            # Label not declared by the graph template (cross-class output).
+            return 0.5, ["label_not_in_template"]
+        if not expected:
+            return 1.0, flags
+        filled = sum(
+            1 for code in expected if str((props or {}).get(code) or "").strip()
+        )
+        score = round(filled / len(expected), 3)
+        if filled == 0:
+            flags.append("props_empty")
+        elif score < 0.3:
+            flags.append("low_fill")
+        return score, flags
+
+    def _knowledge_quality(
+        self,
+        spec: dict[str, Any],
+        title: str,
+        doc_title: str,
+        props: dict[str, Any],
+        content: dict[str, Any],
+    ) -> tuple[float, list[str]]:
+        """Score one knowledge item: average fill rate of template-declared
+        properties and catalog sections, plus suspicion flags."""
+        flags: list[str] = []
+        properties = spec.get("properties") or []
+        catalog = spec.get("catalog") or []
+        prop_ids = [str(p.get("id") or "") for p in properties if p.get("id")]
+        section_ids = [str(c.get("id") or "") for c in catalog if c.get("id")]
+        rates: list[float] = []
+        if prop_ids:
+            rates.append(sum(1 for pid in prop_ids if str((props or {}).get(pid) or "").strip()) / len(prop_ids))
+        if section_ids:
+            rates.append(sum(1 for sid in section_ids if str((content or {}).get(sid) or "").strip()) / len(section_ids))
+        score = round(sum(rates) / len(rates), 3) if rates else 1.0
+        if score < 0.3:
+            flags.append("low_fill")
+        # A document-level record titled exactly like the source document is
+        # usually a template without item_key falling back to whole-doc fill.
+        item_key = str(spec.get("item_key") or "").strip()
+        if not item_key and doc_title and str(title or "").strip() == str(doc_title).strip():
+            flags.append("doc_level_fallback")
+        for p in properties:
+            if str(p.get("type") or "") != "select":
+                continue
+            if str(p.get("dictName") or "") == "YES_NOT_DICT":
+                val = str((props or {}).get(str(p.get("id") or "")) or "").strip()
+                if val and val not in ("是", "否"):
+                    flags.append("select_out_of_dict")
+                    break
+        return score, flags
+
     def _persist_knowledge(
         self, doc_id: str, title: str, knowledge_type: str, template_id: str,
         spec: dict[str, Any], parsed: dict[str, Any],
@@ -1952,16 +2064,21 @@ class KnowledgeCenterService:
                 })
 
         now = utc_now()
+        quality_score, quality_flags = self._knowledge_quality(
+            spec, title, title, clean_props, clean_content
+        )
         with self.db.connect() as conn:
             conn.execute("DELETE FROM knowledge_items WHERE doc_id = ?", (doc_id,))
             content_json = {"properties": clean_props, "catalog": catalog, "content": clean_content}
             if parsed.get("document_meta"):
                 content_json["document_meta"] = parsed["document_meta"]
             conn.execute(
-                "INSERT INTO knowledge_items(id, doc_id, title, knowledge_type, template_id, content_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO knowledge_items(id, doc_id, title, knowledge_type, template_id, content_json, "
+                "status, quality_score, quality_flags, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (knowledge_id, doc_id, title, knowledge_type, template_id,
                  self.db.json_dumps(content_json),
+                 "pending", quality_score, self.db.json_dumps(quality_flags),
                  now, now),
             )
             for section in sections:
@@ -2008,6 +2125,10 @@ class KnowledgeCenterService:
                 clean_props = item.get("properties") or {}
                 clean_content = item.get("content") or {}
                 item_key_value = str(item.get("item_key_value") or "").strip()
+                item_title = item_key_value or title
+                quality_score, quality_flags = self._knowledge_quality(
+                    spec, item_title, title, clean_props, clean_content
+                )
 
                 content_json: dict[str, Any] = {
                     "properties": clean_props,
@@ -2028,10 +2149,14 @@ class KnowledgeCenterService:
                     ).fetchone()
                 if existing:
                     knowledge_id = existing["id"]
+                    # Re-extracted content must be re-reviewed before it can be
+                    # synced to the business DB again.
                     conn.execute(
-                        "UPDATE knowledge_items SET title = ?, content_json = ?, updated_at = ? "
+                        "UPDATE knowledge_items SET title = ?, content_json = ?, status = 'pending', "
+                        "quality_score = ?, quality_flags = ?, updated_at = ? "
                         "WHERE id = ?",
-                        (item_key_value or title, self.db.json_dumps(content_json), now, knowledge_id),
+                        (item_title, self.db.json_dumps(content_json),
+                         quality_score, self.db.json_dumps(quality_flags), now, knowledge_id),
                     )
                     conn.execute(
                         "DELETE FROM knowledge_sections WHERE knowledge_id = ?", (knowledge_id,)
@@ -2039,10 +2164,12 @@ class KnowledgeCenterService:
                 else:
                     knowledge_id = f"knowledge_{uuid.uuid4().hex[:12]}"
                     conn.execute(
-                        "INSERT INTO knowledge_items(id, doc_id, title, knowledge_type, template_id, content_json, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (knowledge_id, doc_id, item_key_value or title, knowledge_type,
-                         template_id, self.db.json_dumps(content_json), now, now),
+                        "INSERT INTO knowledge_items(id, doc_id, title, knowledge_type, template_id, content_json, "
+                        "status, quality_score, quality_flags, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (knowledge_id, doc_id, item_title, knowledge_type,
+                         template_id, self.db.json_dumps(content_json),
+                         "pending", quality_score, self.db.json_dumps(quality_flags), now, now),
                     )
 
                 for i, sid in enumerate(section_ids):
@@ -2398,35 +2525,44 @@ class KnowledgeCenterService:
         relationships = []
         now = utc_now()
         node_map: dict[str, str] = {}
+        expected_map = self._class_expected_props(node_classes or [])
 
         with self.db.connect() as conn:
-            # Incremental upsert: pending rows from previous runs are updated in
-            # place (retry only re-runs failed segments), active rows are never
-            # touched.
+            # Review gate: extracted rows land as pending and only become
+            # active through approve_pending_graph. Pending rows from previous
+            # runs are updated in place (retry only re-runs failed segments);
+            # active (approved) rows are never touched.
             for n in (parsed.get("nodes") or []):
                 label = str(n.get("label", ""))
                 name = str(n.get("name", ""))
                 if not name:
                     continue
+                props = n.get("properties", {}) or {}
+                quality_score, quality_flags = self._graph_node_quality(label, props, expected_map)
                 existing = conn.execute(
-                    "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ?",
+                    "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ? "
+                    "AND status = 'pending'",
                     (doc_id, label, name),
                 ).fetchone()
                 if existing:
                     nid = existing["id"]
                     conn.execute(
-                        "UPDATE kg_nodes SET properties_json = ?, status = 'active', updated_at = ? WHERE id = ?",
-                        (self.db.json_dumps(n.get("properties", {})), now, nid),
+                        "UPDATE kg_nodes SET properties_json = ?, quality_score = ?, quality_flags = ?, updated_at = ? WHERE id = ?",
+                        (self.db.json_dumps(props), quality_score, self.db.json_dumps(quality_flags), now, nid),
                     )
                 else:
                     nid = f"kg_node_{uuid.uuid4().hex[:12]}"
                     conn.execute(
-                        "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (nid, doc_id, label, name, "", self.db.json_dumps(n.get("properties", {})), "active", now, now),
+                        "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
+                        "quality_score, quality_flags, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (nid, doc_id, label, name, "", self.db.json_dumps(props), "pending",
+                         quality_score, self.db.json_dumps(quality_flags), now, now),
                     )
                 node_map[name] = nid
-                nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": "", "properties": n.get("properties", {}), "status": "active"})
+                nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": "",
+                              "properties": props, "status": "pending",
+                              "quality_score": quality_score, "quality_flags": quality_flags})
 
             for r in (parsed.get("relationships") or []):
                 start_name = str(r.get("start", ""))
@@ -2434,31 +2570,32 @@ class KnowledgeCenterService:
                 rel_type = str(r.get("type", ""))
                 start_id = node_map.get(start_name, "")
                 end_id = node_map.get(end_name, "")
+                rel_cn_name = resolve_relation_cn_name(r.get("relation_name"), rel_type)
                 existing = conn.execute(
                     "SELECT id FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
-                    "AND relation_type = ? AND end_node_name = ?",
+                    "AND relation_type = ? AND end_node_name = ? AND status = 'pending'",
                     (doc_id, start_name, rel_type, end_name),
                 ).fetchone()
                 if existing:
                     rid = existing["id"]
                     conn.execute(
                         "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
-                        "relation_name = ?, properties_json = ?, status = 'active', updated_at = ? WHERE id = ?",
-                        (start_id, end_id, rel_type, self.db.json_dumps(r.get("properties", {})), now, rid),
+                        "relation_name = ?, properties_json = ?, updated_at = ? WHERE id = ?",
+                        (start_id, end_id, rel_cn_name, self.db.json_dumps(r.get("properties", {})), now, rid),
                     )
                 else:
                     rid = f"kg_rel_{uuid.uuid4().hex[:12]}"
                     conn.execute(
                         "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_type,
-                         self.db.json_dumps(r.get("properties", {})), "active", now, now),
+                        (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_cn_name,
+                         self.db.json_dumps(r.get("properties", {})), "pending", now, now),
                     )
                 relationships.append({
                     "id": rid, "doc_id": doc_id, "start_node_id": start_id, "start_node_name": start_name,
                     "end_node_id": end_id, "end_node_name": end_name,
-                    "relation_type": rel_type, "relation_name": rel_type, "properties": r.get("properties", {}),
-                    "status": "active",
+                    "relation_type": rel_type, "relation_name": rel_cn_name, "properties": r.get("properties", {}),
+                    "status": "pending",
                 })
         return nodes, relationships
 
@@ -2607,6 +2744,55 @@ class KnowledgeCenterService:
             r = conn.execute("DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'pending'", (doc_id,)).rowcount or 0
         return {"deleted_nodes": int(n), "deleted_relationships": int(r)}
 
+    # ── knowledge review workflow ──
+
+    def approve_pending_knowledge(self, doc_id: str, item_ids: list[str] | None = None) -> dict[str, int]:
+        """Flip pending knowledge items of a doc to active (approved).
+
+        If `item_ids` is None, every pending item of the doc is approved.
+        Only approved (active) items may later be synced to the business DB.
+        """
+        now = utc_now()
+        with self.db.connect() as conn:
+            if item_ids:
+                placeholders = ",".join("?" * len(item_ids))
+                approved = conn.execute(
+                    f"UPDATE knowledge_items SET status = 'active', updated_at = ? "
+                    f"WHERE doc_id = ? AND status = 'pending' AND id IN ({placeholders})",
+                    (now, doc_id, *item_ids),
+                ).rowcount or 0
+            else:
+                approved = conn.execute(
+                    "UPDATE knowledge_items SET status = 'active', updated_at = ? "
+                    "WHERE doc_id = ? AND status = 'pending'",
+                    (now, doc_id),
+                ).rowcount or 0
+        return {"approved_items": int(approved)}
+
+    def reject_pending_knowledge(self, doc_id: str, item_ids: list[str] | None = None) -> dict[str, int]:
+        """Discard pending knowledge items (and their sections).
+
+        If `item_ids` is None, every pending item of the doc is removed.
+        Approved items are never touched.
+        """
+        with self.db.connect() as conn:
+            if item_ids:
+                placeholders = ",".join("?" * len(item_ids))
+                where = f"doc_id = ? AND status = 'pending' AND id IN ({placeholders})"
+                params: tuple[Any, ...] = (doc_id, *item_ids)
+            else:
+                where = "doc_id = ? AND status = 'pending'"
+                params = (doc_id,)
+            deleted_sections = conn.execute(
+                f"DELETE FROM knowledge_sections WHERE knowledge_id IN "
+                f"(SELECT id FROM knowledge_items WHERE {where})",
+                params,
+            ).rowcount or 0
+            deleted_items = conn.execute(
+                f"DELETE FROM knowledge_items WHERE {where}", params,
+            ).rowcount or 0
+        return {"deleted_items": int(deleted_items), "deleted_sections": int(deleted_sections)}
+
     # ── cascade & per-row delete ──
 
     def delete_document_cascade(self, doc_id: str) -> dict[str, int]:
@@ -2628,6 +2814,17 @@ class KnowledgeCenterService:
             rel_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM kg_relationships WHERE doc_id = ?", (doc_id,),
             ).fetchall()]
+            item_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM knowledge_items WHERE doc_id = ?", (doc_id,),
+            ).fetchall()]
+            all_deleted_local_ids = item_ids + node_ids + rel_ids
+            if all_deleted_local_ids:
+                ph = ",".join("?" * len(all_deleted_local_ids))
+                try:
+                    conn.execute(f"DELETE FROM business_sync_log WHERE local_id IN ({ph})", all_deleted_local_ids)
+                except Exception:
+                    pass
+
             d_sections = conn.execute(
                 "DELETE FROM knowledge_sections WHERE knowledge_id IN "
                 "(SELECT id FROM knowledge_items WHERE doc_id = ?)", (doc_id,),
@@ -2648,16 +2845,17 @@ class KnowledgeCenterService:
         }
 
     def delete_knowledge_item(self, item_id: str) -> dict[str, int]:
-        """Delete a single knowledge_item + its sections + section vector chunks.
-
-        Property chunks for this item become orphans (see `delete_document_cascade`).
-        """
+        """Delete a single knowledge_item + its sections + section vector chunks."""
         with self.db.connect() as conn:
             if not conn.execute("SELECT 1 FROM knowledge_items WHERE id = ?", (item_id,)).fetchone():
                 raise KeyError(f"Knowledge item not found: {item_id}")
             section_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM knowledge_sections WHERE knowledge_id = ?", (item_id,),
             ).fetchall()]
+            try:
+                conn.execute("DELETE FROM business_sync_log WHERE local_id = ? AND entity_type = 'knowledge'", (item_id,))
+            except Exception:
+                pass
             d_sections = conn.execute("DELETE FROM knowledge_sections WHERE knowledge_id = ?", (item_id,)).rowcount or 0
             d_items = conn.execute("DELETE FROM knowledge_items WHERE id = ?", (item_id,)).rowcount or 0
         deleted_vectors = self.vector_service.delete_by_ids(section_ids) if self.vector_service else 0
@@ -2671,6 +2869,12 @@ class KnowledgeCenterService:
             rel_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?", (node_id, node_id),
             ).fetchall()]
+            try:
+                all_ids = [node_id] + rel_ids
+                ph = ",".join("?" * len(all_ids))
+                conn.execute(f"DELETE FROM business_sync_log WHERE local_id IN ({ph})", all_ids)
+            except Exception:
+                pass
             d_rels = conn.execute(
                 "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?", (node_id, node_id),
             ).rowcount or 0
@@ -2682,6 +2886,10 @@ class KnowledgeCenterService:
         with self.db.connect() as conn:
             if not conn.execute("SELECT 1 FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone():
                 raise KeyError(f"KG relationship not found: {rel_id}")
+            try:
+                conn.execute("DELETE FROM business_sync_log WHERE local_id = ? AND entity_type = 'kg_relationship'", (rel_id,))
+            except Exception:
+                pass
             d = conn.execute("DELETE FROM kg_relationships WHERE id = ?", (rel_id,)).rowcount or 0
         deleted_vectors = self.vector_service.delete_by_ids([rel_id]) if self.vector_service else 0
         return {"deleted_kg_relationships": int(d), "deleted_vectors": int(deleted_vectors)}
@@ -2832,12 +3040,8 @@ class KnowledgeCenterService:
                 )
                 sync_rows = conn.execute("SELECT local_id, entity_type, synced_at FROM business_sync_log").fetchall()
                 sync_log_map = {(r["local_id"], r["entity_type"]): r["synced_at"] for r in sync_rows}
-                synced_knowledge_count = sum(1 for r in sync_rows if r["entity_type"] == "knowledge")
-                synced_nodes_count = sum(1 for r in sync_rows if r["entity_type"] == "kg_node")
-                synced_rels_count = sum(1 for r in sync_rows if r["entity_type"] == "kg_relationship")
             except Exception:
                 sync_log_map = {}
-                synced_knowledge_count = synced_nodes_count = synced_rels_count = 0
 
         for item in knowledge_items:
             content = self.db.json_loads(item.pop("content_json"), {})
@@ -2847,8 +3051,8 @@ class KnowledgeCenterService:
             content.setdefault("catalog", [])
             content.setdefault("content", {})
             item["content"] = content
-            item["is_synced"] = (item["id"], "knowledge") in sync_log_map
-            item["synced_at"] = sync_log_map.get((item["id"], "knowledge"))
+            item["is_synced"] = (item["id"], "knowledge") in sync_log_map or (item["id"], "knowledge_item") in sync_log_map
+            item["synced_at"] = sync_log_map.get((item["id"], "knowledge")) or sync_log_map.get((item["id"], "knowledge_item"))
         for node in (*active_nodes, *pending_nodes):
             node["properties"] = self.db.json_loads(node.pop("properties_json"), {})
             node["is_synced"] = (node["id"], "kg_node") in sync_log_map
@@ -2857,6 +3061,10 @@ class KnowledgeCenterService:
             rel["properties"] = self.db.json_loads(rel.pop("properties_json"), {})
             rel["is_synced"] = (rel["id"], "kg_relationship") in sync_log_map
             rel["synced_at"] = sync_log_map.get((rel["id"], "kg_relationship"))
+
+        synced_knowledge_count = sum(1 for item in knowledge_items if item.get("is_synced"))
+        synced_nodes_count = sum(1 for node in (*active_nodes, *pending_nodes) if node.get("is_synced"))
+        synced_rels_count = sum(1 for rel in (*active_rels, *pending_rels) if rel.get("is_synced"))
 
         return {
             "knowledge_items": knowledge_items,

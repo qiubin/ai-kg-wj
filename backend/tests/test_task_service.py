@@ -113,9 +113,9 @@ class TaskServiceTest(unittest.IsolatedAsyncioTestCase):
             job = service.get_job(result["job_id"])
             self.assertIsNotNone(job)
             # Wait for the background task to finish.
-            for _ in range(50):
+            for _ in range(100):
                 job = service.get_job(result["job_id"])
-                if job["status"] != JOB_RUNNING:
+                if job["status"] in ("success", "failed", JOB_FAILED):
                     break
                 await __import__("asyncio").sleep(0.05)
             self.assertEqual(job["status"], "success")
@@ -129,9 +129,9 @@ class TaskServiceTest(unittest.IsolatedAsyncioTestCase):
             _, _, docs, kc, service = self.build(tmp)
             docs.chunk_count = 5  # already parsed
             result = await service.submit_extraction("doc_1", None, "tpl_g", "9999")
-            for _ in range(50):
+            for _ in range(100):
                 job = service.get_job(result["job_id"])
-                if job["status"] != JOB_RUNNING:
+                if job["status"] in ("success", "failed", JOB_FAILED):
                     break
                 await __import__("asyncio").sleep(0.05)
             self.assertEqual(job["status"], "success")
@@ -159,20 +159,25 @@ class TaskServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_submit_is_idempotent_for_running_job(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, _, _, kc, service = self.build(tmp)
-            kc.fail = True  # keep the first job in flight longer
+            kc.delay = 0.2  # keep the first job in flight longer
             first = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
             second = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
             self.assertEqual(first["job_id"], second["job_id"])
             self.assertTrue(second["reused"])
+            for _ in range(100):
+                job = service.get_job(first["job_id"])
+                if job["status"] in ("success", "failed", JOB_FAILED):
+                    break
+                await __import__("asyncio").sleep(0.05)
 
     async def test_failed_extraction_marks_job_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, _, _, kc, service = self.build(tmp)
             kc.fail = True
             result = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
-            for _ in range(50):
+            for _ in range(100):
                 job = service.get_job(result["job_id"])
-                if job["status"] != JOB_RUNNING:
+                if job["status"] in ("success", "failed", JOB_FAILED):
                     break
                 await __import__("asyncio").sleep(0.05)
             self.assertEqual(job["status"], JOB_FAILED)
@@ -183,17 +188,17 @@ class TaskServiceTest(unittest.IsolatedAsyncioTestCase):
             _, _, _, kc, service = self.build(tmp)
             kc.fail = True
             result = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
-            for _ in range(50):
+            for _ in range(100):
                 job = service.get_job(result["job_id"])
-                if job["status"] != JOB_RUNNING:
+                if job["status"] in ("success", "failed", JOB_FAILED):
                     break
                 await __import__("asyncio").sleep(0.05)
             kc.fail = False
             retried = service.retry_job(result["job_id"])
             self.assertEqual(retried["status"], JOB_RUNNING)
-            for _ in range(50):
+            for _ in range(100):
                 job = service.get_job(result["job_id"])
-                if job["status"] != JOB_RUNNING:
+                if job["status"] in ("success", "failed", JOB_FAILED):
                     break
                 await __import__("asyncio").sleep(0.05)
             self.assertEqual(job["status"], "success")

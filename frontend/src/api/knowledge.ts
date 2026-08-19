@@ -101,6 +101,7 @@ export async function backfillRuleSources(payload: {
   doc_id: string;
   rule_ids?: string[];
   class_id?: string;
+  overwrite?: boolean;
 }) {
   const { data } = await api.post('/knowledge/rules/source-backfill', payload);
   return data;
@@ -113,6 +114,15 @@ export async function approveGraph(docId: string, nodeIds?: string[]) {
 export async function rejectGraph(docId: string, nodeIds?: string[]) {
   const { data } = await api.post('/knowledge/graph/reject', { doc_id: docId, node_ids: nodeIds });
   return data;
+}
+
+export async function approveKnowledgeItems(docId: string, itemIds?: string[]) {
+  const { data } = await api.post('/knowledge/items/approve', { doc_id: docId, item_ids: itemIds });
+  return data as { approved_items: number };
+}
+export async function rejectKnowledgeItems(docId: string, itemIds?: string[]) {
+  const { data } = await api.post('/knowledge/items/reject', { doc_id: docId, item_ids: itemIds });
+  return data as { deleted_items: number; deleted_sections: number };
 }
 
 export async function updateKnowledgeItem(itemId: string, payload: { title?: string; content?: Record<string, any> }) {

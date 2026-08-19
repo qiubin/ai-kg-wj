@@ -242,8 +242,16 @@ class RuleSourceService:
         doc_id: str,
         rule_ids: list[str] | None = None,
         class_id: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
-        """Backfill missing source fields of in-scope rules from the document."""
+        """Backfill missing source fields of in-scope rules from the document.
+
+        Args:
+            doc_id: Document ID.
+            rule_ids: Optional list of rule IDs.
+            class_id: Optional class ID.
+            overwrite: If True, extract and overwrite existing source fields when matched.
+        """
         # 1. Document: auto-parse when not parsed yet; sourceUrl = full URL of stored file.
         doc = self.document_service.get_document(doc_id)
         if doc.get("chunk_count", 0) == 0:
@@ -261,7 +269,7 @@ class RuleSourceService:
                 "field_counts": {f: 0 for f in SOURCE_FIELDS},
             }
 
-        # 3. Build anchors for result nodes with any missing source field.
+        # 3. Build anchors for result nodes (all nodes if overwrite=True, else only those with missing fields).
         anchors: list[dict[str, Any]] = []
         skip_count = 0
         failed: list[dict[str, str]] = []
@@ -273,16 +281,26 @@ class RuleSourceService:
             nodes = []
             for node in self._result_nodes(data):
                 nd = node.get("data") or {}
-                missing = [f for f in SOURCE_FIELDS if not str(nd.get(f) or "").strip()]
-                if missing:
+                if overwrite:
                     nodes.append(
                         {
                             "nodeId": node.get("id", ""),
                             "nodeName": node.get("name", ""),
                             "nodeValue": str((nd.get("value") or "")),
-                            "missingFields": missing,
+                            "missingFields": list(SOURCE_FIELDS),
                         }
                     )
+                else:
+                    missing = [f for f in SOURCE_FIELDS if not str(nd.get(f) or "").strip()]
+                    if missing:
+                        nodes.append(
+                            {
+                                "nodeId": node.get("id", ""),
+                                "nodeName": node.get("name", ""),
+                                "nodeValue": str((nd.get("value") or "")),
+                                "missingFields": missing,
+                            }
+                        )
             if not nodes:
                 skip_count += 1
                 continue
@@ -312,7 +330,7 @@ class RuleSourceService:
             logger.info("rule source backfill: batch %d..%d of %d", i, i + len(batch), len(anchors))
             extracted.update(await self._llm_extract_sources(batch, text, model))
 
-        # 5. Fill missing fields per rule and write back.
+        # 5. Fill fields per rule and write back.
         field_counts = {f: 0 for f in SOURCE_FIELDS}
         updated = 0
         for rule in rules:
@@ -324,15 +342,26 @@ class RuleSourceService:
                 nd = node.get("data")
                 if not isinstance(nd, dict):
                     continue
+                node_id = str(node.get("id", "")).strip()
+                node_extracted = extracted.get(node_id) or {}
+                # 只有当大模型从本文档提取到了有效出处依据（sourceText / sourceName / publishTime 至少一项非空）时，
+                # 才视为本文档与该规则结论匹配，允许回填提取字段及 sourceUrl；未匹配到依据时跳过不回填。
+                has_match = any(
+                    bool(str(node_extracted.get(f) or "").strip())
+                    for f in ("sourceName", "publishTime", "sourceText")
+                )
+                if not has_match:
+                    continue
+
                 for field in SOURCE_FIELDS:
-                    if str(nd.get(field) or "").strip():
+                    if not overwrite and str(nd.get(field) or "").strip():
                         continue
                     value = ""
                     if field == "sourceUrl":
                         value = source_url
                     else:
-                        value = str((extracted.get(str(node.get("id", ""))) or {}).get(field) or "").strip()
-                    if value:
+                        value = str(node_extracted.get(field) or "").strip()
+                    if value and nd.get(field) != value:
                         nd[field] = value
                         field_counts[field] += 1
                         changed = True

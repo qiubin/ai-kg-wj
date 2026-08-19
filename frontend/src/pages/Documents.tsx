@@ -1,5 +1,5 @@
 import { DeleteOutlined, EyeOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined, LoadingOutlined } from '@ant-design/icons';
-import { Button, Drawer, List, message, Modal, Space, Table, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert } from 'antd';
+import { Button, Drawer, List, message, Modal, Space, Table, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert, Switch } from 'antd';
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState, type Key } from 'react';
@@ -48,6 +48,7 @@ export function Documents() {
   const [sourceScope, setSourceScope] = useState<'ruleIds' | 'classId'>('ruleIds');
   const [sourceRuleIds, setSourceRuleIds] = useState('');
   const [sourceClassId, setSourceClassId] = useState('');
+  const [sourceOverwrite, setSourceOverwrite] = useState(false);
   const [sourcing, setSourcing] = useState(false);
   const [sourceResult, setSourceResult] = useState<any>(null);
 
@@ -325,6 +326,7 @@ export function Documents() {
     setSourceScope('ruleIds');
     setSourceRuleIds('');
     setSourceClassId('');
+    setSourceOverwrite(false);
     setSourceResult(null);
     setSourceModalOpen(true);
   }
@@ -350,6 +352,7 @@ export function Documents() {
         doc_id: sourcingDoc.id,
         rule_ids: ruleIds.length > 0 ? ruleIds : undefined,
         class_id: classId || undefined,
+        overwrite: sourceOverwrite,
       });
       setSourceResult(res);
       message.success({ content: res.message || '溯源完成', key: 'source_process' });
@@ -528,8 +531,18 @@ export function Documents() {
             onChange={e => setSourceClassId(e.target.value)}
           />
         )}
+        <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Switch
+            checked={sourceOverwrite}
+            onChange={setSourceOverwrite}
+            size="small"
+          />
+          <Typography.Text style={{ fontSize: 13 }}>
+            覆盖已有出处字段（开启后将用本次溯源提取结果覆盖已有字段）
+          </Typography.Text>
+        </div>
         <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 0, fontSize: 12 }}>
-          以规则及其明细（r_rules_detail.content，规则条件原文）作为提示词锚点，从本文档提取 sourceName / publishTime / sourceText（sourceUrl 取文档存储路径），已有值的字段不会覆盖。
+          以规则及其明细（r_rules_detail.content，规则条件原文）作为提示词锚点，从本文档提取 sourceName / publishTime / sourceText（sourceUrl 取文档存储路径）。{sourceOverwrite ? '当前为【覆盖模式】：提取匹配成功后将强制更新已有字段。' : '当前为【保护模式】：已有值的字段予以保留，仅补全缺失字段。'}
         </Typography.Paragraph>
         {sourceResult && (
           <Alert

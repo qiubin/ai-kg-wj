@@ -123,6 +123,10 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
     def make_service(self, tmp: str):
         settings = self.make_settings(Path(tmp))
         db = Database(settings.sqlite_path)
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO sys_configs(key, value, description, updated_at) VALUES ('llm_model', 'qwen-max', '', '2026-01-01T00:00:00Z')"
+            )
         doc_service = DocumentService(db, settings)
         service = RuleSourceService(db, settings, doc_service)
         return settings, db, doc_service, service
@@ -264,6 +268,46 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["skipped"], 1)
             self.assertEqual(fake.commits, 0)
 
+    async def test_backfill_does_not_fill_source_url_when_llm_finds_no_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings, db, doc_service, service = self.make_service(tmp)
+            self.seed_document(db)
+            flow = json.loads(json.dumps(FLOW_TEMPLATE))
+            fake = FakeOracleConn([
+                [make_rule(flow_content=json.dumps(flow, ensure_ascii=False))],
+                [("rule-1", "条件文本")],
+            ])
+
+            async def fake_chat_empty(*args, **kwargs):
+                return json.dumps(
+                    {
+                        "results": [
+                            {
+                                "ruleId": "rule-1",
+                                "nodeId": "res.1",
+                                "sourceName": "",
+                                "publishTime": "",
+                                "sourceText": "",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+
+            with patch.object(service, "_connect", return_value=fake):
+                with patch.object(service.llm, "_chat", side_effect=fake_chat_empty):
+                    result = await service.backfill(doc_id="doc-1", rule_ids=["rule-1"])
+
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(result["total"], 1)
+            self.assertEqual(result["updated"], 0)
+            self.assertEqual(result["field_counts"]["sourceName"], 0)
+            self.assertEqual(result["field_counts"]["publishTime"], 0)
+            self.assertEqual(result["field_counts"]["sourceText"], 0)
+            self.assertEqual(result["field_counts"]["sourceUrl"], 0)
+            # 未匹配到依据时，不执行任何数据库更新
+            self.assertEqual(fake.commits, 0)
+
     async def test_backfill_skips_invalid_flow_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings, db, doc_service, service = self.make_service(tmp)
@@ -276,6 +320,57 @@ class RuleSourceServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["updated"], 0)
             self.assertEqual(len(result["failed"]), 1)
             self.assertIn("合法 JSON", result["failed"][0]["reason"])
+
+    async def test_backfill_overwrite_true_overwrites_existing_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings, db, doc_service, service = self.make_service(tmp)
+            self.seed_document(db)
+            flow = json.loads(json.dumps(FLOW_TEMPLATE))
+            flow["nodeList"][1]["data"]["sourceName"] = "旧出处"
+            flow["nodeList"][1]["data"]["publishTime"] = "2020"
+            flow["nodeList"][1]["data"]["sourceText"] = "旧原文"
+            flow["nodeList"][1]["data"]["sourceUrl"] = "http://old-url/file.pdf"
+            fake = FakeOracleConn([
+                [make_rule(flow_content=json.dumps(flow, ensure_ascii=False))],
+                [("rule-1", "条件文本")],
+            ])
+
+            async def fake_chat_new(*args, **kwargs):
+                return json.dumps(
+                    {
+                        "results": [
+                            {
+                                "ruleId": "rule-1",
+                                "nodeId": "res.1",
+                                "sourceName": "新指南2026",
+                                "publishTime": "2026",
+                                "sourceText": "新原文依据",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+
+            with patch.object(service, "_connect", return_value=fake):
+                with patch.object(service.llm, "_chat", side_effect=fake_chat_new):
+                    result = await service.backfill(doc_id="doc-1", rule_ids=["rule-1"], overwrite=True)
+
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(result["total"], 1)
+            self.assertEqual(result["updated"], 1)
+            self.assertEqual(result["field_counts"]["sourceName"], 1)
+            self.assertEqual(result["field_counts"]["publishTime"], 1)
+            self.assertEqual(result["field_counts"]["sourceText"], 1)
+            self.assertEqual(result["field_counts"]["sourceUrl"], 1)
+            self.assertEqual(fake.commits, 1)
+
+            sql, params = fake.cursor_obj.executed[2]
+            written = json.loads(params[0])
+            node_data = written["nodeList"][1]["data"]
+            self.assertEqual(node_data["sourceName"], "新指南2026")
+            self.assertEqual(node_data["publishTime"], "2026")
+            self.assertEqual(node_data["sourceText"], "新原文依据")
+            self.assertEqual(node_data["sourceUrl"], "http://192.168.8.94:5185/files/doc-1.md")
 
 
 if __name__ == "__main__":
