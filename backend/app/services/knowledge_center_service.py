@@ -1350,6 +1350,61 @@ class KnowledgeCenterService:
 
     # ── extraction internals (cache, chunking, json_schema) ──
 
+    CLINICAL_FACET_KEYWORDS = {
+        "概述", "定义", "病因", "发病机制", "机制", "流行病学", "临床表现", "表现", "症状", "体征",
+        "诊断", "鉴别诊断", "诊断标准", "辅助检查", "实验室检查", "影像学检查", "检查", "检验",
+        "治疗", "治疗原则", "药物治疗", "非药物治疗", "手术治疗", "用药", "急诊处理",
+        "预防", "预后", "随访", "监测", "并发症", "危险因素", "风险分层", "分型", "分期",
+        "注意事项", "禁忌证", "总结", "参考文献", "指南", "共识", "编写专家组", "说明",
+    }
+
+    def _detect_document_layout(
+        self, chunks: list[dict[str, Any]], text: str
+    ) -> dict[str, Any]:
+        """Classify document into 'single_entity_focus' or 'multi_entity_catalog'
+        based on chunk headings and chapter structures."""
+        headings: list[str] = []
+        for c in chunks:
+            st = str(c.get("section_title") or "").strip()
+            if st and st not in headings:
+                headings.append(st)
+
+        if not headings and text:
+            found = re.findall(
+                r"^(?:#{1,3}|\d+\.|\([一二三四五六七八九十0-9]+\)|[一二三四五六七八九十]+[、.])\s*(.+)$",
+                text,
+                flags=re.MULTILINE,
+            )
+            headings = list(dict.fromkeys(h.strip() for h in found if h.strip()))
+
+        if not headings:
+            return {"layout": "single_entity_focus", "facet_ratio": 1.0, "section_entities": []}
+
+        facet_count = 0
+        non_facet_headings: list[str] = []
+        for h in headings:
+            h_clean = re.sub(r"^[\d\.\、\s\(\)一二三四五六七八九十]+", "", h).strip()
+            if any(k in h_clean for k in self.CLINICAL_FACET_KEYWORDS):
+                facet_count += 1
+            else:
+                if len(h_clean) >= 2:
+                    non_facet_headings.append(h_clean)
+
+        facet_ratio = facet_count / max(1, len(headings))
+
+        if len(non_facet_headings) >= 3 and facet_ratio < 0.45:
+            return {
+                "layout": "multi_entity_catalog",
+                "facet_ratio": round(facet_ratio, 2),
+                "section_entities": non_facet_headings,
+            }
+
+        return {
+            "layout": "single_entity_focus",
+            "facet_ratio": round(facet_ratio, 2),
+            "section_entities": non_facet_headings,
+        }
+
     async def _llm_extract_knowledge(
         self, doc_id: str, text: str, spec: dict[str, Any], model: str,
         template_id: str | None = None,
@@ -1520,6 +1575,12 @@ class KnowledgeCenterService:
         prop_labels = [str(p.get("label") or pid) for pid, p in zip(prop_ids, properties)]
 
         chunks = self._retrieval_chunks(doc_id, text)
+        layout_info = self._detect_document_layout(chunks, text)
+        doc_layout = layout_info.get("layout", "single_entity_focus")
+        logger.info(
+            "detected document layout doc=%s layout=%s facet_ratio=%.2f headings=%d",
+            doc_id, doc_layout, layout_info.get("facet_ratio", 0.0), len(layout_info.get("section_entities", []))
+        )
         retriever = EvidenceRetriever(chunks)
         top_k = max(1, min(3, self.settings.llm_retrieval_top_k))
 
@@ -1552,7 +1613,11 @@ class KnowledgeCenterService:
                 )
 
         async def _run_identify() -> list[dict[str, str]]:
-            return await self._identify_entities(retriever, spec, item_key, model)
+            return await self._identify_entities(
+                retriever, spec, item_key, model,
+                doc_layout=doc_layout,
+                section_entities=layout_info.get("section_entities", []),
+            )
 
         async def _run_expansions() -> dict[str, str]:
             return await self._expanded_queries(template_id, [*prop_labels, *section_labels])
@@ -1587,6 +1652,7 @@ class KnowledgeCenterService:
                     retriever, spec, item_key, entity, model,
                     prop_ids, prop_labels, section_ids, section_labels, top_k,
                     expansions,
+                    doc_layout=doc_layout,
                 )
                 if result is None:
                     pre_skipped_count += 1
@@ -1626,6 +1692,8 @@ class KnowledgeCenterService:
         spec: dict[str, Any],
         item_key: str,
         model: str,
+        doc_layout: str = "single_entity_focus",
+        section_entities: list[str] | None = None,
     ) -> list[dict[str, str]]:
         """List all distinct entity values of the item_key field.
 
@@ -1647,8 +1715,10 @@ class KnowledgeCenterService:
         source = build_evidence_text(
             [broad], {item_key: evidence}, self.settings.llm_retrieval_max_context_chars
         )
-        mode = str(self._get_config("llm_entity_identify_mode", "core_only")).strip().lower()
-        if mode == "core_only":
+        mode = str(self._get_config("llm_entity_identify_mode", "auto")).strip().lower()
+        effective_mode = doc_layout if mode == "auto" else mode
+
+        if effective_mode in ("core_only", "single_entity_focus"):
             system = (
                 "你是一个精确的中文医学知识提取助手。你的任务是只提取文档作为主要对象进行详细阐述的核心实体名称。\n"
                 "规则：\n"
@@ -1663,6 +1733,10 @@ class KnowledgeCenterService:
                 f"文档证据：\n{source}"
             )
         else:
+            hint_str = ""
+            if section_entities:
+                hint_sample = "、".join(section_entities[:15])
+                hint_str = f"\n参考章节实体提示：{hint_sample}\n"
             system = (
                 "你是一个精确的中文医学知识提取助手。你的任务是列出文档中出现的全部实体名称。\n"
                 "规则：\n"
@@ -1672,7 +1746,7 @@ class KnowledgeCenterService:
             )
             prompt = (
                 f"从下方文档证据中，列出所有「{label}」实体的名称。"
-                f"如果文档包含多个{label}，必须全部列出。\n\n"
+                f"如果文档包含多个{label}，必须全部列出。{hint_str}\n\n"
                 f'返回格式：{{"items": [{{"name": "实体名称"}}]}}\n\n'
                 f"文档证据：\n{source}"
             )
@@ -1714,12 +1788,22 @@ class KnowledgeCenterService:
         section_labels: list[str],
         top_k: int,
         expansions: dict[str, str] | None = None,
+        doc_layout: str = "single_entity_focus",
     ) -> dict[str, Any]:
         """Extract one full record for a single entity value."""
         name = entity["name"]
+        name_key = re.sub(r"\s+", "", name)
         expansions = expansions or {}
         properties = spec.get("properties") or []
         catalog = spec.get("catalog") or []
+
+        # Check for section-scoped chunks (e.g. heading containing entity name)
+        scoped_chunks = [
+            c for c in getattr(retriever, "_chunks", [])
+            if name_key in re.sub(r"\s+", "", str(c.get("section_title") or ""))
+        ]
+        has_dedicated_section = len(scoped_chunks) >= 1
+        active_retriever = EvidenceRetriever(scoped_chunks) if has_dedicated_section else retriever
 
         fields: list[FieldQuery] = []
         for index, item in enumerate(properties):
@@ -1742,14 +1826,13 @@ class KnowledgeCenterService:
         evidence = {}
         for field in fields:
             field_top_k = content_top_k if field.kind == "content" else top_k
-            evidence[field.field_id] = retriever.retrieve(field, field_top_k)
+            evidence[field.field_id] = active_retriever.retrieve(field, field_top_k)
 
         # Entity-scoped evidence filter: keep only fields whose evidence
         # mentions the entity (whitespace-insensitive). Everything else would
         # be answered with an empty string anyway, so skipping them cuts the
         # per-entity call count from ceil(fields/group) to ceil(relevant/group).
         if self.settings.llm_entity_evidence_filter:
-            name_key = re.sub(r"\s+", "", name)
             kept: list[FieldQuery] = []
             for field in fields:
                 field_terms = [t for t in _terms(field.query) if t != name and t not in name]
@@ -1757,8 +1840,8 @@ class KnowledgeCenterService:
                 matches = []
                 for chunk in (evidence.get(field.field_id) or []):
                     c_text = re.sub(r"\s+", "", f"{chunk.section_title or ''}{chunk.content or ''}")
-                    if name_key in c_text:
-                        if not field_terms or (label_key and label_key in c_text) or any(t in c_text for t in field_terms):
+                    if name_key in c_text or (has_dedicated_section and (not field_terms or any(t in c_text for t in field_terms))):
+                        if not field_terms or (label_key and label_key in c_text) or any(t in c_text for t in field_terms) or has_dedicated_section:
                             matches.append(chunk)
                 if matches:
                     kept.append(field)
@@ -1782,7 +1865,9 @@ class KnowledgeCenterService:
                 -(-len(kept) // group_fields_cfg),
             )
 
-            min_evidence_coverage = float(self._get_config("llm_min_evidence_coverage", 0.6))
+            configured_min_cov = float(self._get_config("llm_min_evidence_coverage", 0.6))
+            # If entity has its own dedicated section in catalog, adaptively relax coverage threshold
+            min_evidence_coverage = max(0.25, configured_min_cov * 0.5) if has_dedicated_section else configured_min_cov
             if min_evidence_coverage > 0 and evidence_coverage < min_evidence_coverage:
                 logger.info(
                     "entity evidence coverage below threshold name=%s coverage=%.2f < %.2f (kept=%d/%d), skipping LLM extraction",
@@ -2386,9 +2471,11 @@ class KnowledgeCenterService:
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
         chunks = self._retrieval_chunks(doc_id, text)
+        layout_info = self._detect_document_layout(chunks, text)
+        doc_layout = layout_info.get("layout", "single_entity_focus")
         retriever = EvidenceRetriever(chunks)
 
-        entities = await self._identify_graph_entities(text, node_classes, model)
+        entities = await self._identify_graph_entities(text, node_classes, model, doc_layout=doc_layout)
         # Resume support: entities already persisted for this doc (pending or
         # reviewed) are skipped, so a retry only re-runs failed segments.
         existing = self._existing_graph_entities(doc_id)
@@ -2479,6 +2566,7 @@ class KnowledgeCenterService:
         text: str,
         node_classes: list[dict[str, Any]],
         model: str,
+        doc_layout: str = "single_entity_focus",
     ) -> list[dict[str, str]]:
         """List distinct entity names per node class across segments in parallel.
 
@@ -2497,14 +2585,15 @@ class KnowledgeCenterService:
             segments = [text] if text and text.strip() else []
 
         identify_model = self.llm.light_model() or model
-        mode = str(self._get_config("llm_entity_identify_mode", "core_only")).strip().lower()
+        mode = str(self._get_config("llm_entity_identify_mode", "auto")).strip().lower()
+        effective_mode = doc_layout if mode == "auto" else mode
         max_entities = int(self._get_config("llm_graph_max_entities", 40))
 
         async def identify_segment(segment: str) -> dict[str, list[str]]:
             system, prompt = self.prompt_service.build_graph_multi_class_identify_prompt(
                 node_classes=node_classes,
                 segment=segment,
-                mode=mode,
+                mode=effective_mode,
             )
             max_tokens = int(self._get_config("llm_graph_identify_max_tokens", 2560))
             try:

@@ -99,6 +99,22 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
             🛡️ 抽取质量门禁与策略调优
           </Typography.Title>
 
+          <Form.Item
+            name="llm_entity_identify_mode"
+            label="实体识别与抽取模式"
+            extra="推荐使用智能自适应模式：系统根据文档篇章结构（单病种指南 vs 多项目汇编手册）自适应决定抽取策略"
+          >
+            <Select
+              placeholder={effectiveLlm.llm_entity_identify_mode ? `当前生效: ${effectiveLlm.llm_entity_identify_mode}` : '默认: auto'}
+              options={[
+                { value: 'auto', label: '🤖 智能自适应模式（推荐，自动识别指南/手册并选择最优策略）' },
+                { value: 'core_only', label: '🎯 核心聚焦模式（仅提取文档重点阐述的 1~3 个主要主体）' },
+                { value: 'all', label: '🌐 全量召回模式（提取文档中出现的所有实体）' },
+              ]}
+              allowClear
+            />
+          </Form.Item>
+
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
             <Form.Item
               name="llm_min_evidence_coverage"

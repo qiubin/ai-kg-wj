@@ -119,9 +119,9 @@ class Settings(BaseSettings):
     # pending review queue. Items scoring below this are skipped to prevent low-quality
     # noise from entering the review queue.
     llm_min_quality_score: float = 0.6
-    # Entity identification mode: "core_only" (focus strictly on main primary entities covered in detail)
-    # or "all" (recall-first, list all entities mentioned).
-    llm_entity_identify_mode: str = "core_only"
+    # Entity identification mode: "auto" (adaptively select strategy based on document structure),
+    # "core_only" (focus strictly on main primary entities covered in detail), or "all" (recall-first, list all entities).
+    llm_entity_identify_mode: str = "auto"
     # Max graph entities to extract per document (caps long-tail noise).
     llm_graph_max_entities: int = 40
     # Number of graph entities to extract in one batched LLM call.

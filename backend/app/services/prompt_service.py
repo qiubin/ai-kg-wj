@@ -281,7 +281,7 @@ class PromptService:
                 class_lines.append(f"- {name}（{code}）")
         classes_str = "\n".join(class_lines)
 
-        if mode == "core_only":
+        if mode in ("core_only", "single_entity_focus"):
             system = (
                 "你是一个精确的中文医学知识图谱实体识别助手。你的任务是从文档片段中，提取作为主要对象详细阐述的核心实体名称。\n"
                 "规则：\n"
