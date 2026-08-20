@@ -125,12 +125,15 @@ class LLMClient:
         max_tokens: int = 2048,
         json_mode: bool = False,
         json_schema: dict[str, Any] | None = None,
+        allow_partial: bool = False,
     ) -> str:
         """Chat with the LLM and return assistant content.
 
         Network-level retries only (transient errors); provider rejections and
         output problems surface as typed exceptions for the caller to handle
-        (repair model etc).
+        (repair model etc). With allow_partial=True a truncated (finish=length)
+        response returns its partial content instead of raising, so callers
+        that can salvage prefixes (graph identification) do not lose it.
         """
         messages: list[dict[str, str]] = []
         if system:
@@ -230,7 +233,7 @@ class LLMClient:
         except json.JSONDecodeError as exc:
             raise LLMOutputError(f"LLM response is not JSON: {exc}") from exc
 
-        content = self._extract_content(data, max_tokens, request_id, prompt_chars, provider_ms, model)
+        content = self._extract_content(data, max_tokens, request_id, prompt_chars, provider_ms, model, allow_partial=allow_partial)
         return content
 
     def _extract_content(
@@ -241,6 +244,7 @@ class LLMClient:
         prompt_chars: int,
         provider_ms: int,
         requested_model: str | None,
+        allow_partial: bool = False,
     ) -> str:
         """Normalize the assistant content and emit one rich log line."""
         if "choices" in data and data["choices"]:
@@ -266,6 +270,9 @@ class LLMClient:
                     "llm truncated request_id=%s model=%s max_tokens=%s",
                     request_id, data.get("model"), max_tokens,
                 )
+                if allow_partial and content:
+                    logger.info("llm truncated content returned as partial request_id=%s", request_id)
+                    return content
                 raise LLMOutputError(
                     "LLM 输出被截断（finish_reason=length）：请减小单次抽取范围或提高输出预算"
                 )

@@ -864,11 +864,27 @@ class KnowledgeCenterService:
                 if "quality_flags" not in cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN quality_flags TEXT NOT NULL DEFAULT '[]'")
 
-            # 自动激活所有历史 pending 状态的知识条目与图谱节点/关系
+            # 自动激活历史 pending 的知识条目（保持既有知识链路行为）。
+            # 注意：图谱节点/关系不再自动激活——三态门禁
+            # （active/pending/rejected）要求 pending 数据留在待审核态。
             conn.execute("UPDATE knowledge_items SET status='active' WHERE status='pending'")
-            conn.execute("UPDATE kg_nodes SET status='active' WHERE status='pending'")
-            conn.execute("UPDATE kg_relationships SET status='active' WHERE status='pending'")
-                    
+
+            # Graph evidence/provenance migration: nodes & relationships gain
+            # evidence + confidence + source section columns (idempotent).
+            for table in ("kg_nodes", "kg_relationships"):
+                cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "evidence_json" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN evidence_json TEXT NOT NULL DEFAULT ''")
+                if "confidence" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN confidence REAL NOT NULL DEFAULT 0")
+                if "source_section" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN source_section TEXT NOT NULL DEFAULT ''")
+
+            # Extraction job stats (per-status node/relation counts).
+            job_cols_stats = {row["name"] for row in conn.execute("PRAGMA table_info(knowledge_extraction_jobs)").fetchall()}
+            if "stats_json" not in job_cols_stats:
+                conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN stats_json TEXT NOT NULL DEFAULT ''")
+
             # knowledge_extraction_jobs may predate knowledge_type (background
             # task orchestration); add it idempotently.
             job_cols = {row["name"] for row in conn.execute("PRAGMA table_info(knowledge_extraction_jobs)").fetchall()}
@@ -1080,6 +1096,8 @@ class KnowledgeCenterService:
     def save_template(self, name: str, template_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         if template_type not in {"knowledge", "graph"}:
             raise ValueError("template_type must be knowledge or graph")
+        if template_type == "graph":
+            self._validate_graph_template_closure(payload)
         template_id = f"tpl_{uuid.uuid4().hex[:12]}"
         now = utc_now()
         with self.db.connect() as conn:
@@ -1111,6 +1129,9 @@ class KnowledgeCenterService:
         return self._map_template(dict(row))
 
     def update_template(self, template_id: str, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        existing = self.get_template(template_id)
+        if existing["template_type"] == "graph":
+            self._validate_graph_template_closure(payload)
         now = utc_now()
         with self.db.connect() as conn:
             conn.execute(
@@ -1127,6 +1148,38 @@ class KnowledgeCenterService:
             conn.execute("DELETE FROM knowledge_templates WHERE id = ?", (template_id,))
             conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (template_id,))
             conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (template_id,))
+
+    @staticmethod
+    def _validate_graph_template_closure(payload: dict[str, Any]) -> None:
+        """Reject graph templates whose relations reference undeclared classes.
+
+        A relation with a source/target class outside node_classes makes the
+        extraction type system non-closured: the model can never emit the
+        endpoint node, so the relation is structurally unfillable (this is
+        exactly what produced isolated Disease-only graphs before).
+        """
+        node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
+        relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
+        declared = set()
+        for nc in node_classes:
+            code = str(nc.get("classCode") or nc.get("code") or nc.get("label") or "").strip()
+            if code:
+                declared.add(code)
+        violations: list[str] = []
+        for rt in relation_templates:
+            rel_code = str(rt.get("relationCode") or rt.get("code") or "").strip()
+            source = str(rt.get("sourceClassCode") or rt.get("source_class_code") or "").strip()
+            target = str(rt.get("targetClassCode") or rt.get("target_class_code") or "").strip()
+            if source and source not in declared:
+                violations.append(f"关系 {rel_code} 的源类型 {source} 未在 node_classes 中声明")
+            if target and target not in declared:
+                violations.append(f"关系 {rel_code} 的目标类型 {target} 未在 node_classes 中声明")
+        if violations:
+            raise ValueError(
+                "图谱模板类型闭包校验失败（关系引用了未声明的节点类型）：\n- "
+                + "\n- ".join(violations[:10])
+                + (f"\n…共 {len(violations)} 处" if len(violations) > 10 else "")
+            )
 
     # ── extraction ──
 
@@ -1270,12 +1323,34 @@ class KnowledgeCenterService:
             else:
                 job_msg = f"items={knowledge_count} sections={sec_count}"
 
+            # Graph per-status stats: 'success' must tell apart "extracted
+            # good data" from "extracted lots of low-quality data".
+            stats: dict[str, Any] = {}
+            if idx_graph is not None:
+                node_statuses = [str(n.get("status") or "") for n in nodes]
+                rel_statuses = [str(r.get("status") or "") for r in relationships]
+                stats = {
+                    "node_total": len(nodes),
+                    "node_active": node_statuses.count("active"),
+                    "node_pending": node_statuses.count("pending"),
+                    "node_rejected": node_statuses.count("rejected"),
+                    "relationship_total": len(relationships),
+                    "relationship_active": rel_statuses.count("active"),
+                    "relationship_rejected": rel_statuses.count("rejected"),
+                }
+                job_msg += (
+                    f" nodes={stats['node_total']}(active={stats['node_active']} "
+                    f"pending={stats['node_pending']} rejected={stats['node_rejected']}) "
+                    f"rels={stats['relationship_total']}(active={stats['relationship_active']})"
+                )
+
             with self.db.connect() as conn:
                 conn.execute(
-                    "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, stats_json = ?, updated_at = ? WHERE id = ?",
                     (
                         "success",
                         job_msg,
+                        self.db.json_dumps(stats) if stats else "",
                         utc_now(), job_id,
                     ),
                 )
@@ -1334,18 +1409,44 @@ class KnowledgeCenterService:
         progress: Callable[..., None] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """LLM graph extraction with cache + optional long-doc map-reduce."""
-        cache_key = self._cache_key("g", doc_id, graph_template_id, model, content_hash)
+        # Strategy in the cache key: tuning gates or budgets must invalidate
+        # cached results (mirrors the knowledge-side cache key behaviour).
+        strategy = (
+            f"g-v3:minq={self._get_config('graph_min_node_quality', 0.6)}:"
+            f"rej={self._get_config('graph_reject_node_quality', 0.3)}:"
+            f"relq={self._get_config('graph_min_relation_quality', 0.5)}:"
+            f"cov={self._get_config('graph_min_evidence_coverage', 0.2)}:"
+            f"budget={self._get_config('graph_candidate_budget', 0)}:"
+            f"seg={self._get_config('graph_section_candidate_limit', 0)}:"
+            f"batch={self._get_config('llm_graph_batch_size', 4)}:"
+            f"mode={self._get_config('llm_entity_identify_mode', 'auto')}:"
+            f"relcand={self._get_config('graph_relation_candidates_enabled', True)}:"
+            f"relmax={self._get_config('graph_relation_candidate_max', 80)}"
+        )
+        cache_key = self._cache_key("g", doc_id, graph_template_id, model, f"{content_hash}:{strategy}")
         parsed = self._cache_get(cache_key)
         if parsed is None:
             parsed = await self._llm_extract_graph(
                 doc_id, text, payload, model, progress=progress
             )
             self._cache_put(cache_key, parsed)
+        # Attach identification evidence/section/confidence to merged nodes so
+        # persistence can record provenance.
+        entity_info: dict[tuple[str, str], dict[str, Any]] = {}
+        for node in parsed.get("nodes") or []:
+            label = str(node.get("label", "")).strip()
+            name = str(node.get("name", "")).strip()
+            info = self._graph_entity_info.get((label, name)) or self._graph_entity_info.get(
+                (label, re.sub(r"\s+", "", name))
+            )
+            if info:
+                entity_info[(label, name)] = info
         return self._persist_graph(
             doc_id,
             parsed,
             payload.get("node_classes", []),
             payload.get("relation_templates", []),
+            entity_info=entity_info,
         )
 
     # ── extraction internals (cache, chunking, json_schema) ──
@@ -2199,13 +2300,13 @@ class KnowledgeCenterService:
         is_disease = (label or "").strip().lower() in ("disease", "疾病")
 
         if is_disease:
-            # Relationship connection score (max 0.70)
-            if rel_count >= 3:
+            # Relationship connection score (max 0.70). Real guidelines
+            # rarely give one disease 3+ extracted relations, so 2 relations
+            # already earns the full topology score.
+            if rel_count >= 2:
                 rel_score = 0.70
-            elif rel_count == 2:
-                rel_score = 0.55
             elif rel_count == 1:
-                rel_score = 0.40
+                rel_score = 0.50
             else:
                 rel_score = 0.0
                 flags.append("isolated_disease_node")
@@ -2488,20 +2589,47 @@ class KnowledgeCenterService:
             )
         entities = todo
 
-        # Pre-gate: filter out entities with 0 evidence mentions in chunks
-        if self.settings.llm_entity_evidence_filter and chunks:
-            kept_entities = []
-            for entity in entities:
-                name = entity["name"]
-                name_key = re.sub(r"\s+", "", name)
-                test_query = FieldQuery(f"{entity['label']}:{name}", name, "property", name)
-                test_chunks = retriever.retrieve(test_query, top_k=3)
-                if any(name_key in re.sub(r"\s+", "", f"{c.section_title or ''}{c.content or ''}") for c in test_chunks):
-                    kept_entities.append(entity)
-                else:
-                    logger.debug("graph entity skipped due to no evidence mentions: %s", name)
-            if kept_entities:
-                entities = kept_entities
+        # Evidence-scored candidate selection: dedup + mention scoring replace
+        # the old order-based head truncation, then the pre-gates drop
+        # candidates with no evidence presence / insufficient coverage.
+        entities = self._score_graph_candidates(entities, chunks)
+        # Evidence-coverage pre-gate: expected class props with a mention in
+        # the entity's focused evidence (mirrors the knowledge-side gate).
+        prop_names_map = self._class_expected_prop_names(node_classes)
+        for entity in entities:
+            label = str(entity.get("label", ""))
+            expected_names = prop_names_map.get(label) or []
+            if not expected_names:
+                continue
+            info = self._graph_entity_info.get(
+                (label, re.sub(r"\s+", "", str(entity.get("name", ""))))
+            )
+            if not info or "coverage" in info:
+                continue
+            test_query = FieldQuery(f"{label}:{entity['name']}", entity["name"], "property", entity["name"])
+            test_chunks = retriever.retrieve(test_query, top_k=3)
+            joined = "".join(f"{c.section_title or ''}{c.content or ''}" for c in test_chunks)
+            hits = sum(1 for pn in expected_names if pn in joined)
+            info["coverage"] = round(hits / len(expected_names), 3)
+        kept_entities = []
+        for entity in entities:
+            name = entity["name"]
+            info = self._graph_entity_info.get(
+                (str(entity.get("label", "")), re.sub(r"\s+", "", name)), entity
+            )
+            if int(info.get("mentions", 0)) <= 0 and not info.get("evidence"):
+                logger.debug("graph candidate skipped (no evidence presence): %s", name)
+                continue
+            coverage = info.get("coverage")
+            if coverage is not None and coverage < float(self._get_config("graph_min_evidence_coverage", 0.2)):
+                logger.info(
+                    "graph candidate skipped (evidence coverage %.2f below gate): %s",
+                    coverage, name,
+                )
+                continue
+            kept_entities.append(entity)
+        if kept_entities:
+            entities = kept_entities
 
         logger.info(
             "graph entity identification doc=%s classes=%s entities=%d",
@@ -2548,15 +2676,59 @@ class KnowledgeCenterService:
             )
         if not results:
             raise RuntimeError("图谱实体抽取全部失败（不降级）")
-        return self._merge_graph(results)
+        merged = self._merge_graph(results)
+        # Phase 2 relation candidate pipeline: locally propose type-closured,
+        # co-occurring pairs, then let the LLM only confirm/deny them. This
+        # recovers relations the entity-batch pass misses and keeps endpoint
+        # types valid by construction (no free-form endpoints).
+        if bool(self._get_config("graph_relation_candidates_enabled", True)) and relation_templates:
+            try:
+                # Candidates only from nodes that will plausibly survive the
+                # quality gate — relations anchored to junk nodes would dangle.
+                gate_nodes = [
+                    n for n in merged["nodes"]
+                    if (n.get("properties") or {}).values() and any(
+                        str(v or "").strip() for v in (n.get("properties") or {}).values()
+                    )
+                ]
+                candidates = self._generate_relation_candidates(
+                    gate_nodes or merged["nodes"], relation_templates, chunks
+                )
+                existing_rels = {
+                    (str(r.get("start", "")), str(r.get("type", "")), str(r.get("end", "")))
+                    for r in merged["relationships"]
+                }
+                candidates = [
+                    c for c in candidates
+                    if (c["start"], c["type"], c["end"]) not in existing_rels
+                ]
+                if candidates:
+                    verified = await self._verify_relation_candidates(
+                        candidates, relation_templates, model
+                    )
+                    for rel in verified:
+                        key = (str(rel["start"]), str(rel["type"]), str(rel["end"]))
+                        if key not in existing_rels:
+                            existing_rels.add(key)
+                            merged["relationships"].append(rel)
+                    logger.info(
+                        "graph relation candidates doc=%s generated=%d verified=%d",
+                        doc_id, len(candidates), len(verified),
+                    )
+            except Exception as exc:
+                logger.warning("graph relation candidate step failed (non-fatal): %s", exc)
+        return merged
 
     def _existing_graph_entities(self, doc_id: str) -> set[tuple[str, str]]:
-        """(label, name) pairs already persisted for this doc — retries skip
-        them so failed segments are re-run instead of the whole document."""
+        """(label, name) pairs already persisted as 'active' for this doc.
+
+        Only active nodes are skipped on retry: pending/rejected rows are
+        re-extracted so improved gates or templates can upgrade them.
+        """
         with self.db.connect() as conn:
             rows = conn.execute(
                 "SELECT label, name FROM kg_nodes WHERE doc_id = ? "
-                "AND status IN ('pending','active')",
+                "AND status = 'active'",
                 (doc_id,),
             ).fetchall()
         return {(str(r["label"]), str(r["name"])) for r in rows}
@@ -2587,15 +2759,83 @@ class KnowledgeCenterService:
         identify_model = self.llm.light_model() or model
         mode = str(self._get_config("llm_entity_identify_mode", "auto")).strip().lower()
         effective_mode = doc_layout if mode == "auto" else mode
-        max_entities = int(self._get_config("llm_graph_max_entities", 40))
+        # Per-section candidate cap: a cost fuse applied before scoring, so one
+        # runaway segment cannot blow up the batched extraction calls. The old
+        # global head-truncation on llm_graph_max_entities is gone — candidate
+        # selection is now evidence-scored in _score_graph_candidates.
+        section_limit = int(self._get_config("graph_section_candidate_limit", 0)) or int(self._get_config("llm_graph_max_entities", 40))
 
-        async def identify_segment(segment: str) -> dict[str, list[str]]:
+        declared_codes = set()
+        for nc in node_classes:
+            code = str(nc.get("classCode") or nc.get("code") or nc.get("label") or "").strip()
+            if code:
+                declared_codes.add(code)
+                cn = str(nc.get("className") or nc.get("name") or "").strip()
+                if cn:
+                    declared_codes.add(cn)
+
+        # Many-class merged templates (46 classes) blow the identification
+        # output budget if every segment asks for all classes at once. Above
+        # the threshold we run a tiny class-presence call first and scope the
+        # structured identification to the classes actually present.
+        scope_threshold = int(self._get_config("graph_identify_scope_threshold", 8))
+        many_classes = len(node_classes) > scope_threshold
+
+        async def scope_segment_classes(segment: str) -> list[dict[str, Any]]:
+            system, prompt = self.prompt_service.build_graph_class_presence_prompt(
+                node_classes, segment,
+            )
+            try:
+                async with self._llm_gate:
+                    try:
+                        presence_text = await self.llm._chat(
+                            prompt, system=system, model=identify_model, temperature=0.0,
+                            max_tokens=512, json_mode=True,
+                        )
+                    except LLMTransientError:
+                        self._llm_gate.on_failure()
+                        raise
+                presence = SchemaValidator.parse_llm_json(presence_text)
+            except Exception as exc:
+                logger.warning(
+                    "graph class presence slice failed len=%s: %s (falling back to all classes)",
+                    len(segment), exc,
+                )
+                return node_classes
+            items: list[Any] = []
+            if isinstance(presence, dict):
+                items = presence.get("items") or presence.get("classes") or presence.get("labels") or []
+            elif isinstance(presence, list):
+                items = presence
+            codes: set[str] = set()
+            for item in items:
+                raw = str(item.get("name") or item.get("label") or item.get("value") or item) if isinstance(item, dict) else str(item)
+                raw = raw.strip()
+                if raw:
+                    codes.add(raw)
+                    codes.add(GRAPH_LABEL_ALIASES.get(raw, raw))
+            if not codes:
+                return []
+            scoped = [
+                nc for nc in node_classes
+                if str(nc.get("classCode") or nc.get("code") or "").strip() in codes
+                or str(nc.get("className") or nc.get("name") or "").strip() in codes
+            ]
+            return scoped
+
+        async def identify_segment(segment: str) -> list[dict[str, str]]:
+            scoped_classes = node_classes
+            if many_classes:
+                scoped_classes = await scope_segment_classes(segment)
+                if not scoped_classes:
+                    logger.debug("graph identify segment has no matching classes, skipped")
+                    return []
             system, prompt = self.prompt_service.build_graph_multi_class_identify_prompt(
-                node_classes=node_classes,
+                node_classes=scoped_classes,
                 segment=segment,
                 mode=effective_mode,
             )
-            max_tokens = int(self._get_config("llm_graph_identify_max_tokens", 2560))
+            max_tokens = int(self._get_config("llm_graph_identify_max_tokens", 6144))
             try:
                 async with self._llm_gate:
                     try:
@@ -2603,84 +2843,367 @@ class KnowledgeCenterService:
                             prompt, system=system, model=identify_model, temperature=0.0,
                             max_tokens=max_tokens,
                             json_mode=True,
+                            allow_partial=True,
                         )
                     except LLMTransientError:
                         self._llm_gate.on_failure()
                         raise
-                data = SchemaValidator.parse_llm_json(result_text)
+                try:
+                    data = SchemaValidator.parse_llm_json(result_text)
+                except ValueError:
+                    # Truncated output: salvage the complete item objects we got.
+                    data = self._salvage_truncated_identify_json(result_text)
+                    if data is None:
+                        raise
+                    logger.info("graph identify slice salvaged from truncated output")
             except Exception as exc:
                 logger.warning(
                     "graph entity identification slice failed len=%s: %s",
                     len(segment), exc,
                 )
-                return {}
+                return []
 
-            res: dict[str, list[str]] = {}
+            def make_candidate(name: str, label: str, evidence: str = "", section: str = "") -> dict[str, str] | None:
+                """Validate one candidate: the label must resolve to a class
+                declared by the template (or a known alias). Unlabelled names
+                only survive when the template has exactly one class — the old
+                'dump everything into the first class' fallback is gone."""
+                name = name.strip()
+                if not name:
+                    return None
+                label = label.strip()
+                if not label:
+                    if len(node_classes) == 1:
+                        label = str(node_classes[0].get("classCode") or node_classes[0].get("code") or "NODE")
+                    else:
+                        logger.debug("graph candidate dropped (no label): %s", name)
+                        return None
+                canonical = GRAPH_LABEL_ALIASES.get(label, label)
+                if declared_codes and canonical not in declared_codes and label not in declared_codes:
+                    logger.warning("graph candidate dropped (label %r not in template): %s", label, name)
+                    return None
+                return {
+                    "label": canonical if canonical in declared_codes else label,
+                    "name": name,
+                    "evidence": str(evidence or "").strip()[:200],
+                    "section": str(section or "").strip()[:100],
+                }
+
+            candidates: list[dict[str, str]] = []
             if isinstance(data, dict):
-                candidates = data.get("items") or data.get("entities") or data.get("names")
-                if isinstance(candidates, list):
-                    # Fallback for single-list or legacy fake LLM responses
-                    names = []
-                    for item in candidates:
+                items = data.get("items") or data.get("entities") or data.get("names")
+                if isinstance(items, list):
+                    for item in items:
                         if isinstance(item, dict):
-                            n = str(item.get("name") or item.get("value") or "").strip()
-                            lbl = str(item.get("label") or item.get("type") or "").strip()
-                            if n:
-                                if lbl:
-                                    res.setdefault(lbl, []).append(n)
-                                else:
-                                    names.append(n)
+                            cand = make_candidate(
+                                str(item.get("name") or item.get("value") or ""),
+                                str(item.get("label") or item.get("type") or ""),
+                                str(item.get("evidence") or item.get("quote") or ""),
+                                str(item.get("section") or item.get("chapter") or ""),
+                            )
                         else:
-                            n = str(item).strip()
-                            if n:
-                                names.append(n)
-                    if names and not res:
-                        first_code = str(
-                            node_classes[0].get("classCode")
-                            or node_classes[0].get("code")
-                            or "NODE"
-                        ) if node_classes else "NODE"
-                        res[first_code] = names
+                            cand = make_candidate(str(item), "")
+                        if cand:
+                            candidates.append(cand)
                 else:
+                    # Legacy shape: {classCode: [names]} — kept for back-compat.
                     for class_code, candidate_list in data.items():
-                        if isinstance(candidate_list, list):
-                            names = []
-                            for item in candidate_list:
-                                if isinstance(item, dict):
-                                    n = str(item.get("name") or item.get("value") or "").strip()
-                                else:
-                                    n = str(item).strip()
-                                if n:
-                                    names.append(n)
-                            if names:
-                                res[class_code] = names
-            return res
+                        if not isinstance(candidate_list, list):
+                            continue
+                        for item in candidate_list:
+                            n = str(item.get("name") or item.get("value") or "") if isinstance(item, dict) else str(item)
+                            cand = make_candidate(n, str(class_code))
+                            if cand:
+                                candidates.append(cand)
+            if section_limit > 0 and len(candidates) > section_limit:
+                logger.info(
+                    "graph identify section cap: %d -> %d candidates", len(candidates), section_limit,
+                )
+                candidates = candidates[:section_limit]
+            return candidates
 
         results = await self._gather_bounded(
             [identify_segment(segment) for segment in segments],
             self.settings.llm_extract_max_concurrency,
         )
 
-        names_by_class: dict[str, list[str]] = {}
+        # Global dedup by (label, name); first evidence/section wins.
+        merged: dict[tuple[str, str], dict[str, str]] = {}
         for res in results:
-            if isinstance(res, dict):
-                for class_code, names in res.items():
-                    canonical_code = GRAPH_LABEL_ALIASES.get(class_code, class_code)
-                    names_by_class.setdefault(canonical_code, []).extend(names)
+            if not isinstance(res, list):
+                continue
+            for cand in res:
+                key = (str(cand.get("label", "")), str(cand.get("name", "")))
+                if key not in merged:
+                    merged[key] = cand
 
-        entities: list[dict[str, str]] = [
-            {"label": class_code, "name": name}
-            for class_code, names in names_by_class.items()
-            for name in dict.fromkeys(names)
-        ]
-
-        if max_entities > 0 and len(entities) > max_entities:
-            logger.info("capping graph entities from %d to %d (core focus)", len(entities), max_entities)
-            entities = entities[:max_entities]
+        entities: list[dict[str, str]] = list(merged.values())
 
         if not entities:
             raise RuntimeError("LLM 图谱实体识别结果为空（不降级，请检查文档与提示词）")
         return entities
+
+    _graph_entity_info: dict[tuple[str, str], dict[str, Any]] = {}
+
+    @staticmethod
+    def _salvage_truncated_identify_json(text: str) -> dict[str, Any] | None:
+        """Recover the complete item objects from a truncated identify response.
+
+        Entity-dense segments can still hit the output budget even with
+        two-pass scoping; the prefix up to the last complete object is usually
+        valid data worth keeping instead of losing the whole slice.
+        """
+        stripped = (text or "").strip()
+        for i in range(len(stripped) - 1, -1, -1):
+            if stripped[i] != "}":
+                continue
+            prefix = stripped[: i + 1]
+            for suffix in ("", "]}", "]}}", "}"):
+                try:
+                    data = json.loads(prefix + suffix)
+                except ValueError:
+                    continue
+                if isinstance(data, dict) and (
+                    data.get("items") or data.get("entities") or data.get("names") or data
+                ):
+                    return data
+        return None
+
+    @staticmethod
+    def _class_expected_prop_names(
+        node_classes: list[dict[str, Any]],
+    ) -> dict[str, list[str]]:
+        """label -> extractable property display names declared by the template
+        (used for the local evidence-coverage pre-gate)."""
+        expected: dict[str, list[str]] = {}
+        for nc in node_classes or []:
+            label = str(nc.get("classCode") or nc.get("code") or nc.get("label") or "")
+            if not label:
+                continue
+            names: list[str] = []
+            for p in nc.get("properties") or []:
+                pn = str(p.get("name") or p.get("label") or "").strip()
+                if pn and len(pn) >= 2 and pn not in names:
+                    names.append(pn)
+            expected[label] = names
+        return expected
+
+    def _score_graph_candidates(
+        self,
+        entities: list[dict[str, str]],
+        chunks: list[dict[str, Any]],
+    ) -> list[dict[str, str]]:
+        """Dedup and evidence-score identified candidates.
+
+        Replaces the old `entities[:max_entities]` head-truncation: selection
+        is now driven by how strongly the corpus supports each candidate
+        (mention count, section spread, identification evidence). The global
+        graph_candidate_budget (0 = unlimited) is applied after sorting.
+        """
+        texts = [
+            re.sub(r"\s+", "", f"{c.get('section_title') or ''}{c.get('content') or ''}")
+            for c in chunks
+        ]
+        sections = [str(c.get("section_title") or "") for c in chunks]
+
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for cand in entities:
+            label = str(cand.get("label", "")).strip()
+            name = str(cand.get("name", "")).strip()
+            if not name:
+                continue
+            key = (label, re.sub(r"\s+", "", name))
+            if key not in merged:
+                merged[key] = {"label": label, "name": name,
+                               "evidence": str(cand.get("evidence") or ""),
+                               "section": str(cand.get("section") or "")}
+
+        for key, cand in merged.items():
+            name_key = key[1]
+            hit_sections = {
+                sections[i] for i, t in enumerate(texts) if name_key and name_key in t
+            }
+            cand["mentions"] = sum(1 for t in texts if name_key and name_key in t)
+            cand["section_count"] = len({s for s in hit_sections if s})
+            coverage = cand.pop("_coverage", None)
+            if coverage is not None:
+                cand["coverage"] = coverage
+            mentions = int(cand["mentions"])
+            secs = int(cand["section_count"])
+            cand["candidate_score"] = round(min(1.0,
+                0.30 * (min(mentions, 5) / 5)
+                + 0.20 * (min(secs, 3) / 3)
+                + (0.50 if cand["evidence"] else 0.0)), 3)
+
+        scored = sorted(
+            merged.values(),
+            key=lambda c: (c["candidate_score"], c["mentions"], len(c["name"])),
+            reverse=True,
+        )
+        budget = int(self._get_config("graph_candidate_budget", 0))
+        if budget > 0 and len(scored) > budget:
+            logger.info("graph candidate budget applied: %d -> %d", len(scored), budget)
+            scored = scored[:budget]
+        self._graph_entity_info = {
+            (c["label"], re.sub(r"\s+", "", c["name"])): c for c in scored
+        }
+        return scored
+
+    def _generate_relation_candidates(
+        self,
+        nodes: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        chunks: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Local relation candidate generation (zero LLM cost).
+
+        A pair becomes a candidate only when: both endpoints exist as
+        extracted nodes, their labels match a template relation's
+        source/target class (type closure), and they co-occur in at least
+        one chunk. Candidates with the relation's trigger word (relationName)
+        in the shared chunk rank first.
+        """
+        if not nodes or not relation_templates or not chunks:
+            return []
+        norm_texts = [
+            re.sub(r"\s+", "", f"{c.get('section_title') or ''}{c.get('content') or ''}")
+            for c in chunks
+        ]
+        raw_texts = [f"{c.get('section_title') or ''} {c.get('content') or ''}" for c in chunks]
+        occurrence: dict[str, list[int]] = {}
+        by_label: dict[str, list[dict[str, Any]]] = {}
+        for node in nodes:
+            name = str(node.get("name", "")).strip()
+            label = str(node.get("label", "")).strip()
+            if not name or not label:
+                continue
+            if name not in occurrence:
+                key = re.sub(r"\s+", "", name)
+                occurrence[name] = [i for i, t in enumerate(norm_texts) if key and key in t]
+            by_label.setdefault(label, []).append(node)
+
+        candidates: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for rt in relation_templates:
+            code = str(rt.get("relationCode") or rt.get("code") or "").strip()
+            src = str(rt.get("sourceClassCode") or rt.get("source_class_code") or "").strip()
+            tgt = str(rt.get("targetClassCode") or rt.get("target_class_code") or "").strip()
+            rel_name = str(rt.get("relationName") or rt.get("relation_name") or "").strip()
+            if not (code and src and tgt):
+                continue
+            for s in by_label.get(src, []):
+                s_idx = occurrence.get(s["name"], [])
+                if not s_idx:
+                    continue
+                for t in by_label.get(tgt, []):
+                    if s["name"] == t["name"]:
+                        continue
+                    t_idx = occurrence.get(t["name"], [])
+                    if not t_idx:
+                        continue
+                    shared = [i for i in s_idx if i in t_idx]
+                    if not shared:
+                        continue
+                    triple = (s["name"], code, t["name"])
+                    if triple in seen:
+                        continue
+                    seen.add(triple)
+                    chunk_text = raw_texts[shared[0]]
+                    candidates.append({
+                        "start": s["name"], "end": t["name"], "type": code,
+                        "src_label": src, "tgt_label": tgt,
+                        "evidence": chunk_text[:150],
+                        "trigger": bool(rel_name) and rel_name in chunk_text,
+                        "shared": len(shared),
+                    })
+        candidates.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
+        cap = int(self._get_config("graph_relation_candidate_max", 80))
+        if cap > 0 and len(candidates) > cap:
+            logger.info("relation candidates capped: %d -> %d", len(candidates), cap)
+            candidates = candidates[:cap]
+        return candidates
+
+    async def _verify_relation_candidates(
+        self,
+        candidates: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        model: str,
+    ) -> list[dict[str, Any]]:
+        """LLM confirmation of local candidates. The model may only confirm/deny
+        and retype within the pair's allowed relation codes — it can never
+        invent endpoints, so direction/type mismatches are ruled out."""
+        if not candidates:
+            return []
+        relation_desc = self.prompt_service._build_relation_descriptions(relation_templates)
+        pair_allowed: dict[tuple[str, str], set[str]] = {}
+        for rt in relation_templates:
+            code = str(rt.get("relationCode") or rt.get("code") or "").strip()
+            pair = (
+                str(rt.get("sourceClassCode") or rt.get("source_class_code") or "").strip(),
+                str(rt.get("targetClassCode") or rt.get("target_class_code") or "").strip(),
+            )
+            if code:
+                pair_allowed.setdefault(pair, set()).add(code)
+        batch_size = max(1, int(self._get_config("graph_relation_verify_batch", 12)))
+        batches = [candidates[i : i + batch_size] for i in range(0, len(candidates), batch_size)]
+
+        async def verify_batch(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            system, prompt = self.prompt_service.build_graph_relation_verify_prompt(
+                cands, relation_desc,
+            )
+            try:
+                async with self._llm_gate:
+                    try:
+                        result_text = await self.llm._chat(
+                            prompt, system=system, model=model, temperature=0.0,
+                            max_tokens=2560, json_mode=True, allow_partial=True,
+                        )
+                    except LLMTransientError:
+                        self._llm_gate.on_failure()
+                        raise
+                try:
+                    data = SchemaValidator.parse_llm_json(result_text)
+                except ValueError:
+                    data = self._salvage_truncated_identify_json(result_text)
+                    if data is None:
+                        raise
+            except Exception as exc:
+                logger.warning("relation verify batch failed (%d candidates): %s", len(cands), exc)
+                return []
+            items = data.get("items") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                return []
+            confirmed: list[dict[str, Any]] = []
+            for item in items:
+                if not isinstance(item, dict) or not item.get("confirmed"):
+                    continue
+                try:
+                    idx = int(item.get("index")) - 1
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= idx < len(cands)):
+                    continue
+                cand = cands[idx]
+                allowed = pair_allowed.get((cand["src_label"], cand["tgt_label"]), set())
+                rel_type = str(item.get("type") or cand["type"]).strip()
+                if allowed and rel_type not in allowed:
+                    rel_type = cand["type"]
+                confirmed.append({
+                    "start": cand["start"], "type": rel_type, "end": cand["end"],
+                    "evidence": cand.get("evidence", ""), "confidence": 0.9,
+                    "verified_candidate": True,
+                })
+            return confirmed
+
+        results = await self._gather_bounded(
+            [verify_batch(b) for b in batches],
+            self.settings.llm_extract_max_concurrency,
+        )
+        verified: list[dict[str, Any]] = []
+        for r in results:
+            if isinstance(r, list):
+                verified.extend(r)
+        return verified
 
     async def _extract_graph_entities_batch(
         self,
@@ -2860,12 +3383,53 @@ class KnowledgeCenterService:
                     rels.append(rel)
         return {"nodes": list(node_map.values()), "relationships": rels}
 
+    def _graph_relation_quality(
+        self,
+        rel: dict[str, Any],
+        start_id: str,
+        end_id: str,
+        name_label: dict[str, str],
+        rel_codes: set[str],
+        rel_pairs: dict[str, set[tuple[str, str]]],
+    ) -> tuple[float, list[str]]:
+        """Score one relationship: endpoint existence (0.4) + type legality
+        (0.35) + direction per template (0.25). Relations previously landed
+        with the column default 1.0 without ever being scored."""
+        flags: list[str] = []
+        score = 0.0
+        s_name = str(rel.get("start", "")).strip()
+        e_name = str(rel.get("end", "")).strip()
+        rel_type = str(rel.get("type", "")).strip()
+        if start_id and end_id:
+            score += 0.4
+        else:
+            flags.append("endpoint_missing")
+        if rel_codes and rel_type:
+            if rel_type in rel_codes:
+                score += 0.35
+                s_label = name_label.get(s_name, "")
+                e_label = name_label.get(e_name, "")
+                pairs = rel_pairs.get(rel_type, set())
+                if s_label and e_label and (s_label, e_label) in pairs:
+                    score += 0.25
+                elif s_label and e_label:
+                    flags.append("direction_mismatch")
+                else:
+                    score += 0.10
+            else:
+                flags.append("unknown_relation_type")
+        elif rel_type:
+            # No template type system available: accept the relation type as-is.
+            score += 0.45
+        return round(score, 3), flags
+
     def _persist_graph(
         self,
         doc_id: str,
         parsed: dict[str, Any],
         node_classes: list[dict[str, Any]] | None = None,
         relation_templates: list[dict[str, Any]] | None = None,
+        entity_info: dict[tuple[str, str], dict[str, Any]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         # Final safety net: canonicalize labels/types for any path that did
         # not go through _llm_graph_segment (prioritizing current template definitions).
@@ -2875,28 +3439,117 @@ class KnowledgeCenterService:
         now = utc_now()
         node_map: dict[str, str] = {}
         expected_map = self._class_expected_props(node_classes or [])
+        entity_info = entity_info or {}
 
-        # Count relations per node name in this extraction
+        # ── graph quality gates (graph-only config; knowledge uses llm_*) ──
+        min_node_q = float(self._get_config("graph_min_node_quality", 0.6))
+        reject_node_q = float(self._get_config("graph_reject_node_quality", 0.3))
+        min_rel_q = float(self._get_config("graph_min_relation_quality", 0.5))
+        allow_orphan = bool(self._get_config("graph_allow_orphan_nodes", True))
+
+        rel_codes: set[str] = set()
+        rel_pairs: dict[str, set[tuple[str, str]]] = {}
+        for rt in relation_templates or []:
+            code = str(rt.get("relationCode") or rt.get("code") or "").strip()
+            if code:
+                rel_codes.add(code)
+                rel_pairs.setdefault(code, set()).add((
+                    str(rt.get("sourceClassCode") or "").strip(),
+                    str(rt.get("targetClassCode") or "").strip(),
+                ))
+
+        parsed_nodes = parsed.get("nodes") or []
+        name_label: dict[str, str] = {
+            str(n.get("name", "")): str(n.get("label", "")) for n in parsed_nodes if n.get("name")
+        }
+
+        # Pass 1: score relations first so node topology counts only include
+        # relations that actually survive the relation gate. Endpoint ids are
+        # resolved in pass 2 after node rows exist; every other component
+        # (type legality, direction) is evaluated here.
         rel_counts: dict[str, int] = {}
-        for r in (parsed.get("relationships") or []):
-            s = str(r.get("start", "")).strip()
-            e = str(r.get("end", "")).strip()
-            if s:
-                rel_counts[s] = rel_counts.get(s, 0) + 1
-            if e:
-                rel_counts[e] = rel_counts.get(e, 0) + 1
+        rel_evaluated: list[dict[str, Any]] = []
+        for r in parsed.get("relationships") or []:
+            start_name = str(r.get("start", "")).strip()
+            end_name = str(r.get("end", "")).strip()
+            rel_type = str(r.get("type", "")).strip()
+            rel_q, rel_flags = self._graph_relation_quality(
+                r, "", "", name_label, rel_codes, rel_pairs,
+            )
+            # 方向错配（端点类型与模板对不上）的关系不得 active：
+            # 它们是“降压药被误归 Disease”这类结构错误的直接产物
+            direction_ok = "direction_mismatch" not in rel_flags
+            provisional_active = rel_q >= min_rel_q and direction_ok
+            if provisional_active:
+                if start_name:
+                    rel_counts[start_name] = rel_counts.get(start_name, 0) + 1
+                if end_name:
+                    rel_counts[end_name] = rel_counts.get(end_name, 0) + 1
+            rel_evaluated.append({
+                "rel": r, "start_name": start_name, "end_name": end_name,
+                "rel_type": rel_type, "rel_q": rel_q, "rel_flags": rel_flags,
+                "provisional_active": provisional_active,
+            })
 
         with self.db.connect() as conn:
-            for n in (parsed.get("nodes") or []):
+            node_status_map: dict[str, str] = {}
+            for n in parsed_nodes:
                 label = str(n.get("label", ""))
                 name = str(n.get("name", ""))
                 if not name:
                     continue
                 props = n.get("properties", {}) or {}
+                info = entity_info.get((label, name)) or entity_info.get(
+                    (label, re.sub(r"\s+", "", name)) or {}
+                ) or {}
                 node_rel_count = rel_counts.get(name, 0)
                 quality_score, quality_flags = self._graph_node_quality(
                     label, props, expected_map, rel_count=node_rel_count
                 )
+
+                # Three-state gate: rejected < reject_node_q <= pending <
+                # min_node_q <= active, plus hard rules that demote to pending.
+                unknown_type = bool(expected_map) and label not in expected_map
+                if unknown_type:
+                    quality_flags = [*quality_flags, "unknown_type"]
+                status = "active"
+                if unknown_type:
+                    status = "rejected"
+                elif quality_score >= min_node_q:
+                    status = "active"
+                elif quality_score >= reject_node_q:
+                    status = "pending"
+                else:
+                    status = "rejected"
+                if status == "active":
+                    props_filled = any(str(v or "").strip() for v in props.values())
+                    if not props_filled and node_rel_count == 0:
+                        # 空属性 + 无关系：不得 active
+                        status = "pending" if allow_orphan else "rejected"
+                        if "props_empty" not in quality_flags:
+                            quality_flags.append("props_empty")
+                    elif label.strip().lower() in ("disease", "疾病") and node_rel_count == 0:
+                        # 孤立 Disease：至少进入待审核
+                        status = "pending"
+                elif (
+                    status == "rejected"
+                    and label.strip().lower() in ("disease", "疾病")
+                    and node_rel_count == 0
+                    and any(str(v or "").strip() for v in props.values())
+                ):
+                    # 孤立 Disease 但属性有填充：至少待审核，交人工复核
+                    status = "pending"
+                elif status != "active" and node_rel_count > 0:
+                    # 被类型合规关系连接的端点保留：图谱结构完整性优先，
+                    # 否则关系会指向被清场删除的节点形成悬空边
+                    status = "active"
+                    if "connected_by_relation" not in quality_flags:
+                        quality_flags.append("connected_by_relation")
+
+                evidence_json = self.db.json_dumps([info.get("evidence")]) if info.get("evidence") else ""
+                confidence = float(info.get("candidate_score") or 0)
+                source_section = str(info.get("section") or "")
+
                 existing = conn.execute(
                     "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ?",
                     (doc_id, label, name),
@@ -2904,30 +3557,57 @@ class KnowledgeCenterService:
                 if existing:
                     nid = existing["id"]
                     conn.execute(
-                        "UPDATE kg_nodes SET properties_json = ?, status = 'active', quality_score = ?, quality_flags = ?, updated_at = ? WHERE id = ?",
-                        (self.db.json_dumps(props), quality_score, self.db.json_dumps(quality_flags), now, nid),
+                        "UPDATE kg_nodes SET properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
+                        "evidence_json = ?, confidence = ?, source_section = ?, updated_at = ? WHERE id = ?",
+                        (self.db.json_dumps(props), status, quality_score, self.db.json_dumps(quality_flags),
+                         evidence_json, confidence, source_section, now, nid),
                     )
                 else:
                     nid = f"kg_node_{uuid.uuid4().hex[:12]}"
                     conn.execute(
                         "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
-                        "quality_score, quality_flags, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (nid, doc_id, label, name, "", self.db.json_dumps(props), "active",
-                         quality_score, self.db.json_dumps(quality_flags), now, now),
+                        "quality_score, quality_flags, evidence_json, confidence, source_section, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (nid, doc_id, label, name, "", self.db.json_dumps(props), status,
+                         quality_score, self.db.json_dumps(quality_flags),
+                         evidence_json, confidence, source_section, now, now),
                     )
                 node_map[name] = nid
+                node_status_map[name] = status
                 nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": "",
-                              "properties": props, "status": "active",
+                              "properties": props, "status": status,
                               "quality_score": quality_score, "quality_flags": quality_flags})
 
-            for r in (parsed.get("relationships") or []):
-                start_name = str(r.get("start", ""))
-                end_name = str(r.get("end", ""))
-                rel_type = str(r.get("type", ""))
+            # Pass 2: relations with real quality scoring (previously these
+            # rows silently kept the column default quality_score=1.0).
+            for item in rel_evaluated:
+                r = item["rel"]
+                start_name, end_name, rel_type = item["start_name"], item["end_name"], item["rel_type"]
                 start_id = node_map.get(start_name, "")
                 end_id = node_map.get(end_name, "")
                 rel_cn_name = resolve_relation_cn_name(r.get("relation_name"), rel_type)
+                rel_q = item["rel_q"]
+                rel_flags = list(item["rel_flags"])
+                # 端点联动判定：两端都必须最终 active（低分端点会被清场删除，
+                # 指向它们的关系留下来就是悬空边）
+                endpoints_active = (
+                    start_id and end_id
+                    and node_status_map.get(start_name) == "active"
+                    and node_status_map.get(end_name) == "active"
+                )
+                if endpoints_active:
+                    rel_q = round(min(1.0, rel_q + 0.4), 3)
+                    if "endpoint_missing" in rel_flags:
+                        rel_flags.remove("endpoint_missing")
+                    rel_status = "active" if item["provisional_active"] else "rejected"
+                else:
+                    # 端点缺失或未达标：关系拒绝，重抽时重新生成评估
+                    if "endpoint_missing" not in rel_flags:
+                        rel_flags.append("endpoint_missing")
+                    rel_status = "rejected"
+                rel_evidence = str(r.get("evidence") or "").strip()
+                rel_evidence_json = self.db.json_dumps([rel_evidence]) if rel_evidence else ""
+                rel_confidence = float(r.get("confidence") or 0)
                 existing = conn.execute(
                     "SELECT id FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
                     "AND relation_type = ? AND end_node_name = ?",
@@ -2937,23 +3617,53 @@ class KnowledgeCenterService:
                     rid = existing["id"]
                     conn.execute(
                         "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
-                        "relation_name = ?, properties_json = ?, status = 'active', updated_at = ? WHERE id = ?",
-                        (start_id, end_id, rel_cn_name, self.db.json_dumps(r.get("properties", {})), now, rid),
+                        "relation_name = ?, properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
+                        "evidence_json = ?, confidence = ?, updated_at = ? WHERE id = ?",
+                        (start_id, end_id, rel_cn_name, self.db.json_dumps(r.get("properties", {})),
+                         rel_status, rel_q, self.db.json_dumps(rel_flags),
+                         rel_evidence_json, rel_confidence, now, rid),
                     )
                 else:
                     rid = f"kg_rel_{uuid.uuid4().hex[:12]}"
                     conn.execute(
-                        "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
+                        "relation_type, relation_name, properties_json, status, quality_score, quality_flags, "
+                        "evidence_json, confidence, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_cn_name,
-                         self.db.json_dumps(r.get("properties", {})), "active", now, now),
+                         self.db.json_dumps(r.get("properties", {})), rel_status, rel_q, self.db.json_dumps(rel_flags),
+                         rel_evidence_json, rel_confidence, now, now),
                     )
                 relationships.append({
                     "id": rid, "doc_id": doc_id, "start_node_id": start_id, "start_node_name": start_name,
                     "end_node_id": end_id, "end_node_name": end_name,
                     "relation_type": rel_type, "relation_name": rel_cn_name, "properties": r.get("properties", {}),
-                    "status": "active",
+                    "status": rel_status, "quality_score": rel_q, "quality_flags": rel_flags,
                 })
+
+        # Physical purge: keep only high-score active rows in the DB. Review
+        # happens via edit/business-sync, not via stored low-score data.
+        if bool(self._get_config("graph_purge_low_score", True)):
+            with self.db.connect() as conn:
+                conn.execute(
+                    "DELETE FROM kg_nodes WHERE doc_id = ? AND status IN ('pending','rejected')",
+                    (doc_id,),
+                )
+                conn.execute(
+                    "DELETE FROM kg_relationships WHERE doc_id = ? AND status IN ('pending','rejected')",
+                    (doc_id,),
+                )
+
+        logger.info(
+            "graph persist doc=%s nodes=%d (active=%d pending=%d rejected=%d) rels=%d (active=%d rejected=%d)",
+            doc_id, len(nodes),
+            sum(1 for n in nodes if n["status"] == "active"),
+            sum(1 for n in nodes if n["status"] == "pending"),
+            sum(1 for n in nodes if n["status"] == "rejected"),
+            len(relationships),
+            sum(1 for r in relationships if r["status"] == "active"),
+            sum(1 for r in relationships if r["status"] == "rejected"),
+        )
         return nodes, relationships
 
     def _cache_key(self, kind: str, doc_id: str, template_id: str, model: str, content_hash: str) -> str:

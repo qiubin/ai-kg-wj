@@ -104,7 +104,12 @@ class Settings(BaseSettings):
     # recall for long multi-section guidelines and keeps each call small.
     llm_graph_identify_segment_chars: int = 8000
     # Entity-dense slices can list hundreds of names; 2048 tokens truncates.
-    llm_graph_identify_max_tokens: int = 2560
+    llm_graph_identify_max_tokens: int = 6144
+    # When a graph template declares more classes than this, identification
+    # switches to two-pass per segment: a small class-presence call first, then
+    # structured identification scoped to the present classes only (keeps the
+    # output budget small for many-class merged templates).
+    graph_identify_scope_threshold: int = 8
     # Entity-level knowledge extraction: a field is sent to the LLM only when
     # the retrieved evidence chunks actually mention the entity. Fields with
     # no entity-scoped evidence would return empty strings anyway; pruning
@@ -123,9 +128,46 @@ class Settings(BaseSettings):
     # "core_only" (focus strictly on main primary entities covered in detail), or "all" (recall-first, list all entities).
     llm_entity_identify_mode: str = "auto"
     # Max graph entities to extract per document (caps long-tail noise).
+    # Deprecated: kept for config compatibility; the graph pipeline now uses
+    # graph_section_candidate_limit / graph_candidate_budget instead.
     llm_graph_max_entities: int = 40
     # Number of graph entities to extract in one batched LLM call.
     llm_graph_batch_size: int = 4
+
+    # --- Graph quality gates (graph-only; knowledge gates stay on llm_*) ---
+    # Minimum node quality score to land as 'active'. Scores between
+    # graph_reject_node_quality and this value land as 'pending' (review).
+    # 0.55 fits the disease scoring shape (2 relations + ~1/6 props = 0.75;
+    # 1 relation + full props = 0.80) without letting empty junk through.
+    graph_min_node_quality: float = 0.55
+    # Nodes scoring below this are rejected outright.
+    graph_reject_node_quality: float = 0.3
+    # Minimum relation quality score to be persisted; below it the relation
+    # is recorded as 'rejected' instead of 'active'.
+    graph_min_relation_quality: float = 0.5
+    # Minimum evidence coverage (expected class props with evidence mentions)
+    # required before an identified candidate enters extraction.
+    graph_min_evidence_coverage: float = 0.2
+    # Global candidate budget after dedup+scoring; 0 = unlimited (section
+    # limit, token budget and concurrency still act as cost fuses).
+    graph_candidate_budget: int = 0
+    # Per-section candidate cap during identification (cost fuse, replaces
+    # the old global head-truncation on llm_graph_max_entities).
+    graph_section_candidate_limit: int = 40
+    # Allow relation-less (orphan) nodes to land as 'pending' for review;
+    # when disabled they are rejected.
+    graph_allow_orphan_nodes: bool = True
+    # Physical purge: after each graph persist pass, delete the doc's
+    # pending/rejected rows so only high-score active data remains (review
+    # happens via edit/business-sync, not via stored low-score rows).
+    graph_purge_low_score: bool = True
+    # Relation candidate pipeline (phase 2): locally generate candidate pairs
+    # (co-occurrence + type closure + trigger words) and LLM-verify them.
+    graph_relation_candidates_enabled: bool = True
+    # Max relation candidates verified per document (cost fuse).
+    graph_relation_candidate_max: int = 80
+    # Candidates per verification LLM call.
+    graph_relation_verify_batch: int = 12
     # Number of documents allowed to run LLM extraction concurrently.
     # 2 with the adaptive concurrency gate + 429 backoff keeps provider
     # rate-limit safety while doubling single-user throughput.

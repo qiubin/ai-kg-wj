@@ -1,0 +1,19 @@
+{
+  "_说明": "gold 标注集模板：每个文档一份，放在 backend/scripts/gold/<doc_id>.json。nodes/relationships 填人工确认的正确答案；标注后运行 scripts/eval_graph_gold.py <doc_id> 计算 Precision/Recall/F1。",
+  "doc_id": "doc_bea91e4a81cc",
+  "nodes": [
+    {"label": "Disease", "name": "高血压"},
+    {"label": "Disease", "name": "继发性高血压"},
+    {"label": "Medication", "name": "ACEI"},
+    {"label": "Medication", "name": "CCB"},
+    {"label": "ExamItem", "name": "ABPM"},
+    {"label": "RiskFactor", "name": "肥胖"}
+  ],
+  "relationships": [
+    {"start": "高血压", "type": "has_medication", "end": "ACEI"},
+    {"start": "高血压", "type": "has_medication", "end": "CCB"},
+    {"start": "高血压", "type": "has_exam_item", "end": "ABPM"},
+    {"start": "高血压", "type": "has_risk_factor", "end": "肥胖"},
+    {"start": "继发性高血压", "type": "has_complication", "end": "CKD"}
+  ]
+}

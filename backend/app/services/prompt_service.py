@@ -272,7 +272,13 @@ class PromptService:
         segment: str,
         mode: str = "core_only",
     ) -> tuple[str, str]:
-        """Assemble a single prompt to identify entities across all node classes in one call."""
+        """Assemble a single prompt to identify entities across all node classes.
+
+        Structured output: every candidate carries its own label, an evidence
+        quote and (optional) section, so misclassified candidates (e.g. a
+        symptom listed as Disease) can be validated downstream and flat-list
+        fallbacks never silently dump names into the first class.
+        """
         class_lines = []
         for nc in node_classes:
             code = str(nc.get("classCode") or nc.get("class_code") or nc.get("code") or nc.get("label") or "").strip()
@@ -281,35 +287,114 @@ class PromptService:
                 class_lines.append(f"- {name}（{code}）")
         classes_str = "\n".join(class_lines)
 
+        type_rules = (
+            "类型判定硬性规则：\n"
+            "- label 只能使用上述目标类型编码之一，禁止自造类型\n"
+            "- 症状/不良反应表现（如口干、嗜睡、腹泻、头晕）不是疾病，不得归为 Disease；模板无 Symptom 类型时不要输出它们\n"
+            "- 药品名称、药品类别词与缩写（如降压药、降糖药、ACEI、ARB、CCB、β受体阻滞剂、二甲双胍）只能归 Medication，不得归 Disease\n"
+            "- 检查项目只能归 ExamItem，检验项目只能归 LabItem\n"
+            "- evidence 必须是包含该实体的原文片段（不超过 40 字）"
+        )
+        output_format = (
+            '返回格式（示例）：{"items": [{"name": "高血压", "label": "Disease", '
+            '"evidence": "高血压是最常见的心血管疾病之一", "section": "流行病学"}]}\n'
+            "（无相关实体时返回 {\"items\": []}；只返回 JSON，不要 markdown 代码块）"
+        )
+
         if mode in ("core_only", "single_entity_focus"):
             system = (
-                "你是一个精确的中文医学知识图谱实体识别助手。你的任务是从文档片段中，提取作为主要对象详细阐述的核心实体名称。\n"
+                "你是一个精确的中文医学知识图谱实体识别助手。你的任务是从文档片段中，提取作为主要对象详细阐述的核心实体。\n"
                 "规则：\n"
                 "1. 只提取文档片段深入阐述的核心主要实体，不要提取仅在背景说明、鉴别诊断中偶然提及的次要词\n"
-                "2. 严格按类型分类，名称必须与原文表述完全一致，不要自行改写\n"
-                "3. 只返回 JSON 对象，键为实体类型英文编码，值为该类型的实体名称数组，不要使用 markdown 代码块，不要包含额外文字"
+                "2. 名称必须与原文表述完全一致，不要自行改写\n"
+                f"3. {type_rules}\n"
+                "4. 只返回 JSON 对象，不要包含额外文字"
             )
             prompt = (
-                f"从下方文档片段中，提取重点阐述的核心医学实体名称。\n\n"
+                f"从下方文档片段中，提取重点阐述的核心医学实体，每个实体附带类型、证据片段与所在章节。\n\n"
                 f"目标实体类型定义：\n{classes_str}\n\n"
-                f'返回格式（示例）：{{"Disease": ["实体1"], "Medication": ["实体2"]}}\n'
-                f"（无相关实体的类型可留空数组或省略）\n\n"
+                f"{output_format}\n\n"
                 f"文档片段：\n{segment}"
             )
         else:
             system = (
-                "你是一个精确的中文医学知识图谱实体识别助手。你的任务是列出文档片段中出现的所有实体名称。\n"
+                "你是一个精确的中文医学知识图谱实体识别助手。你的任务是列出文档片段中出现的所有目标类型实体。\n"
                 "规则：\n"
-                "1. 从原文中提取，名称与原文表述一致，不要改写\n"
-                "2. 严格按类型归类，去重，宁全勿漏\n"
-                "3. 只返回 JSON 对象，键为实体类型英文编码，值为实体名称数组，不要使用 markdown 代码块"
+                "1. 从原文中提取，名称与原文表述一致，不要改写，去重，宁全勿漏\n"
+                f"2. {type_rules}\n"
+                "3. 只返回 JSON 对象，不要使用 markdown 代码块"
             )
             prompt = (
-                f"从下方文档片段中，列出所有属于目标类型的实体名称。\n\n"
+                f"从下方文档片段中，列出所有属于目标类型的实体，每个实体附带类型、证据片段与所在章节。\n\n"
                 f"目标实体类型定义：\n{classes_str}\n\n"
-                f'返回格式（示例）：{{"Disease": ["实体1"], "Medication": ["实体2"]}}\n\n'
+                f"{output_format}\n\n"
                 f"文档片段：\n{segment}"
             )
+        return system, prompt
+
+    def build_graph_class_presence_prompt(
+        self,
+        node_classes: list[dict[str, Any]],
+        segment: str,
+    ) -> tuple[str, str]:
+        """Tiny first-pass prompt for many-class templates: list only the class
+        codes actually present in the segment. The structured identification
+        then runs scoped to those classes, keeping output budgets small."""
+        class_lines = []
+        for nc in node_classes:
+            code = str(nc.get("classCode") or nc.get("class_code") or nc.get("code") or nc.get("label") or "").strip()
+            name = str(nc.get("className") or nc.get("class_name") or nc.get("name") or code).strip()
+            if code:
+                class_lines.append(f"- {name}（{code}）")
+        classes_str = "\n".join(class_lines)
+        system = (
+            "你是一个中文医学知识图谱类型探测助手。判断文档片段中实际出现了哪些类型的实体。\n"
+            "规则：\n"
+            "1. 只输出类型编码，不要输出任何实体名称\n"
+            "2. 只选择片段中真实出现的类型，宁缺毋滥\n"
+            "3. 只返回 JSON 对象，不要 markdown 代码块"
+        )
+        prompt = (
+            f"判断下方文档片段中出现了哪些类型的实体。\n\n"
+            f"候选类型：\n{classes_str}\n\n"
+            f'返回格式（示例）：{{"items": ["Disease", "Medication"]}}\n'
+            f"（无匹配类型时返回 {{\"items\": []}}）\n\n"
+            f"文档片段：\n{segment}"
+        )
+        return system, prompt
+
+    def build_graph_relation_verify_prompt(
+        self,
+        candidates: list[dict[str, Any]],
+        relation_desc: str,
+    ) -> tuple[str, str]:
+        """Verification prompt for locally generated relation candidates.
+
+        The LLM only confirms/denies (and may pick the correct relation code
+        among the template-declared ones) — it never invents new endpoints,
+        which is what eliminates direction/type mismatches at the source.
+        """
+        system = (
+            "你是一个中文医学知识图谱关系验证助手。对给定的实体对关系候选逐条判断是否成立。\n"
+            "规则：\n"
+            "1. 只有证据片段明确支持该关系时才确认，模糊提及一律否认\n"
+            "2. type 只能从关系类型定义中选择；若候选类型不合适但存在更合适的类型，可改为该类型，否则维持候选类型\n"
+            "3. 禁止修改 start/end 实体名称，禁止新增候选之外的关系\n"
+            "4. 只返回 JSON 对象，不要 markdown 代码块"
+        )
+        cand_lines = []
+        for i, cand in enumerate(candidates, 1):
+            cand_lines.append(
+                f"{i}. {cand['start']} -> {cand['end']}【候选关系：{cand['type']}】证据：{cand.get('evidence') or '无'}"
+            )
+        prompt = (
+            "判断下列关系候选是否成立。\n\n"
+            f"关系类型定义：\n{relation_desc or '（无）'}\n\n"
+            "关系候选：\n" + "\n".join(cand_lines) + "\n\n"
+            '返回格式（示例）：{"items": [{"index": 1, "confirmed": true, "type": "has_medication"}, '
+            '{"index": 2, "confirmed": false}]}\n'
+            "（每条候选一项；confirmed=false 时可省略 type）"
+        )
         return system, prompt
 
     def build_document_meta_prompt(

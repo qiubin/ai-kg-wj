@@ -60,7 +60,7 @@ class TestAdaptiveExtraction(unittest.TestCase):
         """In auto mode on a single_entity_focus doc, identify_entities asks for core primary entity."""
         captured_prompts = []
 
-        async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+        async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
             captured_prompts.append((system, user))
             return json.dumps({"items": [{"name": "高血压"}]}, ensure_ascii=False)
 
@@ -83,7 +83,7 @@ class TestAdaptiveExtraction(unittest.TestCase):
         """In auto mode on a multi_entity_catalog doc, identify_entities asks for all entities with hints."""
         captured_prompts = []
 
-        async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+        async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
             captured_prompts.append((system, user))
             return json.dumps({"items": [{"name": "谷丙转氨酶"}, {"name": "谷草转氨酶"}]}, ensure_ascii=False)
 

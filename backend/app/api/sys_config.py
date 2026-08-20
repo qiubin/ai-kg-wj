@@ -32,6 +32,18 @@ def get_llm_configs(service: SysConfigService = Depends(get_sys_config_service))
         "llm_entity_identify_mode",
         "llm_extract_max_tokens",
         "llm_retrieval_group_fields",
+        # Graph recall & quality gates (graph pipeline only)
+        "graph_section_candidate_limit",
+        "graph_candidate_budget",
+        "graph_min_evidence_coverage",
+        "graph_min_node_quality",
+        "graph_reject_node_quality",
+        "graph_min_relation_quality",
+        "graph_allow_orphan_nodes",
+        "graph_purge_low_score",
+        "graph_relation_candidates_enabled",
+        "graph_relation_candidate_max",
+        "graph_relation_verify_batch",
     ]
     
     configs = {k: str(all_configs.get(k, "")) for k in keys}

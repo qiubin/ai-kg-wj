@@ -1,0 +1,46 @@
+﻿== 库内状态分布（清场后应只剩 active） ==
+nodes: {'status': 'active', 'n': 130}
+rels: {'status': 'active', 'n': 146}
+
+== 节点类型分布 ==
+{'label': 'Disease', 'n': 45, 'avg_q': 0.6}
+{'label': 'Medication', 'n': 17, 'avg_q': 0.05}
+{'label': 'RiskFactor', 'n': 10, 'avg_q': 0.45}
+{'label': 'ExamItem', 'n': 10, 'avg_q': 0.05}
+{'label': 'Complication', 'n': 9, 'avg_q': 0.33}
+{'label': 'Symptom', 'n': 8, 'avg_q': 0.02}
+{'label': 'TreatmentPlan', 'n': 6, 'avg_q': 0.5}
+{'label': 'Guideline', 'n': 6, 'avg_q': 0.48}
+{'label': 'LabItem', 'n': 4, 'avg_q': 0.03}
+{'label': 'Etiology', 'n': 3, 'avg_q': 0.67}
+{'label': 'FollowUp', 'n': 2, 'avg_q': 0.5}
+{'label': 'Device', 'n': 2, 'avg_q': 0.25}
+{'label': 'VitalSignItem', 'n': 1, 'avg_q': 1.0}
+{'label': 'ThresholdRule', 'n': 1, 'avg_q': 0.5}
+{'label': 'Sign', 'n': 1, 'avg_q': 0.0}
+{'label': 'Procedure', 'n': 1, 'avg_q': 0.06}
+{'label': 'Prevention', 'n': 1, 'avg_q': 0.5}
+{'label': 'Epidemiology', 'n': 1, 'avg_q': 0.5}
+{'label': 'DiseaseCategory', 'n': 1, 'avg_q': 0.5}
+{'label': 'Definition', 'n': 1, 'avg_q': 0.5}
+
+== 悬空关系检查（端点不在库内） ==
+悬空 active 关系数: 29
+
+== direction_mismatch 占比 ==
+{'bad': 48, 'total': 146}
+
+== connected_by_relation 提升的端点数 ==
+{'c': 103}
+
+== active 节点样例 ==
+{'label': 'Complication', 'name': '心肌梗死', 'q': 0.0}
+{'label': 'Complication', 'name': '心、脑、肾与血管并发症', 'q': 0.5}
+{'label': 'Disease', 'name': 'COPD', 'q': 0.72}
+{'label': 'Symptom', 'name': '活动后气短', 'q': 0.0}
+{'label': 'Disease', 'name': '隐蔽性高血压', 'q': 0.72}
+{'label': 'Disease', 'name': '原发性高血压', 'q': 0.53}
+{'label': 'RiskFactor', 'name': '肥胖', 'q': 0.5}
+{'label': 'Disease', 'name': '肾功能不全', 'q': 0.7}
+{'label': 'FollowUp', 'name': 'PPGL术后随访', 'q': 0.5}
+{'label': 'LabItem', 'name': 'eGFR', 'q': 0.06}

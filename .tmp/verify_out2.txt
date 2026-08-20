@@ -1,0 +1,118 @@
+﻿== 节点按 label x status ==
+{'label': 'Medication', 'status': 'rejected', 'n': 39, 'avg_q': 0.034}
+{'label': 'Disease', 'status': 'pending', 'n': 31, 'avg_q': 0.264}
+{'label': 'Disease', 'status': 'active', 'n': 17, 'avg_q': 0.726}
+{'label': 'Symptom', 'status': 'rejected', 'n': 16, 'avg_q': 0.025}
+{'label': 'Disease', 'status': 'rejected', 'n': 13, 'avg_q': 0.0}
+{'label': 'ExamItem', 'status': 'rejected', 'n': 9, 'avg_q': 0.044}
+{'label': 'RiskFactor', 'status': 'pending', 'n': 9, 'avg_q': 0.5}
+{'label': 'RiskFactor', 'status': 'rejected', 'n': 8, 'avg_q': 0.0}
+{'label': 'TreatmentPlan', 'status': 'pending', 'n': 7, 'avg_q': 0.5}
+{'label': 'Complication', 'status': 'rejected', 'n': 6, 'avg_q': 0.0}
+{'label': 'DiseaseCategory', 'status': 'rejected', 'n': 5, 'avg_q': 0.0}
+{'label': 'LabItem', 'status': 'rejected', 'n': 5, 'avg_q': 0.067}
+{'label': 'Complication', 'status': 'pending', 'n': 4, 'avg_q': 0.5}
+{'label': 'Guideline', 'status': 'pending', 'n': 4, 'avg_q': 0.429}
+{'label': 'ThresholdRule', 'status': 'pending', 'n': 3, 'avg_q': 0.5}
+{'label': 'VitalSignItem', 'status': 'rejected', 'n': 3, 'avg_q': 0.0}
+{'label': 'DiseaseCategory', 'status': 'pending', 'n': 2, 'avg_q': 0.5}
+{'label': 'Etiology', 'status': 'pending', 'n': 2, 'avg_q': 0.5}
+{'label': 'Guideline', 'status': 'rejected', 'n': 2, 'avg_q': 0.143}
+{'label': 'Prevention', 'status': 'pending', 'n': 2, 'avg_q': 0.5}
+{'label': 'Procedure', 'status': 'rejected', 'n': 2, 'avg_q': 0.056}
+{'label': 'Prognosis', 'status': 'pending', 'n': 2, 'avg_q': 0.5}
+{'label': 'Sign', 'status': 'rejected', 'n': 2, 'avg_q': 0.056}
+{'label': 'TreatmentItem', 'status': 'rejected', 'n': 2, 'avg_q': 0.028}
+{'label': 'VitalSignItem', 'status': 'pending', 'n': 2, 'avg_q': 0.5}
+{'label': 'Definition', 'status': 'pending', 'n': 1, 'avg_q': 0.5}
+{'label': 'Device', 'status': 'pending', 'n': 1, 'avg_q': 0.5}
+{'label': 'DiseaseCategory', 'status': 'active', 'n': 1, 'avg_q': 1.0}
+{'label': 'Epidemiology', 'status': 'rejected', 'n': 1, 'avg_q': 0.0}
+{'label': 'Evidence', 'status': 'rejected', 'n': 1, 'avg_q': 0.0}
+{'label': 'FollowUp', 'status': 'rejected', 'n': 1, 'avg_q': 0.0}
+{'label': 'Guideline', 'status': 'active', 'n': 1, 'avg_q': 0.714}
+{'label': 'Prevention', 'status': 'rejected', 'n': 1, 'avg_q': 0.0}
+{'label': 'RiskStratification', 'status': 'pending', 'n': 1, 'avg_q': 0.5}
+{'label': 'SourceSection', 'status': 'active', 'n': 1, 'avg_q': 0.833}
+{'label': 'SourceSection', 'status': 'pending', 'n': 1, 'avg_q': 0.333}
+{'label': 'Specialty', 'status': 'rejected', 'n': 1, 'avg_q': 0.0}
+{'label': 'ThresholdRule', 'status': 'rejected', 'n': 1, 'avg_q': 0.0}
+{'label': 'TreatmentPlan', 'status': 'rejected', 'n': 1, 'avg_q': 0.0}
+
+== active 节点明细 ==
+{'label': 'DiseaseCategory', 'name': '动脉粥样硬化性心血管疾病', 'q': 1.0, 'confidence': 0.753, 'source_section': '2.3 我国高血压人群心血管风险的特点'}
+{'label': 'SourceSection', 'name': '5.2.2.1降压治疗的临床试验证据', 'q': 0.83, 'confidence': 0.747, 'source_section': '5.2.2.1降压治疗的临床试验证据'}
+{'label': 'Disease', 'name': '正常高值血压', 'q': 0.78, 'confidence': 1.0, 'source_section': '5.1.1降压治疗的获益人群'}
+{'label': 'Disease', 'name': 'LVH', 'q': 0.75, 'confidence': 1.0, 'source_section': '2.2 高血压多重危险因素聚集与心血管风险'}
+{'label': 'Disease', 'name': '甲状腺功能亢进', 'q': 0.75, 'confidence': 1.0, 'source_section': '3.1.1 诊室血压测量'}
+{'label': 'Disease', 'name': '妊娠期高血压疾病', 'q': 0.75, 'confidence': 0.747, 'source_section': '妊娠期高血压疾病部分'}
+{'label': 'Disease', 'name': '高血压', 'q': 0.72, 'confidence': 1.0, 'source_section': '2.2 高血压多重危险因素聚集与心血管风险'}
+{'label': 'Disease', 'name': '肾脏疾病', 'q': 0.72, 'confidence': 1.0, 'source_section': '4 诊断性评估'}
+{'label': 'Disease', 'name': '夜间高血压', 'q': 0.72, 'confidence': 1.0, 'source_section': '要点3B 各种血压测量方法评价'}
+{'label': 'Disease', 'name': '周围血管病', 'q': 0.72, 'confidence': 1.0, 'source_section': '3.6 四肢血压测量'}
+{'label': 'Disease', 'name': '脑出血', 'q': 0.72, 'confidence': 1.0, 'source_section': '妊娠期高血压疾病流行病学部分'}
+{'label': 'Disease', 'name': '外周动脉疾病', 'q': 0.72, 'confidence': 0.94, 'source_section': '要点3B 各种血压测量方法评价'}
+{'label': 'Disease', 'name': '睡眠障碍', 'q': 0.72, 'confidence': 0.94, 'source_section': '5.2.1治疗性生活方式干预'}
+{'label': 'Disease', 'name': 'ISH', 'q': 0.72, 'confidence': 0.933, 'source_section': '15 研究展望'}
+{'label': 'Disease', 'name': '代谢综合征', 'q': 0.72, 'confidence': 0.933, 'source_section': '6.2.1流行情况及临床特点'}
+{'label': 'Guideline', 'name': '中国高血压防治指南(2024年修订版)', 'q': 0.71, 'confidence': 0.0, 'source_section': ''}
+{'label': 'Disease', 'name': '缺血性脑卒中', 'q': 0.7, 'confidence': 1.0, 'source_section': '2.3 我国高血压人群心血管风险的特点'}
+{'label': 'Disease', 'name': '清晨高血压', 'q': 0.7, 'confidence': 1.0, 'source_section': '要点3B 各种血压测量方法评价'}
+{'label': 'Disease', 'name': '出血性脑卒中', 'q': 0.7, 'confidence': 0.94, 'source_section': '2.3 我国高血压人群心血管风险的特点'}
+{'label': 'Disease', 'name': '睡眠呼吸暂停', 'q': 0.7, 'confidence': 0.933, 'source_section': '6.2.1流行情况及临床特点'}
+
+== 关系按类型 ==
+{'relation_type': 'has_medication', 'status': 'active', 'n': 24}
+{'relation_type': 'has_risk_factor', 'status': 'active', 'n': 17}
+{'relation_type': 'based_on_guideline', 'status': 'active', 'n': 14}
+{'relation_type': 'has_symptom', 'status': 'active', 'n': 11}
+{'relation_type': 'has_complication', 'status': 'active', 'n': 8}
+{'relation_type': 'has_exam_item', 'status': 'active', 'n': 7}
+{'relation_type': 'has_disease', 'status': 'active', 'n': 5}
+{'relation_type': 'includes_medication', 'status': 'active', 'n': 4}
+{'relation_type': 'has_clinical_subtype', 'status': 'active', 'n': 3}
+{'relation_type': 'has_lab_item', 'status': 'active', 'n': 3}
+{'relation_type': 'has_etiology', 'status': 'active', 'n': 2}
+{'relation_type': 'has_prognosis', 'status': 'active', 'n': 2}
+{'relation_type': 'has_sign', 'status': 'active', 'n': 2}
+{'relation_type': 'has_treatment_plan', 'status': 'active', 'n': 2}
+{'relation_type': 'has_category', 'status': 'active', 'n': 1}
+{'relation_type': 'has_definition', 'status': 'active', 'n': 1}
+{'relation_type': 'has_prevention', 'status': 'active', 'n': 1}
+{'relation_type': 'has_risk_stratification', 'status': 'active', 'n': 1}
+{'relation_type': 'has_treatment_item', 'status': 'active', 'n': 1}
+{'relation_type': 'recommends_procedure', 'status': 'active', 'n': 1}
+
+== active 关系样例(带质量分) ==
+{'start_node_name': '高血压', 'relation_type': 'has_symptom', 'end_node_name': '血压', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': '高血压', 'relation_type': 'has_medication', 'end_node_name': '降压药', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': '高血压', 'relation_type': 'has_treatment_plan', 'end_node_name': '降压治疗', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': '降压治疗', 'relation_type': 'includes_medication', 'end_node_name': '降压药', 'q': 1.0, 'quality_flags': '[]'}
+{'start_node_name': '糖尿病', 'relation_type': 'has_complication', 'end_node_name': '靶器官损害', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': '糖尿病', 'relation_type': 'has_complication', 'end_node_name': '心血管事件', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': '糖尿病', 'relation_type': 'has_medication', 'end_node_name': 'ACEI', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': 'ACEI', 'relation_type': 'has_treatment_item', 'end_node_name': '低血压', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': 'CCB', 'relation_type': 'has_medication', 'end_node_name': '低血压', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': 'ARB', 'relation_type': 'has_medication', 'end_node_name': '低血压', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': '心力衰竭', 'relation_type': 'has_risk_factor', 'end_node_name': '肥胖', 'q': 1.0, 'quality_flags': '[]'}
+{'start_node_name': 'CKD', 'relation_type': 'has_risk_factor', 'end_node_name': '肥胖', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': 'CKD', 'relation_type': 'has_risk_factor', 'end_node_name': '男性', 'q': 0.75, 'quality_flags': '["direction_mismatch"]'}
+{'start_node_name': '继发性高血压', 'relation_type': 'has_etiology', 'end_node_name': 'RAS', 'q': 1.0, 'quality_flags': '[]'}
+{'start_node_name': '隐蔽性高血压', 'relation_type': 'has_risk_factor', 'end_node_name': '吸烟', 'q': 1.0, 'quality_flags': '[]'}
+
+== 口干/嗜睡/腹泻 现状 ==
+{'label': 'Symptom', 'name': '白天嗜睡', 'status': 'rejected', 'q': 0.0, 'quality_flags': '["props_empty"]'}
+{'label': 'Symptom', 'name': '口干', 'status': 'rejected', 'q': 0.0, 'quality_flags': '["props_empty"]'}
+
+== pending 样例(前8, 看是否值得人工复核) ==
+{'label': 'Disease', 'name': 'CKD', 'q': 0.53, 'quality_flags': '[]'}
+{'label': 'Disease', 'name': '继发性高血压', 'q': 0.53, 'quality_flags': '[]'}
+{'label': 'Disease', 'name': '隐蔽性高血压', 'q': 0.53, 'quality_flags': '[]'}
+{'label': 'Disease', 'name': '原发性高血压', 'q': 0.53, 'quality_flags': '[]'}
+{'label': 'Disease', 'name': '2型糖尿病', 'q': 0.53, 'quality_flags': '[]'}
+{'label': 'Disease', 'name': '血脂异常', 'q': 0.53, 'quality_flags': '[]'}
+{'label': 'Disease', 'name': '脑血管病', 'q': 0.53, 'quality_flags': '[]'}
+{'label': 'Disease', 'name': '妊娠期高血压', 'q': 0.53, 'quality_flags': '[]'}
+
+== 耗时 ==
+{'created_at': '2026-08-20T09:01:10Z', 'updated_at': '2026-08-20T09:06:14Z'}

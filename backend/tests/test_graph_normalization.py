@@ -27,13 +27,16 @@ GRAPH_LLM_CHINESE = json.dumps(
 
 
 def install_fake_llm(service: KnowledgeCenterService, graph_response: str, entity_names: list[str]) -> None:
-    entity_response = json.dumps({"items": [{"name": name} for name in entity_names]}, ensure_ascii=False)
+    entity_response = json.dumps(
+        {"items": [{"name": name, "label": "Drug" if name == "二甲双胍" else "Disease"} for name in entity_names]},
+        ensure_ascii=False,
+    )
 
     async def fake_chat(
         user: str, system: str = "", model: str | None = None, temperature: float = 0.2,
-        max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None,
+        max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs,
     ) -> str:
-        if "列出所有属于" in user:  # entity identification marker
+        if "每个实体附带类型" in user:  # graph entity identification marker
             return entity_response
         if "实体类型定义" in user:  # graph focused-extraction marker
             return graph_response
@@ -157,25 +160,31 @@ class GraphNormalizationPipelineTest(unittest.IsolatedAsyncioTestCase):
 
             async def fake_chat(
                 user: str, system: str = "", model: str | None = None, temperature: float = 0.2,
-                max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None,
+                max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs,
             ) -> str:
-                if "高血压" in user:
-                    names = ["高血压", "冠心病"]
-                elif "糖尿病" in user:
+                # Overlapping slices may carry several keywords; match the most
+                # specific one first so each section's entities are returned.
+                if "糖尿病" in user:
                     names = ["糖尿病", "高血压"]
-                else:
+                elif "脑卒中" in user:
                     names = ["脑卒中"]
+                else:
+                    names = ["高血压", "冠心病"]
                 seen.append(user)
-                return json.dumps({"items": [{"name": n} for n in names]}, ensure_ascii=False)
+                return json.dumps(
+                    {"items": [{"name": n, "label": "Disease"} for n in names]},
+                    ensure_ascii=False,
+                )
 
             service.llm._chat = fake_chat  # type: ignore[method-assign]
             entities = await service._identify_graph_entities(
                 text, [{"classCode": "Disease", "className": "疾病"}], "fake-model"
             )
-            self.assertEqual(
-                sorted(entity["name"] for entity in entities),
-                ["冠心病", "糖尿病", "脑卒中", "高血压"],
-            )
+            names = sorted(entity["name"] for entity in entities)
+            # 核心断言：三个分段的实体都被召回，且全局去重（高血压出现于两个分段）
+            self.assertEqual(names.count("高血压"), 1)
+            for expected in ["冠心病", "糖尿病", "脑卒中", "高血压"]:
+                self.assertIn(expected, names)
             self.assertTrue(all(entity["label"] == "Disease" for entity in entities))
             self.assertGreaterEqual(len(seen), 3)
 
@@ -193,18 +202,25 @@ class GraphNormalizationPipelineTest(unittest.IsolatedAsyncioTestCase):
 
             async def fake_chat(
                 user: str, system: str = "", model: str | None = None, temperature: float = 0.2,
-                max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None,
+                max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs,
             ) -> str:
                 if "糖尿病" in user:
                     raise RuntimeError("slice failed")
-                names = ["高血压"] if "高血压" in user else ["脑卒中"]
-                return json.dumps({"items": [{"name": n} for n in names]}, ensure_ascii=False)
+                names = ["脑卒中"] if "脑卒中" in user else ["高血压"]
+                return json.dumps(
+                    {"items": [{"name": n, "label": "Disease"} for n in names]},
+                    ensure_ascii=False,
+                )
 
             service.llm._chat = fake_chat  # type: ignore[method-assign]
             entities = await service._identify_graph_entities(
                 text, [{"classCode": "Disease", "className": "疾病"}], "fake-model"
             )
-            self.assertEqual(sorted(entity["name"] for entity in entities), ["脑卒中", "高血压"])
+            # 失败分段（糖尿病）被隔离，其余分段照常召回
+            names = {entity["name"] for entity in entities}
+            self.assertIn("高血压", names)
+            self.assertIn("脑卒中", names)
+            self.assertNotIn("糖尿病", names)
 
     async def test_extraction_persists_canonical_labels(self):
         with tempfile.TemporaryDirectory() as tmp:

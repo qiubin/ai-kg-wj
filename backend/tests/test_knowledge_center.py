@@ -71,19 +71,20 @@ def install_fake_llm(
 ) -> None:
     """Replace LLMClient._chat with a deterministic fake keyed on prompt content.
 
-    Retrieval-first pipelines call the model three ways: entity identification
-    ("列出所有属于"), focused entity extraction ("实体类型定义") and knowledge
-    field extraction (anything else).
+    Retrieval-first pipelines call the model three ways: graph entity
+    identification ("每个实体附带类型"), focused graph extraction
+    ("实体类型定义") and knowledge field extraction (anything else).
     """
     if entity_names is None:
         entity_names = ["糖尿病", "多饮", "二甲双胍", "糖化血红蛋白"]
+    name_labels = {"糖尿病": "Disease", "多饮": "Symptom", "二甲双胍": "Drug", "糖化血红蛋白": "Check"}
     entity_response = json.dumps(
-        {"items": [{"name": name} for name in entity_names]},
+        {"items": [{"name": name, "label": name_labels.get(name, "Disease")} for name in entity_names]},
         ensure_ascii=False,
     )
 
-    async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
-        if "列出所有属于" in user:  # entity identification marker
+    async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
+        if "每个实体附带类型" in user:  # graph entity identification marker
             return entity_response
         if "实体类型定义" in user:  # graph focused-extraction marker
             return graph_response
@@ -231,7 +232,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             doc_id = self.seed_document(db)
             kt, gt = self.save_templates(service)
 
-            async def broken_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+            async def broken_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
                 raise RuntimeError("llm down")
 
             service.llm._chat = broken_chat  # type: ignore[method-assign]
@@ -259,7 +260,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             kt, _ = self.save_templates(service)
             calls: list[str | None] = []
 
-            async def repair_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+            async def repair_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
                 calls.append(model)
                 return "not json" if len(calls) == 1 else KNOWLEDGE_LLM_RESPONSE
 
@@ -293,7 +294,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             )
             calls: list[dict] = []
 
-            async def schema_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+            async def schema_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
                 schema_props = (json_schema or {}).get("schema", {}).get("properties", {})
                 payload: dict[str, dict[str, str]] = {}
                 if "properties" in schema_props:
@@ -368,6 +369,8 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             service, db = self.make_service_impl(tmp)
             install_fake_llm(service, knowledge_response=KNOWLEDGE_LLM_SINGLE, graph_response=GRAPH_LLM_SINGLE, entity_names=["糖尿病"])
+            # 本用例验证级联删除：关闭低分物理清除，让待审节点留在库里走审批流
+            service.settings.graph_purge_low_score = False
             doc_id = self.seed_document(db)
             kt = service.save_template("k", "knowledge", {"comment": "x", "properties": [], "catalog": [{"id": "summary", "label": "概述"}], "content": {}})
             gt = service.save_template("g", "graph", {"node_classes": [{"classCode": "Disease", "className": "疾病"}], "relation_templates": []})
@@ -537,7 +540,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
 
             field_group_calls: list[str] = []
 
-            async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+            async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
                 if "列出所有" in user or "识别出所有" in user or "实体的名称" in user or "核心" in user or "重点阐述" in user:
                     return json.dumps({"items": [{"name": "血常规"}, {"name": "骨髓穿刺"}]}, ensure_ascii=False)
                 field_group_calls.append(user)
@@ -597,7 +600,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             )
 
             # Return only 1 property out of 6 fields (score = 1/6 / 2 = ~16% < 60%)
-            async def sparse_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+            async def sparse_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
                 return json.dumps({"properties": {"p1": "少量值"}, "content": {}}, ensure_ascii=False)
 
             service.llm._chat = sparse_chat  # type: ignore[method-assign]
@@ -652,7 +655,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
                 },
             )
 
-            async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+            async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
                 return json.dumps({"items": [{"name": "骨髓穿刺"}, {"name": "腰椎穿刺"}]}, ensure_ascii=False)
 
             service.llm._chat = fake_chat  # type: ignore[method-assign]
@@ -689,7 +692,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
 
             # Test prompt in _identify_entities contains core entity prompt
             captured_prompts: list[tuple[str, str]] = []
-            async def fake_identify_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None) -> str:
+            async def fake_identify_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
                 captured_prompts.append((system, user))
                 return json.dumps({"items": [{"name": "高血压"}]}, ensure_ascii=False)
 
