@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 import time
 
 from fastapi import FastAPI, Request
@@ -28,6 +29,26 @@ logger = logging.getLogger("zoe-cdss")
 settings = get_settings()
 
 app = FastAPI(title=settings.app_name, version="1.0.0")
+
+
+@app.on_event("startup")
+def _warmup_docling() -> None:
+    """Preload the shared Docling layout model so the first PDF parse skips
+    the one-off model-load cost. Runs in a background thread; a failure only
+    means the first parse pays the cost instead (never fails startup)."""
+    if not settings.parser_warmup_enabled:
+        return
+
+    def _load() -> None:
+        try:
+            from app.parsing.docling_engine import warmup_converters
+
+            if warmup_converters(ocr=False):
+                logger.info("docling converter warmed up")
+        except Exception as exc:
+            logger.warning("docling warmup skipped: %s", exc)
+
+    threading.Thread(target=_load, name="docling-warmup", daemon=True).start()
 
 app.add_middleware(
     CORSMiddleware,

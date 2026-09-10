@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -36,6 +37,50 @@ from app.parsing.base import (
 os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
 
 logger = logging.getLogger("zoe-cdss")
+
+# ── shared converter pool (P4) ──────────────────────────────────────────────
+# Building a DocumentConverter loads the layout model (and OCR models when
+# enabled) — seconds to tens of seconds on CPU, once per parse under the old
+# per-parse construction. One converter per (ocr, timeout) profile is kept for
+# the process lifetime; a per-profile lock serialises conversions because the
+# docling pipeline is not documented as thread-safe and the heavy gate keeps
+# effective concurrency at 1 anyway.
+_SHARED_CONVERTERS: dict[tuple[bool, int], Any] = {}
+_SHARED_CONVERTER_LOCKS: dict[tuple[bool, int], threading.Lock] = {}
+_CONVERTER_GUARD = threading.Lock()
+
+
+def _converter_lock(key: tuple[bool, int]) -> threading.Lock:
+    with _CONVERTER_GUARD:
+        return _SHARED_CONVERTER_LOCKS.setdefault(key, threading.Lock())
+
+
+def _shared_converter(
+    DocumentConverter: Any, ocr: bool, timeout_seconds: int
+) -> Any:
+    """Return the process-wide converter for this profile, building it once."""
+    key = (bool(ocr), int(timeout_seconds))
+    with _converter_lock(key):
+        if key not in _SHARED_CONVERTERS:
+            logger.info("docling converter init ocr=%s timeout=%ss", ocr, timeout_seconds)
+            _SHARED_CONVERTERS[key] = DoclingEngine._build_converter(
+                DocumentConverter, ocr, timeout_seconds
+            )
+        return _SHARED_CONVERTERS[key]
+
+
+def warmup_converters(ocr: bool = False) -> bool:
+    """Eagerly build the shared converter(s) so the first parse is fast.
+
+    Called from app startup. Returns True when docling is installed and the
+    converter was built; False when docling is missing (optional dependency).
+    """
+    try:
+        from docling.document_converter import DocumentConverter
+    except ImportError:
+        return False
+    _shared_converter(DocumentConverter, ocr=ocr, timeout_seconds=300)
+    return True
 
 
 class DoclingEngine(ParseEngine):
@@ -68,7 +113,7 @@ class DoclingEngine(ParseEngine):
 
         source_page_count = self._source_page_count(self.file_path)
         try:
-            converter = self._build_converter(DocumentConverter, self.ocr, self.timeout_seconds)
+            converter = _shared_converter(DocumentConverter, self.ocr, self.timeout_seconds)
             if source_page_count and source_page_count > self.batch_pages:
                 blocks, processed_page_count, failed_pages = self._parse_batched(
                     converter, source_page_count

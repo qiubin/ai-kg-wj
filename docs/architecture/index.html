@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Zoe CDSS Knowledge · 架构图中心</title>
+<style>
+  :root{
+    --bg:#0d1220; --panel:#131a2c; --panel2:#0f1526; --line:#232c44;
+    --text:#dbe4f5; --muted:#8b98b8; --accent:#37d0b2; --accent2:#5aa7ff;
+    --warn:#ff8fa3; --chip:#1b2440;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;}
+  header{position:sticky;top:0;z-index:10;background:rgba(13,18,32,.96);
+    border-bottom:1px solid var(--line);padding:14px 22px 0;backdrop-filter:blur(6px);}
+  h1{margin:0 0 10px;font-size:19px;letter-spacing:.5px}
+  h1 .dot{color:var(--accent)}
+  h1 small{color:var(--muted);font-weight:400;font-size:12px;margin-left:10px}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap}
+  .tab{cursor:pointer;border:1px solid var(--line);border-bottom:none;
+    background:var(--panel2);color:var(--muted);padding:9px 16px;border-radius:9px 9px 0 0;
+    font-size:14px;user-select:none}
+  .tab:hover{color:var(--text)}
+  .tab.active{background:var(--panel);color:var(--text);border-color:var(--accent);
+    box-shadow:inset 0 -2px 0 var(--accent)}
+  .tab .num{display:inline-block;width:19px;height:19px;line-height:19px;text-align:center;
+    background:var(--chip);border-radius:50%;font-size:11px;margin-right:7px;color:var(--accent)}
+  main{padding:0 22px 26px}
+  .frame-wrap{display:none;border:1px solid var(--line);border-top:none;
+    border-radius:0 0 12px 12px;overflow:hidden;background:#fff}
+  .frame-wrap.active{display:block}
+  iframe{width:100%;height:calc(100vh - 108px);min-height:560px;border:0;display:block;background:#fff}
+  /* ===== 术语页 ===== */
+  .glossary{display:none;background:var(--panel);border:1px solid var(--line);
+    border-top:none;border-radius:0 0 12px 12px;padding:26px 30px 34px}
+  .glossary.active{display:block}
+  .glossary h2{font-size:16px;margin:26px 0 4px;color:var(--accent)}
+  .glossary h2:first-child{margin-top:0}
+  .glossary .lead{color:var(--muted);font-size:13px;margin:0 0 14px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:14px}
+  .card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:15px 17px}
+  .card h3{margin:0 0 2px;font-size:15px;color:var(--text)}
+  .card h3 .en{color:var(--accent2);font-size:12px;font-weight:400;margin-left:8px}
+  .card .row{margin:7px 0 0;font-size:13px;line-height:1.75}
+  .card .row b{color:var(--accent);font-weight:600;margin-right:6px}
+  .card .row.use b{color:#f0c674}
+  .card .row.sim b{color:var(--warn)}
+  footer{color:var(--muted);font-size:12px;padding:14px 24px;border-top:1px solid var(--line);margin-top:8px}
+  code{background:var(--chip);padding:1px 6px;border-radius:5px;font-size:12px;color:var(--accent2)}
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="dot">●</span> Zoe CDSS Knowledge · 架构图中心
+    <small>文档解析 → 数据抽取 → 知识生产 全链路</small></h1>
+  <nav class="tabs">
+    <div class="tab active" data-tab="arch"><span class="num">1</span>整体架构</div>
+    <div class="tab" data-tab="parse"><span class="num">2</span>解析流水线</div>
+    <div class="tab" data-tab="extract"><span class="num">3</span>数据抽取流水线</div>
+    <div class="tab" data-tab="glossary"><span class="num">4</span>关键技术说明</div>
+  </nav>
+</header>
+
+<main>
+  <div class="frame-wrap active" id="tab-arch">
+    <iframe src="zoe-cdss-knowledge-architecture.html" title="整体架构"></iframe>
+  </div>
+  <div class="frame-wrap" id="tab-parse">
+    <iframe data-src="parse-pipeline-workflow.html" title="解析流水线"></iframe>
+  </div>
+  <div class="frame-wrap" id="tab-extract">
+    <iframe data-src="extraction-pipeline-workflow.html" title="数据抽取流水线"></iframe>
+  </div>
+
+  <div class="glossary" id="tab-glossary">
+    <h2>一、解析流水线里的关键技术</h2>
+    <p class="lead">目标：把一份 PDF 变成"带书签的文字卡片堆"。这一段全程不调用大语言模型，不花 token 钱。</p>
+    <div class="grid">
+      <div class="card">
+        <h3>PyMuPDF<span class="en">fitz · 文字层快车道</span></h3>
+        <div class="row"><b>是什么</b>一个轻量 PDF 读取库。PDF 里其实藏着一份"隐藏文字层"（你能复制粘贴的那种字），它能连字带坐标直接抠出来。</div>
+        <div class="row use"><b>怎么用</b>两件事：① 上传时数页数、解析前做"体检"（每页平均字符数、矢量线条数）；② 文字层 PDF 的主力解析引擎，秒级完成、不加载任何模型。</div>
+        <div class="row sim"><b>类比</b>不认识版式，但能"透视"看到 PDF 里的隐藏文字。</div>
+      </div>
+      <div class="card">
+        <h3>Docling<span class="en">IBM 开源 · 版面理解引擎</span></h3>
+        <div class="row"><b>是什么</b>自带一个"版面识别小模型"的解析引擎，能看懂页面布局——哪块是标题、段落、表格，按正确阅读顺序输出结构树。</div>
+        <div class="row use"><b>怎么用</b>接手 PyMuPDF 搞不定的：双栏论文、表格密集页、扫描件。本地运行（ONNX 加速，模型进程内只加载一次），24 页一批控制内存。它是专用小模型，不是 ChatGPT 那种对话大模型。</div>
+        <div class="row sim"><b>类比</b>看得懂"排版"的读档员：快车道认字，它认版式。</div>
+      </div>
+      <div class="card">
+        <h3>OCR<span class="en">RapidOCR · 图片认字</span></h3>
+        <div class="row"><b>是什么</b>光学字符识别：把"图片里的字"变成"文本"。扫描件本质是照片、没有文字层，必须靠它认字。Docling 内置了它作为开关。</div>
+        <div class="row use"><b>怎么用</b>只在需要时启用：懒加载（第一次碰到扫描件才加载模型）；页级修复时只对失败的几页补 OCR，绝不整篇无脑重扫。</div>
+        <div class="row sim"><b>类比</b>扫描件的"看图写字"翻译官。</div>
+      </div>
+      <div class="card">
+        <h3>质量门禁<span class="en">Quality Gate · 自动验收员</span></h3>
+        <div class="row"><b>是什么</b>一组硬指标：乱码率、页覆盖率、空页率、0~1 可读性评分。给每份解析结果自动打分验收。</div>
+        <div class="row use"><b>怎么用</b>页覆盖率 &lt;98% 直接不合格；可读分 &lt;0.3 触发 OCR 重试；重试仍不达标 = 硬失败并报人话错误。设计哲学：宁可不出数据，绝不出坏数据。</div>
+        <div class="row sim"><b>类比</b>出厂质检员，不合格品当场砸掉，不带病下线。</div>
+      </div>
+      <div class="card">
+        <h3>内容哈希缓存<span class="en">Parse Cache</span></h3>
+        <div class="row"><b>是什么</b>按"文件内容哈希 + 引擎版本 + 配置画像"做键的解析结果缓存。</div>
+        <div class="row use"><b>怎么用</b>同一个文件内容不变、解析配置不变 → 永远不解析第二次，直接取缓存。改了解析算法，缓存键自动失效。</div>
+      </div>
+    </div>
+
+    <h2>二、抽取流水线里的关键技术</h2>
+    <p class="lead">目标：把卡片堆变成结构化知识表 + 图谱。核心思想：块是证据库，不是处理单元——带着问题翻卡片。</p>
+    <div class="grid">
+      <div class="card">
+        <h3>切片服务<span class="en">ChunkService · 造卡片</span></h3>
+        <div class="row"><b>是什么</b>把解析出的整篇结构树，切成约 900 字一张的"知识卡片"，每张带页码、章节标题、类型。</div>
+        <div class="row use"><b>怎么用</b>标题是硬边界、句子边界优先、绝不切断数字；参考文献/委员会名单/页眉页脚直接扔；算法带版本号，升级后旧文档自动重切。为什么要切？AI 一次读不完十万字，切了才能"每次只喂相关几段"。</div>
+        <div class="row sim"><b>类比</b>把一本书撕成一叠带书签的卡片，方便后面"按问题抽卡"。</div>
+      </div>
+      <div class="card">
+        <h3>BM25 词法 Top-K<span class="en">EvidenceRetriever · 项目内搜索引擎</span></h3>
+        <div class="row"><b>是什么</b>BM25 是经典的关键词相关性打分算法（搜索引擎的老祖宗）；Top-K = 取得分最高的 K 张卡片。</div>
+        <div class="row use"><b>怎么用</b>每个模板字段当搜索词，去全部卡片里搜最相关的 2~3 张给 LLM 当证据。纯本地计算、零成本；字段名命中章节标题 +12 分、正文 +6 分；配 jieba 中文分词 + light 模型同义词扩展（检查↔检验↔实验室）。刻意不用向量数据库，部署轻。</div>
+        <div class="row sim"><b>类比</b>在卡片堆里"百度一下"，把最相关的几页翻出来给 AI 看。</div>
+      </div>
+      <div class="card">
+        <h3>FTS5<span class="en">SQLite 全文搜索</span></h3>
+        <div class="row"><b>是什么</b>SQLite 数据库内置的全文检索扩展，建倒排索引让关键词搜索变快。</div>
+        <div class="row use"><b>怎么用</b>切片入库时自动建索引，支撑前端的全文搜索框和跨文档检索。</div>
+      </div>
+      <div class="card">
+        <h3>LLM 三模型分工<span class="en">主抽取 / 修复 / light</span></h3>
+        <div class="row"><b>是什么</b>主模型（填表、实体识别、关系确认）、修复模型（JSON 输出坏了修一遍）、light 小模型（便宜快速，只干杂活）。</div>
+        <div class="row use"><b>怎么用</b>所有模型走 OpenAI 兼容接口、可热配置；light 只做标题复核/同义词扩展/类存在性预筛这类增强，主链路永不依赖它；429 限流自动退避重试。</div>
+      </div>
+      <div class="card">
+        <h3>字符级溯源<span class="en">EvidenceAligner · evidence_spans</span></h3>
+        <div class="row"><b>是什么</b>给 AI 填的每个答案标注"原文出处"的对齐算法：精确匹配 → 空白折叠匹配 → 模糊 token 窗口（阈值 0.75，0.15 秒硬时钟预算防卡死）。</div>
+        <div class="row use"><b>怎么用</b>把抽取值回链到"第 X 页第 Y 段第 Z~W 字"，审核界面能直接看到这条事实的原文。对不上（AI 改写了）就不标，绝不阻塞入库。</div>
+        <div class="row sim"><b>类比</b>给每句答案附上"书名+页码+行号"的引用。</div>
+      </div>
+      <div class="card">
+        <h3>覆盖率预门槛<span class="en">Evidence Coverage Gate</span></h3>
+        <div class="row"><b>是什么</b>发 LLM 调用前的本地检查：模板字段里有多少个的证据里真的提到了实体/字段相关内容。</div>
+        <div class="row use"><b>怎么用</b>实体线覆盖率 &lt;60% 整个实体跳过（文档根本没讲它）；图谱候选属性名零命中 = 疑似幻觉直接扔。先便宜的本地过滤，再花 LLM 的钱。</div>
+      </div>
+    </div>
+
+    <h2>三、贯穿全链路的机制</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>三档质量门禁<span class="en">active / pending / rejected</span></h3>
+        <div class="row"><b>是什么</b>知识条目与图谱节点的落地分级：质量分 ≥0.55 直接生效（active）；0.3~0.55 进人工审核队列（pending）；&lt;0.3 拒绝（rejected）。知识条目 &lt;0.6 直接不入库。</div>
+        <div class="row use"><b>怎么用</b>pending 的数据走人机审核（通过/驳回/编辑），审核通过才同步业务库；重抽取的旧数据会重置回待审。</div>
+      </div>
+      <div class="card">
+        <h3>组级断点续跑<span class="en">Checkpoint</span></h3>
+        <div class="row"><b>是什么</b>每完成一个"字段组 / 实体批 / 识别段"就立即存档的机制。</div>
+        <div class="row use"><b>怎么用</b>任务失败重试时只补跑没完成的部分，已抽取的结果不重算——大文档失败重试从"从头再来"变成"接着干"。</div>
+      </div>
+      <div class="card">
+        <h3>自适应并发<span class="en">AdaptiveGate</span></h3>
+        <div class="row"><b>是什么</b>一个动态闸门：LLM 调用连续成功就放大并发，一旦失败立即收敛。</div>
+        <div class="row use"><b>怎么用</b>自动适配厂商限流策略：顺畅时提速，被限流时减速，不需要手动调参。</div>
+      </div>
+      <div class="card">
+        <h3>不降级原则<span class="en">No Silent Degradation</span></h3>
+        <div class="row"><b>是什么</b>全局硬失败（解析不合格、实体识别为空 → 直接报错）+ 局部隔离跳过（单个实体/批次失败不影响其余）的组合策略。</div>
+        <div class="row use"><b>怎么用</b>保证入库的每条数据都"要么合格、要么没这行"——知识生产系统里，一条错误数据比十条缺失数据危害大。</div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  三张交互图均为自包含 HTML（可单独打开/分享）；本页通过 iframe 集成，请与三张图放在同一目录。
+  源文件：*.architecture.json / *.workflow.json，修改后用 archify validate + deliver 重新生成。
+</footer>
+
+<script>
+  const tabs=document.querySelectorAll('.tab');
+  tabs.forEach(t=>t.addEventListener('click',()=>{
+    tabs.forEach(x=>x.classList.remove('active'));
+    document.querySelectorAll('.frame-wrap,.glossary').forEach(x=>x.classList.remove('active'));
+    t.classList.add('active');
+    const el=document.getElementById('tab-'+t.dataset.tab);
+    el.classList.add('active');
+    const f=el.querySelector('iframe');
+    if(f&&!f.src){f.src=f.dataset.src;}   // 懒加载：第一次点开才加载
+  }));
+</script>
+</body>
+</html>

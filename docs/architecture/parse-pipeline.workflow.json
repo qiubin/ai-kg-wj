@@ -1,0 +1,51 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "文档解析流水线 · 从 PDF 到可检索切片",
+    "output": "parse-pipeline-workflow.html",
+    "quality_profile": "showcase",
+    "locale": "zh-CN",
+    "views": [
+      { "id": "fast-path", "label": "快车道", "focus": ["upload", "probe", "fitz", "fix", "gate", "chunk"], "note": "文字层 PDF 秒级直出：体检通过后走 PyMuPDF，个别坏页才做页级修复。" },
+      { "id": "heavy-path", "label": "重引擎与 OCR", "focus": ["probe", "docling", "ocr", "gate"], "note": "扫描件、表格密集、双栏版式交给 Docling 版面模型；OCR 懒加载只补真正需要的页。" },
+      { "id": "quality", "label": "质量门禁", "focus": ["gate", "fail", "chunk"], "note": "乱码率、页覆盖率、可读性评分三关；不达标硬失败，绝不带病下线。" }
+    ]
+  },
+  "lanes": [
+    { "id": "ingest", "label": "接收与体检" },
+    { "id": "engines", "label": "解析引擎" },
+    { "id": "quality", "label": "质检 · 修复 · 切片" },
+    { "id": "exception", "label": "失败路径", "variant": "exception" }
+  ],
+  "phases": [
+    { "id": "probe", "label": "接收 · 体检 · 路由", "fromCol": 0, "toCol": 1 },
+    { "id": "engines", "label": "引擎执行 · 页级修复", "fromCol": 2, "toCol": 3, "variant": "emphasis" },
+    { "id": "ship", "label": "质检 · 复核 · 切片", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "mainPath": ["upload", "probe", "fitz", "fix", "gate", "chunk"],
+  "nodes": [
+    { "id": "upload", "lane": "ingest", "col": 0, "type": "external", "label": "上传文档", "sublabel": "PDF · DOCX · TXT", "width": 122 },
+    { "id": "probe", "lane": "ingest", "col": 1, "type": "security", "label": "PDF 体检", "sublabel": "字符密度 · 线条密度", "width": 124 },
+    { "id": "fitz", "lane": "engines", "col": 2, "type": "backend", "label": "PyMuPDF 快车道", "sublabel": "秒级 · 双栏检测", "width": 124 },
+    { "id": "docling", "lane": "engines", "col": 3, "type": "backend", "label": "Docling 解析", "sublabel": "版面模型 · OCR 按需", "width": 122 },
+    { "id": "ocr", "lane": "engines", "col": 4, "type": "backend", "label": "OCR 重试", "sublabel": "失败页补扫", "width": 112 },
+    { "id": "fix", "lane": "quality", "col": 3, "type": "backend", "label": "页级修复", "sublabel": "子PDF 替换/缝合", "width": 116 },
+    { "id": "gate", "lane": "quality", "col": 4, "type": "security", "label": "质量门禁", "sublabel": "乱码 · 覆盖率 · 可读分", "width": 124 },
+    { "id": "chunk", "lane": "quality", "col": 5, "type": "backend", "label": "复核与切片", "sublabel": "标题复核 · 900字切片", "width": 124 },
+    { "id": "fail", "lane": "exception", "col": 4, "type": "security", "label": "硬失败", "sublabel": "绝不降级输出", "width": 104 }
+  ],
+  "edges": [
+    { "id": "e1", "from": "upload", "to": "probe", "variant": "emphasis" },
+    { "id": "e2", "from": "probe", "to": "fitz", "label": "文字层 · 表格<50%" },
+    { "id": "e3", "from": "probe", "to": "docling", "label": "扫描件 / 表格密集", "variant": "dashed" },
+    { "id": "e4", "from": "fitz", "to": "docling", "label": "双栏>30% 整篇转投", "variant": "dashed" },
+    { "id": "e5", "from": "fitz", "to": "fix", "label": "失败页 · 表格页" },
+    { "id": "e6", "from": "docling", "to": "ocr", "label": "失败页<20% 补 OCR" },
+    { "id": "e7", "from": "fix", "to": "gate", "label": "修复后复检" },
+    { "id": "e8", "from": "ocr", "to": "gate", "label": "重试后复检" },
+    { "id": "e9", "from": "docling", "to": "gate", "label": "一次通过", "variant": "dashed" },
+    { "id": "e10", "from": "gate", "to": "chunk", "label": "质检通过", "variant": "emphasis" },
+    { "id": "e11", "from": "gate", "to": "fail", "label": "不达标", "variant": "security" }
+  ]
+}

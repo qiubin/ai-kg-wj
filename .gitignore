@@ -10,3 +10,4 @@ __pycache__
 .deploy-tools/
 # Docling 离线模型缓存（163MB，本地下载后随部署包上传，不提交 git）
 hf_cache/
+.tmp/

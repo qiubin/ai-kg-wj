@@ -14,9 +14,11 @@ from app.clients.llm_client import (  # noqa: E501
     LLMOutputError,
     LLMProviderError,
     LLMTransientError,
+    LLMTruncationError,
 )
 from app.core.config import Settings
 from app.db.database import Database, utc_now
+from app.services.evidence_aligner import EvidenceAligner
 from app.services.evidence_retrieval_service_v2 import (
     EvidenceRetriever,
     FieldQuery,
@@ -1394,7 +1396,8 @@ class KnowledgeCenterService:
         parsed = self._cache_get(cache_key)
         if parsed is None:
             parsed = await self._llm_extract_knowledge(
-                doc_id, text, spec, model, template_id, progress=progress
+                doc_id, text, spec, model, template_id,
+                progress=progress, checkpoint_key=cache_key,
             )
             self._cache_put(cache_key, parsed)
         if isinstance(parsed.get("items"), list):
@@ -1510,6 +1513,7 @@ class KnowledgeCenterService:
         self, doc_id: str, text: str, spec: dict[str, Any], model: str,
         template_id: str | None = None,
         progress: Callable[..., None] | None = None,
+        checkpoint_key: str | None = None,
     ) -> dict[str, Any]:
         """Retrieve 2-3 focused chunks per field, then extract in small groups.
 
@@ -1587,25 +1591,139 @@ class KnowledgeCenterService:
         group_size = max(1, int(self._get_config("llm_retrieval_group_fields", 4)))
         field_groups = [fields[index : index + group_size] for index in range(0, len(fields), group_size)]
 
-        if progress:
-            progress(f"knowledge field extraction starting ({len(field_groups)} groups)", 20)
-        logger.info(
-            "retrieval extraction doc=%s chunks=%s fields=%s groups=%s top_k=%s model=%s",
-            doc_id, len(chunks), len(fields), len(field_groups), top_k, model,
-        )
-        results = await self._gather_or_raise([
-            self._extract_field_group(
+        # P5 per-group checkpoint: every completed group is persisted under
+        # "<checkpoint_key>:grp:<i>", so retrying a failed job re-extracts
+        # only the groups that never finished instead of the whole document.
+        checkpoint_on = bool(self.settings.llm_group_checkpoint_enabled and checkpoint_key)
+        results: list[Any] = [None] * len(field_groups)
+        pending: list[tuple[int, list]] = []
+        resumed = 0
+        for gi, group in enumerate(field_groups):
+            cached = (
+                self._cache_get(f"{checkpoint_key}:grp:{gi}") if checkpoint_on else None
+            )
+            if isinstance(cached, dict):
+                results[gi] = cached
+                resumed += 1
+            else:
+                pending.append((gi, group))
+
+        async def _run_group(gi: int, group: list) -> dict[str, Any]:
+            group_result = await self._extract_field_group(
                 group, evidence, template_payload, properties, catalog,
                 prop_ids, section_ids, model,
             )
-            for group in field_groups
-        ])
+            if checkpoint_on:
+                self._cache_put(f"{checkpoint_key}:grp:{gi}", group_result)
+            return group_result
+
+        if pending and progress:
+            progress(
+                f"knowledge field extraction starting "
+                f"({len(pending)}/{len(field_groups)} groups"
+                + (f", resumed {resumed}" if resumed else "") + ")",
+                20,
+            )
+        logger.info(
+            "retrieval extraction doc=%s chunks=%s fields=%s groups=%d "
+            "resumed=%d pending=%d top_k=%s model=%s",
+            doc_id, len(chunks), len(fields), len(field_groups),
+            resumed, len(pending), top_k, model,
+        )
+        if pending:
+            done = await self._gather_or_raise([
+                _run_group(gi, group) for gi, group in pending
+            ])
+            for (gi, _group), group_result in zip(pending, done):
+                results[gi] = group_result
         if progress:
             progress(f"knowledge field extraction completed ({len(field_groups)} groups)", 60)
+        results = [item for item in results if item is not None]
         parsed = self._merge_knowledge(results, section_ids, prop_ids)
+
+        # P2 targeted recall pass: fields still empty whose best evidence
+        # score is below the gate get one wider retrieval sweep and one more
+        # LLM call before being given up on.
+        if self.settings.llm_second_pass_enabled:
+            parsed = await self._second_pass_weak_fields(
+                doc_id=doc_id,
+                fields=fields,
+                evidence=evidence,
+                retriever=retriever,
+                parsed=parsed,
+                template_payload=template_payload,
+                properties=properties,
+                catalog=catalog,
+                prop_ids=prop_ids,
+                section_ids=section_ids,
+                model=model,
+                progress=progress,
+            )
 
         parsed["document_meta"] = document_meta
         return parsed
+
+    @staticmethod
+    def _max_evidence_score(matches: list[Any]) -> float:
+        return max((match.score for match in matches or []), default=0.0)
+
+    async def _second_pass_weak_fields(
+        self, *, doc_id: str, fields: list, evidence: dict[str, list],
+        retriever: Any, parsed: dict[str, Any], template_payload: dict[str, Any],
+        properties: list[dict[str, Any]], catalog: list[dict[str, Any]],
+        prop_ids: list[str], section_ids: list[str], model: str,
+        progress: Callable[..., None] | None = None,
+    ) -> dict[str, Any]:
+        """One bounded recall sweep over empty fields with weak evidence."""
+        merged_props = parsed.get("properties") or {}
+        merged_content = parsed.get("content") or {}
+        min_score = float(self.settings.llm_second_pass_min_score)
+        weak: list = []
+        for field in fields:
+            filled = (
+                str(merged_props.get(field.field_id) or "").strip()
+                if field.kind == "property"
+                else str(merged_content.get(field.field_id) or "").strip()
+            )
+            if filled:
+                continue
+            if self._max_evidence_score(evidence.get(field.field_id)) >= min_score:
+                continue
+            weak.append(field)
+        if not weak:
+            return parsed
+
+        boost_top_k = max(1, int(self.settings.llm_second_pass_top_k))
+        boosted = {
+            field.field_id: retriever.retrieve(field, boost_top_k) for field in weak
+        }
+        sweep_size = max(1, int(self._get_config("llm_retrieval_group_fields", 4)))
+        sweeps = [weak[i : i + sweep_size] for i in range(0, len(weak), sweep_size)]
+        if progress:
+            progress(f"knowledge second pass on {len(weak)} weak fields", 55)
+        logger.info(
+            "knowledge second pass doc=%s weak_fields=%d sweeps=%d boost_top_k=%d",
+            doc_id, len(weak), len(sweeps), boost_top_k,
+        )
+
+        async def _run_sweep(sweep: list) -> dict[str, Any]:
+            return await self._extract_field_group(
+                sweep, boosted, template_payload, properties, catalog,
+                prop_ids, section_ids, model,
+            )
+
+        extra_results = await self._gather_or_raise([_run_sweep(sweep) for sweep in sweeps])
+        before = len(merged_props) + len([v for v in merged_content.values() if str(v).strip()])
+        merged = self._merge_knowledge([parsed, *extra_results], section_ids, prop_ids)
+        after_props = merged.get("properties") or {}
+        after_content = merged.get("content") or {}
+        after = len(after_props) + len([v for v in after_content.values() if str(v).strip()])
+        if after > before:
+            logger.info(
+                "knowledge second pass doc=%s recovered %d previously-empty fields",
+                doc_id, after - before,
+            )
+        return merged
 
     async def _extract_field_group(
         self,
@@ -1643,6 +1761,48 @@ class KnowledgeCenterService:
             evidence,
             self.settings.llm_retrieval_max_context_chars,
         )
+        try:
+            async with self._llm_gate:
+                return await self._llm_knowledge_segment(
+                    source_text,
+                    group_payload,
+                    {field.field_id: field.label for field in group if field.kind == "property"},
+                    {field.field_id: field.label for field in group if field.kind == "content"},
+                    group_prop_ids,
+                    group_section_ids,
+                    model,
+                    compiled,
+                )
+        except LLMTruncationError:
+            # Output budget exceeded. Splitting the scope is the only reliable
+            # fix (the repair model shares the same budget), so halve the
+            # field group and retry each half; a lone field that still does
+            # not fit gets one call with a doubled output budget.
+            pass
+        if len(group) >= 2:
+            mid = len(group) // 2
+            halves = [group[:mid], group[mid:]]
+            logger.info(
+                "field group truncated (%d fields); splitting into %d + %d",
+                len(group), len(halves[0]), len(halves[1]),
+            )
+            sub_results = await self._gather_or_raise([
+                self._extract_field_group(
+                    half, evidence, template_payload, properties, catalog,
+                    prop_ids, section_ids, model,
+                )
+                for half in halves
+            ])
+            merged: dict[str, Any] = {"properties": {}, "content": {}}
+            for sub in sub_results:
+                merged["properties"].update(sub.get("properties") or {})
+                merged["content"].update(sub.get("content") or {})
+            return merged
+        boosted = min(max(self.settings.llm_extract_max_tokens * 4, 8192), 16384)
+        logger.info(
+            "single field truncated; retrying with doubled output budget (%d tokens)",
+            boosted,
+        )
         async with self._llm_gate:
             return await self._llm_knowledge_segment(
                 source_text,
@@ -1653,6 +1813,7 @@ class KnowledgeCenterService:
                 group_section_ids,
                 model,
                 compiled,
+                max_tokens_override=boosted,
             )
 
     # ── entity-level extraction (template item_key) ──
@@ -1854,15 +2015,40 @@ class KnowledgeCenterService:
         max_tokens = int(self._get_config("llm_graph_identify_max_tokens", 4096))
         async with self._llm_gate:
             try:
+                # allow_partial: a truncated entity list is still a usable
+                # candidate set (names parsed from the salvageable prefix);
+                # failing the whole job over the tail of a long list is worse
+                # than extracting the entities it did produce.
                 result_text = await self.llm._chat(
                     prompt, system=system, model=model, temperature=0.0,
                     max_tokens=max_tokens, json_mode=True,
+                    allow_partial=True,
                 )
             except LLMTransientError:
                 self._llm_gate.on_failure()
                 raise
-        data = SchemaValidator.parse_llm_json(result_text)
-        candidates = data.get("items") or data.get("entities") or data.get("names") or []
+        data: dict[str, Any] = {}
+        candidates: list[Any] = []
+        try:
+            data = SchemaValidator.parse_llm_json(result_text)
+            candidates = data.get("items") or data.get("entities") or data.get("names") or []
+        except ValueError:
+            pass
+        if not candidates and result_text:
+            # Truncated output can (a) raise, or (b) parse into a stray inner
+            # object while the items array itself was cut off. Either way,
+            # name strings survive truncation — salvage them by pattern.
+            # The trailing name may lack its closing quote (cut mid-value),
+            # so the closing quote is optional; a clipped last name is still
+            # worth extracting and downstream gates filter junk anyway.
+            salvaged = re.findall(r'"name"\s*:\s*"([^"]+)"?', result_text)
+            if salvaged:
+                logger.warning(
+                    "entity identification output truncated/unparseable; "
+                    "salvaged %d names by pattern",
+                    len(salvaged),
+                )
+                candidates = [{"name": name} for name in salvaged]
         names: list[str] = []
         for candidate in candidates if isinstance(candidates, list) else []:
             if isinstance(candidate, dict):
@@ -2151,6 +2337,7 @@ class KnowledgeCenterService:
         prop_fields: dict[str, str], section_fields: dict[str, str],
         prop_ids: list[str], section_ids: list[str], model: str,
         compiled: dict[str, Any] | None = None,
+        max_tokens_override: int | None = None,
     ) -> dict[str, Any]:
         system, prompt = self.prompt_service.build_knowledge_prompt(
             template_payload=template_payload,
@@ -2159,6 +2346,7 @@ class KnowledgeCenterService:
             document_text=text,  # full text, no truncation (A1)
         )
         validator = SchemaValidator(compiled)
+        budget = max_tokens_override or self.settings.llm_extract_max_tokens
         parsed: dict[str, Any] | None = None
         errors: list[dict[str, str]] = []
         for attempt in range(2):  # one self-healing retry on parse/schema errors
@@ -2166,7 +2354,7 @@ class KnowledgeCenterService:
             try:
                 result_text = await self.llm._chat(
                     prompt, system=system, model=attempt_model, temperature=0.0,
-                    max_tokens=self.settings.llm_extract_max_tokens,
+                    max_tokens=budget,
                     json_mode=True, json_schema=compiled,
                 )
                 parsed = SchemaValidator.parse_llm_json(result_text)
@@ -2177,6 +2365,10 @@ class KnowledgeCenterService:
                 raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
             except LLMProviderError as exc:
                 raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
+            except LLMTruncationError as exc:
+                # A bigger output budget cannot be fixed by the repair model
+                # (same prompt, same budget) — let the caller split the scope.
+                raise
             except ValueError as exc:
                 if attempt == 0:
                     logger.warning("knowledge extract JSON parse failed; retrying with repair model=%s", self.llm.repair_model())
@@ -2380,6 +2572,64 @@ class KnowledgeCenterService:
                     break
         return score, flags
 
+    def _build_evidence_aligner(self, doc_id: str) -> EvidenceAligner | None:
+        """One aligner per document; None when grounding disabled or no chunks."""
+        if not self.settings.llm_evidence_spans_enabled:
+            return None
+        try:
+            chunks = self._retrieval_chunks(doc_id, "")
+            if not chunks:
+                return None
+            return EvidenceAligner(
+                chunks, threshold=float(self.settings.llm_evidence_span_threshold)
+            )
+        except Exception as exc:
+            logger.warning("evidence span alignment skipped doc=%s: %s", doc_id, exc)
+            return None
+
+    def _build_evidence_spans(
+        self,
+        doc_id: str,
+        props: dict[str, str],
+        aligner: EvidenceAligner | None = None,
+    ) -> dict[str, Any]:
+        """Ground each extracted property value into a source chunk char span.
+
+        Stored as content_json.evidence_spans[pid] = {chunk_index, page_no,
+        section_title, start, end, quote, score, status}; values that cannot
+        be aligned (paraphrased by the model) are simply omitted — grounding
+        is additive metadata and must never fail persistence.
+        """
+        if not self.settings.llm_evidence_spans_enabled or not props:
+            return {}
+        if aligner is None:
+            aligner = self._build_evidence_aligner(doc_id)
+        if aligner is None:
+            return {}
+        spans: dict[str, Any] = {}
+        for pid, value in props.items():
+            match = aligner.locate(value)
+            if match is None:
+                continue
+            spans[pid] = {
+                "chunk_index": match.chunk_index,
+                "page_no": match.page_no,
+                "section_title": match.section_title,
+                "start": match.start,
+                "end": match.end,
+                "quote": match.quote,
+                "score": match.score,
+                "status": match.status,
+            }
+        grounded = len(spans)
+        total = len([p for p in props.values() if str(p or "").strip()])
+        if total:
+            logger.info(
+                "evidence grounding doc=%s %d/%d properties aligned",
+                doc_id, grounded, total,
+            )
+        return spans
+
     def _persist_knowledge(
         self, doc_id: str, title: str, knowledge_type: str, template_id: str,
         spec: dict[str, Any], parsed: dict[str, Any],
@@ -2425,6 +2675,9 @@ class KnowledgeCenterService:
             content_json = {"properties": clean_props, "catalog": catalog, "content": clean_content}
             if parsed.get("document_meta"):
                 content_json["document_meta"] = parsed["document_meta"]
+            evidence_spans = self._build_evidence_spans(doc_id, clean_props)
+            if evidence_spans:
+                content_json["evidence_spans"] = evidence_spans
             conn.execute(
                 "INSERT INTO knowledge_items(id, doc_id, title, knowledge_type, template_id, content_json, "
                 "status, quality_score, quality_flags, created_at, updated_at) "
@@ -2474,6 +2727,7 @@ class KnowledgeCenterService:
         prop_records: list[tuple[str, str, str]] = []
 
         min_quality_score = float(self._get_config("llm_min_quality_score", 0.6))
+        span_aligner = self._build_evidence_aligner(doc_id)
         with self.db.connect() as conn:
             for item in items:
                 clean_props = item.get("properties") or {}
@@ -2500,6 +2754,9 @@ class KnowledgeCenterService:
                     content_json["item_key"] = item_key_value
                 if document_meta:
                     content_json["document_meta"] = document_meta
+                item_spans = self._build_evidence_spans(doc_id, clean_props, span_aligner)
+                if item_spans:
+                    content_json["evidence_spans"] = item_spans
 
                 existing = None
                 if item_key_value:

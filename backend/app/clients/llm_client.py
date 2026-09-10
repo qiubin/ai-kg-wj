@@ -43,6 +43,15 @@ class LLMOutputError(ValueError):
     """Transport succeeded but the response payload is unusable."""
 
 
+class LLMTruncationError(LLMOutputError):
+    """finish_reason=length: the output budget was too small for this prompt.
+
+    Retrying the same request (even with the repair model) reproduces the
+    truncation — the fix is a smaller scope or a bigger budget, so callers
+    should split the work (field groups, entity batches) or raise max_tokens.
+    """
+
+
 _shared_client: httpx.AsyncClient | None = None
 _shared_client_lock: asyncio.Lock | None = None
 
@@ -273,7 +282,7 @@ class LLMClient:
                 if allow_partial and content:
                     logger.info("llm truncated content returned as partial request_id=%s", request_id)
                     return content
-                raise LLMOutputError(
+                raise LLMTruncationError(
                     "LLM 输出被截断（finish_reason=length）：请减小单次抽取范围或提高输出预算"
                 )
             if not content:

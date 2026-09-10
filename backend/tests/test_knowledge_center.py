@@ -1,4 +1,5 @@
-import json
+﻿import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -295,14 +296,24 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             calls: list[dict] = []
 
             async def schema_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
-                schema_props = (json_schema or {}).get("schema", {}).get("properties", {})
+                # Field ids come from the prompt's 【目标字段 id｜label】
+                # markers so the mock works with or without json_schema mode.
+                prop_ids_in_group = re.findall(r"【目标字段 (\w+)｜[^】]*】", user)
+                payload_props = {
+                    fid: "测试值"
+                    for fid in prop_ids_in_group
+                    if fid.startswith("prop_")
+                }
+                payload_content = {
+                    fid: "测试内容"
+                    for fid in prop_ids_in_group
+                    if fid.startswith("section_")
+                }
                 payload: dict[str, dict[str, str]] = {}
-                if "properties" in schema_props:
-                    ids = schema_props["properties"]["properties"].keys()
-                    payload["properties"] = {field_id: "测试值" for field_id in ids}
-                if "content" in schema_props:
-                    ids = schema_props["content"]["properties"].keys()
-                    payload["content"] = {field_id: "测试内容" for field_id in ids}
+                if payload_props:
+                    payload["properties"] = payload_props
+                if payload_content:
+                    payload["content"] = payload_content
                 calls.append({"prompt": user, "max_tokens": max_tokens, "schema": json_schema})
                 return json.dumps(payload, ensure_ascii=False)
 
@@ -325,6 +336,242 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             expected_tokens = service.settings.llm_extract_max_tokens
             self.assertTrue(all(call["max_tokens"] == expected_tokens for call in calls))
             self.assertTrue(all("目标字段" in call["prompt"] for call in calls))
+
+    async def test_second_pass_recovers_weak_fields(self):
+        """P2: empty fields with weak evidence get one extra retrieval sweep."""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            doc_id = self.seed_document(db)
+            properties = [
+                {"id": f"prop_{index}", "label": f"属性{index}"}
+                for index in range(9)
+            ]
+            catalog = [
+                {"id": f"section_{index}", "label": f"栏目{index}"}
+                for index in range(13)
+            ]
+            template = service.save_template(
+                "weak-template",
+                "knowledge",
+                {"comment": "test", "properties": properties, "catalog": catalog},
+            )
+            import math
+
+            first_sweep_calls = math.ceil((9 + 13) / service.settings.llm_retrieval_group_fields)
+            state = {"n": 0}
+            calls: list[str] = []
+
+            async def flaky_chat(user: str, **kwargs) -> str:
+                state["n"] += 1
+                ids = re.findall(r"【目标字段 (\w+)｜[^】]*】", user)
+                if state["n"] <= first_sweep_calls:
+                    calls.append("empty:" + ",".join(ids))
+                    return json.dumps({"properties": {}, "content": {}}, ensure_ascii=False)
+                calls.append("fill:" + ",".join(ids))
+                payload_props = {fid: "补扫值" for fid in ids if fid.startswith("prop_")}
+                payload_content = {fid: "补扫内容" for fid in ids if fid.startswith("section_")}
+                payload: dict[str, dict[str, str]] = {}
+                if payload_props:
+                    payload["properties"] = payload_props
+                if payload_content:
+                    payload["content"] = payload_content
+                return json.dumps(payload, ensure_ascii=False)
+
+            service.llm._chat = flaky_chat  # type: ignore[method-assign]
+            result = await service.extract_document(
+                doc_id=doc_id,
+                knowledge_template_id=template["id"],
+                graph_template_id=None,
+                knowledge_type="9999",
+            )
+
+            self.assertEqual(result["status"], "success")
+            # The second sweep only runs because every field came back empty
+            # with weak evidence; it must add exactly ceil(22/6) more calls.
+            self.assertGreater(len(calls), first_sweep_calls)
+            self.assertEqual(len(calls), first_sweep_calls * 2)
+
+    async def test_group_checkpoint_resume_skips_finished_groups(self):
+        """P5: a retried job re-extracts only the group that failed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            doc_id = self.seed_document(db)
+            properties = [
+                {"id": f"prop_{index}", "label": f"属性{index}"}
+                for index in range(9)
+            ]
+            catalog = [
+                {"id": f"section_{index}", "label": f"栏目{index}"}
+                for index in range(13)
+            ]
+            template = service.save_template(
+                "ckpt-template",
+                "knowledge",
+                {"comment": "test", "properties": properties, "catalog": catalog},
+            )
+            calls: list[str] = []
+
+            async def failing_once_chat(user: str, **kwargs) -> str:
+                ids = re.findall(r"【目标字段 (\w+)｜[^】]*】", user)
+                calls.append(",".join(ids))
+                if "prop_8" in ids:
+                    raise RuntimeError("LLM 知识抽取失败（不降级）: boom")
+                payload_props = {fid: "测试值" for fid in ids if fid.startswith("prop_")}
+                payload_content = {fid: "测试内容" for fid in ids if fid.startswith("section_")}
+                payload: dict[str, dict[str, str]] = {}
+                if payload_props:
+                    payload["properties"] = payload_props
+                if payload_content:
+                    payload["content"] = payload_content
+                return json.dumps(payload, ensure_ascii=False)
+
+            service.llm._chat = failing_once_chat  # type: ignore[method-assign]
+            with self.assertRaises(RuntimeError):
+                await service.extract_document(
+                    doc_id=doc_id,
+                    knowledge_template_id=template["id"],
+                    graph_template_id=None,
+                    knowledge_type="9999",
+                )
+            first_run_calls = len(calls)
+
+            async def healthy_chat(user: str, **kwargs) -> str:
+                ids = re.findall(r"【目标字段 (\w+)｜[^】]*】", user)
+                calls.append(",".join(ids))
+                payload_props = {fid: "测试值" for fid in ids if fid.startswith("prop_")}
+                payload_content = {fid: "测试内容" for fid in ids if fid.startswith("section_")}
+                payload: dict[str, dict[str, str]] = {}
+                if payload_props:
+                    payload["properties"] = payload_props
+                if payload_content:
+                    payload["content"] = payload_content
+                return json.dumps(payload, ensure_ascii=False)
+
+            service.llm._chat = healthy_chat  # type: ignore[method-assign]
+            service.extract_cache.clear()
+            result = await service.extract_document(
+                doc_id=doc_id,
+                knowledge_template_id=template["id"],
+                graph_template_id=None,
+                knowledge_type="9999",
+            )
+
+            self.assertEqual(result["status"], "success")
+            # Second run must only re-extract the single failed group.
+            self.assertEqual(len(calls) - first_run_calls, 1)
+
+    async def test_truncated_field_group_splits_in_half(self):
+        """finish_reason=length on a multi-field group must split the group
+        and retry each half instead of failing the job (P2-hardening)."""
+        from app.clients.llm_client import LLMTruncationError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            service.settings.llm_second_pass_enabled = False
+            doc_id = self.seed_document(db)
+            properties = [
+                {"id": f"prop_{index}", "label": f"属性{index}"}
+                for index in range(4)
+            ]
+            template = service.save_template(
+                "split-template",
+                "knowledge",
+                {"comment": "test", "properties": properties, "catalog": []},
+            )
+            calls: list[int] = []
+
+            async def truncating_chat(user: str, **kwargs) -> str:
+                ids = re.findall(r"【目标字段 (\w+)｜[^】]*】", user)
+                calls.append(len(ids))
+                if len(ids) >= 2:
+                    raise LLMTruncationError(
+                        "LLM 输出被截断（finish_reason=length）"
+                    )
+                # Kind-aware payload: prop_* -> properties, others -> content.
+                fid = ids[0]
+                key = "properties" if fid.startswith("prop_") else "content"
+                return json.dumps({key: {fid: "拆分值"}}, ensure_ascii=False)
+
+            service.llm._chat = truncating_chat  # type: ignore[method-assign]
+            result = await service.extract_document(
+                doc_id=doc_id,
+                knowledge_template_id=template["id"],
+                graph_template_id=None,
+                knowledge_type="9999",
+            )
+
+            self.assertEqual(result["status"], "success")
+            # Every multi-field call truncated; only single-field calls
+            # succeeded, and every declared property ended up filled.
+            self.assertGreater(len(calls), 0)
+            self.assertEqual(calls.count(1), 5)  # 4 props + default summary
+            with db.connect() as conn:
+                row = conn.execute(
+                    "SELECT content_json FROM knowledge_items WHERE doc_id=?",
+                    (doc_id,),
+                ).fetchone()
+            cj = json.loads(row["content_json"])
+            self.assertEqual(
+                len([v for v in (cj.get("properties") or {}).values() if str(v).strip()]),
+                4,
+            )
+
+    async def test_truncated_entity_identification_salvages_names(self):
+        """A truncated entity list must be salvaged (pattern-parse the names)
+        instead of failing the whole extraction job."""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            # Keep the test focused on truncation handling, not quality gates.
+            service.settings.llm_min_evidence_coverage = 0
+            service.settings.llm_min_quality_score = 0
+            doc_id = self.seed_document(db)
+            spec = {
+                "comment": "疾病知识",
+                "item_key": "diseaseName",
+                "properties": [
+                    {"id": "diseaseName", "label": "疾病名称"},
+                    {"id": "symptom", "label": "症状"},
+                ],
+                "catalog": [{"id": "summary", "label": "概述"}],
+                "content": {},
+            }
+            template = service.save_template(
+                "entity-trunc-template", "knowledge", spec
+            )
+            calls: list[str] = []
+
+            async def truncated_identify_chat(user: str, **kwargs) -> str:
+                is_field_call = '{"items"' not in user
+                calls.append("field" if is_field_call else "identify")
+                if not is_field_call:
+                    # Truncated mid-array: no closing brackets at all.
+                    return '{"items": [{"name": "高血压"}, {"name": "糖尿'
+                ids = re.findall(r"【目标字段 (\w+)｜[^】]*】", user)
+                props = {fid: "测试值" for fid in ids if fid.startswith(("prop_", "disease"))}
+                content = {
+                    fid: "测试内容"
+                    for fid in ids
+                    if not fid.startswith(("prop_", "disease"))
+                }
+                payload: dict[str, dict[str, str]] = {}
+                if props:
+                    payload["properties"] = props
+                if content:
+                    payload["content"] = content
+                return json.dumps(payload, ensure_ascii=False)
+
+            service.llm._chat = truncated_identify_chat  # type: ignore[method-assign]
+            result = await service.extract_document(
+                doc_id=doc_id,
+                knowledge_template_id=template["id"],
+                graph_template_id=None,
+                knowledge_type="9999",
+            )
+
+            self.assertEqual(result["status"], "success")
+            self.assertGreaterEqual(calls.count("identify"), 1)
+            # Both salvaged entity names produced one knowledge item each.
+            self.assertGreaterEqual(result.get("knowledge_count", 0), 2)
 
     async def test_delete_knowledge_item_removes_item_and_sections(self):
         with tempfile.TemporaryDirectory() as tmp:

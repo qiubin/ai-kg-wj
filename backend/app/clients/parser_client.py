@@ -9,29 +9,32 @@ from app.core.config import Settings
 from app.parsing.router import ParseRouter
 
 
-_LOCAL_PARSE_GATES: dict[int, threading.BoundedSemaphore] = {}
-_LOCAL_PARSE_GATES_LOCK = threading.Lock()
-
-
-def _local_parse_gate(limit: int) -> threading.BoundedSemaphore:
-    limit = max(1, limit)
-    with _LOCAL_PARSE_GATES_LOCK:
-        return _LOCAL_PARSE_GATES.setdefault(limit, threading.BoundedSemaphore(limit))
+def _bounded_gate(limit: int) -> threading.BoundedSemaphore:
+    return threading.BoundedSemaphore(max(1, limit))
 
 
 class ParserClient:
     """Document parser adapter with a normalized parse artifact contract.
 
-    Local parsing goes through the structural engine router (python-docx /
-    docling / markitdown with quality-based fallback and content-hash cache);
+    Local parsing goes through the structural engine router (fitz fast path /
+    docling / python-docx / text with quality gates and content-hash cache);
     a configured cloud parser stays available as an explicit alternative.
+
+    Concurrency is tiered: light engines (PyMuPDF text layer, python-docx,
+    plain text) share one high-limit gate so cheap parses never queue behind
+    a running Docling conversion; Docling keeps its own strict gate because
+    its layout/OCR models dominate RAM.
     """
 
     CONTRACT_VERSION = "zoe-cdss-knowledge-v1"
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.router = ParseRouter(settings)
+        self.light_gate = _bounded_gate(settings.parser_light_max_concurrency)
+        self.heavy_gate = _bounded_gate(settings.parser_max_concurrency)
+        self.router = ParseRouter(
+            settings, light_gate=self.light_gate, heavy_gate=self.heavy_gate
+        )
 
     async def parse(self, file_path: Path, mime_type: str | None = None) -> dict[str, Any]:
         if self.settings.parser_api_url:
@@ -53,12 +56,14 @@ class ParserClient:
         return self._normalize_response(data, file_path)
 
     async def _parse_local(self, file_path: Path, mime_type: str | None) -> dict[str, Any]:
-        """Run the structural engine router in a thread (CPU-bound work)."""
-        gate = _local_parse_gate(self.settings.parser_max_concurrency)
+        """Run the structural engine router in a thread (CPU-bound work).
+
+        Engine-level concurrency is enforced inside ParseRouter via the tiered
+        light/heavy gates, so this wrapper only offloads the event loop.
+        """
 
         def run() -> dict[str, Any]:
-            with gate:
-                return self.router.parse(file_path, mime_type)
+            return self.router.parse(file_path, mime_type)
 
         return await asyncio.to_thread(run)
 

@@ -1,0 +1,58 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "数据抽取流水线 · 检索式三线并行",
+    "output": "extraction-pipeline-workflow.html",
+    "quality_profile": "showcase",
+    "locale": "zh-CN",
+    "views": [
+      { "id": "knowledge-line", "label": "知识线", "focus": ["submit", "retriever", "branch", "docpath", "second", "gates"], "note": "整文档模板：每个字段去切片库里翻最相关的 2-3 张卡片，6 字段一组让 LLM 填空。" },
+      { "id": "entity-line", "label": "实体线", "focus": ["branch", "entitypath", "aligner", "gates"], "note": "item_key 模板：先点名全部实体，再每个实体单独过滤证据、过覆盖率门槛、填一张完整表。" },
+      { "id": "graph-line", "label": "图谱线", "focus": ["retriever", "identify", "batch", "relations", "gates"], "note": "先按段落扫实体名单，再查户口过滤幻觉，关系由本地生成候选、LLM 只做确认。" },
+      { "id": "grounding", "label": "溯源与门禁", "focus": ["second", "aligner", "gates"], "note": "每个字段值回链到 chunk 字符级 span；三档质量门禁决定 active / pending / rejected。" }
+    ]
+  },
+  "lanes": [
+    { "id": "orchestrate", "label": "编排与模型" },
+    { "id": "knowledge", "label": "知识线" },
+    { "id": "persist", "label": "溯源与入库" },
+    { "id": "entitygraph", "label": "实体 · 图谱线", "variant": "normal" }
+  ],
+  "phases": [
+    { "id": "prepare", "label": "编排 · 证据准备", "fromCol": 0, "toCol": 1 },
+    { "id": "extract", "label": "三线并行抽取", "fromCol": 2, "toCol": 3, "variant": "emphasis" },
+    { "id": "ship", "label": "溯源 · 门禁 · 入库", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "mainPath": ["submit", "retriever", "branch", "docpath", "second", "aligner", "gates"],
+  "nodes": [
+    { "id": "submit", "lane": "orchestrate", "col": 0, "type": "backend", "label": "提交抽取任务", "sublabel": "缓存键=内容+模板+策略", "width": 124 },
+    { "id": "retriever", "lane": "orchestrate", "col": 1, "type": "backend", "label": "证据检索", "sublabel": "BM25 · jieba · 同义扩展", "width": 126 },
+    { "id": "llm", "lane": "orchestrate", "col": 3, "type": "cloud", "label": "LLM 服务", "sublabel": "主抽取 · 修复 · light", "width": 118 },
+    { "id": "branch", "lane": "knowledge", "col": 2, "type": "security", "label": "模板路由", "sublabel": "有无 item_key", "width": 100 },
+    { "id": "docpath", "lane": "knowledge", "col": 3, "type": "backend", "label": "字段分组填空", "sublabel": "6字段/组 · checkpoint", "width": 124 },
+    { "id": "second", "lane": "knowledge", "col": 4, "type": "backend", "label": "二轮召回", "sublabel": "弱字段 Top-6 加宽", "width": 116 },
+    { "id": "aligner", "lane": "persist", "col": 4, "type": "backend", "label": "字符级溯源", "sublabel": "exact→fuzzy · 0.15s", "width": 120 },
+    { "id": "gates", "lane": "persist", "col": 5, "type": "security", "label": "三档门禁入库", "sublabel": "active/pending/rejected", "width": 134 },
+    { "id": "entitypath", "lane": "entitygraph", "col": 2, "type": "backend", "label": "实体级抽取", "sublabel": "证据过滤 · 覆盖率门槛", "width": 124 },
+    { "id": "identify", "lane": "entitygraph", "col": 3, "type": "backend", "label": "分段实体识别", "sublabel": "8000字段 · 类预筛", "width": 120 },
+    { "id": "batch", "lane": "entitygraph", "col": 4, "type": "backend", "label": "批量抽属性", "sublabel": "4实体/批 · 断点续跑", "width": 120 },
+    { "id": "relations", "lane": "entitygraph", "col": 5, "type": "security", "label": "关系确认", "sublabel": "本地候选 + LLM 法官", "width": 122 }
+  ],
+  "edges": [
+    { "id": "x1", "from": "submit", "to": "retriever", "variant": "emphasis" },
+    { "id": "x2", "from": "retriever", "to": "branch", "label": "字段查询" },
+    { "id": "x3", "from": "retriever", "to": "identify", "label": "全文分段" },
+    { "id": "x4", "from": "branch", "to": "docpath", "label": "整文档模板", "variant": "emphasis" },
+    { "id": "x5", "from": "branch", "to": "entitypath", "label": "item_key 模板", "variant": "dashed" },
+    { "id": "x6", "from": "docpath", "to": "second", "label": "弱字段补召" },
+    { "id": "x7", "from": "docpath", "to": "llm", "label": "分组调用", "variant": "dashed" },
+    { "id": "x8", "from": "identify", "to": "batch", "label": "实体名单" },
+    { "id": "x9", "from": "batch", "to": "relations", "label": "属性就绪" },
+    { "id": "x10", "from": "second", "to": "aligner", "label": "字段值回链" },
+    { "id": "x11", "from": "entitypath", "to": "aligner", "label": "实体字段回链" },
+    { "id": "x12", "from": "aligner", "to": "gates", "label": "带证据锚点", "variant": "emphasis" },
+    { "id": "x13", "from": "batch", "to": "gates", "label": "节点属性" },
+    { "id": "x14", "from": "relations", "to": "gates", "label": "已确认关系" }
+  ]
+}

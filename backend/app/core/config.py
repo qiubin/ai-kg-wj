@@ -24,7 +24,15 @@ class Settings(BaseSettings):
     # Local parse hard timeout (docling document_timeout + outer wait_for guard).
     parser_local_timeout_seconds: int = 300
     # Bound native OCR/layout work so concurrent uploads cannot exhaust RAM.
+    # This gates the heavy Docling engine; light engines use the bound below.
     parser_max_concurrency: int = 1
+    # Light engines (PyMuPDF text layer / python-docx / plain text) are cheap;
+    # give them their own higher-concurrency gate so they never queue behind a
+    # running Docling conversion.
+    parser_light_max_concurrency: int = 4
+    # Preload the shared Docling converter (layout model) at app startup so the
+    # first PDF does not pay the one-off model-load cost.
+    parser_warmup_enabled: bool = True
     # Split large PDFs before Docling conversion to bound peak memory.
     # 24 pages per batch halves the per-document convert() call count versus
     # the previous 12 while staying inside the CPU RAM budget.
@@ -45,6 +53,15 @@ class Settings(BaseSettings):
     # this many and the ratio of near-empty pages stays under the bound below.
     parser_text_layer_min_chars_per_page: int = 150
     parser_text_layer_max_low_pages_ratio: float = 0.3
+    # Table-page pre-detection: count vector drawing paths per page during the
+    # probe. Dense drawings indicate tables, which the PyMuPDF text fast path
+    # linearises into garbled rows — route those pages to Docling up front
+    # instead of discovering the damage through the quality gate afterwards.
+    parser_table_page_detection: bool = True
+    parser_table_page_min_drawings: int = 12
+    # When more than this share of pages are table-like, skip the fitz fast
+    # path entirely and parse the whole document with Docling.
+    parser_table_page_max_ratio: float = 0.5
 
     # --- LLM (OpenAI-compatible) ---
     llm_api_url: str | None = None
@@ -97,7 +114,23 @@ class Settings(BaseSettings):
     # and prevents output token overflow on rich medical documents.
     llm_retrieval_group_fields: int = 6
     llm_retrieval_max_context_chars: int = 10000
-    llm_extract_max_tokens: int = 2560
+    llm_extract_max_tokens: int = 4096
+    # Character-level evidence grounding: extracted property values are aligned
+    # back into source chunks (LangExtract-style two-tier alignment) and stored
+    # as char spans in knowledge_items.content_json.evidence_spans, giving the
+    # review UI a verifiable "where did this fact come from" pointer.
+    llm_evidence_spans_enabled: bool = True
+    llm_evidence_span_threshold: float = 0.75
+    # Per-group checkpointing: each field-group LLM result is persisted under
+    # a "<cache_key>:grp:<i>" extraction-cache entry so retrying a failed job
+    # re-extracts only the groups that never completed.
+    llm_group_checkpoint_enabled: bool = True
+    # Targeted recall pass: template fields still empty after the first sweep
+    # whose best evidence score is below this get one wider retrieval and one
+    # more LLM call before giving up (bounded cost, recovers missed fields).
+    llm_second_pass_enabled: bool = True
+    llm_second_pass_min_score: float = 3.0
+    llm_second_pass_top_k: int = 6
     # Graph entity identification slices the document into small segments
     # (one LLM call per segment, names merged afterwards). Slicing covers the
     # whole document instead of only the top-K retrieved chunks, which raises

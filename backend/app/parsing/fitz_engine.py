@@ -79,6 +79,9 @@ class FitzEngine(ParseEngine):
         # Kept for router compatibility (docling engines expose the same flag).
         self.ocr = ocr
         self.timeout_seconds = timeout_seconds
+        # Router attaches the text-layer probe result here; parse() consumes
+        # per-page signals (e.g. table_like_pages) from it.
+        self.probe_result: dict = {}
 
     def parse(self) -> ParseResult:
         try:
