@@ -1,12 +1,53 @@
 import { api } from './client';
 
-export async function getLLMConfigs(): Promise<{ configs: Record<string, string>, effective: Record<string, string> }> {
+export interface LLMApiFormatOption {
+  value: string;
+  label: string;
+}
+
+export interface LLMConfigs {
+  configs: Record<string, string>;
+  effective: Record<string, string>;
+  api_formats: LLMApiFormatOption[];
+}
+
+// 一份通用 LLM 连接配置（Base URL + 格式 + Key），可用于未保存时的探测/测试
+export interface LLMConnection {
+  llm_api_url: string;
+  llm_api_key: string;
+  llm_api_format: string;
+}
+
+export interface LLMTestResult {
+  success: boolean;
+  message: string;
+  model?: string;
+  api_format?: string;
+  // 后端按 Base URL + API 格式解析出的真实请求地址（用于核对拼接结果）
+  endpoint?: string;
+  latency_ms?: number;
+  reply?: string;
+}
+
+export async function getLLMConfigs(): Promise<LLMConfigs> {
   const { data } = await api.get('/sys_configs/llm');
   return data;
 }
 
-export async function saveLLMConfigs(configs: Record<string, string>): Promise<{ success: boolean }> {
+export async function saveLLMConfigs(configs: Record<string, string>): Promise<{ success: boolean; saved_keys?: string[] }> {
   const { data } = await api.put('/sys_configs/llm', { configs });
+  return data;
+}
+
+// 后端按 Base URL + API 格式探测 <base>/models（失败不抛 500，用 success=false 表达）
+export async function listLLMModels(conn: LLMConnection): Promise<{ success: boolean; models?: string[]; message?: string }> {
+  const { data } = await api.post('/sys_configs/llm/models', conn);
+  return data;
+}
+
+// 用一次最小对话验证连通性（后端直调）
+export async function testLLMConnection(conn: LLMConnection, model: string): Promise<LLMTestResult> {
+  const { data } = await api.post('/sys_configs/llm/test', { ...conn, model });
   return data;
 }
 

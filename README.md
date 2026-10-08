@@ -100,15 +100,26 @@ npm run dev
 
 ## LLM 配置说明
 
-后端复制 `.env.example` 为 `.env`，配置大模型 API 密钥：
+推荐在网页端 **「系统配置 → 模型配置」** 维护一份通用接入配置（保存到 `sys_configs`，页面值优先于 env，即时生效），可对接任意 OpenAI / Anthropic / Responses 兼容服务（含 NewAPI、One-API 等网关）：
+
+- **Base URL**：服务地址，例如 `http://192.168.3.77:13000`、`https://api.deepseek.com/v1`，或自带版本段的 `https://ark.cn-beijing.volces.com/api/coding/v3`。客户端按 API 格式自动拼接端点（识别到 `/v3`、`/v4` 等版本段时不再重复插 `/v1`），也兼容直接粘完整端点（旧写法）；保存前点「测试连接」会显示实际请求地址。
+- **API 格式**：`Chat Completions (/v1/chat/completions)`、`Anthropic Messages (/v1/messages)`、`Responses (/v1/responses)`。
+- **获取模型列表**：按当前 Base URL 探测 `<base>/models`，结果供下方模型选择框使用。
+- **测试连接**：用一次最小对话验证连通性（无需先保存）。
+- **模型选型**：主抽取 / JSON 修复 / 轻量增强三个角色，可直接填模型 ID 或从探测结果中选择。
+- **禁用思考的模型关键字**（默认 `seed-2,deepseek,ark-code,glm,zhipu`）：命中子串的模型会注入 `thinking={"type":"disabled"}`。思考型模型在抽取长提示时会先烧掉数千输出 token 再回答，导致 JSON 被截断（`finish_reason=length`）且单次调用长达上百秒。新增模型直接在这里加关键字即可，无需改代码；**不要**写入 `gpt-`/`o` 系列（OpenAI 官方模型会拒绝该参数）。
+
+后端 `.env` 仅作为没有任何页面配置时的兜底：
 
 ```env
-# LLM 接口配置（按 OpenAI Chat Completions 兼容格式调用）
-LLM_API_URL=https://your-openai-compatible-chat-api
+# Base URL（推荐）或完整端点（旧版）都支持
+LLM_API_URL=http://192.168.3.77:13000
 LLM_API_KEY=your-key
-LLM_MODEL=doubao-seed-2.0-lite
-LLM_REPAIR_MODEL=doubao-seed-2.1-turbo
-LLM_MODEL_LIGHT=doubao-seed-2.0-lite
+# openai | anthropic | responses
+LLM_API_FORMAT=openai
+LLM_MODEL=deepseek-flash
+LLM_REPAIR_MODEL=deepseek-flash
+LLM_MODEL_LIGHT=deepseek-flash
 ```
 
-所有模型均以配置为准：`LLM_MODEL` 用于主抽取，`LLM_REPAIR_MODEL` 用于 JSON 修复重试（留空回退主模型），`LLM_MODEL_LIGHT` 用于标题结构复核与查询词扩展（可选）；代码中不写死任何模型名。
+角色引用的模型名以配置为准：`LLM_MODEL` 用于主抽取，`LLM_REPAIR_MODEL` 用于 JSON 修复重试（留空回退主模型），`LLM_MODEL_LIGHT` 用于标题结构复核与查询词扩展（可选）；代码中不写死任何模型名，模型取不到时任务直接失败而不会降级。

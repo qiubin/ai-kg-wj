@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     # --- LLM (OpenAI-compatible) ---
     llm_api_url: str | None = None
     llm_api_key: str | None = None
+    # 线上协议：openai（Chat Completions）/ anthropic（Messages）/ responses。
+    # 客户端按「Base URL + 协议端点」拼接真实请求地址。
+    llm_api_format: str = "openai"
     # Model identifiers are provider configuration, never application logic.
     llm_model: str = ""
     llm_repair_model: str = ""
@@ -86,12 +89,13 @@ class Settings(BaseSettings):
     # Total network attempts per call (initial + retries); 4xx except 429 are
     # never retried, 429 honours Retry-After, 5xx/network errors retry.
     llm_network_retries: int = 2
-    # Doubao Seed 2.0 models do deep reasoning by default (reasoning_content),
-    # which roughly doubles per-call latency on extraction prompts. Sending
-    # thinking={"type":"disabled"} makes them answer directly; quality impact
-    # is minimal for deterministic JSON extraction. Only applied to models
-    # whose name contains "seed-2" so other providers are unaffected.
+    # 思考型模型（reasoning_content）在抽取长提示时会先烧掉大量输出预算再回答，
+    # 导致 JSON 被截断（finish_reason=length）且单次调用耗时上百秒。对下列名字
+    # 关键字（逗号分隔、子串匹配、大小写不敏感）注入 thinking={"type":"disabled"}。
+    # 只对 openai（Chat Completions）协议发送：OpenAI 官方模型会拒绝未知参数，
+    # 因此不要加入 gpt-/o 系列；未列出的模型不发该字段。
     llm_disable_thinking: bool = True
+    llm_thinking_disabled_models: str = "seed-2,deepseek,ark-code,glm,zhipu"
 
     # --- LLM extraction tuning (accuracy / speed) ---
     # 40000-char segments forced the model to emit near-max-length structured

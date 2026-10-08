@@ -125,6 +125,62 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
                 mod._shared_client = None
 
 
+    async def test_thinking_rejected_falls_back_once(self):
+        """命中禁用思考关键字但供应商不认该字段时：去掉后重试一次并成功。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self.make_client(Path(tmp))
+            bodies: list[dict] = []
+
+            class FakeTransport:
+                async def post(self, url, json, headers):
+                    bodies.append(dict(json))  # 每次请求的快照（payload 会被复用/改写）
+                    if "thinking" in json:
+                        return _FakeResponse(
+                            status_code=400, json_data={}, headers={}, text="Unrecognized request argument: thinking"
+                        )
+                    return _FakeResponse(
+                        status_code=200,
+                        json_data={
+                            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                            "usage": {},
+                        },
+                        headers={},
+                    )
+
+            import app.clients.llm_client as mod
+
+            mod._shared_client = FakeTransport()
+            try:
+                content = await client._chat("hi", model="glm-5.3-flash")
+                self.assertEqual(content, "ok")
+                self.assertEqual(len(bodies), 2)
+                self.assertEqual(bodies[0]["thinking"], {"type": "disabled"})
+                self.assertNotIn("thinking", bodies[1])
+            finally:
+                mod._shared_client = None
+
+    async def test_thinking_fallback_does_not_loop(self):
+        """去掉 thinking 后仍 4xx：只重试一次，然后按 provider 错误抛出。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self.make_client(Path(tmp))
+            calls = {"n": 0}
+
+            class FakeTransport:
+                async def post(self, url, json, headers):
+                    calls["n"] += 1
+                    return _FakeResponse(status_code=400, json_data={}, headers={}, text="bad request")
+
+            import app.clients.llm_client as mod
+
+            mod._shared_client = FakeTransport()
+            try:
+                with self.assertRaises(LLMProviderError):
+                    await client._chat("hi", model="glm-5.3-flash")
+                self.assertEqual(calls["n"], 2)
+            finally:
+                mod._shared_client = None
+
+
 class _FakeResponse:
     def __init__(self, status_code, json_data, headers, text=""):
         self.status_code = status_code

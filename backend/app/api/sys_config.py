@@ -1,8 +1,19 @@
+import time
+
+import httpx
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from app.db.database import get_db
 from app.db.oracle import ORACLE_KEYS, config_from_mapping, connect as oracle_connect
+from app.services.llm_endpoint_service import (
+    LLMEndpoint,
+    api_format_options,
+    build_endpoint,
+    normalize_format,
+    probe_models,
+    test_model,
+)
 from app.services.sys_config_service import SysConfigService
 
 router = APIRouter(prefix="/sys_configs", tags=["sys_configs"])
@@ -13,52 +24,131 @@ def get_sys_config_service() -> SysConfigService:
 class SysConfigSave(BaseModel):
     configs: dict[str, str]
 
+class LLMConnection(BaseModel):
+    """页面上的单份通用 LLM 连接配置（可未保存直接用于探测/测试）。"""
+    llm_api_url: str = ""
+    llm_api_key: str = ""
+    llm_api_format: str = "openai"
+
+    def endpoint(self) -> LLMEndpoint:
+        return LLMEndpoint(
+            base_url=self.llm_api_url.strip(),
+            api_key=self.llm_api_key.strip(),
+            api_format=normalize_format(self.llm_api_format),
+        )
+
+class LLMTestRequest(LLMConnection):
+    model: str = ""
+
 from app.core.config import get_settings
+
+# 抽取策略 / 质量门禁等仍以 sys_configs 覆盖 env 的方式生效。
+_LLM_KEYS = [
+    "llm_api_url",
+    "llm_api_key",
+    "llm_api_format",
+    "llm_model",
+    "llm_repair_model",
+    "llm_model_light",
+    "llm_thinking_disabled_models",
+    "llm_min_evidence_coverage",
+    "llm_min_quality_score",
+    "llm_entity_identify_mode",
+    "llm_extract_max_tokens",
+    "llm_retrieval_group_fields",
+    # Graph recall & quality gates (graph pipeline only)
+    "graph_section_candidate_limit",
+    "graph_candidate_budget",
+    "graph_min_evidence_coverage",
+    "graph_min_node_quality",
+    "graph_reject_node_quality",
+    "graph_min_relation_quality",
+    "graph_allow_orphan_nodes",
+    "graph_purge_low_score",
+    "graph_relation_candidates_enabled",
+    "graph_relation_candidate_max",
+    "graph_relation_verify_batch",
+]
+
 
 @router.get("/llm")
 def get_llm_configs(service: SysConfigService = Depends(get_sys_config_service)):
-    """Get LLM configurations."""
+    """Get LLM connection + extraction configs."""
     all_configs = service.get_all_configs()
     settings = get_settings()
-    
-    keys = [
-        "llm_api_url",
-        "llm_api_key",
-        "llm_model",
-        "llm_repair_model",
-        "llm_model_light",
-        "llm_min_evidence_coverage",
-        "llm_min_quality_score",
-        "llm_entity_identify_mode",
-        "llm_extract_max_tokens",
-        "llm_retrieval_group_fields",
-        # Graph recall & quality gates (graph pipeline only)
-        "graph_section_candidate_limit",
-        "graph_candidate_budget",
-        "graph_min_evidence_coverage",
-        "graph_min_node_quality",
-        "graph_reject_node_quality",
-        "graph_min_relation_quality",
-        "graph_allow_orphan_nodes",
-        "graph_purge_low_score",
-        "graph_relation_candidates_enabled",
-        "graph_relation_candidate_max",
-        "graph_relation_verify_batch",
-    ]
-    
-    configs = {k: str(all_configs.get(k, "")) for k in keys}
+
+    configs = {k: str(all_configs.get(k, "")) for k in _LLM_KEYS}
     effective = {
         k: str(all_configs.get(k, "")) if all_configs.get(k, "") != "" else str(getattr(settings, k, "") or "")
-        for k in keys
+        for k in _LLM_KEYS
     }
-    
-    return {"configs": configs, "effective": effective}
+
+    return {
+        "configs": configs,
+        "effective": effective,
+        "api_formats": api_format_options(),
+    }
 
 @router.put("/llm")
 def save_llm_configs(payload: SysConfigSave, service: SysConfigService = Depends(get_sys_config_service)):
-    """Save/update LLM configurations."""
+    """Save/update LLM connection + extraction configs."""
     service.save_configs_batch(payload.configs)
     return {"success": True, "saved_keys": list(payload.configs.keys())}
+
+
+@router.post("/llm/models")
+def list_llm_models(payload: LLMConnection):
+    """Probe `<Base URL>/models` for the configured endpoint.
+
+    Failures are reported via success=false (never a 500) so the page can show
+    the provider's error verbatim.
+    """
+    endpoint = payload.endpoint()
+    if not endpoint.base_url:
+        return {"success": False, "message": "请先填写 Base URL"}
+    try:
+        models = probe_models(endpoint)
+    except httpx.HTTPStatusError as exc:
+        return {"success": False, "message": f"模型列表请求失败：HTTP {exc.response.status_code} {exc.response.text[:200]}"}
+    except Exception as exc:
+        return {"success": False, "message": f"模型列表请求失败：{type(exc).__name__}: {exc}"}
+    if not models:
+        return {"success": False, "message": "供应商返回了空的模型列表"}
+    return {"success": True, "models": models}
+
+
+@router.post("/llm/test")
+def test_llm_connection(payload: LLMTestRequest):
+    """Live-verify the endpoint with one minimal chat request."""
+    endpoint = payload.endpoint()
+    if not endpoint.base_url:
+        return {"success": False, "message": "请先填写 Base URL"}
+    model = payload.model.strip()
+    if not model:
+        return {"success": False, "message": "请先填写或选择模型"}
+    resolved = build_endpoint(endpoint)
+    started = time.perf_counter()
+    try:
+        result = test_model(endpoint, model)
+    except httpx.HTTPStatusError as exc:
+        return {
+            "success": False,
+            "endpoint": resolved,
+            "message": f"HTTP {exc.response.status_code}: {exc.response.text[:300]}",
+        }
+    except httpx.TimeoutException:
+        return {"success": False, "endpoint": resolved, "message": "请求超时"}
+    except Exception as exc:
+        return {"success": False, "endpoint": resolved, "message": f"{type(exc).__name__}: {exc}"}
+    return {
+        "success": True,
+        "message": "连接成功",
+        "model": model,
+        "api_format": endpoint.api_format,
+        "endpoint": resolved,
+        "latency_ms": int((time.perf_counter() - started) * 1000),
+        "reply": (result.content or "")[:200],
+    }
 
 
 @router.get("/database")

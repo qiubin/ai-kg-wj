@@ -22,8 +22,10 @@ from typing import Any
 
 from app.core.config import Settings
 from app.db.database import Database, utc_now
+from app.clients.llm_client import LLMClient
 from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
+from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -126,8 +128,12 @@ class TaskService:
             raise ValueError("at least one document is required")
         if not knowledge_template_id and not graph_template_id:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
-        if not self.settings.llm_api_url:
-            raise ValueError("未配置 LLM API（llm_api_url），知识/图谱抽取必须使用模型，禁止降级")
+        # 生效的 LLM 配置来自 sys_configs（页面），env 只是回退。
+        # 之前只检查 env 的 llm_api_url，导致页面保存后仍被判定为「未配置」。
+        try:
+            LLMClient(self.settings, SysConfigService(self.db)).api_url()
+        except ValueError as exc:
+            raise ValueError(f"{exc}；知识/图谱抽取必须使用模型，禁止降级") from exc
 
         # Fail fast on invalid inputs instead of letting the background task
         # discover them later (doc/template existence).

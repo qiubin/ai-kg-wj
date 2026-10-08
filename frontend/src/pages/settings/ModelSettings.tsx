@@ -1,28 +1,33 @@
-import { Button, Card, Divider, Form, Input, Select, Typography, message } from 'antd';
+import { ApiOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { AutoComplete, Button, Card, Divider, Form, Input, Select, Space, Typography, message } from 'antd';
 import { useEffect, useState } from 'react';
-import { getLLMConfigs, saveLLMConfigs } from '../../api/sysConfig';
+import {
+  LLMApiFormatOption,
+  getLLMConfigs,
+  listLLMModels,
+  saveLLMConfigs,
+  testLLMConnection,
+} from '../../api/sysConfig';
 
-const LLM_BASE_FIELDS = [
-  { key: 'llm_api_url', label: 'LLM API URL', type: 'input', placeholder: '例如: https://api.openai.com/v1/chat/completions' },
-  { key: 'llm_api_key', label: 'LLM API Key', type: 'input', placeholder: 'sk-...' },
-  { key: 'llm_model', label: '主抽取模型', type: 'input', placeholder: '填写服务商提供的模型 ID' },
-  { key: 'llm_repair_model', label: 'JSON 修复模型（可选）', type: 'input', placeholder: '留空时使用主抽取模型重试' },
-  { key: 'llm_model_light', label: '轻量增强模型（可选）', type: 'input', placeholder: '标题结构复核与查询词扩展；留空则跳过增强' },
+// 角色模型（同一份通用连接上的模型选型）
+const ROLE_FIELDS: { key: string; label: string; extra: string }[] = [
+  { key: 'llm_model', label: '主抽取模型', extra: '文档结构化抽取与图谱生成使用的主模型' },
+  { key: 'llm_repair_model', label: 'JSON 修复模型（可选）', extra: '抽取结果 JSON 解析失败时的重试模型；留空则回退主抽取模型' },
+  { key: 'llm_model_light', label: '轻量增强模型（可选）', extra: '标题结构复核与查询词扩写；留空则跳过这些增强步骤' },
 ];
 
-const ALL_KEYS = [
-  ...LLM_BASE_FIELDS.map((f) => f.key),
-  // 共用抽取策略（知识与图谱共享）
+// 连接参数键（探测/测试时直接取表单实时值，无需先保存）
+const CONNECTION_KEYS = ['llm_api_url', 'llm_api_key', 'llm_api_format'];
+
+// 抽取策略与质量门禁（保持原有键名，走 sys_configs 覆盖 env）
+const TUNING_KEYS = [
   'llm_entity_identify_mode',
   'llm_extract_max_tokens',
   'llm_retrieval_group_fields',
-  // 知识抽取门禁（仅知识链路生效）
   'llm_min_evidence_coverage',
   'llm_min_quality_score',
-  // 图谱召回（候选预算与分章节限额）
   'graph_section_candidate_limit',
   'graph_candidate_budget',
-  // 图谱质量门禁（仅图谱链路生效）
   'graph_min_evidence_coverage',
   'graph_min_node_quality',
   'graph_reject_node_quality',
@@ -34,40 +39,114 @@ const ALL_KEYS = [
   'graph_relation_verify_batch',
 ];
 
+const ALL_KEYS = [
+  ...CONNECTION_KEYS,
+  ...ROLE_FIELDS.map((f) => f.key),
+  'llm_thinking_disabled_models',
+  ...TUNING_KEYS,
+];
+
 export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
   const [llmForm] = Form.useForm();
-  const [savingLlm, setSavingLlm] = useState(false);
+  const [apiFormats, setApiFormats] = useState<LLMApiFormatOption[]>([]);
+  const [modelOptions, setModelOptions] = useState<{ value: string }[]>([]);
   const [effectiveLlm, setEffectiveLlm] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(false);
+  const [savingLlm, setSavingLlm] = useState(false);
+  const [busy, setBusy] = useState<'probe' | 'test' | undefined>(undefined);
+  const [testedEndpoint, setTestedEndpoint] = useState('');
 
   const loadConfigs = () => {
-    getLLMConfigs().then((data) => {
-      const merged: Record<string, string> = { ...data.effective };
-      for (const key of Object.keys(data.configs)) {
-        if (data.configs[key]) {
-          merged[key] = data.configs[key];
+    setLoading(true);
+    getLLMConfigs()
+      .then((data) => {
+        const merged: Record<string, string> = { ...data.effective };
+        for (const key of Object.keys(data.configs)) {
+          if (data.configs[key]) {
+            merged[key] = data.configs[key];
+          }
         }
-      }
-      llmForm.setFieldsValue(merged);
-      setEffectiveLlm(data.effective);
-    }).catch(() => message.error('模型配置读取失败'));
+        llmForm.setFieldsValue(merged);
+        setEffectiveLlm(data.effective);
+        setApiFormats(data.api_formats || []);
+      })
+      .catch(() => message.error('模型配置读取失败'))
+      .finally(() => setLoading(false));
   };
 
   useEffect(() => {
     loadConfigs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const connectionValues = () => {
+    const raw = llmForm.getFieldsValue(CONNECTION_KEYS);
+    return {
+      llm_api_url: String(raw.llm_api_url ?? '').trim(),
+      llm_api_key: String(raw.llm_api_key ?? '').trim(),
+      llm_api_format: String(raw.llm_api_format ?? 'openai').trim() || 'openai',
+    };
+  };
+
+  const handleProbeModels = async () => {
+    const conn = connectionValues();
+    if (!conn.llm_api_url) {
+      message.warning('请先填写 Base URL');
+      return;
+    }
+    setBusy('probe');
+    try {
+      const res = await listLLMModels(conn);
+      if (res.success && res.models) {
+        setModelOptions(res.models.map((m) => ({ value: m })));
+        message.success(`已获取 ${res.models.length} 个模型，可在下方模型选择框中选择`);
+      } else {
+        message.error(res.message || '获取模型列表失败');
+      }
+    } catch {
+      message.error('获取模型列表失败');
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    const conn = connectionValues();
+    if (!conn.llm_api_url) {
+      message.warning('请先填写 Base URL');
+      return;
+    }
+    const model = String(llmForm.getFieldValue('llm_model') ?? '').trim();
+    if (!model) {
+      message.warning('请先填写主抽取模型');
+      return;
+    }
+    setBusy('test');
+    try {
+      const res = await testLLMConnection(conn, model);
+      setTestedEndpoint(res.endpoint || '');
+      if (res.success) {
+        message.success(`连接成功（${res.api_format} · ${res.model} · ${res.latency_ms}ms）`);
+      } else {
+        message.error(res.message || '连接失败');
+      }
+    } catch {
+      message.error('连接测试失败');
+    } finally {
+      setBusy(undefined);
+    }
+  };
 
   const handleSaveLLM = async () => {
     setSavingLlm(true);
     try {
       const values = await llmForm.validateFields();
       const configs: Record<string, string> = {};
-
       for (const key of ALL_KEYS) {
         if (values[key] !== undefined && values[key] !== null) {
           configs[key] = String(values[key]).trim();
         }
       }
-
       await saveLLMConfigs(configs);
       message.success('模型与抽取配置保存成功');
       loadConfigs();
@@ -82,34 +161,85 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
     effectiveLlm[key] ? `当前生效: ${effectiveLlm[key]}` : fallback;
 
   return (
-    <div style={{ maxWidth: 900 }}>
+    <div style={{ maxWidth: 960 }}>
       {showTitle && <Typography.Title level={3}>模型与抽取配置</Typography.Title>}
-      <Card style={{ marginTop: showTitle ? 16 : 0 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+      <Card style={{ marginTop: showTitle ? 16 : 0 }} loading={loading}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, gap: 12 }}>
           <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-            配置文档抽取使用的 LLM API、模型选型、质量门禁与抽取参数。修改后即时生效。
+            配置通用 LLM 接入（Base URL / API 格式 / Key）与模型选型。修改保存后即时生效。
           </Typography.Paragraph>
-          <Button type="primary" loading={savingLlm} onClick={handleSaveLLM}>保存配置</Button>
+          <Space>
+            <Button icon={<ReloadOutlined />} onClick={loadConfigs}>
+              刷新
+            </Button>
+            <Button type="primary" loading={savingLlm} onClick={handleSaveLLM}>
+              保存配置
+            </Button>
+          </Space>
         </div>
 
         <Form form={llmForm} layout="vertical">
           <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 12 }}>
-            🤖 模型连接与服务
+            <ApiOutlined /> 模型连接与服务
           </Typography.Title>
-          {LLM_BASE_FIELDS.map((field) => {
-            const effectiveVal = effectiveLlm[field.key];
-            const displayPlaceholder = effectiveVal ? `当前生效: ${effectiveVal}` : field.placeholder;
 
-            return (
-              <Form.Item key={field.key} name={field.key} label={field.label}>
-                {field.key === 'llm_api_key' ? (
-                  <Input.Password placeholder={displayPlaceholder} />
-                ) : (
-                  <Input placeholder={displayPlaceholder} />
-                )}
-              </Form.Item>
-            );
-          })}
+          <Form.Item
+            name="llm_api_url"
+            label="Base URL"
+            extra="填服务地址即可（如 http://192.168.3.77:13000、https://api.deepseek.com/v1、https://ark.cn-beijing.volces.com/api/coding/v3），系统按 API 格式自动拼接端点；也可直接粘贴完整端点。点「测试连接」可看到实际请求地址"
+          >
+            <Input placeholder={ph('llm_api_url', 'https://api.example.com/v1')} />
+          </Form.Item>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <Form.Item name="llm_api_format" label="API 格式" extra="接口协议，决定请求路径与报文结构">
+              <Select
+                placeholder={ph('llm_api_format', '默认: Chat Completions')}
+                options={apiFormats.map((f) => ({ value: f.value, label: f.label }))}
+                allowClear
+              />
+            </Form.Item>
+
+            <Form.Item name="llm_api_key" label="API Key" extra="留空则不带鉴权头">
+              <Input.Password placeholder={effectiveLlm.llm_api_key ? '当前已配置（输入可覆盖）' : 'sk-...'} />
+            </Form.Item>
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+            <Button loading={busy === 'probe'} onClick={handleProbeModels}>
+              获取模型列表
+            </Button>
+            <Button icon={<ThunderboltOutlined />} loading={busy === 'test'} onClick={handleTestConnection}>
+              测试连接
+            </Button>
+            <Typography.Text type="secondary" style={{ alignSelf: 'center' }}>
+              使用上方实时填写的连接参数，无需先保存
+            </Typography.Text>
+          </div>
+
+          {testedEndpoint && (
+            <Typography.Paragraph type="secondary" style={{ marginBottom: 16, fontFamily: 'monospace', fontSize: 12 }}>
+              实际请求：{testedEndpoint}
+            </Typography.Paragraph>
+          )}
+
+          {ROLE_FIELDS.map((field) => (
+            <Form.Item key={field.key} name={field.key} label={field.label} extra={field.extra}>
+              <AutoComplete
+                placeholder={ph(field.key, '填写服务商提供的模型 ID，或点「获取模型列表」后选择')}
+                options={modelOptions}
+                filterOption={(input, option) => String(option?.value ?? '').toLowerCase().includes(input.toLowerCase())}
+              />
+            </Form.Item>
+          ))}
+
+          <Form.Item
+            name="llm_thinking_disabled_models"
+            label="禁用思考的模型关键字"
+            extra="逗号分隔、子串匹配。命中的模型会注入 thinking=disabled：思考型模型在抽取长提示时会先烧掉大量输出预算，导致 JSON 被截断且单次调用耗时上百秒。不要写入 gpt-/o 系列等 OpenAI 官方模型（会拒绝该参数）"
+          >
+            <Input placeholder={ph('llm_thinking_disabled_models', '默认: seed-2,deepseek,ark-code,glm,zhipu')} />
+          </Form.Item>
 
           <Divider style={{ margin: '24px 0 16px' }} />
 

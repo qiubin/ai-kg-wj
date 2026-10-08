@@ -22,10 +22,19 @@ import logging
 import random
 import time
 import uuid
-from typing import Any, AsyncIterator
+from typing import Any
 
 import httpx
 from app.core.config import Settings
+from app.services.llm_endpoint_service import (
+    DEFAULT_FORMAT,
+    ChatResult,
+    LLMEndpoint,
+    build_endpoint,
+    build_request,
+    normalize_format,
+    parse_response,
+)
 from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
@@ -77,11 +86,21 @@ class LLMClient:
                 return val
         return getattr(self.settings, key, default)
 
+    def endpoint(self) -> LLMEndpoint:
+        """Effective connection (Base URL / API 格式 / Key)：页面配置优先，其次 env。"""
+        return LLMEndpoint(
+            base_url=str(self._get_config("llm_api_url", "") or "").strip(),
+            api_key=str(self._get_config("llm_api_key", "") or "").strip(),
+            api_format=normalize_format(self._get_config("llm_api_format", DEFAULT_FORMAT)),
+        )
+
     def api_url(self) -> str:
-        url = str(self._get_config("llm_api_url", "") or "").strip()
-        if not url:
-            raise ValueError("未配置 LLM API（llm_api_url）")
-        return url
+        """Effective request endpoint (also used as an 'is the LLM configured?'
+        probe by callers)."""
+        endpoint = self.endpoint()
+        if not endpoint.base_url:
+            raise ValueError("未配置 LLM 服务地址（llm_api_url），请在「系统配置 → 模型配置」填写 Base URL")
+        return build_endpoint(endpoint)
 
     def model_for(self) -> str:
         model = str(self._get_config("llm_model", "") or "").strip()
@@ -99,6 +118,18 @@ class LLMClient:
         extraction main path never uses this model."""
         model = str(self._get_config("llm_model_light", "") or "").strip()
         return model or None
+
+    def _thinking_disabled(self, model_name: str) -> bool:
+        """是否对该模型注入 thinking={"type":"disabled"}。
+
+        关键字表来自 llm_thinking_disabled_models（页面可改），子串匹配、
+        大小写不敏感；未列出的模型不发送该字段。
+        """
+        if not self.settings.llm_disable_thinking:
+            return False
+        hints = str(self._get_config("llm_thinking_disabled_models", "") or "")
+        lowered = model_name.lower()
+        return any(hint.strip().lower() in lowered for hint in hints.split(",") if hint.strip())
 
     # ── shared transport ──
 
@@ -149,41 +180,83 @@ class LLMClient:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
 
-        payload: dict[str, Any] = {
-            "model": model or self.model_for(),
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        # Disable reasoning for models that support the `thinking` field when
-        # LLM_DISABLE_THINKING=true. This covers both Doubao Seed 2.x and
-        # DeepSeek V4: with reasoning enabled, long extraction prompts (10k
-        # char evidence) can take 10+ minutes per call; disabled they finish
-        # in seconds. Ark-code (the coding endpoint's flagship) also supports
-        # it and burns most of the output budget on reasoning otherwise —
-        # leaving the heading-review JSON truncated (finish_reason=length).
-        # Unsupported models simply ignore the field.
-        model_name = (model or self.model_for()).lower()
-        if self.settings.llm_disable_thinking and (
-            "seed-2" in model_name or "deepseek" in model_name or "ark-code" in model_name
-        ):
+        endpoint = self.endpoint()
+        model_name = model or self.model_for()
+        url, headers, payload = build_request(
+            endpoint,
+            model_name,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+            json_schema=json_schema,
+        )
+        # 思考型模型在抽取长提示时会先烧掉大量输出预算再回答，导致 JSON 被截断
+        # （finish_reason=length）且单次调用耗时上百秒；命中关键字时禁用思考。
+        # 仅 openai 协议携带该字段（见 llm_thinking_disabled_models 的说明）。
+        thinking_injected = (
+            normalize_format(endpoint.api_format) == "openai" and self._thinking_disabled(model_name)
+        )
+        if thinking_injected:
             payload["thinking"] = {"type": "disabled"}
-        if json_schema is not None:
-            payload["response_format"] = {"type": "json_schema", "json_schema": json_schema}
-        elif json_mode:
-            payload["response_format"] = {"type": "json_object"}
 
-        headers = self._headers()
         client = await self._client()
         request_id = uuid.uuid4().hex[:10]
         prompt_chars = len(user) + len(system)
         retries = max(0, self.settings.llm_network_retries)
 
+        # 关键字表是猜测：供应商若不认识 `thinking` 会以 4xx 拒绝，此时去掉该字段
+        # 按默认行为重试一次，避免把「兼容性优化」变成硬失败。
+        while True:
+            response, provider_ms = await self._post_with_retries(
+                client, url, headers, payload, request_id, retries
+            )
+            if response.status_code < 400:
+                break
+            if thinking_injected:
+                logger.warning(
+                    "llm provider rejected `thinking` request_id=%s status=%s; retrying without it",
+                    request_id, response.status_code,
+                )
+                payload.pop("thinking", None)
+                thinking_injected = False
+                continue
+            raise LLMProviderError(
+                f"LLM API error {response.status_code}: {response.text[:500]}"
+            )
+
+        try:
+            data = response.json()
+        except json.JSONDecodeError as exc:
+            raise LLMOutputError(f"LLM response is not JSON: {exc}") from exc
+
+        result = parse_response(endpoint.api_format, data)
+        return self._finalize_result(
+            result, max_tokens, request_id, prompt_chars, provider_ms, model_name, allow_partial=allow_partial
+        )
+
+    async def _post_with_retries(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        request_id: str,
+        retries: int,
+    ) -> tuple[httpx.Response, int]:
+        """POST with transport retries; raises on exhausted transient failures.
+
+        429/5xx/network errors retry up to `retries` extra attempts (429 honours
+        Retry-After). Plain 4xx are returned to the caller for classification.
+        Returns (response, provider_ms) where provider_ms is the last attempt's
+        provider round-trip time.
+        """
         response: httpx.Response | None = None
+        provider_ms = 0
         for attempt in range(retries + 1):
             started = time.perf_counter()
             try:
-                response = await client.post(self.api_url(), json=payload, headers=headers)
+                response = await client.post(url, json=payload, headers=headers)
             except httpx.TimeoutException as exc:
                 if attempt < retries:
                     await self._backoff(attempt)
@@ -228,26 +301,13 @@ class LLMClient:
                 raise LLMTransientError(
                     f"LLM API error {response.status_code} after {attempt + 1} attempts: {response.text[:300]}"
                 )
-            if response.status_code >= 400:
-                raise LLMProviderError(
-                    f"LLM API error {response.status_code}: {response.text[:500]}"
-                )
-            break
+            return response, provider_ms
 
-        if response is None:
-            raise LLMTransientError("LLM request failed without response")
+        raise LLMTransientError("LLM request failed without response")
 
-        try:
-            data = response.json()
-        except json.JSONDecodeError as exc:
-            raise LLMOutputError(f"LLM response is not JSON: {exc}") from exc
-
-        content = self._extract_content(data, max_tokens, request_id, prompt_chars, provider_ms, model, allow_partial=allow_partial)
-        return content
-
-    def _extract_content(
+    def _finalize_result(
         self,
-        data: dict[str, Any],
+        result: ChatResult,
         max_tokens: int,
         request_id: str,
         prompt_chars: int,
@@ -255,81 +315,35 @@ class LLMClient:
         requested_model: str | None,
         allow_partial: bool = False,
     ) -> str:
-        """Normalize the assistant content and emit one rich log line."""
-        if "choices" in data and data["choices"]:
-            choice = data["choices"][0]
-            message = choice.get("message") or {}
-            content = message.get("content") or ""
-            finish = choice.get("finish_reason")
-            usage = data.get("usage") or {}
-            logger.info(
-                "llm request_id=%s model=%s requested=%s attempts=%s provider_ms=%s "
-                "prompt_chars=%s tokens=%s finish=%s",
-                request_id,
-                data.get("model"),
-                requested_model or self.model_for(),
-                1,  # transport attempts are logged per-attempt above
-                provider_ms,
-                prompt_chars,
-                usage.get("total_tokens"),
-                finish,
+        """Emit one rich log line and enforce the truncation/empty contract."""
+        logger.info(
+            "llm request_id=%s model=%s requested=%s provider_ms=%s "
+            "prompt_chars=%s tokens=%s finish=%s",
+            request_id,
+            result.model,
+            requested_model,
+            provider_ms,
+            prompt_chars,
+            result.total_tokens,
+            result.finish,
+        )
+        if result.finish == "length":
+            logger.warning(
+                "llm truncated request_id=%s model=%s max_tokens=%s",
+                request_id, result.model, max_tokens,
             )
-            if finish == "length":
-                logger.warning(
-                    "llm truncated request_id=%s model=%s max_tokens=%s",
-                    request_id, data.get("model"), max_tokens,
-                )
-                if allow_partial and content:
-                    logger.info("llm truncated content returned as partial request_id=%s", request_id)
-                    return content
-                raise LLMTruncationError(
-                    "LLM 输出被截断（finish_reason=length）：请减小单次抽取范围或提高输出预算"
-                )
-            if not content:
-                raise LLMOutputError(
-                    "LLM returned empty content (model=%s, finish=%s)"
-                    % (data.get("model"), finish)
-                )
-            return content
-        if "answer" in data:
-            return data["answer"]
-        raise LLMOutputError("LLM API response must be OpenAI-compatible or include `answer`.")
-
-    async def _chat_stream(
-        self,
-        user: str,
-        system: str = "",
-        model: str | None = None,
-        temperature: float = 0.2,
-    ) -> AsyncIterator[str]:
-        messages: list[dict[str, str]] = []
-        if system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": user})
-
-        payload: dict[str, Any] = {
-            "model": model or self.model_for(),
-            "messages": messages,
-            "temperature": temperature,
-            "stream": True,
-        }
-        headers = self._headers()
-        client = await self._client()
-        async with client.stream("POST", self.api_url(), json=payload, headers=headers) as response:
-            response.raise_for_status()
-            async for line in response.aiter_lines():
-                if line.startswith("data:"):
-                    data_str = line[len("data:"):].strip()
-                    if data_str == "[DONE]":
-                        return
-                    try:
-                        data = json.loads(data_str)
-                        delta = data.get("choices", [{}])[0].get("delta", {})
-                        content = delta.get("content", "")
-                        if content:
-                            yield content
-                    except json.JSONDecodeError:
-                        continue
+            if allow_partial and result.content:
+                logger.info("llm truncated content returned as partial request_id=%s", request_id)
+                return result.content
+            raise LLMTruncationError(
+                "LLM 输出被截断（finish_reason=length）：请减小单次抽取范围或提高输出预算"
+            )
+        if not result.content:
+            raise LLMOutputError(
+                "LLM returned empty content (model=%s, finish=%s)"
+                % (result.model, result.finish)
+            )
+        return result.content
 
     # ── helpers ──
 
@@ -347,13 +361,6 @@ class LLMClient:
             return max(0.0, float(raw))
         except ValueError:
             return None
-
-    def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        llm_api_key = self._get_config("llm_api_key")
-        if llm_api_key:
-            headers["Authorization"] = f"Bearer {llm_api_key}"
-        return headers
 
     @staticmethod
     def _extract_json_array(text: str) -> str:
