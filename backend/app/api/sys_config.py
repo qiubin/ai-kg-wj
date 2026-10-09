@@ -48,7 +48,6 @@ _LLM_KEYS = [
     "llm_api_key",
     "llm_api_format",
     "llm_model",
-    "llm_repair_model",
     "llm_model_light",
     "llm_thinking_disabled_models",
     "llm_min_evidence_coverage",

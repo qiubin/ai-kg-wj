@@ -14,10 +14,11 @@ import unittest
 from pathlib import Path
 
 from app.core.config import Settings
-from app.parsing.base import BLOCK_HEADING, BLOCK_TEXT
+from app.parsing.base import BLOCK_HEADING, BLOCK_TABLE, BLOCK_TEXT, ParseBlock, ParseResult
 from app.parsing.fitz_engine import FitzEngine, FitzUnsuitableError
 from app.parsing.router import ParseRouter
 from app.services.chunk_service import (
+    CHUNKER_VERSION,
     ChunkDraft,
     ChunkService,
     is_heading_line,
@@ -112,6 +113,184 @@ class FitzEngineTest(unittest.TestCase):
             self.assertTrue(any("长期过量饮酒" in t for t in texts))
 
 
+class RouterPageReplacementTest(unittest.TestCase):
+    """Table-dense pages are re-parsed with Docling and SUBSTITUTE the fitz
+    blocks. Filtering the merged list by page number (instead of the base
+    blocks) deleted the replacements too and left those pages empty."""
+
+    def _fake_docling(self, factory):
+        class FakeDocling:
+            name = "docling"
+
+            def __init__(self, file_path, mime_type=None, ocr=False, timeout_seconds=300, batch_pages=24):
+                self.file_path = Path(file_path)
+                self.ocr = ocr
+
+            def parse(self):
+                return factory(self.file_path)
+
+            @staticmethod
+            def _blocks_to_markdown(blocks):
+                return "\n\n".join(b.text for b in blocks if b.text)
+
+            @staticmethod
+            def _blocks_to_text(blocks):
+                return "\n\n".join(b.text for b in blocks if b.text)
+
+            @staticmethod
+            def _build_pages(blocks, source_page_count=None):
+                return [{"page_no": b.page_no, "text": b.text, "tables": []} for b in blocks]
+
+        return FakeDocling
+
+    def test_replaced_page_keeps_docling_blocks(self):
+        import app.parsing.router as router_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guide.pdf"
+            build_text_pdf(path)
+            settings = make_settings(Path(tmp))
+            router = ParseRouter(settings)
+
+            base = ParseResult(
+                title="guide",
+                blocks=[
+                    ParseBlock(type=BLOCK_TEXT, text="第一页正文。", page_no=1, order=1),
+                    ParseBlock(type=BLOCK_TEXT, text="乱码的表格行 1 2 3", page_no=2, order=2),
+                ],
+                file_name="guide.pdf",
+                parser_name="fitz-text",
+                text="第一页正文。\n乱码的表格行 1 2 3",
+                pages=[],
+                metadata={"source_page_count": 2, "processed_page_count": 2, "failed_pages": []},
+            )
+
+            def build_retry(subset_path: Path) -> ParseResult:
+                # Docling on the extracted single-page PDF: page 1 of the
+                # subset maps back to original page 2.
+                return ParseResult(
+                    title="subset",
+                    blocks=[
+                        ParseBlock(
+                            type=BLOCK_TABLE,
+                            text="| 药物 | 剂量 |\n| CCB | 5mg |",
+                            table=[["药物", "剂量"], ["CCB", "5mg"]],
+                            page_no=1,
+                            order=1,
+                        ),
+                    ],
+                    file_name=subset_path.name,
+                    parser_name="docling",
+                    text="| 药物 | 剂量 |\n| CCB | 5mg |",
+                    pages=[],
+                    metadata={},
+                )
+
+            original = router_module.DoclingEngine
+            router_module.DoclingEngine = self._fake_docling(build_retry)
+            try:
+                outcome = router._retry_pages_with_docling(
+                    path, "application/pdf", base, [2], ocr=False, replace=True
+                )
+            finally:
+                router_module.DoclingEngine = original
+
+            self.assertIsNotNone(outcome)
+            merged, quality = outcome
+            pages = {}
+            for block in merged.blocks:
+                pages.setdefault(block.page_no, []).append(block)
+
+            self.assertEqual([b.text for b in pages[1]], ["第一页正文。"])
+            self.assertIsNotNone(pages.get(2), "替换页不能为空（回归：曾被整体删除）")
+            self.assertEqual(len(pages[2]), 1)
+            self.assertEqual(pages[2][0].type, BLOCK_TABLE)
+            self.assertIn("CCB", merged.text)
+            self.assertNotIn("乱码的表格行", merged.text)
+
+    def test_merge_mode_keeps_base_blocks(self):
+        import app.parsing.router as router_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guide.pdf"
+            build_text_pdf(path)
+            router = ParseRouter(make_settings(Path(tmp)))
+            base = ParseResult(
+                title="guide",
+                blocks=[ParseBlock(type=BLOCK_TEXT, text="第一页正文。", page_no=1, order=1)],
+                file_name="guide.pdf",
+                parser_name="fitz-text",
+                text="第一页正文。",
+                pages=[],
+                metadata={"source_page_count": 2, "processed_page_count": 1, "failed_pages": [2]},
+            )
+
+            def build_retry(subset_path: Path) -> ParseResult:
+                return ParseResult(
+                    title="subset",
+                    blocks=[ParseBlock(type=BLOCK_TEXT, text="OCR 补回的第二页。", page_no=1, order=1)],
+                    file_name=subset_path.name,
+                    parser_name="docling",
+                    text="OCR 补回的第二页。",
+                    pages=[],
+                    metadata={},
+                )
+
+            original = router_module.DoclingEngine
+            router_module.DoclingEngine = self._fake_docling(build_retry)
+            try:
+                outcome = router._retry_pages_with_docling(
+                    path, "application/pdf", base, [2], ocr=True
+                )
+            finally:
+                router_module.DoclingEngine = original
+
+            self.assertIsNotNone(outcome)
+            merged, quality = outcome
+            texts = [b.text for b in merged.blocks]
+            self.assertIn("第一页正文。", texts)  # merge 语义：base 块保留
+            self.assertIn("OCR 补回的第二页。", texts)
+            self.assertEqual(merged.metadata["failed_pages"], [])
+            self.assertEqual(merged.metadata["processed_page_count"], 2)
+            self.assertEqual(quality["coverage_ratio"], 1.0)
+
+
+class FitzHeadingGuardTest(unittest.TestCase):
+    """Fragments from tables/figures/references must not become headings."""
+
+    def test_junk_fragments_are_not_headings(self):
+        import fitz
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "frag.pdf"
+            doc = fitz.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((72, 72), "1.3.5 过量饮酒", fontsize=15, fontname="china-s")
+            body_y = 110
+            for frag in ("75523.2b(27.9a)", "2045.1a", "mmHg", "15%", "tissue", "vera,", "719.e8."):
+                page.insert_text((72, body_y), frag, fontsize=15, fontname="helv")
+                body_y += 24
+            page.insert_text((72, body_y), "长期过量饮酒或偶尔大量饮酒均会严重影响健康。", fontsize=10, fontname="china-s")
+            doc.save(str(path))
+
+            result = FitzEngine(path).parse()
+            headings = [b.text for b in result.blocks if b.type == BLOCK_HEADING]
+            texts = [b.text for b in result.blocks]
+
+            self.assertIn("1.3.5 过量饮酒", headings)
+            for frag in ("75523.2b(27.9a)", "2045.1a", "mmHg", "15%", "tissue", "vera,", "719.e8."):
+                self.assertNotIn(frag, headings, f"{frag} 被误判为标题")
+                self.assertIn(frag, texts, f"{frag} 不应丢失")
+
+    def test_english_numbered_heading_is_kept(self):
+        self.assertTrue(FitzEngine._is_numbered_heading("9.Pharmacologic treatment"))
+        self.assertTrue(FitzEngine._is_numbered_heading("1.3.10其他危险因素"))
+        self.assertFalse(FitzEngine._is_numbered_heading("75523.2b(27.9a)"))
+        self.assertFalse(FitzEngine._is_numbered_heading("2045.1a"))
+        self.assertFalse(FitzEngine._is_numbered_heading("719.e8."))
+        self.assertFalse(FitzEngine._is_numbered_heading("0多万人因烟草失去生命"))
+
+
 class RouterPdfRoutingTest(unittest.TestCase):
     def test_text_layer_pdf_routes_to_fitz(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -146,6 +325,50 @@ class RouterPdfRoutingTest(unittest.TestCase):
             self.assertTrue(probe["is_text_layer"])  # probe unaffected
             parsed = ParseRouter(settings).parse(path)
             self.assertEqual(parsed["metadata"]["parser"], "docling")
+
+
+class RunningHeaderTest(unittest.TestCase):
+    def setUp(self):
+        self.chunker = ChunkService(Settings())
+
+    def test_repeated_head_with_varying_page_numbers_is_dropped(self):
+        """跑马页眉每页只有页码不同，精确匹配去重因此失效。"""
+        bodies = [
+            "高血压的流行病学数据来自全国抽样调查。",
+            "降压治疗的目标值需结合患者耐受性。",
+            "生活方式的干预应贯穿治疗全程。",
+            "联合用药可提高血压达标率。",
+            "靶器官损害的评估决定危险分层。",
+            "继发性高血压的筛查不可遗漏。",
+            "家庭血压监测有助于识别白大衣高血压。",
+            "老年患者的降压速度应平缓。",
+            "妊娠期高血压用药需谨慎选择。",
+            "随访频率依据血压控制情况调整。",
+        ]
+        blocks = []
+        for page, body in enumerate(bodies, start=1):
+            marker = f"·{600 + page}·"
+            head = f"{marker}高血压指南 内部资料 第三版" if page % 2 else f"高血压指南 内部资料 第三版{marker}"
+            blocks.append({"type": "text", "text": head, "page_no": page})
+            blocks.append({"type": "text", "text": body, "page_no": page})
+        drafts = self.chunker.build_chunks({"blocks": blocks}, doc_title="指南")
+        contents = "".join(d.content for d in drafts)
+        self.assertNotIn("内部资料 第三版", contents)
+        self.assertIn("联合用药可提高血压达标率", contents)
+
+    def test_journal_running_head_variants_are_decorative(self):
+        # 《中华高血压杂志(中英文)》的两种页眉版式（页码在前/在后）
+        self.assertTrue(
+            ChunkService._is_decorative_block("·604·中华高血压杂志(中英文)2024年7月第32卷第7期 Chin")
+        )
+        self.assertTrue(
+            ChunkService._is_decorative_block("中华高血压杂志(中英文)2024年7月第32卷第7期 Chin·603·")
+        )
+        self.assertTrue(ChunkService._is_decorative_block("·603·"))
+        # 正文里提到期刊名不应被误删
+        self.assertFalse(
+            ChunkService._is_decorative_block("本指南发表于中华高血压杂志(中英文)2024年7月第32卷第7期，\n作者为修订委员会。")
+        )
 
 
 class ChunkServiceV3Test(unittest.TestCase):
@@ -304,9 +527,10 @@ class ChunkServiceV3Test(unittest.TestCase):
         self.assertEqual(sections, ["1 生活方式干预"])
 
     def test_chunker_version_in_metadata(self):
+        # 必须写入当前版本号：document_service 靠它判断切片是否过期而重切。
         blocks = [{"type": "text", "text": "正文内容。", "page_no": 1}]
         drafts = self.chunker.build_chunks({"blocks": blocks}, doc_title="指南")
-        self.assertEqual(drafts[0].metadata["chunker_version"], 4)
+        self.assertEqual(drafts[0].metadata["chunker_version"], CHUNKER_VERSION)
 
 
     def test_text_layer_fragments_are_not_headings(self):

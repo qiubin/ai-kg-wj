@@ -11,9 +11,8 @@ import {
 
 // 角色模型（同一份通用连接上的模型选型）
 const ROLE_FIELDS: { key: string; label: string; extra: string }[] = [
-  { key: 'llm_model', label: '主抽取模型', extra: '文档结构化抽取与图谱生成使用的主模型' },
-  { key: 'llm_repair_model', label: 'JSON 修复模型（可选）', extra: '抽取结果 JSON 解析失败时的重试模型；留空则回退主抽取模型' },
-  { key: 'llm_model_light', label: '轻量增强模型（可选）', extra: '标题结构复核与查询词扩写；留空则跳过这些增强步骤' },
+  { key: 'llm_model', label: '抽取模型', extra: '文档结构化抽取与图谱生成使用的主模型' },
+  { key: 'llm_model_light', label: '轻量增强模型（可选）', extra: '标题结构复核、查询词扩写与图谱实体识别；留空则跳过这些增强步骤' },
 ];
 
 // 连接参数键（探测/测试时直接取表单实时值，无需先保存）

@@ -35,13 +35,26 @@ logger = logging.getLogger("zoe-cdss")
 
 # Paragraph-numbered items that behave like headings in medical docs
 # (mirrors docx_engine; requires a CJK/letter label after the number so
-# bare numbers like "0.8" are not treated as headings).
+# bare numbers like "0.8" are not treated as headings). Each dot-separated
+# component is capped at two digits: real section numbers are "1.3.10" /
+# "5.2.2.4", while text-layer fragments from tables and references read
+# "75523.2b(27.9a)" / "2045.1a" / "719.e8." and must stay body text.
 _CN_HEADING_PATTERN = re.compile(
-    r"^(?:第[一二三四五六七八九十百\d]+[章节条部]|[一二三四五六七八九十]+[、．.]|[0-9]+(?:[.、][0-9]+)*[.、]?)\s*[\u4e00-\u9fff\u3040-\u30ffA-Za-z]"
+    r"^(?:第[一二三四五六七八九十百\d]+[章节条部]|[一二三四五六七八九十]+[、．.]|[0-9]{1,2}(?:[.、][0-9]{1,2})*[.、]?)\s*[\u4e00-\u9fff\u3040-\u30ffA-Za-z]"
 )
 _MAX_HEADING_LEN = 60
 # Block font size >= page median * this ratio is treated as a heading.
 _HEADING_FONT_RATIO = 1.2
+# Sentence-final punctuation inside a line marks body text ("…MM)。"),
+# never a heading.
+_SENTENCE_PUNCT_RE = re.compile(r"[。！？；;]")
+# A heading never ends with a continuation mark; "vera," / "1123431844.htm."
+# are body fragments split across lines.
+_TRAILING_CONTINUATION = (",", "，", "、", ".", "：", ":")
+# Any letter or CJK character marks real content; "15" / "15%" / "5~7" / "2,"
+# are table or figure leftovers.
+_WORD_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ffA-Za-z]")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]")
 # Lines whose baselines are within this many points belong to the same
 # visual line (digit spans carry a small baseline offset from the body
 # font, e.g. "100" extracted as "1"@y+1.7 + "0多万人…"@y).
@@ -181,18 +194,16 @@ class FitzEngine(ParseEngine):
             text, block_median = self._block_text(raw, page_median)
             if not text or len(text.strip()) < 2:
                 continue
-            is_heading = block_median >= page_median * _HEADING_FONT_RATIO and (
-                len(text.strip()) <= _MAX_HEADING_LEN
+            is_heading = (
+                block_median >= page_median * _HEADING_FONT_RATIO
+                and self._looks_like_heading(text)
             )
             if not is_heading:
                 # Numbered items ("1.3.5 过量饮酒") the font ratio missed.
                 first_line = text.strip().split("\n", 1)[0]
                 is_heading = (
                     len(first_line) <= _MAX_HEADING_LEN
-                    and bool(_CN_HEADING_PATTERN.match(first_line))
-                    # Bare "0多万人…" fragments start mid-sentence, not with
-                    # a real numbered label; they must stay body text.
-                    and not _BARE_DIGIT_CJK_RE.match(first_line)
+                    and self._is_numbered_heading(first_line)
                 )
             out.append(
                 ParseBlock(
@@ -266,6 +277,47 @@ class FitzEngine(ParseEngine):
                 merged.append(normalize_noise(line_text))
         block_median = statistics.median(sizes) if sizes else page_median
         return "\n".join(part for part in merged if part), block_median
+
+    @staticmethod
+    def _looks_like_heading(text: str) -> bool:
+        """Guard the font-size heading path against body/figure fragments.
+
+        A larger-than-body font alone is not enough: figure axis labels and
+        table cells are also set larger (`mmHg`, `15%`), and the English
+        abstract's wrapped lines come out as lowercase fragments (`tissue`,
+        `kinase`). Real headings are short, free of sentence-final
+        punctuation, and (in a Latin run) capitalised.
+        """
+        stripped = text.strip()
+        if not stripped or len(stripped) > _MAX_HEADING_LEN:
+            return False
+        if _SENTENCE_PUNCT_RE.search(stripped):
+            return False
+        if stripped.endswith(_TRAILING_CONTINUATION):
+            return False
+        if not _WORD_CHAR_RE.search(stripped):
+            return False
+        # No CJK: a genuine heading is Title Case / ALL CAPS; lowercase
+        # fragments are wrapped body text.
+        if not _CJK_RE.search(stripped) and not stripped[0].isupper():
+            return False
+        return True
+
+    @staticmethod
+    def _is_numbered_heading(line: str) -> bool:
+        """`1.3.5 过量饮酒` style label, checked against fragment lookalikes."""
+        if not line:
+            return False
+        # Bare "0多万人…" fragments start mid-sentence, not with a real label.
+        if _BARE_DIGIT_CJK_RE.match(line):
+            return False
+        if _SENTENCE_PUNCT_RE.search(line):
+            return False
+        # A digit-led line with a clause comma is a sentence ("50.9岁)的分析
+        # 显示,与正常血压相比…"), not a numbered label.
+        if line[0].isdigit() and ("," in line or "，" in line):
+            return False
+        return bool(_CN_HEADING_PATTERN.match(line))
 
     @staticmethod
     def _is_two_column(

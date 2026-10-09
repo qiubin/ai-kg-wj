@@ -7,7 +7,8 @@ from app.parsing.base import normalize_noise  # noqa: F401  (re-exported for cal
 
 # Bumped whenever the chunking algorithm changes materially; task_service
 # uses it to detect stale chunk sets produced by an older chunker.
-CHUNKER_VERSION = 4
+# v5: 跑马页眉按「忽略页码/空白」的指纹去重（此前每页页码不同导致去重失效）。
+CHUNKER_VERSION = 5
 
 
 @dataclass
@@ -70,7 +71,14 @@ _COMMITTEE_HEADING_RE = re.compile(
 )
 # Journal running heads ("中国循环杂志 2024 年 10 月 第 39 卷 第 10 期").
 _JOURNAL_HEADER_RE = re.compile(
-    r"^(?:[\u4e00-\u9fff]{2,}(?:杂志|期刊|学报)|Chinese\s+[A-Za-z]+\s+[A-Za-z]*)\s*[，,．.:：（）()\s]*"
+    # Optional leading page marker ("·604·中华高血压杂志…"); the trailing
+    # variant is covered because match() only anchors the start.
+    r"^(?:[-—·•]\s*\d{1,4}\s*[-—·•]\s*)?"
+    r"(?:[\u4e00-\u9fff]{2,}(?:杂志|期刊|学报)|Chinese\s+[A-Za-z]+\s*[A-Za-z]*)"
+    # Parenthesised qualifier ("(中英文)", "(电子版)"); without it the common
+    # 《中华高血压杂志(中英文)》 running head never matched.
+    r"(?:[（(][^）)]{1,16}[）)])?"
+    r"\s*[，,．.:：\s]*"
     r"(?:\d{4}\s*年|Vol\.?\s*\d+|第\s*\d+\s*卷|总第\s*\d+\s*期)",
     re.IGNORECASE,
 )
@@ -78,6 +86,16 @@ _JOURNAL_HEADER_RE = re.compile(
 _PAGE_NUMBER_RE = re.compile(r"^[-—·•]?\s*\d{1,4}\s*[-—·•]?$")
 # Blocks at most this long can be a running header/footer.
 _MAX_RUNNING_LEN = 40
+
+
+def _running_head_key(text: str) -> str:
+    """Page-number- and whitespace-insensitive identity of a running head.
+
+    Running heads differ per page only by their page number (and where it
+    sits: "·603·中华高血压杂志…" vs "中华高血压杂志…·603·"), so exact string
+    matching never collapsed them and every page's copy reached the chunks.
+    """
+    return re.sub(r"\s+", "", re.sub(r"\d+", "#", text))
 
 
 def is_noise(text: str) -> bool:
@@ -533,15 +551,20 @@ class ChunkService:
                 continue
             text = block.get("text") or ""
             if 0 < len(text) <= _MAX_RUNNING_LEN:
-                seen.setdefault(text, set()).add(int(block.get("page_no") or block.get("page") or 0))
+                seen.setdefault(_running_head_key(text), set()).add(
+                    int(block.get("page_no") or block.get("page") or 0)
+                )
         repeating = {
-            text for text, page_set in seen.items() if len(page_set) > 0.4 * len(pages)
+            key for key, page_set in seen.items() if len(page_set) > 0.4 * len(pages)
         }
         if not repeating:
             return blocks
         return [
             b for b in blocks
-            if not (b.get("type") in ("text", "list") and b.get("text") in repeating)
+            if not (
+                b.get("type") in ("text", "list")
+                and _running_head_key(b.get("text") or "") in repeating
+            )
         ]
 
     # ── fallback paths (no structured blocks) ──

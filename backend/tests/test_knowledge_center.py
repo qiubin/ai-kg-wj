@@ -249,13 +249,12 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
                 job = conn.execute("SELECT status, message FROM knowledge_extraction_jobs WHERE doc_id = ?", (doc_id,)).fetchone()
             self.assertEqual(job["status"], "failed")
 
-    async def test_runtime_model_config_and_json_repair_retry(self):
+    async def test_runtime_model_config_and_json_retry_uses_same_model(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, db = self.make_service_impl(tmp)
             service.settings.llm_model = "stale-environment-model"
             service.llm.sys_config.save_configs_batch({
                 "llm_model": "configured-primary-model",
-                "llm_repair_model": "configured-repair-model",
             })
             doc_id = self.seed_document(db)
             kt, _ = self.save_templates(service)
@@ -274,7 +273,8 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             )
 
             self.assertEqual(result["status"], "success")
-            self.assertEqual(calls, ["configured-primary-model", "configured-repair-model"])
+            # 页面配置覆盖 env；JSON 解析失败用同一模型 + 自愈提示词重试。
+            self.assertEqual(calls, ["configured-primary-model", "configured-primary-model"])
 
     async def test_retrieval_first_groups_template_fields(self):
         with tempfile.TemporaryDirectory() as tmp:

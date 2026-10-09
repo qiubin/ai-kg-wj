@@ -106,7 +106,7 @@ npm run dev
 - **API 格式**：`Chat Completions (/v1/chat/completions)`、`Anthropic Messages (/v1/messages)`、`Responses (/v1/responses)`。
 - **获取模型列表**：按当前 Base URL 探测 `<base>/models`，结果供下方模型选择框使用。
 - **测试连接**：用一次最小对话验证连通性（无需先保存）。
-- **模型选型**：主抽取 / JSON 修复 / 轻量增强三个角色，可直接填模型 ID 或从探测结果中选择。
+- **模型选型**：抽取模型 + 可选的轻量增强模型（标题结构复核 / 查询词扩写 / 图谱实体识别），可直接填模型 ID 或从探测结果中选择。抽取结果 JSON 解析失败时用**同一模型**加自愈提示词重试一次。
 - **禁用思考的模型关键字**（默认 `seed-2,deepseek,ark-code,glm,zhipu`）：命中子串的模型会注入 `thinking={"type":"disabled"}`。思考型模型在抽取长提示时会先烧掉数千输出 token 再回答，导致 JSON 被截断（`finish_reason=length`）且单次调用长达上百秒。新增模型直接在这里加关键字即可，无需改代码；**不要**写入 `gpt-`/`o` 系列（OpenAI 官方模型会拒绝该参数）。
 
 后端 `.env` 仅作为没有任何页面配置时的兜底：
@@ -118,8 +118,7 @@ LLM_API_KEY=your-key
 # openai | anthropic | responses
 LLM_API_FORMAT=openai
 LLM_MODEL=deepseek-flash
-LLM_REPAIR_MODEL=deepseek-flash
 LLM_MODEL_LIGHT=deepseek-flash
 ```
 
-角色引用的模型名以配置为准：`LLM_MODEL` 用于主抽取，`LLM_REPAIR_MODEL` 用于 JSON 修复重试（留空回退主模型），`LLM_MODEL_LIGHT` 用于标题结构复核与查询词扩展（可选）；代码中不写死任何模型名，模型取不到时任务直接失败而不会降级。
+模型以配置为准：`LLM_MODEL` 用于抽取，`LLM_MODEL_LIGHT` 用于标题结构复核、查询词扩写与图谱实体识别（可选，留空则跳过这些增强步骤）；代码中不写死任何模型名，模型取不到时任务直接失败而不会降级。

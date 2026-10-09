@@ -108,10 +108,6 @@ class LLMClient:
             raise ValueError("未配置主抽取模型（llm_model）")
         return model
 
-    def repair_model(self) -> str:
-        """Return the optional repair model, falling back to the primary."""
-        return str(self._get_config("llm_repair_model", "") or "").strip() or self.model_for()
-
     def light_model(self) -> str | None:
         """Optional light model for enhancement passes (heading structure
         review, field query expansion). None disables those passes; the

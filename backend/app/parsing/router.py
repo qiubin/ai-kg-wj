@@ -89,7 +89,8 @@ class ParseRouter:
             )
         return "|".join(
             (
-                "parse-router-v5",
+                # v6: 表格页 Docling 替换不再丢块（v5 会把回补页整体删空）。
+                "parse-router-v6",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",
@@ -178,8 +179,8 @@ class ParseRouter:
                         "fitz layout-recovery pages %s/%s (failed=%s tables=%s), replacing with docling",
                         len(recovery_pages), source_page_count, len(failed_pages), len(table_pages),
                     )
-                    retried = self._replace_pages_with_docling(
-                        file_path, mime_type, result, recovery_pages, ocr=False
+                    retried = self._retry_pages_with_docling(
+                        file_path, mime_type, result, recovery_pages, ocr=False, replace=True
                     )
                     timings["docling_retry"] = round(time.perf_counter() - stage, 2)
                     if retried is not None:
@@ -303,11 +304,20 @@ class ParseRouter:
         base: ParseResult,
         failed_pages: list[int],
         ocr: bool,
+        replace: bool = False,
     ) -> tuple[ParseResult, dict[str, Any]] | None:
         """Re-parse specific pages with Docling and merge the blocks back.
 
         ocr=False is used for fitz fast-path pages that need layout recovery
         (two-column / full-page tables); ocr=True is the scan retry path.
+
+        replace=True drops the base engine's blocks for those pages before
+        merging (they are garbled/missing there). The filter MUST run on
+        `base.blocks`, never on the merged list: retry blocks carry the
+        remapped ORIGINAL page numbers, so filtering after the merge deleted
+        the replacements together with the originals and left those pages
+        empty.
+
         Returns None when the retry itself fails.
         """
         try:
@@ -347,17 +357,29 @@ class ParseRouter:
             for block in retry_result.blocks:
                 block.page_no = original_of.get(block.page_no, block.page_no)
 
-            merged = [*base.blocks, *retry_result.blocks]
+            replaced = set(failed_pages)
+            base_blocks = (
+                [b for b in base.blocks if b.page_no not in replaced]
+                if replace
+                else base.blocks
+            )
+            merged = [*base_blocks, *retry_result.blocks]
             merged.sort(key=lambda b: (b.page_no, b.order))
             for order, block in enumerate(merged, start=1):
                 block.order = order
 
             metadata = dict(base.metadata or {})
             recovered = sorted(p for p in failed_pages if p in original_of.values())
-            metadata["processed_page_count"] = int(
-                metadata.get("processed_page_count") or 0
-            ) + len(recovered)
-            metadata["failed_pages"] = sorted(set(failed_pages) - set(recovered))
+            source_page_count = int(metadata.get("source_page_count") or 0)
+            covered = {b.page_no for b in merged}
+            if source_page_count:
+                # Page accounting from the blocks that actually survived:
+                # accumulating len(recovered) on top of the base count double
+                # counted pages and pushed coverage_ratio above 1.
+                metadata["failed_pages"] = [
+                    p for p in range(1, source_page_count + 1) if p not in covered
+                ]
+                metadata["processed_page_count"] = len(covered)
             metadata["docling_recovered_pages"] = recovered
             merged_result = ParseResult(
                 title=base.title,
@@ -386,52 +408,6 @@ class ParseRouter:
                 failed_pages, exc,
             )
             return None
-
-    def _replace_pages_with_docling(
-        self,
-        file_path: Path,
-        mime_type: str | None,
-        base: ParseResult,
-        replace_pages: list[int],
-        ocr: bool = False,
-    ) -> tuple[ParseResult, dict[str, Any]] | None:
-        """Re-parse `replace_pages` with Docling and SUBSTITUTE them in.
-
-        Unlike `_retry_pages_with_docling` (merge semantics for pages fitz
-        dropped entirely), this removes fitz's own blocks for the replaced
-        pages first — table-dense pages still produce (garbled) fitz text, so
-        merging would duplicate their content.
-        """
-        outcome = self._retry_pages_with_docling(
-            file_path, mime_type, base, replace_pages, ocr=ocr
-        )
-        if outcome is None:
-            return None
-        merged_result, quality = outcome
-        replaced = set(replace_pages)
-        kept = [block for block in merged_result.blocks if block.page_no not in replaced]
-        # Docling retry blocks carry the original page numbers; drop any fitz
-        # blocks on those pages, keep everything else in order.
-        if len(kept) == len(merged_result.blocks):
-            return merged_result, quality
-        for order, block in enumerate(kept, start=1):
-            block.order = order
-        metadata = dict(merged_result.metadata or {})
-        final_result = ParseResult(
-            title=merged_result.title,
-            blocks=kept,
-            file_name=merged_result.file_name,
-            parser_name=merged_result.parser_name,
-            markdown=DoclingEngine._blocks_to_markdown(kept),
-            text=DoclingEngine._blocks_to_text(kept),
-            pages=DoclingEngine._build_pages(kept, metadata.get("source_page_count")),
-            metadata=metadata,
-        )
-        logger.info(
-            "docling page replacement applied pages=%s blocks=%d->%d file=%s",
-            sorted(replaced), len(merged_result.blocks), len(kept), file_path.name,
-        )
-        return final_result, quality
 
     def _route(self, file_path: Path, mime_type: str | None) -> ParseEngine:
         suffix = file_path.suffix.lower()

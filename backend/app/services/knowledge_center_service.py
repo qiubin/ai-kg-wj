@@ -2290,10 +2290,9 @@ class KnowledgeCenterService:
         parsed: dict[str, Any] | None = None
         errors: list[dict[str, str]] = []
         for attempt in range(2):
-            attempt_model = model if attempt == 0 else self.llm.repair_model()
             try:
                 result_text = await self.llm._chat(
-                    prompt, system=system, model=attempt_model, temperature=0.0,
+                    prompt, system=system, model=model, temperature=0.0,
                     max_tokens=self.settings.llm_extract_max_tokens, json_mode=True, json_schema=doc_schema,
                 )
                 parsed = SchemaValidator.parse_llm_json(result_text)
@@ -2306,7 +2305,7 @@ class KnowledgeCenterService:
                 raise RuntimeError(f"LLM 文档元信息抽取失败（不降级）: {exc}") from exc
             except ValueError as exc:
                 if attempt == 0:
-                    logger.warning("document_meta JSON parse failed; retrying with repair model=%s", self.llm.repair_model())
+                    logger.warning("document_meta JSON parse failed; retrying with a self-healing prompt (model=%s)", model)
                     prompt += "\n\n上一次响应不是合法 JSON 对象。请重新执行原任务，只输出完整、合法的 JSON 对象，不要输出解释、Markdown 或思考过程。"
                     continue
                 raise RuntimeError(f"LLM 文档元信息抽取失败（不降级）: {exc}") from exc
@@ -2350,10 +2349,9 @@ class KnowledgeCenterService:
         parsed: dict[str, Any] | None = None
         errors: list[dict[str, str]] = []
         for attempt in range(2):  # one self-healing retry on parse/schema errors
-            attempt_model = model if attempt == 0 else self.llm.repair_model()
             try:
                 result_text = await self.llm._chat(
-                    prompt, system=system, model=attempt_model, temperature=0.0,
+                    prompt, system=system, model=model, temperature=0.0,
                     max_tokens=budget,
                     json_mode=True, json_schema=compiled,
                 )
@@ -2371,7 +2369,7 @@ class KnowledgeCenterService:
                 raise
             except ValueError as exc:
                 if attempt == 0:
-                    logger.warning("knowledge extract JSON parse failed; retrying with repair model=%s", self.llm.repair_model())
+                    logger.warning("knowledge extract JSON parse failed; retrying with a self-healing prompt (model=%s)", model)
                     prompt += "\n\n上一次响应不是合法 JSON 对象。请重新执行原任务，只输出完整、合法的 JSON 对象，不要输出解释、Markdown 或思考过程。"
                     continue
                 raise RuntimeError(f"LLM 知识抽取失败（不降级）: {exc}") from exc
@@ -3557,10 +3555,9 @@ class KnowledgeCenterService:
         data: dict[str, Any] | None = None
         errors: list[dict[str, str]] = []
         for attempt in range(2):  # one self-healing retry on parse/schema errors
-            attempt_model = model if attempt == 0 else self.llm.repair_model()
             try:
                 result_text = await self.llm._chat(
-                    prompt, system=system, model=attempt_model, temperature=0.0,
+                    prompt, system=system, model=model, temperature=0.0,
                     max_tokens=self.settings.llm_extract_max_tokens,
                     json_mode=True, json_schema=compiled,
                 )
@@ -3578,7 +3575,7 @@ class KnowledgeCenterService:
                 raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
             except ValueError as exc:
                 if attempt == 0:
-                    logger.warning("graph extract JSON parse failed; retrying with repair model=%s", self.llm.repair_model())
+                    logger.warning("graph extract JSON parse failed; retrying with a self-healing prompt (model=%s)", model)
                     prompt += "\n\n上一次响应不是合法 JSON 对象。请重新执行原任务，只输出完整、合法的 JSON 对象，不要输出解释、Markdown 或思考过程。"
                     continue
                 raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc

@@ -71,10 +71,9 @@ class Settings(BaseSettings):
     llm_api_format: str = "openai"
     # Model identifiers are provider configuration, never application logic.
     llm_model: str = ""
-    llm_repair_model: str = ""
     # Optional light model for enhancement passes (heading structure review,
-    # field query expansion). Empty disables those passes; extraction itself
-    # always uses llm_model.
+    # field query expansion, graph entity identification). Empty disables the
+    # heading/query passes; extraction itself always uses llm_model.
     llm_model_light: str = ""
     # Long extraction calls (40000-char segments, up to 8192 output tokens)
     # routinely exceed 120s on reasoning models; 300s keeps the guard useful
