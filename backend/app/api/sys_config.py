@@ -55,6 +55,12 @@ _LLM_KEYS = [
     "llm_entity_identify_mode",
     "llm_extract_max_tokens",
     "llm_retrieval_group_fields",
+    # 速率与输出模式(直接决定调用次数/单次体积/严格模式开销)
+    "llm_json_schema",
+    "llm_disable_thinking",
+    "llm_max_input_chars",
+    "llm_extract_max_concurrency",
+    "llm_extract_overlap",
     # Graph recall & quality gates (graph pipeline only)
     "graph_section_candidate_limit",
     "graph_candidate_budget",
@@ -77,10 +83,16 @@ def get_llm_configs(service: SysConfigService = Depends(get_sys_config_service))
     settings = get_settings()
 
     configs = {k: str(all_configs.get(k, "")) for k in _LLM_KEYS}
-    effective = {
-        k: str(all_configs.get(k, "")) if all_configs.get(k, "") != "" else str(getattr(settings, k, "") or "")
-        for k in _LLM_KEYS
-    }
+
+    def _effective(key: str) -> str:
+        page_value = all_configs.get(key, "")
+        if page_value != "":
+            return str(page_value)
+        # `or ""` 会把 False / 0 显示成空串,导致前端占位提示与真实生效值相反
+        env_value = getattr(settings, key, "")
+        return "" if env_value is None else str(env_value)
+
+    effective = {k: _effective(k) for k in _LLM_KEYS}
 
     return {
         "configs": configs,

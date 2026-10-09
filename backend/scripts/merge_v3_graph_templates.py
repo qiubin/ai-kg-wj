@@ -11,11 +11,16 @@ relation_templates 引用了大量未在 node_classes 中声明的类型，导�
 幂等：重复运行只覆盖更新。
 """
 import json
+import os
 import sqlite3
+import sys
 import uuid
 from datetime import datetime, timezone
 
-DB = r"e:\work\zoe-cdss-knowledge\backend\data\sqlite\zoe_cdss_knowledge.db"
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from app.core.config import get_settings  # noqa: E402
+
 MERGED_ID = "tpl_v3_merged_clinical"
 MERGED_NAME = "CDSS 临床图谱模板（多类合并）"
 
@@ -24,7 +29,9 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-conn = sqlite3.connect(DB)
+# 走项目统一的配置解析（sqlite_path 基于 backend 目录解析为绝对路径，与运行目录无关）；
+# 此前是写死的本机绝对路径，换机器会写到错的库。
+conn = sqlite3.connect(get_settings().sqlite_path)
 conn.row_factory = sqlite3.Row
 now = utc_now()
 

@@ -18,12 +18,21 @@ from app.db.database import get_db, utc_now
 from app.templating import build_v3_graph_templates
 
 
-def sync_v3_graph_templates() -> None:
+def sync_v3_graph_templates(force: bool = False) -> None:
+    """注册 V3.0 标准图谱模板。
+
+    默认**非破坏式**：只新增库里还没有的模板 id；已存在的（人工定义/改过的、
+    或从业务库生成的）一律跳过，绝不删除、绝不覆盖。
+    需要强制用代码里的定义覆盖同名模板时，显式传 `--force`。
+
+    （此前实现是「删光 template_type='graph' 再重建」，一旦部署/手工执行就会
+    抹掉运维自己定义的模板，故改为默认只新增。）
+    """
     db = get_db()
     templates = build_v3_graph_templates()
     now = utc_now()
 
-    print("Starting V3.0 Graph Templates Sync...")
+    print("Starting V3.0 Graph Templates Sync (non-destructive)...")
     print(f"Total V3.0 graph templates to register: {len(templates)}")
 
     with db.connect() as conn:
@@ -32,21 +41,31 @@ def sync_v3_graph_templates() -> None:
             "SELECT COUNT(*) FROM knowledge_templates WHERE template_type = 'knowledge'"
         ).fetchone()[0]
 
-        # 2. Delete ONLY graph templates and their child rows
-        graph_template_ids = [
+        existing = {
+            row[0] for row in conn.execute("SELECT id FROM knowledge_templates").fetchall()
+        }
+        graph_ids_before = {
             row[0] for row in conn.execute(
                 "SELECT id FROM knowledge_templates WHERE template_type = 'graph'"
             ).fetchall()
-        ]
-        print(f"Deleting {len(graph_template_ids)} legacy/old graph templates...")
-        for gid in graph_template_ids:
-            conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (gid,))
-            conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (gid,))
-        conn.execute("DELETE FROM knowledge_templates WHERE template_type = 'graph'")
+        }
+        if force:
+            print(f"[--force] 仅覆盖/删除本脚本管理的 {len(graph_ids_before)} 个图谱模板")
+        skipped = 0
+        inserted = 0
 
-        # 3. Insert V3.0 graph templates
+        # 2. 只处理本脚本管理的模板 id：已存在且未加 --force 的一律跳过
         for tpl in templates:
             tpl_id = tpl["id"]
+            if tpl_id in existing and not force:
+                skipped += 1
+                continue
+
+            if tpl_id in existing and force:
+                conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (tpl_id,))
+                conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (tpl_id,))
+                conn.execute("DELETE FROM knowledge_templates WHERE id = ?", (tpl_id,))
+
             name = tpl["name"]
             payload = {
                 "node_classes": tpl["node_classes"],
@@ -57,6 +76,7 @@ def sync_v3_graph_templates() -> None:
                 "VALUES (?, ?, 'graph', ?, ?, ?)",
                 (tpl_id, name, json.dumps(payload, ensure_ascii=False), now, now),
             )
+            inserted += 1
 
             # Insert into kg_node_classes
             for nc in tpl["node_classes"]:
@@ -76,7 +96,7 @@ def sync_v3_graph_templates() -> None:
                     (rt_id, tpl_id, rt["sourceClassCode"], rt["targetClassCode"], rt["relationCode"], rt["relationName"], json.dumps(rt, ensure_ascii=False), now),
                 )
 
-        # 4. Verify integrity
+        # 3. Verify integrity
         knowledge_count_after = conn.execute(
             "SELECT COUNT(*) FROM knowledge_templates WHERE template_type = 'knowledge'"
         ).fetchone()[0]
@@ -88,11 +108,17 @@ def sync_v3_graph_templates() -> None:
 
     print("\n--- Sync Verification ---")
     print(f"Knowledge templates before: {knowledge_count_before} | after: {knowledge_count_after} (UNCHANGED: {knowledge_count_before == knowledge_count_after})")
-    print(f"Graph templates registered: {graph_count_after}")
+    print(f"新增模板: {inserted} | 跳过（已存在，未覆盖）: {skipped}")
+    print(f"图谱模板总数: {len(graph_ids_before)} -> {graph_count_after}（人工定义的模板不会被删除）")
     print(f"kg_node_classes rows: {node_classes_count}")
     print(f"kg_relation_templates rows: {relation_templates_count}")
     print("V3.0 Graph Templates sync completed successfully!")
 
 
 if __name__ == "__main__":
-    sync_v3_graph_templates()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="注册 V3 标准图谱模板（默认非破坏式，只新增不覆盖）")
+    parser.add_argument("--force", action="store_true", help="用代码里的定义覆盖同名模板（会删除并重建这些模板的类/关系行）")
+    args = parser.parse_args()
+    sync_v3_graph_templates(force=args.force)

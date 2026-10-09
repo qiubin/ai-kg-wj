@@ -14,15 +14,22 @@ never fail because of an enhancement pass.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from typing import Any
 
 from app.clients.llm_client import LLMClient
 from app.core.config import Settings
+from app.parsing.cache import ParseCache
 from app.services.chunk_service import heading_key, is_heading_line, normalize_noise
 
 logger = logging.getLogger("zoe-cdss")
+
+
+# Bump when _SYSTEM or the review rules text changes, so cached results
+# from an older prompt wording are never reused.
+_REVIEW_PROFILE = "structure-v2"
 
 _MAX_CANDIDATES = 150
 
@@ -37,6 +44,10 @@ class StructureService:
     def __init__(self, settings: Settings, llm: LLMClient):
         self.settings = settings
         self.llm = llm
+        # Confirmed-heading cache keyed by (profile, model, candidates); the
+        # engine parse is content-hash cached already, this extends the same
+        # idea to the LLM review so a re-upload never re-pays it.
+        self.cache = ParseCache(settings.parsed_dir / "structure_cache")
 
     async def confirm_headings(
         self, parsed: dict[str, Any], timeout_seconds: int = 120
@@ -47,10 +58,25 @@ class StructureService:
         None means no review is available; callers keep deterministic
         heading behaviour in that case.
 
-        The default timeout is generous (120s): a 150-candidate listing with
-        json output regularly takes 20-65s from high-latency servers, and the
-        previous 25s budget made the review intermittently time out, silently
-        degrading chunk sections back to the deterministic splitter.
+        The candidate list is reviewed in contiguous slices run in parallel
+        (bounded by parser_structure_review_max_parallel): every candidate is
+        an independent keep/reject judgement whose numbering carries the
+        hierarchy context, so one long serial generation buys no accuracy —
+        measured 150 candidates ≈ 29s in a single call versus roughly a
+        third of that across three slices. A slice that still fails after
+        one retry sinks the whole review back to the deterministic splitter:
+        a partial confirmation would silently demote the unreviewed real
+        headings, which is worse than no review at all.
+
+        Successful reviews are cached by (profile, model, candidates). The
+        engine parse is already content-hash cached, so re-uploading the
+        same file would otherwise re-pay the full review on byte-identical
+        candidates.
+
+        The timeout bounds the whole sliced gather (default 120s):
+        high-latency servers regularly take 20-65s for a 150-candidate
+        listing, and a shorter budget made the review intermittently time
+        out, silently degrading chunk sections.
         """
         model = self.llm.light_model()
         if not model:
@@ -64,43 +90,119 @@ class StructureService:
         if len(candidates) < 2:
             return None
 
-        listing = "\n".join(
-            f"{index}. {text}" for index, text in enumerate(candidates, start=1)
+        cache_key = self._cache_key(model, candidates)
+        if self.settings.parser_structure_review_cache_enabled:
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                valid = {heading_key(text) for text in candidates}
+                keys = {
+                    key: text
+                    for key, text in (cached.get("keys") or {}).items()
+                    if key in valid
+                }
+                if keys:
+                    logger.info(
+                        "structure review cache hit candidates=%d confirmed=%d model=%s",
+                        len(candidates), len(keys), model,
+                    )
+                    return keys
+
+        slice_size = max(30, int(self.settings.parser_structure_review_slice_size))
+        slice_specs = [
+            (candidates[i : i + slice_size], i + 1)
+            for i in range(0, len(candidates), slice_size)
+        ]
+        gate = asyncio.Semaphore(
+            max(1, int(self.settings.parser_structure_review_max_parallel))
         )
-        prompt = (
-            "候选标题列表：\n"
-            f"{listing}\n\n"
-            "要求：\n"
-            "1. 只保留真正的章节/小节标题（如 \"1 我国人群高血压流行及防控现状\"、"
-            "\"1.3.5 过量饮酒\"、\"第三章 诊断\"），剔除页眉页脚、图表题注、要点框题、装饰性文字\n"
-            "2. text 必须与候选原文完全一致，不得改写或增删字符\n"
-            "3. 返回格式：{\"headings\": [{\"text\": \"...\", \"level\": 1}]}，"
-            "level 为 1-4 的整数\n"
-            "4. 只返回 JSON 对象，不要输出其他内容"
-        )
-        try:
-            result_text = await asyncio.wait_for(
-                self.llm._chat(
-                    prompt, system=_SYSTEM, model=model,
-                    temperature=0.0, max_tokens=4096, json_mode=True,
-                ),
-                timeout=timeout_seconds,
+
+        def build_prompt(part: list[str], start_index: int) -> str:
+            listing = "\n".join(
+                f"{index}. {text}"
+                for index, text in enumerate(part, start=start_index)
             )
-        except Exception as exc:
-            logger.warning("structure review call failed (keeping deterministic headings): %s", exc)
+            return (
+                "候选标题列表：\n"
+                f"{listing}\n\n"
+                "要求：\n"
+                "1. 只保留真正的章节/小节标题（如 \"1 我国人群高血压流行及防控现状\"、"
+                "\"1.3.5 过量饮酒\"、\"第三章 诊断\"），剔除页眉页脚、图表题注、要点框题、装饰性文字\n"
+                "2. text 必须与候选原文完全一致，不得改写或增删字符\n"
+                "3. 返回格式：{\"headings\": [{\"text\": \"...\", \"level\": 1}]}，"
+                "level 为 1-4 的整数\n"
+                "4. 只返回 JSON 对象，不要输出其他内容"
+            )
+
+        async def review_slice(
+            part: list[str], start_index: int
+        ) -> dict[str, str] | None:
+            prompt = build_prompt(part, start_index)
+            for attempt in (1, 2):
+                try:
+                    async with gate:
+                        result_text = await self.llm._chat(
+                            prompt, system=_SYSTEM, model=model,
+                            temperature=0.0, max_tokens=4096, json_mode=True,
+                        )
+                    keys = self._parse_confirmed(result_text, part)
+                    if keys is not None:
+                        return keys
+                    logger.warning(
+                        "structure review slice output unusable (attempt %d)",
+                        attempt,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "structure review slice failed (attempt %d): %s",
+                        attempt, exc,
+                    )
             return None
 
-        keys = self._parse_confirmed(result_text, candidates)
-        if keys is None:
-            logger.warning("structure review output unusable (keeping deterministic headings)")
+        try:
+            slice_results = await asyncio.wait_for(
+                asyncio.gather(*(
+                    review_slice(part, start)
+                    for part, start in slice_specs
+                )),
+                timeout=timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "structure review timed out (keeping deterministic headings)"
+            )
+            return None
+
+        if any(result is None for result in slice_results):
+            return None
+
+        confirmed: dict[str, str] = {}
+        for result in slice_results:
+            confirmed.update(result)
+        if not confirmed:
+            # A review that confirms nothing is almost certainly a prompt/model
+            # failure; deterministic behaviour is the safer result.
+            logger.info(
+                "structure review confirmed nothing (keeping deterministic headings) model=%s",
+                model,
+            )
             return None
         logger.info(
-            "structure review candidates=%d confirmed=%d model=%s",
-            len(candidates), len(keys), model,
+            "structure review candidates=%d confirmed=%d slices=%d model=%s",
+            len(candidates), len(confirmed), len(slice_specs), model,
         )
-        # A review that confirms nothing is almost certainly a prompt/model
-        # failure; deterministic behaviour is the safer result.
-        return keys or None
+        if self.settings.parser_structure_review_cache_enabled:
+            self.cache.put(cache_key, {"keys": confirmed, "model": model})
+        return confirmed
+
+    @staticmethod
+    def _cache_key(model: str, candidates: list[str]) -> str:
+        digest = hashlib.sha256()
+        digest.update(_REVIEW_PROFILE.encode("utf-8"))
+        digest.update(model.encode("utf-8"))
+        for text in candidates:
+            digest.update(text.encode("utf-8"))
+            digest.update(b"\x00")
+        return digest.hexdigest()
 
     @staticmethod
     def _candidate_headings(parsed: dict[str, Any]) -> list[str]:

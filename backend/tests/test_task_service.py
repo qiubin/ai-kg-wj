@@ -55,6 +55,7 @@ class FakeKnowledgeCenter:
         self.delay = 0.0
         self.active_calls = 0
         self.max_active_calls = 0
+        self.result = None
         self.templates = {"tpl_k": {"id": "tpl_k"}, "tpl_g": {"id": "tpl_g"}}
 
     def get_template(self, template_id):
@@ -72,6 +73,7 @@ class FakeKnowledgeCenter:
                 await __import__("asyncio").sleep(self.delay)
             if self.fail:
                 raise RuntimeError("LLM 知识抽取失败（不降级）: boom")
+            return self.result
         finally:
             self.active_calls -= 1
 
@@ -123,6 +125,45 @@ class TaskServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kc.extract_calls, 1)
             self.assertEqual(kc.last_kwargs["job_id"], result["job_id"])
             self.assertEqual(kc.last_kwargs["knowledge_type"], "9999")
+
+    async def test_success_message_reports_counts(self):
+        """成功消息必须带计数：只写「完成」会让「成功但 0 条」无法分辨。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, docs, kc, service = self.build(tmp)
+            kc.result = {
+                "status": "success",
+                "knowledge_count": 2,
+                "section_count": 5,
+                "node_count": 122,
+                "relationship_count": 50,
+                "message": "items=2 sections=5 nodes=122(active=101 pending=54 rejected=13) rels=50",
+                "stats": {"node_active": 101, "node_pending": 54, "node_rejected": 13},
+            }
+            result = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            job = None
+            for _ in range(100):
+                job = service.get_job(result["job_id"])
+                if job["status"] in ("success", "failed", JOB_FAILED):
+                    break
+                await __import__("asyncio").sleep(0.05)
+            self.assertEqual(job["status"], "success")
+            self.assertNotEqual(job["message"], "完成")
+            self.assertIn("nodes=122", job["message"])
+            self.assertIn("pending=54", job["message"])
+
+    async def test_success_message_without_outcome_falls_back(self):
+        """桩不返回计数时不应崩，退回「完成」。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, docs, kc, service = self.build(tmp)
+            result = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            job = None
+            for _ in range(100):
+                job = service.get_job(result["job_id"])
+                if job["status"] in ("success", "failed", JOB_FAILED):
+                    break
+                await __import__("asyncio").sleep(0.05)
+            self.assertEqual(job["status"], "success")
+            self.assertEqual(job["message"], "完成")
 
     async def test_parse_is_skipped_when_chunks_exist(self):
         with tempfile.TemporaryDirectory() as tmp:

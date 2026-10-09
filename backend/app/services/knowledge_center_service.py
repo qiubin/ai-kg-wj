@@ -26,7 +26,7 @@ from app.services.evidence_retrieval_service_v2 import (
     _terms,
 )
 from app.services.prompt_service import PromptService
-from app.services.sys_config_service import SysConfigService
+from app.services.sys_config_service import SysConfigService, resolve_config
 from app.templating import (
     SchemaValidator,
     build_v3_graph_templates,
@@ -592,6 +592,19 @@ class AdaptiveGate:
             self._active -= 1
             self._condition.notify_all()
 
+    def set_max(self, max_concurrency: int) -> None:
+        """Apply a new page-configured ceiling to a long-lived gate.
+
+        后台任务持有的是进程级单例 service,门是在构造时按当时的并发值建的;
+        在设置页改并发后必须重新同步,否则要重启进程才生效。
+        """
+        new_max = max(1, max_concurrency)
+        if new_max == self._max:
+            return
+        self._max = new_max
+        self._current = min(max(self._current, self._min), new_max)
+        logger.info("adaptive gate max concurrency set to %s (current %s)", new_max, self._current)
+
     def on_failure(self) -> None:
         """Record a transient failure; shrink concurrency after 3 in a row."""
         self._fail_streak += 1
@@ -663,29 +676,13 @@ class KnowledgeCenterService:
         # combined concurrency from exceeding the provider limit. Adaptive:
         # shrinks on transient failures, recovers on a stable run.
         self._llm_gate = AdaptiveGate(
-            max(1, self.settings.llm_extract_max_concurrency)
+            max(1, self._get_config("llm_extract_max_concurrency", 8))
         )
         self.ensure_tables()
 
     def _get_config(self, key: str, default: Any = None) -> Any:
-        fallback = getattr(self.settings, key, default) if default is not None else getattr(self.settings, key, None)
-        if hasattr(self, "sys_config") and self.sys_config:
-            val = self.sys_config.get_config(key)
-            if val is not None and str(val).strip() != "":
-                if isinstance(fallback, float):
-                    try:
-                        return float(val)
-                    except ValueError:
-                        pass
-                elif isinstance(fallback, int):
-                    try:
-                        return int(val)
-                    except ValueError:
-                        pass
-                elif isinstance(fallback, bool):
-                    return str(val).lower() in ("true", "1", "yes")
-                return val
-        return fallback
+        """页面配置优先,其次 env。所有设置页暴露的键都必须经此读取。"""
+        return resolve_config(self.settings, getattr(self, "sys_config", None), key, default)
 
     async def _gather_or_raise(self, coros: list[Any]) -> list[Any]:
         """Gather every coroutine, waiting for all, then raise the first error.
@@ -1197,6 +1194,9 @@ class KnowledgeCenterService:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
         # Both API URL and model may be overridden in sys_configs at runtime.
         self.llm.api_url()
+        # 长驻单例 service 的并发门建于启动时,这里按当前页面配置同步一次,
+        # 让「设置页改并发」无需重启即可生效。
+        self._llm_gate.set_max(int(self._get_config("llm_extract_max_concurrency", 8)))
 
         text, title = self._document_text(doc_id)
         knowledge_template = self.get_template(knowledge_template_id) if knowledge_template_id else None
@@ -1360,6 +1360,8 @@ class KnowledgeCenterService:
                 "job_id": job_id, "status": "success", "knowledge_count": knowledge_count,
                 "section_count": len(section_records or []), "node_count": len(nodes),
                 "relationship_count": len(relationships), "indexed_count": 0,
+                # 计数消息随返回值上抛，避免上层用「完成」覆盖掉它。
+                "message": job_msg, "stats": stats,
             }
         except Exception as exc:
             with self.db.connect() as conn:
@@ -1382,13 +1384,13 @@ class KnowledgeCenterService:
         for vector indexing.
         """
         strategy = (
-            f"retrieval-v1:{min(3, max(1, self.settings.llm_retrieval_top_k))}:"
-            f"{max(1, self.settings.llm_retrieval_group_fields)}:"
-            f"{self.settings.llm_retrieval_max_context_chars}:"
-            f"{self.settings.llm_extract_max_tokens}:"
-            f"evf={1 if self.settings.llm_entity_evidence_filter else 0}:"
-            f"cov={self.settings.llm_min_evidence_coverage}:"
-            f"minq={self.settings.llm_min_quality_score}"
+            f"retrieval-v1:{min(3, max(1, self._get_config('llm_retrieval_top_k', 3)))}:"
+            f"{max(1, self._get_config('llm_retrieval_group_fields', 6))}:"
+            f"{self._get_config('llm_retrieval_max_context_chars', 10000)}:"
+            f"{self._get_config('llm_extract_max_tokens', 4096)}:"
+            f"evf={1 if self._get_config('llm_entity_evidence_filter', True) else 0}:"
+            f"cov={self._get_config('llm_min_evidence_coverage', 0.6)}:"
+            f"minq={self._get_config('llm_min_quality_score', 0.6)}"
         )
         cache_key = self._cache_key(
             "k", doc_id, template_id, model, f"{content_hash}:{strategy}"
@@ -1412,10 +1414,14 @@ class KnowledgeCenterService:
         progress: Callable[..., None] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """LLM graph extraction with cache + optional long-doc map-reduce."""
+        # 图类型闭包：单类模板的关系模板引用了大量未声明的类，端点不存在时
+        # 关系恒产出 0 个候选，节点也拿不到关系分。抽之前按关系定义补类。
+        payload = self._expand_graph_template_closure(payload)
         # Strategy in the cache key: tuning gates or budgets must invalidate
         # cached results (mirrors the knowledge-side cache key behaviour).
+        # g-v4: 闭包扩张（v3 的结果只含所选单类的节点，不能复用）。
         strategy = (
-            f"g-v3:minq={self._get_config('graph_min_node_quality', 0.6)}:"
+            f"g-v4:minq={self._get_config('graph_min_node_quality', 0.6)}:"
             f"rej={self._get_config('graph_reject_node_quality', 0.3)}:"
             f"relq={self._get_config('graph_min_relation_quality', 0.5)}:"
             f"cov={self._get_config('graph_min_evidence_coverage', 0.2)}:"
@@ -1754,7 +1760,7 @@ class KnowledgeCenterService:
         }
         compiled = (
             compile_knowledge_schema(group_payload, include_document_meta=False)
-            if self.settings.llm_json_schema else None
+            if self._get_config("llm_json_schema", False) else None
         )
         source_text = build_evidence_text(
             group,
@@ -1798,7 +1804,7 @@ class KnowledgeCenterService:
                 merged["properties"].update(sub.get("properties") or {})
                 merged["content"].update(sub.get("content") or {})
             return merged
-        boosted = min(max(self.settings.llm_extract_max_tokens * 4, 8192), 16384)
+        boosted = min(max(self._get_config("llm_extract_max_tokens", 4096) * 4, 8192), 16384)
         logger.info(
             "single field truncated; retrying with doubled output budget (%d tokens)",
             boosted,
@@ -1932,7 +1938,7 @@ class KnowledgeCenterService:
 
         item_results = await self._gather_bounded(
             [extract_one(entity) for entity in entities],
-            self.settings.llm_extract_max_concurrency,
+            self._get_config("llm_extract_max_concurrency", 8),
         )
         item_results = [result for result in item_results if result is not None]
         skipped = len(entities) - len(item_results)
@@ -1978,7 +1984,11 @@ class KnowledgeCenterService:
             [broad], {item_key: evidence}, self.settings.llm_retrieval_max_context_chars
         )
         mode = str(self._get_config("llm_entity_identify_mode", "auto")).strip().lower()
-        effective_mode = doc_layout if mode == "auto" else mode
+        # 知识抽取按实体逐条产出条目（一篇指南 = 多条疾病知识，各自带章节
+        # 与证据），auto 默认列全量实体：宁多勿漏，由证据覆盖门禁 +
+        # 人工审核过滤噪音。需要旧行为（只抽文档核心 1~3 个实体）时在
+        # 配置里显式设 core_only；doc_layout 仅作参考信息保留。
+        effective_mode = "all" if mode == "auto" else mode
 
         if effective_mode in ("core_only", "single_entity_focus"):
             system = (
@@ -2293,7 +2303,7 @@ class KnowledgeCenterService:
             try:
                 result_text = await self.llm._chat(
                     prompt, system=system, model=model, temperature=0.0,
-                    max_tokens=self.settings.llm_extract_max_tokens, json_mode=True, json_schema=doc_schema,
+                    max_tokens=self._get_config("llm_extract_max_tokens", 4096), json_mode=True, json_schema=doc_schema,
                 )
                 parsed = SchemaValidator.parse_llm_json(result_text)
             except LLMTransientError as exc:
@@ -2345,7 +2355,7 @@ class KnowledgeCenterService:
             document_text=text,  # full text, no truncation (A1)
         )
         validator = SchemaValidator(compiled)
-        budget = max_tokens_override or self.settings.llm_extract_max_tokens
+        budget = max_tokens_override or self._get_config("llm_extract_max_tokens", 4096)
         parsed: dict[str, Any] | None = None
         errors: list[dict[str, str]] = []
         for attempt in range(2):  # one self-healing retry on parse/schema errors
@@ -2456,6 +2466,123 @@ class KnowledgeCenterService:
         "id", "code", "name", "entityType", "status", "schema_version",
         "source", "valid_from", "valid_to", "display_name",
     }
+
+    # 审核工作台排序：可疑项排前面。信号全部来自已有字段，零额外 LLM 成本。
+    # unknown_type（模型吐了模板外的类）> 空属性 > 孤立节点 > 其余；
+    # 同级按质量分升序、时间倒序，便于人工先看最可能出错的那批。
+    NODE_RISK_ORDER = (
+        "CASE "
+        "WHEN COALESCE(quality_flags, '') LIKE '%unknown_type%' THEN 0 "
+        "WHEN COALESCE(quality_flags, '') LIKE '%props_empty%' THEN 1 "
+        "WHEN COALESCE(quality_flags, '') LIKE '%isolated_disease_node%' THEN 2 "
+        "ELSE 3 END ASC, COALESCE(quality_score, 1.0) ASC, created_at DESC"
+    )
+    ITEM_RISK_ORDER = (
+        "CASE "
+        "WHEN COALESCE(quality_flags, '') LIKE '%low_fill%' THEN 0 "
+        "WHEN COALESCE(quality_flags, '') LIKE '%doc_level_fallback%' THEN 1 "
+        "WHEN COALESCE(quality_flags, '') LIKE '%select_out_of_dict%' THEN 2 "
+        "ELSE 3 END ASC, COALESCE(quality_score, 1.0) ASC, created_at DESC"
+    )
+    REL_RISK_ORDER = "COALESCE(quality_score, 1.0) ASC, created_at DESC"
+
+    def _graph_class_catalog(self) -> dict[str, dict[str, Any]]:
+        """classCode -> 类定义（含 properties），取自全部图谱模板声明过的类。
+
+        模板族是"一类一模板"，把每个模板声明的那一个类汇总起来就是完整的类目录
+        （Disease/Symptom/ExamItem/…），属性定义与抽取时使用的完全同源。
+        DB 为空时回退到代码里的标准模板集。
+        """
+        catalog: dict[str, dict[str, Any]] = {}
+
+        def _add(node_class: Any) -> None:
+            if not isinstance(node_class, dict):
+                return
+            code = str(
+                node_class.get("classCode") or node_class.get("code") or node_class.get("label") or ""
+            ).strip()
+            if code and code not in catalog:
+                catalog[code] = node_class
+
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM knowledge_templates WHERE template_type = 'graph'"
+            ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                continue
+            for node_class in payload.get("node_classes") or payload.get("nodeClasses") or []:
+                _add(node_class)
+        if not catalog:
+            for template in build_v3_graph_templates():
+                for node_class in template.get("node_classes") or []:
+                    _add(node_class)
+        return catalog
+
+    def _expand_graph_template_closure(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """把关系模板引用到、但未声明的节点类补进 node_classes（一层闭包）。
+
+        单类模板（如 `疾病 图谱模型` 只声明 Disease）的 32 条关系里有 31 条指向
+        Symptom/Sign/ExamItem/… —— 这些不是抽取范围声明，只是关系类型约束。端点
+        类不在 node_classes 里时：模型拿不到它们的属性定义、`_generate_relation_candidates`
+        也找不到目标节点，于是关系恒为 0，疾病节点拿不到关系分（上限 0.30 < 0.55）。
+
+        用户侧不需要改选择：选「疾病」即自动带出它关系里的症状/体征/检查/检验/
+        药物/并发症等类。元数据/规则类由 graph_closure_exclude_classes 排除。
+        """
+        if not bool(self._get_config("graph_closure_enabled", True)):
+            return payload
+        node_classes = list(payload.get("node_classes") or payload.get("nodeClasses") or [])
+        relation_templates = (
+            payload.get("relation_templates") or payload.get("relationTemplates") or []
+        )
+        if not node_classes or not relation_templates:
+            return payload
+
+        def _code_of(node_class: dict[str, Any]) -> str:
+            return str(
+                node_class.get("classCode") or node_class.get("code") or node_class.get("label") or ""
+            ).strip()
+
+        declared = {code for code in (_code_of(nc) for nc in node_classes) if code}
+        needed: set[str] = set()
+        for relation in relation_templates:
+            for key in ("sourceClassCode", "source_class_code", "targetClassCode", "target_class_code"):
+                code = str(relation.get(key) or "").strip()
+                if code:
+                    needed.add(code)
+        excluded = {
+            item.strip()
+            for item in str(self._get_config("graph_closure_exclude_classes", "") or "").split(",")
+            if item.strip()
+        }
+        missing = sorted(needed - declared - excluded)
+        if not missing:
+            return payload
+
+        catalog = self._graph_class_catalog()
+        added: list[str] = []
+        for code in missing:
+            node_class = catalog.get(code)
+            if node_class is None:
+                logger.warning(
+                    "graph closure: class %s 无定义可补（跳过其关系）", code
+                )
+                continue
+            node_classes.append(node_class)
+            added.append(code)
+        if not added:
+            return payload
+
+        logger.info(
+            "graph closure: declared=%d added=%d classes=%s excluded=%s",
+            len(declared), len(added), added, sorted(excluded & needed),
+        )
+        merged = dict(payload)
+        merged["node_classes"] = node_classes
+        return merged
 
     @staticmethod
     def _class_expected_props(
@@ -2848,8 +2975,14 @@ class KnowledgeCenterService:
         # the old order-based head truncation, then the pre-gates drop
         # candidates with no evidence presence / insufficient coverage.
         entities = self._score_graph_candidates(entities, chunks)
-        # Evidence-coverage pre-gate: expected class props with a mention in
-        # the entity's focused evidence (mirrors the knowledge-side gate).
+        # Evidence-coverage pre-gate: the entity's own evidence must back the
+        # class's expected properties (mirrors the knowledge-side rule, which
+        # counts fields whose evidence mentions the entity).
+        #
+        # 曾经的实现拿**属性中文名**去正文里找字面匹配（hits = 属性名出现在证据里的个数），
+        # 那是词面巧合而不是证据强度：疾病类的属性名是「诊断依据 / ICD10诊断编码 /
+        # 年龄低限制」，正文永远不会这么写 → 疾病候选覆盖率恒为 0 被误杀；而药品/并发症
+        # 的属性名含泛化词「名称」，正文凡出现"名称"二字就算命中 → 无关节点反而放行。
         prop_names_map = self._class_expected_prop_names(node_classes)
         for entity in entities:
             label = str(entity.get("label", ""))
@@ -2861,11 +2994,9 @@ class KnowledgeCenterService:
             )
             if not info or "coverage" in info:
                 continue
-            test_query = FieldQuery(f"{label}:{entity['name']}", entity["name"], "property", entity["name"])
-            test_chunks = retriever.retrieve(test_query, top_k=3)
-            joined = "".join(f"{c.section_title or ''}{c.content or ''}" for c in test_chunks)
-            hits = sum(1 for pn in expected_names if pn in joined)
-            info["coverage"] = round(hits / len(expected_names), 3)
+            info["coverage"] = self._entity_evidence_coverage(
+                retriever, label, str(entity.get("name", "")), expected_names
+            )
         kept_entities = []
         for entity in entities:
             name = entity["name"]
@@ -2920,7 +3051,7 @@ class KnowledgeCenterService:
 
         results = await self._gather_bounded(
             [extract_batch(batch) for batch in batches],
-            self.settings.llm_extract_max_concurrency,
+            self._get_config("llm_extract_max_concurrency", 8),
         )
         results = [result for result in results if result is not None]
         skipped = len(entities) - len(results)
@@ -3179,7 +3310,7 @@ class KnowledgeCenterService:
 
         results = await self._gather_bounded(
             [identify_segment(segment) for segment in segments],
-            self.settings.llm_extract_max_concurrency,
+            self._get_config("llm_extract_max_concurrency", 8),
         )
 
         # Global dedup by (label, name); first evidence/section wins.
@@ -3303,6 +3434,41 @@ class KnowledgeCenterService:
             (c["label"], re.sub(r"\s+", "", c["name"])): c for c in scored
         }
         return scored
+
+    def _entity_evidence_coverage(
+        self,
+        retriever: EvidenceRetriever,
+        label: str,
+        name: str,
+        expected_prop_names: list[str],
+        max_props: int = 8,
+    ) -> float:
+        """实例级证据覆盖率:该实体在"按属性检索到的证据"里被提到的属性占比。
+
+        与知识链路 `_extract_entity` 的前置门禁同一判定口径 —— 比的是**实体名是否出现在
+        该属性的证据里**,而不是"属性名是否出现在正文里"(那是词面巧合,会把疾病类全滤掉)。
+        命中数一旦够不到阈值就提前退出,避免为注定被丢弃的候选跑完全部检索。
+        """
+        if not expected_prop_names:
+            return 1.0
+        props = expected_prop_names[:max_props]
+        name_key = re.sub(r"\s+", "", name)
+        if not name_key:
+            return 0.0
+        threshold = float(self._get_config("graph_min_evidence_coverage", 0.2)) * len(props)
+        kept = 0
+        for index, prop_name in enumerate(props):
+            query = FieldQuery(
+                f"{label}:{name}:{prop_name}", prop_name, "property", f"{name} {prop_name}"
+            )
+            for chunk in retriever.retrieve(query, top_k=2):
+                text = re.sub(r"\s+", "", f"{chunk.section_title or ''}{chunk.content or ''}")
+                if name_key in text:
+                    kept += 1
+                    break
+            if kept + (len(props) - index - 1) < threshold:
+                break  # 剩余属性全命中也不达标
+        return round(kept / len(props), 3)
 
     def _generate_relation_candidates(
         self,
@@ -3452,7 +3618,7 @@ class KnowledgeCenterService:
 
         results = await self._gather_bounded(
             [verify_batch(b) for b in batches],
-            self.settings.llm_extract_max_concurrency,
+            self._get_config("llm_extract_max_concurrency", 8),
         )
         verified: list[dict[str, Any]] = []
         for r in results:
@@ -3550,7 +3716,7 @@ class KnowledgeCenterService:
             relation_templates=relation_templates,
             document_text=text,
         )
-        compiled = compile_graph_schema(node_classes, relation_templates) if self.settings.llm_json_schema else None
+        compiled = compile_graph_schema(node_classes, relation_templates) if self._get_config("llm_json_schema", False) else None
         validator = SchemaValidator(compiled)
         data: dict[str, Any] | None = None
         errors: list[dict[str, str]] = []
@@ -3558,7 +3724,7 @@ class KnowledgeCenterService:
             try:
                 result_text = await self.llm._chat(
                     prompt, system=system, model=model, temperature=0.0,
-                    max_tokens=self.settings.llm_extract_max_tokens,
+                    max_tokens=self._get_config("llm_extract_max_tokens", 4096),
                     json_mode=True, json_schema=compiled,
                 )
                 data = SchemaValidator.parse_llm_json(result_text)
@@ -3895,16 +4061,20 @@ class KnowledgeCenterService:
                     "status": rel_status, "quality_score": rel_q, "quality_flags": rel_flags,
                 })
 
-        # Physical purge: keep only high-score active rows in the DB. Review
-        # happens via edit/business-sync, not via stored low-score data.
+        # Physical purge: drop only outright rejects. `pending` IS the human
+        # review queue — the asset library shows active+pending, the review
+        # endpoints flip pending->active, and business sync only ever pushes
+        # active rows. Deleting pending here silently emptied the queue, so
+        # nothing could be reviewed and only nodes that scored active by
+        # themselves (or were exempt) ever reached the business DB.
         if bool(self._get_config("graph_purge_low_score", True)):
             with self.db.connect() as conn:
                 conn.execute(
-                    "DELETE FROM kg_nodes WHERE doc_id = ? AND status IN ('pending','rejected')",
+                    "DELETE FROM kg_nodes WHERE doc_id = ? AND status = 'rejected'",
                     (doc_id,),
                 )
                 conn.execute(
-                    "DELETE FROM kg_relationships WHERE doc_id = ? AND status IN ('pending','rejected')",
+                    "DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'rejected'",
                     (doc_id,),
                 )
 
@@ -3964,10 +4134,10 @@ class KnowledgeCenterService:
 
     def _split_text(self, text: str) -> list[str]:
         """Split a long document into overlapping segments for map-reduce (A4)."""
-        limit = self.settings.llm_max_input_chars
+        limit = self._get_config("llm_max_input_chars", 15000)
         if len(text) <= limit:
             return [text]
-        overlap = self.settings.llm_extract_overlap
+        overlap = self._get_config("llm_extract_overlap", 2000)
         segments = []
         start = 0
         while start < len(text):
@@ -3983,7 +4153,7 @@ class KnowledgeCenterService:
         segment stays under the per-call character budget. Chapters are kept
         whole whenever possible — cutting at heading boundaries preserves the
         semantic unit the template catalog maps to."""
-        limit = limit if limit else self.settings.llm_max_input_chars
+        limit = limit if limit else self._get_config("llm_max_input_chars", 15000)
         if len(text) <= limit:
             return [text]
         parts = re.split(r"(?=^##\s)", text, flags=re.MULTILINE)
@@ -4387,12 +4557,13 @@ class KnowledgeCenterService:
     def list_generated(self, page: int = 1, page_size: int = 50) -> dict[str, Any]:
         offset = (max(1, page) - 1) * page_size
         with self.db.connect() as conn:
-            knowledge_items = [dict(row) for row in conn.execute("SELECT * FROM knowledge_items ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
+            # 排序 = 审核优先级：可疑项优先（见 NODE_RISK_ORDER），同级按质量分升序。
+            knowledge_items = [dict(row) for row in conn.execute(f"SELECT * FROM knowledge_items ORDER BY {self.ITEM_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             sections = [dict(row) for row in conn.execute("SELECT * FROM knowledge_sections ORDER BY sort_no LIMIT ? OFFSET ?", (page_size * 3, offset)).fetchall()]
-            active_nodes = [dict(row) for row in conn.execute("SELECT * FROM kg_nodes WHERE status = 'active' ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
-            active_rels = [dict(row) for row in conn.execute("SELECT * FROM kg_relationships WHERE status = 'active' ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
-            pending_nodes = [dict(row) for row in conn.execute("SELECT * FROM kg_nodes WHERE status = 'pending' ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
-            pending_rels = [dict(row) for row in conn.execute("SELECT * FROM kg_relationships WHERE status = 'pending' ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
+            active_nodes = [dict(row) for row in conn.execute(f"SELECT * FROM kg_nodes WHERE status = 'active' ORDER BY {self.NODE_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
+            active_rels = [dict(row) for row in conn.execute(f"SELECT * FROM kg_relationships WHERE status = 'active' ORDER BY {self.REL_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
+            pending_nodes = [dict(row) for row in conn.execute(f"SELECT * FROM kg_nodes WHERE status = 'pending' ORDER BY {self.NODE_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
+            pending_rels = [dict(row) for row in conn.execute(f"SELECT * FROM kg_relationships WHERE status = 'pending' ORDER BY {self.REL_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             
             try:
                 conn.execute(

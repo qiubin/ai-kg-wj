@@ -8,10 +8,10 @@ import {
   CloudUploadOutlined,
   ShareAltOutlined
 } from '@ant-design/icons';
-import { Layout, Menu, Typography, Space } from 'antd';
+import { Layout, Menu } from 'antd';
 import { Link, Outlet, useLocation } from 'react-router-dom';
 
-const { Header, Sider, Content } = Layout;
+const { Sider, Content } = Layout;
 
 // 自定义「知识生产」图标（打开的书本 + 生产齿轮），对应 ts_caid_知识生产 设计
 function KnowledgeProductionIcon({ style, className }: { style?: React.CSSProperties; className?: string }) {
@@ -52,7 +52,7 @@ export function AppLayout() {
   const openKeys = [baseKey];
 
   return (
-    <Layout className="app-shell" style={{ minHeight: '100vh' }}>
+    <Layout className="app-shell">
       <Sider width={240} theme="light" className="app-sider" style={{ boxShadow: '2px 0 8px 0 rgba(29,35,41,.05)', zIndex: 10 }}>
         <div className="logo" style={{ cursor: 'pointer', background: 'transparent', color: '#0E7490', display: 'flex', alignItems: 'center', gap: 10, padding: '16px 20px' }}>
           <KnowledgeProductionIcon style={{ fontSize: 24 }} />
@@ -100,13 +100,10 @@ export function AppLayout() {
           ]}
         />
       </Sider>
+      {/* No top header: the sidebar already carries the brand, and a 64px
+          strip that only repeats it steals a full table row from data pages. */}
       <Layout>
-        <Header className="app-header" style={{ background: '#fff', padding: 0 }}>
-          <Space style={{ paddingLeft: 24 }}>
-            <Typography.Title level={5} style={{ margin: 0 }}>专科知识生产</Typography.Title>
-          </Space>
-        </Header>
-        <Content className="app-content" style={{ margin: '16px', background: '#f0f2f5' }}>
+        <Content className="app-content" style={{ background: '#f0f2f5' }}>
           <Outlet />
         </Content>
       </Layout>

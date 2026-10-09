@@ -1,4 +1,6 @@
 import {
+  CheckOutlined,
+  CloseOutlined,
   CloudUploadOutlined,
   DatabaseOutlined,
   DeleteOutlined,
@@ -36,9 +38,11 @@ import {
 } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import {
+  approveKnowledgeItems,
   deleteKnowledgeItem,
   getGeneratedKnowledge,
   listKnowledgeTemplates,
+  rejectKnowledgeItems,
   syncKnowledgeToBusiness,
   updateKnowledgeItem,
   KnowledgeSyncResult,
@@ -46,6 +50,19 @@ import {
 } from '../../api/knowledge';
 import { listDocuments } from '../../api/documents';
 import type { DocumentItem } from '../../types';
+
+/** 从 axios/Error 里取出可读消息（外部输入，逐层取窄类型）。 */
+function errorText(err: unknown): string {
+  if (typeof err !== 'object' || err === null) return String(err);
+  if ('response' in err && typeof err.response === 'object' && err.response !== null) {
+    const data = 'data' in err.response ? err.response.data : undefined;
+    if (typeof data === 'object' && data !== null && 'detail' in data && typeof data.detail === 'string') {
+      return data.detail;
+    }
+  }
+  if ('message' in err && typeof err.message === 'string' && err.message) return err.message;
+  return String(err);
+}
 
 const formatTime = (v?: string) => (v ? new Date(v).toLocaleString('zh-CN', { hour12: false }) : '—');
 
@@ -70,12 +87,14 @@ export function KnowledgeData() {
     itemKey: '',
     docId: undefined as string | undefined,
     templateId: undefined as string | undefined,
+    status: 'all' as 'all' | 'pending' | 'active',
   });
   const [queryFilters, setQueryFilters] = useState({
     keyword: '',
     itemKey: '',
     docId: undefined as string | undefined,
     templateId: undefined as string | undefined,
+    status: 'all' as 'all' | 'pending' | 'active',
   });
 
   // Table selection
@@ -90,6 +109,7 @@ export function KnowledgeData() {
 
   // Sync state
   const [syncing, setSyncing] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   const [syncResult, setSyncResult] = useState<KnowledgeSyncResult | null>(null);
   const [syncStats, setSyncStats] = useState<{ synced_knowledge_count?: number }>({});
 
@@ -158,6 +178,7 @@ export function KnowledgeData() {
     return items.filter(it => {
       if (queryFilters.docId && it.doc_id !== queryFilters.docId) return false;
       if (queryFilters.templateId && it.template_id !== queryFilters.templateId) return false;
+      if (queryFilters.status !== 'all' && (it.status || 'active') !== queryFilters.status) return false;
       if (queryFilters.itemKey) {
         const ik = (it.content?.item_key || '').toLowerCase();
         if (!ik.includes(queryFilters.itemKey.toLowerCase())) return false;
@@ -180,7 +201,7 @@ export function KnowledgeData() {
   }
 
   function handleReset() {
-    const def = { keyword: '', itemKey: '', docId: undefined, templateId: undefined };
+    const def = { keyword: '', itemKey: '', docId: undefined, templateId: undefined, status: 'all' as const };
     setInputFilters(def);
     setQueryFilters(def);
   }
@@ -238,6 +259,50 @@ export function KnowledgeData() {
       message.error(`删除失败：${err?.response?.data?.detail || err?.message || err}`);
     }
   }
+
+  // ── 人工审核：pending -> active（通过）/ 删除（驳回）──
+  // 与图谱页一致：审核通过后才能同步业务库（sync-business/knowledge 只推 active）。
+  const pendingSelectedIds = useMemo(
+    () => items.filter(it => selectedRowKeys.includes(it.id) && it.status === 'pending').map(it => it.id),
+    [items, selectedRowKeys],
+  );
+
+  const runReview = async (approve: boolean) => {
+    const targets = items.filter(it => selectedRowKeys.includes(it.id) && it.status === 'pending');
+    if (!targets.length) {
+      message.warning('请先勾选「待审核」状态的知识条目');
+      return;
+    }
+    const byDoc = new Map<string, string[]>();
+    targets.forEach(it => {
+      const docId = String(it.doc_id || '');
+      byDoc.set(docId, [...(byDoc.get(docId) || []), String(it.id)]);
+    });
+    setReviewing(true);
+    const key = 'k_review';
+    message.loading({ content: approve ? '正在通过审核…' : '正在驳回…', key, duration: 0 });
+    let ok = 0;
+    try {
+      for (const [docId, ids] of byDoc) {
+        if (approve) {
+          const res = await approveKnowledgeItems(docId, ids);
+          ok += Number(res?.approved_items ?? 0);
+        } else {
+          const res = await rejectKnowledgeItems(docId, ids);
+          ok += Number(res?.deleted_items ?? 0);
+        }
+      }
+      message.destroy(key);
+      message.success(approve ? `已通过 ${ok} 条知识条目（可同步业务库）` : `已驳回 ${ok} 条知识条目`);
+      setSelectedRowKeys([]);
+      await fetchData();
+    } catch (err: unknown) {
+      message.destroy(key);
+      message.error(`${approve ? '审核通过' : '驳回'}失败：${errorText(err)}`);
+    } finally {
+      setReviewing(false);
+    }
+  };
 
   // Sync core method
   async function executeSync(itemIds?: string[]) {
@@ -430,7 +495,11 @@ export function KnowledgeData() {
       title: '同步状态',
       width: 100,
       render: (_: any, r: any) =>
-        r.is_synced ? (
+        r.status === 'pending' ? (
+          <Tooltip title="待人工审核：通过后才会进入同步队列">
+            <Tag color="warning" bordered={false} style={{ borderRadius: 99 }}>待审核</Tag>
+          </Tooltip>
+        ) : r.is_synced ? (
           <Tag color="blue" bordered={false} style={{ borderRadius: 99 }}>已同步</Tag>
         ) : (
           <Tag color="default" bordered={false} style={{ borderRadius: 99 }}>未同步</Tag>
@@ -597,12 +666,46 @@ export function KnowledgeData() {
             allowClear
             options={templates.map(t => ({ value: t.id, label: t.name }))}
           />
+          <Select
+            placeholder="审核状态"
+            style={{ width: 140 }}
+            value={inputFilters.status}
+            onChange={val => setInputFilters(prev => ({ ...prev, status: val }))}
+            options={[
+              { value: 'all', label: '全部状态' },
+              { value: 'pending', label: '待审核' },
+              { value: 'active', label: '已审核' },
+            ]}
+          />
           <Button type="primary" style={{ background: '#0E7490', borderRadius: 99 }} onClick={handleQuery}>
             查询
           </Button>
           <Button style={{ borderRadius: 99 }} icon={<ReloadOutlined />} onClick={handleReset}>
             重置
           </Button>
+          <Tooltip title="勾选待审核条目后通过；通过后即可同步业务库">
+            <Button
+              icon={<CheckOutlined />}
+              style={{ borderRadius: 99, borderColor: '#52C41A', color: '#52C41A' }}
+              loading={reviewing}
+              disabled={pendingSelectedIds.length === 0}
+              onClick={() => runReview(true)}
+            >
+              通过{pendingSelectedIds.length > 0 ? ` (${pendingSelectedIds.length})` : ''}
+            </Button>
+          </Tooltip>
+          <Tooltip title="勾选待审核条目后驳回，直接删除">
+            <Button
+              danger
+              icon={<CloseOutlined />}
+              style={{ borderRadius: 99 }}
+              loading={reviewing}
+              disabled={pendingSelectedIds.length === 0}
+              onClick={() => runReview(false)}
+            >
+              驳回{pendingSelectedIds.length > 0 ? ` (${pendingSelectedIds.length})` : ''}
+            </Button>
+          </Tooltip>
           <Button
             type="primary"
             icon={<CloudUploadOutlined />}

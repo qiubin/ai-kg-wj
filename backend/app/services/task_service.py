@@ -239,6 +239,7 @@ class TaskService:
                     )
 
             failures: list[str] = []
+            outcomes: list[dict[str, Any]] = []
             pending = {asyncio.ensure_future(extract_one(doc_ref)): doc_ref for doc_ref in doc_ids}
             completed = 0
             while pending:
@@ -246,7 +247,9 @@ class TaskService:
                 for task in done:
                     doc_ref = pending.pop(task)
                     try:
-                        await task
+                        outcome = await task
+                        if isinstance(outcome, dict):
+                            outcomes.append(outcome)
                     except asyncio.CancelledError:
                         raise
                     except BaseException as exc:
@@ -273,7 +276,26 @@ class TaskService:
                     knowledge_template_id=job["knowledge_template_id"],
                     knowledge_type=job.get("knowledge_type") or "9999",
                 )
-            self._set_status(job_id, JOB_SUCCESS, "完成", 100)
+            # 成功消息必须带计数：只写「完成」会让「抽取成功但 0 条」无法分辨。
+            if len(outcomes) == 1 and outcomes[0].get("message"):
+                success_message = f"完成：{outcomes[0]['message']}"
+            elif outcomes:
+                total_items = sum(int(o.get("knowledge_count") or 0) for o in outcomes)
+                total_sections = sum(int(o.get("section_count") or 0) for o in outcomes)
+                total_nodes = sum(int(o.get("node_count") or 0) for o in outcomes)
+                total_rels = sum(int(o.get("relationship_count") or 0) for o in outcomes)
+                graph_stats = [o.get("stats") or {} for o in outcomes]
+                active = sum(int(s.get("node_active") or 0) for s in graph_stats)
+                pending_n = sum(int(s.get("node_pending") or 0) for s in graph_stats)
+                rejected = sum(int(s.get("node_rejected") or 0) for s in graph_stats)
+                success_message = (
+                    f"完成：items={total_items} sections={total_sections} "
+                    f"nodes={total_nodes}(active={active} pending={pending_n} rejected={rejected}) "
+                    f"rels={total_rels}"
+                )
+            else:
+                success_message = "完成"
+            self._set_status(job_id, JOB_SUCCESS, success_message, 100)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

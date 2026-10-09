@@ -283,6 +283,70 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
           <Divider style={{ margin: '24px 0 16px' }} />
 
           <Typography.Title level={5} style={{ marginBottom: 12 }}>
+            ⏱️ 速率与输出模式（直接决定调用次数与单次体积）
+          </Typography.Title>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <Form.Item
+              name="llm_json_schema"
+              label="严格 Schema 输出 (response_format: json_schema)"
+              extra="默认关闭：JSON Schema 不随请求发送，仅在本地校验并过滤声明字段，最快。实测本项目网关不支持严格模式（返回 400 This response_format type is unavailable now），开启后系统会自动降级为 json_object 继续抽取 —— 因此不会更准，只会多一次失败往返；只有换用支持 strict 的供应商才有意义"
+            >
+              <Select
+                placeholder={ph('llm_json_schema', '默认: 关闭（推荐）')}
+                options={[
+                  { value: 'false', label: '关闭（推荐：本地校验 + 字段过滤，最快）' },
+                  { value: 'true', label: '开启（严格模式，可能显著变慢）' },
+                ]}
+                allowClear
+              />
+            </Form.Item>
+
+            <Form.Item
+              name="llm_disable_thinking"
+              label="对命中关键字的模型禁用思考"
+              extra="总开关。关闭后下方向关键字表失效，思考型模型会先烧掉大量输出预算再作答（JSON 截断 + 单次上百秒）"
+            >
+              <Select
+                placeholder={ph('llm_disable_thinking', '默认: 开启（推荐）')}
+                options={[
+                  { value: 'true', label: '开启（推荐：注入 thinking=disabled）' },
+                  { value: 'false', label: '关闭（不禁用思考）' },
+                ]}
+                allowClear
+              />
+            </Form.Item>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <Form.Item
+              name="llm_max_input_chars"
+              label="单次调用最大输入字符"
+              extra="超过则分段并并行调用：调小 → 单次更快更不易截断，但调用次数变多；调大 → 调用少但单次输出长、易超生成上限（推荐 15000）"
+            >
+              <Input placeholder={ph('llm_max_input_chars', '默认: 15000')} />
+            </Form.Item>
+
+            <Form.Item
+              name="llm_extract_max_concurrency"
+              label="单文档 LLM 并发上限"
+              extra="同时发出的抽取调用数，决定吞吐；遇 429 限流会自动降并发并逐步恢复（推荐 6 ~ 8）"
+            >
+              <Input placeholder={ph('llm_extract_max_concurrency', '默认: 8')} />
+            </Form.Item>
+          </div>
+
+          <Form.Item
+            name="llm_extract_overlap"
+            label="分段重叠字符数"
+            extra="相邻段之间重叠的字符数，避免事实被切断；调大增加总输入量与耗时（推荐 2000）"
+          >
+            <Input placeholder={ph('llm_extract_overlap', '默认: 2000')} />
+          </Form.Item>
+
+          <Divider style={{ margin: '24px 0 16px' }} />
+
+          <Typography.Title level={5} style={{ marginBottom: 12 }}>
             📚 知识抽取门禁（仅知识链路生效）
           </Typography.Title>
 

@@ -3,6 +3,7 @@ import { Button, Col, Input, Row, Space, Typography, message, Modal, Form, Selec
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { listKnowledgeTemplates, saveKnowledgeTemplate, updateKnowledgeTemplate, deleteKnowledgeTemplate } from '../../api/knowledge';
+import { getPromptConfigs } from '../../api/prompts';
 
 interface PropertyItem {
   name: string;
@@ -117,6 +118,9 @@ export function GraphTemplates() {
   
   const chartRef = useRef<HTMLDivElement>(null);
   const chartInstance = useRef<echarts.ECharts | null>(null);
+  // 代码内置的默认提示词：用于预填输入框与「恢复默认」——空文本框+截断示例
+  // 是"不知道怎么配置"的根因。
+  const [promptDefaults, setPromptDefaults] = useState<Record<string, string>>({});
 
   const pageModel = useMemo<PageModel | null>(() => {
     if (!selectedTemplate) return null;
@@ -144,6 +148,9 @@ export function GraphTemplates() {
 
   useEffect(() => {
     fetchTemplates();
+    getPromptConfigs()
+      .then((res) => setPromptDefaults(res.defaults || {}))
+      .catch(() => { /* 默认值拿不到时退化为空框（与旧行为一致） */ });
   }, []);
 
   // --- Basic Actions (Left Sidebar) ---
@@ -203,13 +210,14 @@ export function GraphTemplates() {
     const model = pageModel || { code: '', name: '', properties: [], relations: [] };
     const promptConfig = payload.prompt_config || {};
     setEditingItem({ type: 'full_node' });
+    // 预填"当前生效"的提示词（模板覆盖值，否则全局默认），让用户看着默认值改
     itemForm.setFieldsValue({
       name: selectedTemplate.name,
       code: model.code,
       node_properties: model.properties,
       node_relations: model.relations,
-      prompt_system: promptConfig.system || '',
-      prompt_instruction: promptConfig.instruction || '',
+      prompt_system: promptConfig.system ?? promptDefaults.graph_system ?? '',
+      prompt_instruction: promptConfig.instruction ?? promptDefaults.graph_instruction ?? '',
       few_shot_examples: promptConfig.few_shot_examples || [],
     });
     setIsItemModalOpen(true);
@@ -267,10 +275,17 @@ export function GraphTemplates() {
           return { ...(old || {}), ...r, field_type: 'relation', display: r.display || '展示' };
         });
         payloadToSave = toPayload(currentPayload, model);
-        // Build prompt_config
+        // Build prompt_config：与默认值相同即视为"未覆盖"（这样默认提示词日后
+        // 升级仍能生效），只有真正改过的内容才落到模板上。
         const promptConfig: Record<string, unknown> = {};
-        if (values.prompt_system?.trim()) promptConfig.system = values.prompt_system.trim();
-        if (values.prompt_instruction?.trim()) promptConfig.instruction = values.prompt_instruction.trim();
+        const systemVal = String(values.prompt_system ?? '').trim();
+        const instructionVal = String(values.prompt_instruction ?? '').trim();
+        if (systemVal && systemVal !== (promptDefaults.graph_system ?? '').trim()) {
+          promptConfig.system = systemVal;
+        }
+        if (instructionVal && instructionVal !== (promptDefaults.graph_instruction ?? '').trim()) {
+          promptConfig.instruction = instructionVal;
+        }
         if (values.few_shot_examples?.length) {
           promptConfig.few_shot_examples = values.few_shot_examples.filter(
             (ex: any) => ex && (ex.input || ex.output)
@@ -657,14 +672,28 @@ export function GraphTemplates() {
                 </Collapse.Panel>
 
                 <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#722ed1' }}>提示词配置 (Prompt)</Typography.Text>} key="3" style={{ border: '1px solid #e8e8e8', borderRadius: 8, marginTop: 16, background: '#fafafa' }}>
-                  <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
-                    配置后优先使用模板级提示词，留空则使用全局默认提示词。
+                  <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+                    下方已预填<b>当前生效</b>的提示词（模板未覆盖时为系统默认）。直接在此修改即可覆盖；
+                    改回与默认一致则视为未覆盖（日后默认升级仍生效）。
                   </Typography.Paragraph>
-                  <Form.Item name="prompt_system" label="系统指令 (System Prompt)" tooltip="定义 LLM 的角色和通用规则">
-                    <Input.TextArea rows={3} placeholder="留空使用全局默认。例如：你是一个精确的中文医学知识图谱提取助手..." />
+                  <Typography.Paragraph type="secondary" style={{ marginBottom: 16, padding: '8px 12px', background: '#fff7e6', border: '1px solid #ffe7ba', borderRadius: 6 }}>
+                    覆盖范围：<b>属性 / 关系抽取</b>的系统指令与抽取指令。实体识别的类型判定规则由模板结构
+                    （节点类型 + 关系类型）自动生成，无需在此配置；「文档内容」「实体类型定义」「关系类型定义」
+                    也由系统自动拼接，删掉也不影响。
+                  </Typography.Paragraph>
+                  <Form.Item
+                    name="prompt_system"
+                    label={<Space>系统指令 (System Prompt)<Button size="small" type="link" onClick={() => itemForm.setFieldValue('prompt_system', promptDefaults.graph_system ?? '')}>恢复默认</Button></Space>}
+                    tooltip="定义 LLM 的角色和通用规则"
+                  >
+                    <Input.TextArea rows={5} placeholder="留空使用系统默认" />
                   </Form.Item>
-                  <Form.Item name="prompt_instruction" label="抽取指令 (Instruction)" tooltip="定义输出格式和抽取要求">
-                    <Input.TextArea rows={3} placeholder="留空使用全局默认。例如：从下方文档中提取实体和关系..." />
+                  <Form.Item
+                    name="prompt_instruction"
+                    label={<Space>抽取指令 (Instruction)<Button size="small" type="link" onClick={() => itemForm.setFieldValue('prompt_instruction', promptDefaults.graph_instruction ?? '')}>恢复默认</Button></Space>}
+                    tooltip="定义输出格式和抽取要求"
+                  >
+                    <Input.TextArea rows={6} placeholder="留空使用系统默认" />
                   </Form.Item>
 
                   <Divider plain>Few-shot 示例</Divider>

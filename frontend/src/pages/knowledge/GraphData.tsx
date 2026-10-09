@@ -1,4 +1,6 @@
 import {
+  CheckOutlined,
+  CloseOutlined,
   CloudUploadOutlined,
   DeleteOutlined,
   ExclamationCircleOutlined,
@@ -38,11 +40,13 @@ import {
 } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import {
+  approveGraph,
   createKgRelationship,
   deleteKgNode,
   deleteKgRelationship,
   getGeneratedKnowledge,
   listKnowledgeTemplates,
+  rejectGraph,
   syncGraphToBusiness,
   updateKgNode,
   updateKgRelationship,
@@ -51,6 +55,19 @@ import {
 } from '../../api/knowledge';
 import { listDocuments } from '../../api/documents';
 import type { DocumentItem } from '../../types';
+
+/** 从 axios/Error 里取出可读消息（外部输入，逐层取窄类型）。 */
+function errorText(err: unknown): string {
+  if (typeof err !== 'object' || err === null) return String(err);
+  if ('response' in err && typeof err.response === 'object' && err.response !== null) {
+    const data = 'data' in err.response ? err.response.data : undefined;
+    if (typeof data === 'object' && data !== null && 'detail' in data && typeof data.detail === 'string') {
+      return data.detail;
+    }
+  }
+  if ('message' in err && typeof err.message === 'string' && err.message) return err.message;
+  return String(err);
+}
 
 const PALETTE = [
   { text: '#1677FF', bg: '#E6F4FF', border: '#91CAFF' },
@@ -107,8 +124,20 @@ const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
   props_empty: '模板声明属性全部为空',
   low_fill: '属性填充率过低',
   label_not_in_template: '实体类别不在图谱模板声明中',
+  unknown_type: '实体类别不在图谱模板声明中',
   isolated_disease_node: '孤立疾病实体（无图谱关联关系）',
 };
+
+/** 审核优先级：数值越小越可疑（与后端 list_generated 的排序口径一致）。 */
+function riskRank(row: { quality_flags?: unknown }): number {
+  const raw = typeof row.quality_flags === 'string'
+    ? row.quality_flags
+    : JSON.stringify(row.quality_flags ?? []);
+  if (raw.includes('unknown_type') || raw.includes('label_not_in_template')) return 0;
+  if (raw.includes('props_empty')) return 1;
+  if (raw.includes('isolated_disease_node')) return 2;
+  return 3;
+}
 
 function CatPill({ value, labelMap }: { value: string; labelMap?: Record<string, string> }) {
   const displayText = labelMap?.[value] || DEFAULT_LABEL_MAP[value] || value;
@@ -144,14 +173,17 @@ export function GraphData() {
   // Selection
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
 
-  // Filter conditions
-  const [inputValues, setInputValues] = useState({ keyword: '', nodeType: undefined as string | undefined, status: 'all' });
-  const [queryFilters, setQueryFilters] = useState({ keyword: '', nodeType: undefined as string | undefined, status: 'all' });
+  // Filter conditions: 疾病类是图谱的主实体与审核入口，默认只看疾病，
+  // 清空类型即回到全部类别。
+  const DEFAULT_FILTERS = { keyword: '', nodeType: 'Disease' as string | undefined, status: 'all' };
+  const [inputValues, setInputValues] = useState(DEFAULT_FILTERS);
+  const [queryFilters, setQueryFilters] = useState(DEFAULT_FILTERS);
 
   // Sync state
   const [bizSyncing, setBizSyncing] = useState(false);
   const [bizSyncResult, setBizSyncResult] = useState<GraphSyncResult | null>(null);
   const [syncStats, setSyncStats] = useState<{ synced_nodes_count?: number; synced_relationships_count?: number }>({});
+  const [reviewing, setReviewing] = useState(false);
 
   async function fetchData() {
     setLoading(true);
@@ -179,11 +211,20 @@ export function GraphData() {
 
   const docMap = useMemo(() => Object.fromEntries(docs.map(d => [d.id, d])), [docs]);
 
-  // All node instances deduped by id, newest first
+  // All node instances deduped by id.
+  // 排序：疾病类置前（图谱以疾病为主实体，审核从疾病切入），类内保持
+  // 后端审核优先级口径（可疑项优先，同级时间倒序）。
   const allNodes = useMemo(() => {
     const map = new Map<string, any>();
     [...pendingNodes, ...nodes].forEach(n => { if (n?.id) map.set(n.id, n); });
-    return [...map.values()].sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    return [...map.values()].sort((a, b) => {
+      const diseaseFirst = (String(a?.label || '').toLowerCase() === 'disease' ? 0 : 1)
+        - (String(b?.label || '').toLowerCase() === 'disease' ? 0 : 1);
+      if (diseaseFirst !== 0) return diseaseFirst;
+      const risk = riskRank(a) - riskRank(b);
+      if (risk !== 0) return risk;
+      return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+    });
   }, [pendingNodes, nodes]);
 
   // Translation map for category labels (template classes + default dictionary)
@@ -309,6 +350,7 @@ export function GraphData() {
     return allNodes.filter(n => {
       if (queryFilters.status === 'synced' && !n.is_synced) return false;
       if (queryFilters.status === 'unsynced' && n.is_synced) return false;
+      if (queryFilters.status === 'pending' && n.status !== 'pending') return false;
       if (queryFilters.keyword) {
         const kw = queryFilters.keyword.toLowerCase();
         const docName = (docMap[n.doc_id]?.filename || '').toLowerCase();
@@ -410,6 +452,46 @@ export function GraphData() {
       await fetchData();
     } catch (err: any) {
       message.error(`更新关系失败：${err?.message || err}`);
+    }
+  };
+
+  // ── 人工审核：pending -> active（通过）/ 删除（驳回）──
+  // 资产库是审核工作台：抽取结果先进待审核，人工确认后再同步业务库
+  // （sync-business/graph 只推 status='active'，所以审核是同步的前置动作）。
+  const pendingSelectedIds = useMemo(
+    () => allNodes.filter(n => selectedRowKeys.includes(n.id) && n.status === 'pending').map(n => n.id),
+    [allNodes, selectedRowKeys],
+  );
+
+  const runReview = async (approve: boolean) => {
+    const targets = allNodes.filter(n => selectedRowKeys.includes(n.id) && n.status === 'pending');
+    if (!targets.length) {
+      message.warning('请先勾选「待审核」状态的节点');
+      return;
+    }
+    const byDoc = new Map<string, string[]>();
+    targets.forEach(n => {
+      const docId = String(n.doc_id || '');
+      byDoc.set(docId, [...(byDoc.get(docId) || []), String(n.id)]);
+    });
+    setReviewing(true);
+    const key = 'kg_review';
+    message.loading({ content: approve ? '正在通过审核…' : '正在驳回…', key, duration: 0 });
+    let ok = 0;
+    try {
+      for (const [docId, ids] of byDoc) {
+        const res = approve ? await approveGraph(docId, ids) : await rejectGraph(docId, ids);
+        ok += Number((approve ? res?.approved_nodes : res?.deleted_nodes) ?? 0);
+      }
+      message.destroy(key);
+      message.success(approve ? `已通过 ${ok} 个节点（可同步业务库）` : `已驳回 ${ok} 个节点`);
+      setSelectedRowKeys([]);
+      await fetchData();
+    } catch (err: unknown) {
+      message.destroy(key);
+      message.error(`${approve ? '审核通过' : '驳回'}失败：${errorText(err)}`);
+    } finally {
+      setReviewing(false);
     }
   };
 
@@ -518,7 +600,11 @@ export function GraphData() {
       title: '同步状态',
       width: 100,
       render: (_: any, r: any) => (
-        r.is_synced ? (
+        r.status === 'pending' ? (
+          <Tooltip title="待人工审核：通过后才会进入同步队列">
+            <Tag color="warning" bordered={false} style={{ borderRadius: 99 }}>待审核</Tag>
+          </Tooltip>
+        ) : r.is_synced ? (
           <Tag color="blue" bordered={false} style={{ borderRadius: 99 }}>已同步</Tag>
         ) : (
           <Tag color="default" bordered={false} style={{ borderRadius: 99 }}>未同步</Tag>
@@ -561,6 +647,25 @@ export function GraphData() {
         const isDisease = (r.label || '').trim().toLowerCase() === 'disease' || (r.label || '').trim() === '疾病';
         const rels = relationsByNodeName[r.name] || [];
         const relCount = rels.length;
+        // 无属性无关系的节点（图谱批量抽取对非疾病类的常见产出），
+        // 质量分恒为 0% 只是噪音：如实显示「无属性」而不是红色 0%。
+        const noData = score === 0 && filled === 0 && relCount === 0;
+        if (noData) {
+          return (
+            <Tooltip title="抽取未产出属性与关系，质量分不适用；补齐属性或挂上关系后自动计算">
+              <span
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: 6,
+                  padding: '2px 10px', borderRadius: 99,
+                  background: '#F1F5F9', border: '1px solid #E2E8F0',
+                  color: '#94A3B8', fontWeight: 600, fontSize: 12, cursor: 'default',
+                }}
+              >
+                无属性
+              </span>
+            </Tooltip>
+          );
+        }
 
         return (
           <Tooltip
@@ -692,23 +797,23 @@ export function GraphData() {
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
       {/* Page header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 16, flexWrap: 'wrap', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 10, flexWrap: 'wrap', gap: 12 }}>
         <div>
           <Typography.Title level={4} style={{ margin: 0 }}>图谱节点实例</Typography.Title>
-          <Typography.Text type="secondary">图谱节点与关联关系统一维护，支持节点属性与关系审查修改及同步至业务库</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>图谱节点与关联关系统一维护，支持节点属性与关系审查修改及同步至业务库</Typography.Text>
         </div>
       </div>
 
-      {/* Stats (4 columns with sync context) */}
-      <Row gutter={12} style={{ marginBottom: 16 }}>
+      {/* Stats (compact single-line cards so the table keeps the height) */}
+      <Row gutter={10} style={{ marginBottom: 10 }}>
         {stats.map(s => (
-          <Col style={{ flex: '1 1 0', minWidth: 160 }} key={s.title}>
-            <Card size="small" styles={{ body: { padding: '14px 18px' } }}>
+          <Col style={{ flex: '1 1 0', minWidth: 150 }} key={s.title}>
+            <Card size="small" styles={{ body: { padding: '8px 14px' } }}>
               <Statistic
                 title={s.title}
                 value={s.value}
                 prefix={<span style={{ color: s.color }}>{s.icon}</span>}
-                valueStyle={{ color: '#0F172A', fontWeight: 600 }}
+                valueStyle={{ color: '#0F172A', fontWeight: 600, fontSize: 18 }}
               />
             </Card>
           </Col>
@@ -716,7 +821,8 @@ export function GraphData() {
       </Row>
 
       {/* Query Filter Toolbar */}
-      <div style={{ padding: '14px 16px', background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 12, marginBottom: 16 }}>
+      <div style={{ padding: '10px 14px', background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 12, marginBottom: 10 }}>
+
         <Space size="middle" wrap style={{ width: '100%' }}>
           <Input
             placeholder="关键字 / 节点名称"
@@ -744,6 +850,7 @@ export function GraphData() {
             onChange={val => setInputValues(prev => ({ ...prev, status: val }))}
             options={[
               { value: 'all', label: '全部状态' },
+              { value: 'pending', label: '待审核' },
               { value: 'synced', label: '已同步' },
               { value: 'unsynced', label: '未同步' },
             ]}
@@ -754,10 +861,33 @@ export function GraphData() {
           <Button
             style={{ borderRadius: 99 }}
             icon={<ReloadOutlined />}
-            onClick={() => { const def = { keyword: '', nodeType: undefined, status: 'all' }; setInputValues(def); setQueryFilters(def); }}
+            onClick={() => { setInputValues(DEFAULT_FILTERS); setQueryFilters(DEFAULT_FILTERS); }}
           >
             重置
           </Button>
+          <Tooltip title="勾选待审核节点后通过；通过后即可同步业务库">
+            <Button
+              icon={<CheckOutlined />}
+              style={{ borderRadius: 99, borderColor: '#52C41A', color: '#52C41A' }}
+              loading={reviewing}
+              disabled={pendingSelectedIds.length === 0}
+              onClick={() => runReview(true)}
+            >
+              通过{pendingSelectedIds.length > 0 ? ` (${pendingSelectedIds.length})` : ''}
+            </Button>
+          </Tooltip>
+          <Tooltip title="勾选待审核节点后驳回，直接删除这些节点及其孤立关系">
+            <Button
+              danger
+              icon={<CloseOutlined />}
+              style={{ borderRadius: 99 }}
+              loading={reviewing}
+              disabled={pendingSelectedIds.length === 0}
+              onClick={() => runReview(false)}
+            >
+              驳回{pendingSelectedIds.length > 0 ? ` (${pendingSelectedIds.length})` : ''}
+            </Button>
+          </Tooltip>
           <Button
             type="primary"
             icon={<CloudUploadOutlined />}
@@ -796,9 +926,9 @@ export function GraphData() {
               selectedRowKeys,
               onChange: (keys) => setSelectedRowKeys(keys),
             }}
-            className="borderless-table"
+            className="borderless-table fill-table"
             pagination={{ defaultPageSize: 10, showSizeChanger: true, showTotal: total => `共 ${total} 条` }}
-            scroll={{ y: 'calc(100vh - 440px)' }}
+            scroll={{ x: 'max-content', y: 1 }}
           />
         )}
       </Card>

@@ -28,6 +28,26 @@ logger = logging.getLogger("zoe-cdss")
 
 settings = get_settings()
 
+# 除控制台外同时落一份滚动日志文件(默认 data/logs/app.log)。
+# 后台抽取是长任务,出问题时要能事后查"卡在哪、多少 429、每轮耗时"——
+# 只打控制台的话日志随窗口关闭即丢失。
+try:
+    from logging.handlers import RotatingFileHandler
+
+    _log_dir = settings.data_dir / "logs"
+    _log_dir.mkdir(parents=True, exist_ok=True)
+    _file_handler = RotatingFileHandler(
+        _log_dir / "app.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+    )
+    _file_handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                          datefmt="%Y-%m-%d %H:%M:%S")
+    )
+    logging.getLogger().addHandler(_file_handler)
+    logger.info("file logging enabled: %s", _log_dir / "app.log")
+except Exception as exc:  # noqa: BLE001
+    logger.warning("file logging disabled (%s)", exc)
+
 app = FastAPI(title=settings.app_name, version="1.0.0")
 
 

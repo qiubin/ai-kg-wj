@@ -94,6 +94,77 @@ def install_fake_llm(
     service.llm._chat = fake_chat  # type: ignore[method-assign]
 
 
+class GraphTemplateClosureTest(unittest.IsolatedAsyncioTestCase):
+    """单类模板必须能被自动补成"关系端点齐全"的多类模板。
+
+    用户只选「疾病 图谱模型」，症状/检验/检查由后端按关系定义自动带出。
+    """
+
+    def make_service(self, root: Path) -> KnowledgeCenterService:
+        settings = Settings(
+            data_dir=root,
+            upload_dir=root / "uploads",
+            parsed_dir=root / "parsed",
+            sqlite_path=root / "sqlite" / "test.db",
+        )
+        settings.ensure_dirs()
+        return KnowledgeCenterService(Database(settings.sqlite_path), settings)
+
+    def payload(self) -> dict:
+        return {
+            "node_classes": [{
+                "classCode": "Disease",
+                "className": "疾病",
+                "properties": [
+                    {"code": "name", "name": "标准主名称"},
+                    {"code": "description", "name": "定义/描述"},
+                ],
+            }],
+            "relation_templates": [
+                {"relationCode": "has_symptom", "sourceClassCode": "Disease", "targetClassCode": "Symptom"},
+                {"relationCode": "has_exam_item", "sourceClassCode": "Disease", "targetClassCode": "ExamItem"},
+                {"relationCode": "supported_by_evidence", "sourceClassCode": "Disease", "targetClassCode": "Evidence"},
+            ],
+        }
+
+    async def test_relation_targets_are_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self.make_service(Path(tmp))
+            expanded = service._expand_graph_template_closure(self.payload())
+            codes = {nc.get("classCode") for nc in expanded["node_classes"]}
+            self.assertIn("Disease", codes)
+            self.assertIn("Symptom", codes, "关系目标类必须补进来，否则端点永远不存在")
+            self.assertIn("ExamItem", codes)
+            # 补进来的类必须带属性定义（模型要它才知道抽什么）
+            symptom = next(nc for nc in expanded["node_classes"] if nc.get("classCode") == "Symptom")
+            self.assertTrue(symptom.get("properties"))
+
+    async def test_metadata_classes_are_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self.make_service(Path(tmp))
+            expanded = service._expand_graph_template_closure(self.payload())
+            codes = {nc.get("classCode") for nc in expanded["node_classes"]}
+            self.assertNotIn("Evidence", codes, "元数据类不应被抽成实体节点")
+
+    async def test_closure_can_be_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self.make_service(Path(tmp))
+            service.settings.graph_closure_enabled = False
+            expanded = service._expand_graph_template_closure(self.payload())
+            self.assertEqual(len(expanded["node_classes"]), 1)
+
+    async def test_already_closed_template_is_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self.make_service(Path(tmp))
+            payload = self.payload()
+            payload["node_classes"].append({"classCode": "Symptom", "className": "症状", "properties": [{"code": "name"}]})
+            payload["relation_templates"] = [
+                {"relationCode": "has_symptom", "sourceClassCode": "Disease", "targetClassCode": "Symptom"},
+            ]
+            expanded = service._expand_graph_template_closure(payload)
+            self.assertEqual(len(expanded["node_classes"]), 2)
+
+
 class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
     def make_settings(self, root: Path) -> Settings:
         settings = Settings(
@@ -106,6 +177,44 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
         )
         settings.ensure_dirs()
         return settings
+
+    async def test_generated_nodes_ordered_by_review_priority(self):
+        """审核队列排序：可疑项优先（未知类型 > 空属性 > 孤立节点 > 正常）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            rows = [
+                ("n_normal", '["connected_by_relation"]', 0.90),
+                ("n_isolated", '["isolated_disease_node"]', 0.50),
+                ("n_empty", '["props_empty"]', 0.40),
+                ("n_unknown", '["unknown_type"]', 0.80),
+            ]
+            with db.connect() as conn:
+                for node_id, flags, score in rows:
+                    conn.execute(
+                        "INSERT INTO kg_nodes(id, doc_id, label, name, properties_json, status, "
+                        "quality_score, quality_flags, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)",
+                        (node_id, "doc_x", "Disease", node_id, "{}", score, flags,
+                         "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+                    )
+            generated = service.list_generated(page=1, page_size=10)
+            order = [n["id"] for n in generated["kg_nodes"]]
+            self.assertEqual(order, ["n_unknown", "n_empty", "n_isolated", "n_normal"])
+
+    async def test_pending_nodes_also_use_review_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = self.make_service_impl(tmp)
+            with db.connect() as conn:
+                for node_id, flags in (("p_normal", "[]"), ("p_empty", '["props_empty"]')):
+                    conn.execute(
+                        "INSERT INTO kg_nodes(id, doc_id, label, name, properties_json, status, "
+                        "quality_score, quality_flags, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, 'pending', 0.4, ?, ?, ?)",
+                        (node_id, "doc_x", "Symptom", node_id, "{}", flags,
+                         "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+                    )
+            generated = service.list_generated(page=1, page_size=10)
+            self.assertEqual([n["id"] for n in generated["kg_pending_nodes"]], ["p_empty", "p_normal"])
 
     def seed_document(self, db: Database) -> str:
         doc_id = "doc_demo"

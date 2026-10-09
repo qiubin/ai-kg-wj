@@ -56,8 +56,9 @@ class TestAdaptiveExtraction(unittest.TestCase):
         self.assertLess(layout_info["facet_ratio"], 0.45)
         self.assertEqual(len(layout_info["section_entities"]), 4)
 
-    def test_identify_entities_adaptive_single_focus(self):
-        """In auto mode on a single_entity_focus doc, identify_entities asks for core primary entity."""
+    def test_identify_entities_auto_asks_all_even_for_single_focus(self):
+        """Auto mode always asks for ALL entities (one guideline = multiple
+        knowledge items); the core-only prompt requires explicit config."""
         captured_prompts = []
 
         async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
@@ -77,7 +78,9 @@ class TestAdaptiveExtraction(unittest.TestCase):
         )
         self.assertEqual(len(entities), 1)
         self.assertEqual(entities[0]["name"], "高血压")
-        self.assertTrue(any("主要对象进行详细阐述的核心实体" in s for s, u in captured_prompts))
+        # auto 默认列全量实体（多条知识条目），不再随布局退回 core-only
+        self.assertTrue(any("全部实体名称" in s for s, u in captured_prompts))
+        self.assertFalse(any("主要对象进行详细阐述的核心实体" in s for s, u in captured_prompts))
 
     def test_identify_entities_adaptive_multi_catalog(self):
         """In auto mode on a multi_entity_catalog doc, identify_entities asks for all entities with hints."""

@@ -62,6 +62,16 @@ class Settings(BaseSettings):
     # When more than this share of pages are table-like, skip the fitz fast
     # path entirely and parse the whole document with Docling.
     parser_table_page_max_ratio: float = 0.5
+    # LLM 标题结构复核：候选按出现顺序切片并行判定（每条候选独立分类，
+    # 编号自带层级上下文），替代一次超长串行生成。实测 150 候选单次 ~29s，
+    # 切 3 片并行墙钟约 1/3；失败切片重试 1 次，仍失败则整体回退确定性
+    # 标题（半份复核会把未复核的真标题静默降级，宁缺毋滥）。
+    parser_structure_review_slice_size: int = 60
+    parser_structure_review_max_parallel: int = 3
+    # 复核结果按内容缓存：候选列表由解析产物决定（同文件重传必同候选），
+    # 而引擎解析已有 content-hash 缓存——不缓存复核时，删除重传同一文件
+    # 仍要重付 ~29s + ~5K tokens。键含 profile/模型/候选全文。
+    parser_structure_review_cache_enabled: bool = True
 
     # --- LLM (OpenAI-compatible) ---
     llm_api_url: str | None = None
@@ -87,7 +97,9 @@ class Settings(BaseSettings):
     llm_read_timeout_seconds: int = 300
     # Total network attempts per call (initial + retries); 4xx except 429 are
     # never retried, 429 honours Retry-After, 5xx/network errors retry.
-    llm_network_retries: int = 2
+    # 网关(NewAPI 之类)抖动/重启会返回 502/503/504,持续几十秒;4 表示最多 5 次尝试、
+    # 退避 2/4/8/16 秒 ≈ 30 秒窗口,足以跨过短时抖动而不至于让整篇抽取失败。
+    llm_network_retries: int = 4
     # 思考型模型（reasoning_content）在抽取长提示时会先烧掉大量输出预算再回答，
     # 导致 JSON 被截断（finish_reason=length）且单次调用耗时上百秒。对下列名字
     # 关键字（逗号分隔、子串匹配、大小写不敏感）注入 thinking={"type":"disabled"}。
@@ -194,9 +206,19 @@ class Settings(BaseSettings):
     # when disabled they are rejected.
     graph_allow_orphan_nodes: bool = True
     # Physical purge: after each graph persist pass, delete the doc's
-    # pending/rejected rows so only high-score active data remains (review
-    # happens via edit/business-sync, not via stored low-score rows).
+    # `rejected` rows. `pending` is the human review queue and is NEVER
+    # purged — the asset library lists it, the review endpoints approve it
+    # (pending -> active), and business sync only pushes `active`.
     graph_purge_low_score: bool = True
+    # 类闭包排除名单（逗号分隔）：自动补类时跳过这些"元数据/规则"类，它们不是
+    # 临床实体，抽出来只会把图谱灌满证据片段/术语别名节点。
+    graph_closure_exclude_classes: str = (
+        "Evidence,Guideline,SourceSection,MedicalTermAlias,"
+        "ThresholdRule,ClinicalRule,ClinicalPathway"
+    )
+    # 是否按所选模板的关系定义自动补全节点类（图类型闭包）。关闭后单类模板
+    # 只能产出孤立节点：关系模板的跨类端点在 node_classes 里不存在。
+    graph_closure_enabled: bool = True
     # Relation candidate pipeline (phase 2): locally generate candidate pairs
     # (co-occurrence + type closure + trigger words) and LLM-verify them.
     graph_relation_candidates_enabled: bool = True

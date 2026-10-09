@@ -186,14 +186,23 @@ class DocumentService:
                 logger.warning("structure review skipped doc=%s: %s", doc_id, exc)
             structure_elapsed = time.perf_counter() - structure_started
 
+            # Chunking is CPU-bound and store_chunks does synchronous sqlite
+            # writes (plus the FTS reindex) — both measured 0.8s/1.9s on a
+            # 98-page doc. Running them on the event loop stalls every other
+            # request for that long (observed API latencies spiking 5ms→1006ms
+            # while extraction runs); to_thread keeps the parse wall time the
+            # same but the loop responsive.
             chunk_started = time.perf_counter()
-            drafts = self.chunker.build_chunks(
-                parsed, doc_title=doc["title"], confirmed_headings=confirmed_headings
+            drafts = await asyncio.to_thread(
+                self.chunker.build_chunks,
+                parsed, doc_title=doc["title"], confirmed_headings=confirmed_headings,
             )
             chunk_elapsed = time.perf_counter() - chunk_started
 
             db_started = time.perf_counter()
-            chunk_count = self.store_chunks(doc_id, doc["title"], drafts, quality)
+            chunk_count = await asyncio.to_thread(
+                self.store_chunks, doc_id, doc["title"], drafts, quality
+            )
             db_elapsed = time.perf_counter() - db_started
             with self.db.connect() as conn:
                 conn.execute(

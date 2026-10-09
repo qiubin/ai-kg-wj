@@ -6,9 +6,19 @@ body,
   background-color: #f0f2f5; 
 }
 
-/* Base App Layout */
+/* App shell pins the viewport: sidebar/header stay fixed and ONLY the
+   content area scrolls. Data pages can then bound their tables to the
+   remaining height (see .fill-table) instead of growing the window and
+   producing an outer scrollbar that pushes pagination off-screen. */
 .app-shell {
-  min-height: 100vh;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* Right column (header + content) fills the pinned shell. */
+.app-shell > .ant-layout {
+  height: 100%;
+  min-width: 0;
 }
 
 /* Sider customization */
@@ -27,18 +37,63 @@ body,
   color: #fff;
 }
 
-/* Header customization */
-.app-header {
-  display: flex;
-  align-items: center;
-  background: #fff;
-  border-bottom: 1px solid #f0f0f0;
-  padding: 0 24px;
-  height: 64px !important;
-}
 
 .app-content {
+  flex: 1;
+  min-height: 0; /* allow the flex child to shrink so overflow kicks in */
+  overflow: auto; /* the ONLY page-level scrollbar from now on */
   padding: 16px;
+}
+
+/* Fill-height table: the page column gives the card a bounded height; the
+   antd v6 chain wrapper > .ant-spin > .ant-spin-container > .ant-table >
+   .ant-table-container becomes nested flex columns. scroll.y=1 switches
+   the Table into split header/body mode (header stays fixed), the body's
+   inline max-height cap is lifted, and the flex chain bounds it —
+   replacing the old scroll.y calc(100vh-440px) magic number that
+   overflowed the fold and clipped pagination. */
+.fill-table.ant-table-wrapper {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.fill-table > .ant-spin {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.fill-table .ant-spin-container {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.fill-table .ant-spin-container > .ant-table {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.fill-table .ant-table-container {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* scroll.y=1 only switches antd into split header/body mode; the real
+   bound comes from this flex chain (antd writes max-height as an inline
+   style, so !important is required). */
+.fill-table .ant-table-body {
+  flex: 1;
+  min-height: 0;
+  max-height: none !important;
+}
+.fill-table .ant-spin-container > .ant-table-pagination {
+  flex: none;
+  margin: 12px 16px;
 }
 
 .ant-layout {

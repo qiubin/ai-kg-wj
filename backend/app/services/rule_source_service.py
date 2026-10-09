@@ -28,7 +28,7 @@ from app.db.database import Database
 from app.db.oracle import config_from_mapping, connect as oracle_connect
 from app.services.document_service import DocumentService
 from app.services.prompt_service import PromptService
-from app.services.sys_config_service import SysConfigService
+from app.services.sys_config_service import SysConfigService, resolve_config
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -39,6 +39,10 @@ RULE_BATCH_SIZE = 30
 
 class RuleSourceService:
     """Backfill missing source/origin fields of CDSS rules from documents."""
+
+    def _get_config(self, key: str, default: Any = None) -> Any:
+        """页面配置优先,其次 env。设置页暴露的键必须经此读取。"""
+        return resolve_config(self.settings, getattr(self, "sys_config", None), key, default)
 
     def __init__(self, db: Database, settings: Settings, document_service: DocumentService):
         self.db = db
@@ -191,10 +195,10 @@ class RuleSourceService:
 
     def _split_text(self, text: str) -> list[str]:
         """Split a long document into overlapping segments for extraction."""
-        limit = self.settings.llm_max_input_chars
+        limit = self._get_config("llm_max_input_chars", 15000)
         if len(text) <= limit:
             return [text]
-        overlap = self.settings.llm_extract_overlap
+        overlap = self._get_config("llm_extract_overlap", 2000)
         segments = []
         start = 0
         while start < len(text):
@@ -214,7 +218,7 @@ class RuleSourceService:
             try:
                 result_text = await self.llm._chat(
                     user, system=system, model=model, temperature=0.0,
-                    max_tokens=self.settings.llm_extract_max_tokens, json_mode=True,
+                    max_tokens=self._get_config("llm_extract_max_tokens", 4096), json_mode=True,
                 )
                 data = json.loads(self.llm._extract_json(result_text))
             except Exception as exc:

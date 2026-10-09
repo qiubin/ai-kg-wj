@@ -17,8 +17,8 @@ class PromptConfigSave(BaseModel):
 
 @router.get("")
 def get_prompt_configs(service: PromptService = Depends(get_prompt_service)):
-    """Get all global prompt configs."""
-    return service.get_all_configs()
+    """Get all global prompt configs + the code defaults (for prefill / restore)."""
+    return {"configs": service.get_all_configs(), "defaults": PromptService.DEFAULTS}
 
 
 @router.put("")

@@ -17,10 +17,12 @@ pool); split timeouts keep slow model generation from hanging connects.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import random
 import time
+import urllib.parse
 import uuid
 from typing import Any
 
@@ -35,7 +37,7 @@ from app.services.llm_endpoint_service import (
     normalize_format,
     parse_response,
 )
-from app.services.sys_config_service import SysConfigService
+from app.services.sys_config_service import SysConfigService, resolve_config
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -62,7 +64,27 @@ class LLMTruncationError(LLMOutputError):
 
 
 _shared_client: httpx.AsyncClient | None = None
+_shared_client_trust: bool | None = None
 _shared_client_lock: asyncio.Lock | None = None
+
+
+def _client_trust_env(base_url: str) -> bool:
+    """是否让 httpx 采用系统/环境代理(trust_env)。
+
+    局域网与本机地址必须 **False**:用户机器上的 VPN/Clash/公司代理会把发往内网网关
+    的请求劫持出去,表现为 `ConnectError: All connection attempts failed` 或网关 502,
+    而直连其实是通的。公网地址(域名/公网 IP)保留代理能力,方便需要出网代理的环境。
+    """
+    try:
+        host = urllib.parse.urlsplit(base_url or "").hostname or ""
+    except ValueError:
+        return True
+    if not host or host == "localhost" or host.endswith(".local"):
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_private
+    except ValueError:
+        return True  # 域名:可能是公网服务,保留环境代理
 
 
 def _client_lock() -> asyncio.Lock:
@@ -121,7 +143,7 @@ class LLMClient:
         关键字表来自 llm_thinking_disabled_models（页面可改），子串匹配、
         大小写不敏感；未列出的模型不发送该字段。
         """
-        if not self.settings.llm_disable_thinking:
+        if not resolve_config(self.settings, self.sys_config, "llm_disable_thinking", True):
             return False
         hints = str(self._get_config("llm_thinking_disabled_models", "") or "")
         lowered = model_name.lower()
@@ -130,8 +152,19 @@ class LLMClient:
     # ── shared transport ──
 
     async def _client(self) -> httpx.AsyncClient:
-        """Process-wide AsyncClient with keep-alive and split timeouts."""
-        global _shared_client
+        """Process-wide AsyncClient with keep-alive and split timeouts.
+
+        `trust_env` 由网关地址决定:局域网/本机地址置 False,避免系统代理(VPN/Clash/
+        公司代理)把内网请求劫持走 —— 那会表现为 ConnectError 或网关 502;公网地址
+        仍尊重环境代理。地址在运行期可能被设置页改掉,故 trust 值变化时重建连接池。
+        """
+        global _shared_client, _shared_client_trust
+        trust = _client_trust_env(self._get_config("llm_api_url", "") or "")
+        if _shared_client is not None and _shared_client_trust != trust:
+            async with _client_lock():
+                if _shared_client is not None and _shared_client_trust != trust:
+                    await _shared_client.aclose()
+                    _shared_client = None
         if _shared_client is None:
             async with _client_lock():
                 if _shared_client is None:
@@ -143,11 +176,14 @@ class LLMClient:
                     )
                     _shared_client = httpx.AsyncClient(
                         timeout=timeout,
+                        trust_env=trust,
                         limits=httpx.Limits(
                             max_connections=50,
                             max_keepalive_connections=10,
                         ),
                     )
+                    _shared_client_trust = trust
+                    logger.info("llm transport ready trust_env=%s (网关代理策略)", trust)
         return _shared_client
 
     # ── cloud chat ──
@@ -203,6 +239,10 @@ class LLMClient:
 
         # 关键字表是猜测：供应商若不认识 `thinking` 会以 4xx 拒绝，此时去掉该字段
         # 按默认行为重试一次，避免把「兼容性优化」变成硬失败。
+        # 同理：不少网关不支持 response_format=json_schema（实测本项目网关返回
+        # "This response_format type is unavailable now"），此时降级为 json_object 重试一次，
+        # 而不是让整篇抽取直接失败（结构合规性仍由本地 SchemaValidator 校验）。
+        schema_downgraded = False
         while True:
             response, provider_ms = await self._post_with_retries(
                 client, url, headers, payload, request_id, retries
@@ -216,6 +256,15 @@ class LLMClient:
                 )
                 payload.pop("thinking", None)
                 thinking_injected = False
+                continue
+            if json_schema is not None and not schema_downgraded:
+                logger.warning(
+                    "llm provider rejected strict json_schema request_id=%s status=%s; "
+                    "retrying with json_object: %s",
+                    request_id, response.status_code, response.text[:200],
+                )
+                payload["response_format"] = {"type": "json_object"}
+                schema_downgraded = True
                 continue
             raise LLMProviderError(
                 f"LLM API error {response.status_code}: {response.text[:500]}"
@@ -288,11 +337,19 @@ class LLMClient:
                 )
             if response.status_code >= 500:
                 if attempt < retries:
+                    # 网关(如 NewAPI)抖动/重启/上游故障常返回 502/503/504,持续几十秒;
+                    # 2 次 1s/2s 的重试窗口太短,会让整篇抽取任务直接失败。
+                    # 优先尊重网关给的 Retry-After,否则按 2/4/8… 秒退避。
+                    delay = self._retry_after(response)
                     logger.warning(
-                        "llm 5xx request_id=%s attempt=%s/%s status=%s",
+                        "llm 5xx request_id=%s attempt=%s/%s status=%s body=%r delay=%s",
                         request_id, attempt + 1, retries + 1, response.status_code,
+                        response.text[:200], delay if delay else f"backoff{attempt + 1}",
                     )
-                    await self._backoff(attempt)
+                    if delay:
+                        await asyncio.sleep(delay)
+                    else:
+                        await self._backoff(attempt + 1)
                     continue
                 raise LLMTransientError(
                     f"LLM API error {response.status_code} after {attempt + 1} attempts: {response.text[:300]}"

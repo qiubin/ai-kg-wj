@@ -84,6 +84,17 @@ DEFAULT_RULE_SOURCE_INSTRUCTION = (
 class PromptService:
     """Manages global prompt configs and assembles final prompts."""
 
+    # 代码内置的默认提示词（页面据此预填输入框 / 提供「恢复默认」，
+    # 否则用户面对空文本框无从下手——这正是"不知道怎么配置"的根因）。
+    DEFAULTS: dict[str, str] = {
+        "knowledge_system": DEFAULT_KNOWLEDGE_SYSTEM,
+        "knowledge_instruction": DEFAULT_KNOWLEDGE_INSTRUCTION,
+        "graph_system": DEFAULT_GRAPH_SYSTEM,
+        "graph_instruction": DEFAULT_GRAPH_INSTRUCTION,
+        "rule_source_system": DEFAULT_RULE_SOURCE_SYSTEM,
+        "rule_source_instruction": DEFAULT_RULE_SOURCE_INSTRUCTION,
+    }
+
     def __init__(self, db: Database):
         self.db = db
         self.ensure_tables()
@@ -287,14 +298,7 @@ class PromptService:
                 class_lines.append(f"- {name}（{code}）")
         classes_str = "\n".join(class_lines)
 
-        type_rules = (
-            "类型判定硬性规则：\n"
-            "- label 只能使用上述目标类型编码之一，禁止自造类型\n"
-            "- 症状/不良反应表现（如口干、嗜睡、腹泻、头晕）不是疾病，不得归为 Disease；模板无 Symptom 类型时不要输出它们\n"
-            "- 药品名称、药品类别词与缩写（如降压药、降糖药、ACEI、ARB、CCB、β受体阻滞剂、二甲双胍）只能归 Medication，不得归 Disease\n"
-            "- 检查项目只能归 ExamItem，检验项目只能归 LabItem\n"
-            "- evidence 必须是包含该实体的原文片段（不超过 40 字）"
-        )
+        type_rules = self._graph_type_rules(node_classes)
         output_format = (
             '返回格式（示例）：{"items": [{"name": "高血压", "label": "Disease", '
             '"evidence": "高血压是最常见的心血管疾病之一", "section": "流行病学"}]}\n'
@@ -354,10 +358,15 @@ class PromptService:
             "2. 只选择片段中真实出现的类型，宁缺毋滥\n"
             "3. 只返回 JSON 对象，不要 markdown 代码块"
         )
+        codes = [
+            str(nc.get("classCode") or nc.get("class_code") or nc.get("code") or nc.get("label") or "").strip()
+            for nc in node_classes
+        ]
+        example_codes = [code for code in codes if code][:2]
         prompt = (
             f"判断下方文档片段中出现了哪些类型的实体。\n\n"
             f"候选类型：\n{classes_str}\n\n"
-            f'返回格式（示例）：{{"items": ["Disease", "Medication"]}}\n'
+            f'返回格式（示例）：{{"items": {json.dumps(example_codes, ensure_ascii=False)}}}\n'
             f"（无匹配类型时返回 {{\"items\": []}}）\n\n"
             f"文档片段：\n{segment}"
         )
@@ -459,6 +468,59 @@ class PromptService:
         return system, user_prompt
 
     # ── Internal helpers ──
+
+    # 类型判定规则里提到的类码必须来自**当前模板**：模板换代后（例如业务库把
+    # ExamItem/Medication 换成 Check/Drug），写死类码的提示词会把模型往模板外引，
+    # 产出 unknown_type 被拒。这里按中文名/类码关键字挑出实际存在的类码。
+    _CLASS_ALIASES: dict[str, tuple[str, ...]] = {
+        "disease": ("疾病", "Disease"),
+        "symptom": ("症状", "Symptom"),
+        "drug": ("药品项目", "药品", "药物", "Drug", "Medication"),
+        "check": ("检查项目", "检查", "Check", "ExamItem"),
+        "lab": ("检验项目", "检验", "LabCheck", "LabItem"),
+    }
+
+    @staticmethod
+    def _class_code_by_alias(node_classes: list[dict[str, Any]], aliases: tuple[str, ...]) -> str:
+        for nc in node_classes or []:
+            code = str(nc.get("classCode") or nc.get("class_code") or nc.get("code") or "").strip()
+            name = str(nc.get("className") or nc.get("class_name") or nc.get("name") or "").strip()
+            if code in aliases or name in aliases:
+                return code
+            if any(alias in name for alias in aliases if len(alias) > 1):
+                return code
+        return ""
+
+    def _graph_type_rules(self, node_classes: list[dict[str, Any]]) -> str:
+        """组装"类型判定硬性规则"；只提及当前模板里真实存在的类码。"""
+
+        def pick(key: str) -> str:
+            return self._class_code_by_alias(node_classes, self._CLASS_ALIASES[key])
+
+        disease, symptom = pick("disease"), pick("symptom")
+        drug, check, lab = pick("drug"), pick("check"), pick("lab")
+
+        rules = ["类型判定硬性规则：", "- label 只能使用上述目标类型编码之一，禁止自造类型"]
+        if disease:
+            line = f"- 症状/不良反应表现（如口干、嗜睡、腹泻、头晕）不是疾病，不得归为 {disease}"
+            if not symptom:
+                line += "；模板无症状类型时不要输出这些词"
+            rules.append(line)
+        if drug:
+            line = ("- 药品名称、药品类别词与缩写（如降压药、降糖药、ACEI、ARB、CCB、"
+                    "β受体阻滞剂、二甲双胍）只能归 " + drug)
+            if disease:
+                line += f"，不得归 {disease}"
+            rules.append(line)
+        type_pairs = []
+        if check:
+            type_pairs.append(f"检查项目只能归 {check}")
+        if lab:
+            type_pairs.append(f"检验项目只能归 {lab}")
+        if type_pairs:
+            rules.append("- " + "，".join(type_pairs))
+        rules.append("- evidence 必须是包含该实体的原文片段（不超过 40 字）")
+        return "\n".join(rules)
 
     def _build_field_descriptions(
         self,
