@@ -50,12 +50,20 @@ class SchemaFallbackTest(unittest.IsolatedAsyncioTestCase):
             None,
         )
 
+    @staticmethod
+    def _install_fake(mod, fake) -> None:
+        """同 test_llm_client_retry：必须同步 _shared_client_trust，否则
+        _client() 会因 trust 残留不一致 aclose 掉假传输层并重建真连接。"""
+        mod._shared_client = fake
+        mod._shared_client_trust = True
+
     async def test_rejected_schema_downgrades_and_returns_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = self._client(Path(tmp))
             sent: list[dict] = []
 
             class FakeTransport:
+                async def aclose(self): pass
                 async def post(self, url, json, headers):
                     sent.append(copy.deepcopy(json))  # payload 会被原地修改,必须快照
                     if json.get("response_format", {}).get("type") == "json_schema":
@@ -68,7 +76,7 @@ class SchemaFallbackTest(unittest.IsolatedAsyncioTestCase):
                         {"choices": [{"message": {"content": '{"ok": 1}'}, "finish_reason": "stop"}], "usage": {}},
                     )
 
-            mod._shared_client = FakeTransport()
+            self._install_fake(mod, FakeTransport())
             try:
                 content = await client._chat("hi", json_mode=True, json_schema=SCHEMA)
             finally:
@@ -86,6 +94,7 @@ class SchemaFallbackTest(unittest.IsolatedAsyncioTestCase):
             calls = {"n": 0}
 
             class FakeTransport:
+                async def aclose(self): pass
                 async def post(self, url, json, headers):
                     calls["n"] += 1
                     if calls["n"] <= 2:
@@ -95,7 +104,7 @@ class SchemaFallbackTest(unittest.IsolatedAsyncioTestCase):
                         {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {}},
                     )
 
-            mod._shared_client = FakeTransport()
+            self._install_fake(mod, FakeTransport())
             try:
                 original = asyncio.sleep
                 slept: list[float] = []
@@ -123,6 +132,7 @@ class SchemaFallbackTest(unittest.IsolatedAsyncioTestCase):
             calls = {"n": 0}
 
             class FakeTransport:
+                async def aclose(self): pass
                 async def post(self, url, json, headers):
                     calls["n"] += 1
                     if calls["n"] == 1:
@@ -132,7 +142,7 @@ class SchemaFallbackTest(unittest.IsolatedAsyncioTestCase):
                         {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {}},
                     )
 
-            mod._shared_client = FakeTransport()
+            self._install_fake(mod, FakeTransport())
             try:
                 original = asyncio.sleep
                 slept: list[float] = []
@@ -159,11 +169,12 @@ class SchemaFallbackTest(unittest.IsolatedAsyncioTestCase):
             calls = {"n": 0}
 
             class FakeTransport:
+                async def aclose(self): pass
                 async def post(self, url, json, headers):
                     calls["n"] += 1
                     return _FakeResponse(400, {"error": {"message": "invalid api key"}})
 
-            mod._shared_client = FakeTransport()
+            self._install_fake(mod, FakeTransport())
             try:
                 from app.clients.llm_client import LLMProviderError
 

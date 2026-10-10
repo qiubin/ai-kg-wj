@@ -3149,7 +3149,7 @@ class KnowledgeCenterService:
         # runaway segment cannot blow up the batched extraction calls. The old
         # global head-truncation on llm_graph_max_entities is gone — candidate
         # selection is now evidence-scored in _score_graph_candidates.
-        section_limit = int(self._get_config("graph_section_candidate_limit", 0)) or int(self._get_config("llm_graph_max_entities", 40))
+        section_limit = int(self._get_config("graph_section_candidate_limit", 40))
 
         declared_codes = set()
         for nc in node_classes:
@@ -3955,17 +3955,36 @@ class KnowledgeCenterService:
                     status == "rejected"
                     and label.strip().lower() in ("disease", "疾病")
                     and node_rel_count == 0
-                    and any(str(v or "").strip() for v in props.values())
                 ):
-                    # 孤立 Disease 但属性有填充：至少待审核，交人工复核
-                    status = "pending"
+                    # 孤立 Disease：仅当模板属性已实质填充（fill >= 0.3，与
+                    # low_fill 同阈）才值得人工复核。0 关系 + 属性稀疏的疾病
+                    # 节点在 CDSS 图谱上无法参与任何推理链，直接拒绝；
+                    # resume 只跳过 pending/reviewed，后续更强的关系抽取
+                    # 重跑会自然重建它。
+                    expected_codes = expected_map.get(label) or []
+                    filled = sum(
+                        1 for code in expected_codes
+                        if str((props or {}).get(code) or "").strip()
+                    )
+                    if expected_codes and filled / len(expected_codes) >= 0.3:
+                        status = "pending"
                 elif status != "active" and node_rel_count > 0:
                     # 被类型合规关系连接的端点保留：图谱结构完整性优先，
                     # 否则关系会指向被清场删除的节点形成悬空边
                     status = "active"
                     if "connected_by_relation" not in quality_flags:
                         quality_flags.append("connected_by_relation")
-
+                if (
+                    label.strip().lower() in ("alias", "别名")
+                    and node_rel_count == 0
+                    and status != "rejected"
+                ):
+                    # 别名的语义完全依赖挂靠（某疾病的别称）：零关系的 Alias
+                    # 一定是识别误标（实测：中医句式把症状当别名、括号缩写、
+                    # 检查项目都被标过 Alias），没有独立存在的价值。
+                    status = "rejected"
+                    if "orphan_alias" not in quality_flags:
+                        quality_flags.append("orphan_alias")
                 evidence_json = self.db.json_dumps([info.get("evidence")]) if info.get("evidence") else ""
                 confidence = float(info.get("candidate_score") or 0)
                 source_section = str(info.get("section") or "")

@@ -37,12 +37,22 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
         )
         return LLMClient(settings, FakeSysConfig())
 
+    @staticmethod
+    def _install_fake(mod, fake) -> None:
+        """安装假传输层。必须同步设置 _shared_client_trust：_client() 在
+        模块级 trust 残留值与当前网关判定不一致时会 aclose 重建真连接，
+        把测试打桩悄悄换掉（表现为 ConnectTimeout×5）；fake 外网 URL
+        的 trust 判定恒为 True。"""
+        mod._shared_client = fake
+        mod._shared_client_trust = True
+
     async def test_transient_then_success_returns_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = self.make_client(Path(tmp))
             calls = {"n": 0}
 
             class FakeTransport:
+                async def aclose(self): pass
                 async def post(self, url, json, headers):
                     calls["n"] += 1
                     if calls["n"] == 1:
@@ -58,7 +68,7 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
 
             import app.clients.llm_client as mod
 
-            mod._shared_client = FakeTransport()
+            self._install_fake(mod, FakeTransport())
             try:
                 content = await client._chat("hi", json_mode=True)
                 self.assertEqual(content, '{"ok": 1}')
@@ -73,6 +83,7 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
             sleeps: list[float] = []
 
             class FakeTransport:
+                async def aclose(self): pass
                 async def post(self, url, json, headers):
                     calls["n"] += 1
                     if calls["n"] == 1:
@@ -88,7 +99,7 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
 
             import app.clients.llm_client as mod
 
-            mod._shared_client = FakeTransport()
+            self._install_fake(mod, FakeTransport())
             original_sleep = asyncio.sleep
             async def fake_sleep(seconds):
                 sleeps.append(seconds)
@@ -110,13 +121,14 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
             calls = {"n": 0}
 
             class FakeTransport:
+                async def aclose(self): pass
                 async def post(self, url, json, headers):
                     calls["n"] += 1
                     return _FakeResponse(status_code=400, json_data={}, headers={}, text="bad request")
 
             import app.clients.llm_client as mod
 
-            mod._shared_client = FakeTransport()
+            self._install_fake(mod, FakeTransport())
             try:
                 with self.assertRaises(LLMProviderError):
                     await client._chat("hi")
@@ -132,6 +144,7 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
             bodies: list[dict] = []
 
             class FakeTransport:
+                async def aclose(self): pass
                 async def post(self, url, json, headers):
                     bodies.append(dict(json))  # 每次请求的快照（payload 会被复用/改写）
                     if "thinking" in json:
@@ -149,7 +162,7 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
 
             import app.clients.llm_client as mod
 
-            mod._shared_client = FakeTransport()
+            self._install_fake(mod, FakeTransport())
             try:
                 content = await client._chat("hi", model="glm-5.3-flash")
                 self.assertEqual(content, "ok")
@@ -166,13 +179,14 @@ class RetryRegressionTest(unittest.IsolatedAsyncioTestCase):
             calls = {"n": 0}
 
             class FakeTransport:
+                async def aclose(self): pass
                 async def post(self, url, json, headers):
                     calls["n"] += 1
                     return _FakeResponse(status_code=400, json_data={}, headers={}, text="bad request")
 
             import app.clients.llm_client as mod
 
-            mod._shared_client = FakeTransport()
+            self._install_fake(mod, FakeTransport())
             try:
                 with self.assertRaises(LLMProviderError):
                     await client._chat("hi", model="glm-5.3-flash")

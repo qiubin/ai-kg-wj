@@ -295,7 +295,7 @@ export function GraphData() {
     return map;
   }, [templates]);
 
-  // Combined relations map by node name
+  // Combined relations map by node name (legacy: display-only fallbacks)
   const relationsByNodeName = useMemo(() => {
     const map: Record<string, any[]> = {};
     [...pendingRelations, ...relations].forEach((r: any) => {
@@ -305,46 +305,30 @@ export function GraphData() {
     return map;
   }, [pendingRelations, relations]);
 
-  const getNodeCoverage = (node: any) => {
-    const label = (node?.label || '').trim().toLowerCase();
-    const isDisease = label === 'disease' || label === '疾病';
-    const rels = relationsByNodeName[node?.name] || [];
-    const relCount = rels.length;
+  // Relations indexed by node ID: the source of truth for the review drawer.
+  // 同名异类节点（如「头痛」同时存在 Symptom 与 Alias 两个实例）按名字索引
+  // 会拿错端点类别，关系表端点存的是节点 id，按 id 匹配才是正确语义。
+  const relationsByNodeId = useMemo(() => {
+    const map: Record<string, any[]> = {};
+    [...pendingRelations, ...relations].forEach((r: any) => {
+      (map[r.start_node_id] ||= []).push({ ...r, direction: 'outbound' });
+      (map[r.end_node_id] ||= []).push({ ...r, direction: 'inbound' });
+    });
+    return map;
+  }, [pendingRelations, relations]);
 
-    if (isDisease) {
-      // 疾病类型：重度考量图谱拓扑关系（关系权重 70%，属性权重 30%）
-      let relScore = 0;
-      if (relCount >= 3) relScore = 70;
-      else if (relCount === 2) relScore = 55;
-      else if (relCount === 1) relScore = 40;
-      else relScore = 0;
-
-      const expected = expectedPropsMap[node?.label] || [];
-      let propScore = 0;
-      if (expected.length > 0) {
-        const filled = expected.filter(k => String(node?.properties?.[k] ?? '').trim()).length;
-        propScore = Math.round((filled / expected.length) * 30);
-      } else {
-        propScore = Object.keys(node?.properties || {}).length > 0 ? 30 : 15;
-      }
-      return relScore + propScore;
-    }
-
-    // 非疾病类型（症状、药品、检查、病因等）：按模板声明属性计算
-    const expected = expectedPropsMap[node?.label] || [];
-    if (expected.length > 0) {
-      const filled = expected.filter(k => String(node?.properties?.[k] ?? '').trim()).length;
-      return Math.round((filled / expected.length) * 100);
-    }
-    const propsCount = Object.keys(node?.properties || {}).length;
-    return propsCount > 0 || relCount > 0 ? 100 : 50;
-  };
+  // 质量分单一事实来源：后端 _graph_node_quality 落库时算好的存储分
+  // （0~1，与 status/flags 同源同阈值）。展示/排序/均值全部读它，不再
+  // 前端重算——旧重算系数与后端不一致（同一节点后端 0.5、界面 40%），
+  // 且列默认值 1.0 需在缺失时兜底。
+  const storedScore = (node: { quality_score?: number } | null | undefined) =>
+    Math.round((typeof node?.quality_score === 'number' ? node.quality_score : 1) * 100);
 
   const avgNodeCoverage = useMemo(() => {
     if (allNodes.length === 0) return 100;
-    const sum = allNodes.reduce((acc, n) => acc + getNodeCoverage(n), 0);
+    const sum = allNodes.reduce((acc, n) => acc + storedScore(n), 0);
     return Math.round(sum / allNodes.length);
-  }, [allNodes, expectedPropsMap, relationsByNodeName]);
+  }, [allNodes]);
 
   const filteredAllNodes = useMemo(() => {
     return allNodes.filter(n => {
@@ -627,9 +611,9 @@ export function GraphData() {
     {
       title: '质量分',
       width: 115,
-      sorter: (a: any, b: any) => getNodeCoverage(a) - getNodeCoverage(b),
+      sorter: (a: any, b: any) => storedScore(a) - storedScore(b),
       render: (_: any, r: any) => {
-        const score = getNodeCoverage(r);
+        const score = storedScore(r);
         const flags: string[] = Array.isArray(r.quality_flags)
           ? r.quality_flags
           : (() => { try { return JSON.parse(r.quality_flags || '[]'); } catch { return []; } })();
@@ -647,10 +631,9 @@ export function GraphData() {
         const isDisease = (r.label || '').trim().toLowerCase() === 'disease' || (r.label || '').trim() === '疾病';
         const rels = relationsByNodeName[r.name] || [];
         const relCount = rels.length;
-        // 无属性无关系的节点（图谱批量抽取对非疾病类的常见产出），
-        // 质量分恒为 0% 只是噪音：如实显示「无属性」而不是红色 0%。
-        const noData = score === 0 && filled === 0 && relCount === 0;
-        if (noData) {
+        // 无属性无关系（props_empty）：质量分为 0 只是噪音，如实标示
+        // 「无属性」而不是红色 0%。
+        if (flags.includes('props_empty') || (score === 0 && filled === 0 && relCount === 0)) {
           return (
             <Tooltip title="抽取未产出属性与关系，质量分不适用；补齐属性或挂上关系后自动计算">
               <span
@@ -671,15 +654,15 @@ export function GraphData() {
           <Tooltip
             title={
               <div style={{ fontSize: 12, lineHeight: 1.6 }}>
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>节点质量分：{score}%</div>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>节点质量分：{score}%（落库时计算）</div>
                 {isDisease ? (
                   <>
-                    <div>• 拓扑关系：已连 {relCount} 条（关系权重 70%）</div>
-                    <div>• 模板属性：已填 {filled}/{total} 项（属性权重 30%）</div>
+                    <div>• 拓扑关系：已连 {relCount} 条（0条=0 / 1条=50 / 2条及以上=70）</div>
+                    <div>• 模板属性：已填 {filled}/{total} 项（填充率 × 30）</div>
                   </>
                 ) : (
                   <>
-                    <div>• 模板属性：已填 {filled}/{total} 项</div>
+                    <div>• 模板属性：已填 {filled}/{total} 项（填充率 × 100）</div>
                     {relCount > 0 && <div>• 拓扑关系：已连 {relCount} 条</div>}
                   </>
                 )}
@@ -779,7 +762,7 @@ export function GraphData() {
       ),
     },
   ];
-
+  const currentRelations = selectedNode ? (relationsByNodeId[selectedNode.id] || []) : [];
   const syncedNodesCount = useMemo(() => {
     return allNodes.filter(n => n.is_synced).length;
   }, [allNodes]);
@@ -792,7 +775,6 @@ export function GraphData() {
     { title: '来源文档', value: docs.length, color: '#8B5CF6', icon: <FileTextOutlined /> },
   ];
 
-  const currentRelations = selectedNode ? (relationsByNodeName[selectedNode.name] || []) : [];
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
@@ -982,7 +964,7 @@ export function GraphData() {
                         </Descriptions.Item>
                         <Descriptions.Item label={<span style={{ color: '#64748B' }}>质量分</span>}>
                           {(() => {
-                            const score = getNodeCoverage(selectedNode);
+                            const score = storedScore(selectedNode);
                             const color = score >= 80 ? 'green' : score >= 50 ? 'orange' : 'red';
                             return <Tag color={color} bordered={false} style={{ borderRadius: 99, fontWeight: 600 }}>{score}%</Tag>;
                           })()}
@@ -1107,7 +1089,14 @@ export function GraphData() {
                     ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 24 }}>
                         {currentRelations.map((r: any, i: number) => {
-                          const targetCat = allNodes.find(n => n.name === r.target)?.label || '';
+                          // 端点一律按节点 id 取类：同名异类节点（头痛=Symptom+Alias
+                          // 两个实例）按名字查会显示错误副本的类别。
+                          const otherId = r.direction === 'outbound' ? r.end_node_id : r.start_node_id;
+                          const otherNode = allNodes.find(n => n.id === otherId);
+                          const otherName = otherNode?.name
+                            || (r.direction === 'outbound' ? r.end_node_name : r.start_node_name);
+                          const otherCat = otherNode?.label || '';
+                          const currentNodeName = selectedNode?.name || '';
                           const isEditing = editingRelId === r.id;
 
                           return (
@@ -1123,16 +1112,21 @@ export function GraphData() {
                             >
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                                 <Space size={8} wrap style={{ flex: 1 }}>
-                                  <Tag
-                                    color={r.direction === 'outbound' ? 'blue' : 'orange'}
-                                    bordered={false}
-                                    style={{ borderRadius: 99, fontSize: 11 }}
-                                  >
-                                    {r.direction === 'outbound' ? '→ 出' : '← 入'}
-                                  </Tag>
-                                  <Typography.Text strong style={{ fontSize: 14 }}>
-                                    {r.start_node_name}
-                                  </Typography.Text>
+                                  {r.direction === 'inbound' && (
+                                    <>
+                                      <Typography.Text strong style={{ fontSize: 14 }}>
+                                        {otherName}
+                                      </Typography.Text>
+                                      {otherCat && <CatPill value={otherCat} labelMap={labelToNameMap} />}
+                                    </>
+                                  )}
+                                  {r.direction === 'outbound' && (
+                                    <Tooltip title="当前审核节点">
+                                      <Typography.Text strong style={{ fontSize: 14, color: '#0E7490' }}>
+                                        {currentNodeName}
+                                      </Typography.Text>
+                                    </Tooltip>
+                                  )}
                                   {isEditing ? (
                                     <Input
                                       size="small"
@@ -1142,15 +1136,27 @@ export function GraphData() {
                                       onPressEnter={() => handleUpdateRelationship(r.id, editingRelName)}
                                     />
                                   ) : (
-                                    <Tag color="cyan" style={{ borderRadius: 6, margin: 0, fontWeight: 500 }}>
-                                      {r.relation_name}
-                                    </Tag>
+                                    <Tooltip title={`关系名：这条边的语义（如「症状」= 左侧节点的症状是右侧节点）`}>
+                                      <Typography.Text strong style={{ color: '#0891B2', fontSize: 13 }}>
+                                        —&nbsp;{r.relation_name}&nbsp;→
+                                      </Typography.Text>
+                                    </Tooltip>
                                   )}
-                                  <Typography.Text style={{ color: '#64748B' }}>→</Typography.Text>
-                                  <Typography.Text strong style={{ fontSize: 14 }}>
-                                    {r.end_node_name}
-                                  </Typography.Text>
-                                  {targetCat && <CatPill value={targetCat} labelMap={labelToNameMap} />}
+                                  {r.direction === 'inbound' && (
+                                    <Tooltip title="当前审核节点">
+                                      <Typography.Text strong style={{ fontSize: 14, color: '#0E7490' }}>
+                                        {currentNodeName}
+                                      </Typography.Text>
+                                    </Tooltip>
+                                  )}
+                                  {r.direction === 'outbound' && (
+                                    <>
+                                      <Typography.Text strong style={{ fontSize: 14 }}>
+                                        {otherName}
+                                      </Typography.Text>
+                                      {otherCat && <CatPill value={otherCat} labelMap={labelToNameMap} />}
+                                    </>
+                                  )}
                                 </Space>
 
                                 <Space size={4}>

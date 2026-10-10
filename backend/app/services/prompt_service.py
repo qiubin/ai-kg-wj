@@ -478,6 +478,7 @@ class PromptService:
         "drug": ("药品项目", "药品", "药物", "Drug", "Medication"),
         "check": ("检查项目", "检查", "Check", "ExamItem"),
         "lab": ("检验项目", "检验", "LabCheck", "LabItem"),
+        "alias": ("别名", "Alias", "别称", "同义词"),
     }
 
     @staticmethod
@@ -496,11 +497,18 @@ class PromptService:
 
         def pick(key: str) -> str:
             return self._class_code_by_alias(node_classes, self._CLASS_ALIASES[key])
-
         disease, symptom = pick("disease"), pick("symptom")
         drug, check, lab = pick("drug"), pick("check"), pick("lab")
+        alias = pick("alias")
 
         rules = ["类型判定硬性规则：", "- label 只能使用上述目标类型编码之一，禁止自造类型"]
+        if alias:
+            # 实测误标来源：中医句式「头痛，又称头风」把症状当成了别名、
+            # 括号缩写（ISH/IDH）和检查项目也被归入 Alias。
+            rules.append(
+                f"- {alias} 仅指疾病的别称/同义词（如「库欣综合征」又称「皮质醇增多症」）。"
+                "症状的中医称谓、检查/检验项目、缩写词一律不得归为该类型"
+            )
         if disease:
             line = f"- 症状/不良反应表现（如口干、嗜睡、腹泻、头晕）不是疾病，不得归为 {disease}"
             if not symptom:

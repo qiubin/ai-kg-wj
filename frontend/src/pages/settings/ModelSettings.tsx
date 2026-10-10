@@ -1,5 +1,5 @@
 import { ApiOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
-import { AutoComplete, Button, Card, Divider, Form, Input, Select, Space, Typography, message } from 'antd';
+import { AutoComplete, Button, Card, Collapse, Divider, Form, Input, Select, Space, Typography, message } from 'antd';
 import { useEffect, useState } from 'react';
 import {
   LLMApiFormatOption,
@@ -272,6 +272,24 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
             </Form.Item>
 
             <Form.Item
+              name="llm_max_input_chars"
+              label="单次调用最大输入字符"
+              extra="超过则分段并并行调用：调小 → 单次更快更不易截断，但调用次数变多；调大 → 调用少但单次输出长、易超生成上限（推荐 15000）"
+            >
+              <Input placeholder={ph('llm_max_input_chars', '默认: 15000')} />
+            </Form.Item>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <Form.Item
+              name="llm_extract_max_concurrency"
+              label="单文档 LLM 并发上限"
+              extra="同时发出的抽取调用数，决定吞吐；遇 429 限流会自动降并发并逐步恢复（推荐 6 ~ 8）"
+            >
+              <Input placeholder={ph('llm_extract_max_concurrency', '默认: 8')} />
+            </Form.Item>
+
+            <Form.Item
               name="llm_retrieval_group_fields"
               label="单次抽取字段分组数"
               extra="每次请求包含的字段数量，3~4 可降低单次响应体积（推荐 4）"
@@ -280,218 +298,209 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
             </Form.Item>
           </div>
 
-          <Divider style={{ margin: '24px 0 16px' }} />
+          <Divider style={{ margin: '8px 0 16px' }} />
 
-          <Typography.Title level={5} style={{ marginBottom: 12 }}>
-            ⏱️ 速率与输出模式（直接决定调用次数与单次体积）
-          </Typography.Title>
+          {/* 低频旋钮收进折叠区：默认值适合绝大多数场景（历史配置里几乎没有
+              偏离默认的自定义值），平铺只会把常用项挤到屏幕外。 */}
+          <Collapse
+            ghost
+            items={[{
+              key: 'advanced-extraction',
+              label: '🧩 高级设置：速率/输出模式 · 知识与图谱质量门禁（默认值适用绝大多数场景，按需展开）',
+              children: (
+                <>
+                  <Typography.Title level={5} style={{ marginBottom: 12 }}>
+                    ⏱️ 速率与输出模式
+                  </Typography.Title>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <Form.Item
-              name="llm_json_schema"
-              label="严格 Schema 输出 (response_format: json_schema)"
-              extra="默认关闭：JSON Schema 不随请求发送，仅在本地校验并过滤声明字段，最快。实测本项目网关不支持严格模式（返回 400 This response_format type is unavailable now），开启后系统会自动降级为 json_object 继续抽取 —— 因此不会更准，只会多一次失败往返；只有换用支持 strict 的供应商才有意义"
-            >
-              <Select
-                placeholder={ph('llm_json_schema', '默认: 关闭（推荐）')}
-                options={[
-                  { value: 'false', label: '关闭（推荐：本地校验 + 字段过滤，最快）' },
-                  { value: 'true', label: '开启（严格模式，可能显著变慢）' },
-                ]}
-                allowClear
-              />
-            </Form.Item>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                    <Form.Item
+                      name="llm_json_schema"
+                      label="严格 Schema 输出 (response_format: json_schema)"
+                      extra="默认关闭：JSON Schema 不随请求发送，仅在本地校验并过滤声明字段，最快。实测本项目网关不支持严格模式（返回 400 This response_format type is unavailable now），开启后系统会自动降级为 json_object 继续抽取 —— 因此不会更准，只会多一次失败往返；只有换用支持 strict 的供应商才有意义"
+                    >
+                      <Select
+                        placeholder={ph('llm_json_schema', '默认: 关闭（推荐）')}
+                        options={[
+                          { value: 'false', label: '关闭（推荐：本地校验 + 字段过滤，最快）' },
+                          { value: 'true', label: '开启（严格模式，可能显著变慢）' },
+                        ]}
+                        allowClear
+                      />
+                    </Form.Item>
 
-            <Form.Item
-              name="llm_disable_thinking"
-              label="对命中关键字的模型禁用思考"
-              extra="总开关。关闭后下方向关键字表失效，思考型模型会先烧掉大量输出预算再作答（JSON 截断 + 单次上百秒）"
-            >
-              <Select
-                placeholder={ph('llm_disable_thinking', '默认: 开启（推荐）')}
-                options={[
-                  { value: 'true', label: '开启（推荐：注入 thinking=disabled）' },
-                  { value: 'false', label: '关闭（不禁用思考）' },
-                ]}
-                allowClear
-              />
-            </Form.Item>
-          </div>
+                    <Form.Item
+                      name="llm_disable_thinking"
+                      label="对命中关键字的模型禁用思考"
+                      extra="总开关。关闭后上方关键字表失效，思考型模型会先烧掉大量输出预算再作答（JSON 截断 + 单次上百秒）"
+                    >
+                      <Select
+                        placeholder={ph('llm_disable_thinking', '默认: 开启（推荐）')}
+                        options={[
+                          { value: 'true', label: '开启（推荐：注入 thinking=disabled）' },
+                          { value: 'false', label: '关闭（不禁用思考）' },
+                        ]}
+                        allowClear
+                      />
+                    </Form.Item>
+                  </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <Form.Item
-              name="llm_max_input_chars"
-              label="单次调用最大输入字符"
-              extra="超过则分段并并行调用：调小 → 单次更快更不易截断，但调用次数变多；调大 → 调用少但单次输出长、易超生成上限（推荐 15000）"
-            >
-              <Input placeholder={ph('llm_max_input_chars', '默认: 15000')} />
-            </Form.Item>
+                  <Form.Item
+                    name="llm_extract_overlap"
+                    label="分段重叠字符数"
+                    extra="相邻段之间重叠的字符数，避免事实被切断；调大增加总输入量与耗时（推荐 2000）"
+                  >
+                    <Input placeholder={ph('llm_extract_overlap', '默认: 2000')} />
+                  </Form.Item>
 
-            <Form.Item
-              name="llm_extract_max_concurrency"
-              label="单文档 LLM 并发上限"
-              extra="同时发出的抽取调用数，决定吞吐；遇 429 限流会自动降并发并逐步恢复（推荐 6 ~ 8）"
-            >
-              <Input placeholder={ph('llm_extract_max_concurrency', '默认: 8')} />
-            </Form.Item>
-          </div>
+                  <Typography.Title level={5} style={{ margin: '16px 0 12px' }}>
+                    📚 知识抽取门禁（仅知识链路生效）
+                  </Typography.Title>
 
-          <Form.Item
-            name="llm_extract_overlap"
-            label="分段重叠字符数"
-            extra="相邻段之间重叠的字符数，避免事实被切断；调大增加总输入量与耗时（推荐 2000）"
-          >
-            <Input placeholder={ph('llm_extract_overlap', '默认: 2000')} />
-          </Form.Item>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                    <Form.Item
+                      name="llm_min_evidence_coverage"
+                      label="前置证据覆盖率门禁 (0.0 ~ 1.0)"
+                      extra="低于此覆盖率的实体跳过 LLM 调用，0 次组抽取（推荐 0.6 ~ 0.75）"
+                    >
+                      <Input placeholder={ph('llm_min_evidence_coverage', '默认: 0.6')} />
+                    </Form.Item>
 
-          <Divider style={{ margin: '24px 0 16px' }} />
+                    <Form.Item
+                      name="llm_min_quality_score"
+                      label="落库质量分下限 (0.0 ~ 1.0)"
+                      extra="抽取完成后最终填充率低于此值不入审核队列（推荐 0.6 ~ 0.7）"
+                    >
+                      <Input placeholder={ph('llm_min_quality_score', '默认: 0.6')} />
+                    </Form.Item>
+                  </div>
 
-          <Typography.Title level={5} style={{ marginBottom: 12 }}>
-            📚 知识抽取门禁（仅知识链路生效）
-          </Typography.Title>
+                  <Typography.Title level={5} style={{ margin: '16px 0 12px' }}>
+                    🕸️ 图谱召回与质量门禁（仅图谱链路生效）
+                  </Typography.Title>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <Form.Item
-              name="llm_min_evidence_coverage"
-              label="前置证据覆盖率门禁 (0.0 ~ 1.0)"
-              extra="低于此覆盖率的实体跳过 LLM 调用，0 次组抽取（推荐 0.6 ~ 0.75）"
-            >
-              <Input placeholder={ph('llm_min_evidence_coverage', '默认: 0.6')} />
-            </Form.Item>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                    <Form.Item
+                      name="graph_section_candidate_limit"
+                      label="分章节候选限额"
+                      extra="单个章节识别候选数上限，成本保险丝（推荐 40）"
+                    >
+                      <Input placeholder={ph('graph_section_candidate_limit', '默认: 40')} />
+                    </Form.Item>
 
-            <Form.Item
-              name="llm_min_quality_score"
-              label="落库质量分下限 (0.0 ~ 1.0)"
-              extra="抽取完成后最终填充率低于此值不入审核队列（推荐 0.6 ~ 0.7）"
-            >
-              <Input placeholder={ph('llm_min_quality_score', '默认: 0.6')} />
-            </Form.Item>
-          </div>
+                    <Form.Item
+                      name="graph_candidate_budget"
+                      label="全局候选预算"
+                      extra="去重评分后的全局候选上限；0 = 不设固定上限（推荐 0，由章节限额+并发兜底）"
+                    >
+                      <Input placeholder={ph('graph_candidate_budget', '默认: 0（不限量）')} />
+                    </Form.Item>
+                  </div>
 
-          <Divider style={{ margin: '24px 0 16px' }} />
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                    <Form.Item
+                      name="graph_min_evidence_coverage"
+                      label="图谱前置证据覆盖率门禁 (0.0 ~ 1.0)"
+                      extra="候选实体证据覆盖率低于此值不进入抽取（推荐 0.2 ~ 0.3）"
+                    >
+                      <Input placeholder={ph('graph_min_evidence_coverage', '默认: 0.2')} />
+                    </Form.Item>
 
-          <Typography.Title level={5} style={{ marginBottom: 12 }}>
-            🕸️ 图谱召回与质量门禁（仅图谱链路生效）
-          </Typography.Title>
+                    <Form.Item
+                      name="graph_min_node_quality"
+                      label="节点 active 质量分下限 (0.0 ~ 1.0)"
+                      extra="质量分达标才直接生效，低于则进入待审核（推荐 0.6）"
+                    >
+                      <Input placeholder={ph('graph_min_node_quality', '默认: 0.6')} />
+                    </Form.Item>
+                  </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <Form.Item
-              name="graph_section_candidate_limit"
-              label="分章节候选限额"
-              extra="单个章节识别候选数上限，成本保险丝（推荐 40）"
-            >
-              <Input placeholder={ph('graph_section_candidate_limit', '默认: 40')} />
-            </Form.Item>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                    <Form.Item
+                      name="graph_reject_node_quality"
+                      label="节点拒绝质量分下限 (0.0 ~ 1.0)"
+                      extra="低于此值的节点直接拒绝入库（推荐 0.3）"
+                    >
+                      <Input placeholder={ph('graph_reject_node_quality', '默认: 0.3')} />
+                    </Form.Item>
 
-            <Form.Item
-              name="graph_candidate_budget"
-              label="全局候选预算"
-              extra="去重评分后的全局候选上限；0 = 不设固定上限（推荐 0，由章节限额+并发兜底）"
-            >
-              <Input placeholder={ph('graph_candidate_budget', '默认: 0（不限量）')} />
-            </Form.Item>
-          </div>
+                    <Form.Item
+                      name="graph_min_relation_quality"
+                      label="关系质量分下限 (0.0 ~ 1.0)"
+                      extra="端点存在性+类型合法性+方向正确性综合评分，低于则拒绝（推荐 0.5）"
+                    >
+                      <Input placeholder={ph('graph_min_relation_quality', '默认: 0.5')} />
+                    </Form.Item>
+                  </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <Form.Item
-              name="graph_min_evidence_coverage"
-              label="图谱前置证据覆盖率门禁 (0.0 ~ 1.0)"
-              extra="候选实体证据覆盖率低于此值不进入抽取（推荐 0.2 ~ 0.3）"
-            >
-              <Input placeholder={ph('graph_min_evidence_coverage', '默认: 0.2')} />
-            </Form.Item>
+                  <Form.Item
+                    name="graph_allow_orphan_nodes"
+                    label="孤立节点策略"
+                    extra="无关系的节点允许以待审核状态保留，还是直接拒绝"
+                  >
+                    <Select
+                      placeholder={ph('graph_allow_orphan_nodes', '默认: true')}
+                      options={[
+                        { value: 'true', label: '允许进入待审核（推荐，保留人工复核机会）' },
+                        { value: 'false', label: '直接拒绝' },
+                      ]}
+                      allowClear
+                    />
+                  </Form.Item>
 
-            <Form.Item
-              name="graph_min_node_quality"
-              label="节点 active 质量分下限 (0.0 ~ 1.0)"
-              extra="质量分达标才直接生效，低于则进入待审核（推荐 0.6）"
-            >
-              <Input placeholder={ph('graph_min_node_quality', '默认: 0.6')} />
-            </Form.Item>
-          </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                    <Form.Item
+                      name="graph_purge_low_score"
+                      label="低分数据物理清除"
+                      extra="落库后删除未达标（pending/rejected）行，库内只保留高分 active 数据（推荐开启）"
+                    >
+                      <Select
+                        placeholder={ph('graph_purge_low_score', '默认: true')}
+                        options={[
+                          { value: 'true', label: '开启（只保留高分数据）' },
+                          { value: 'false', label: '关闭（保留待审核行）' },
+                        ]}
+                        allowClear
+                      />
+                    </Form.Item>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <Form.Item
-              name="graph_reject_node_quality"
-              label="节点拒绝质量分下限 (0.0 ~ 1.0)"
-              extra="低于此值的节点直接拒绝入库（推荐 0.3）"
-            >
-              <Input placeholder={ph('graph_reject_node_quality', '默认: 0.3')} />
-            </Form.Item>
+                    <Form.Item
+                      name="graph_relation_candidates_enabled"
+                      label="关系候选独立步骤"
+                      extra="本地按共现+类型闭包生成关系候选，LLM 只做确认，压减方向/类型错配（推荐开启）"
+                    >
+                      <Select
+                        placeholder={ph('graph_relation_candidates_enabled', '默认: true')}
+                        options={[
+                          { value: 'true', label: '开启（推荐）' },
+                          { value: 'false', label: '关闭（仅实体批抽取顺带关系）' },
+                        ]}
+                        allowClear
+                      />
+                    </Form.Item>
+                  </div>
 
-            <Form.Item
-              name="graph_min_relation_quality"
-              label="关系质量分下限 (0.0 ~ 1.0)"
-              extra="端点存在性+类型合法性+方向正确性综合评分，低于则拒绝（推荐 0.5）"
-            >
-              <Input placeholder={ph('graph_min_relation_quality', '默认: 0.5')} />
-            </Form.Item>
-          </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                    <Form.Item
+                      name="graph_relation_candidate_max"
+                      label="关系候选上限"
+                      extra="单文档进入 LLM 验证的关系候选数上限，成本保险丝（推荐 80）"
+                    >
+                      <Input placeholder={ph('graph_relation_candidate_max', '默认: 80')} />
+                    </Form.Item>
 
-          <Form.Item
-            name="graph_allow_orphan_nodes"
-            label="孤立节点策略"
-            extra="无关系的节点允许以待审核状态保留，还是直接拒绝"
-          >
-            <Select
-              placeholder={ph('graph_allow_orphan_nodes', '默认: true')}
-              options={[
-                { value: 'true', label: '允许进入待审核（推荐，保留人工复核机会）' },
-                { value: 'false', label: '直接拒绝' },
-              ]}
-              allowClear
-            />
-          </Form.Item>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <Form.Item
-              name="graph_purge_low_score"
-              label="低分数据物理清除"
-              extra="落库后删除未达标（pending/rejected）行，库内只保留高分 active 数据（推荐开启）"
-            >
-              <Select
-                placeholder={ph('graph_purge_low_score', '默认: true')}
-                options={[
-                  { value: 'true', label: '开启（只保留高分数据）' },
-                  { value: 'false', label: '关闭（保留待审核行）' },
-                ]}
-                allowClear
-              />
-            </Form.Item>
-
-            <Form.Item
-              name="graph_relation_candidates_enabled"
-              label="关系候选独立步骤"
-              extra="本地按共现+类型闭包生成关系候选，LLM 只做确认，压减方向/类型错配（推荐开启）"
-            >
-              <Select
-                placeholder={ph('graph_relation_candidates_enabled', '默认: true')}
-                options={[
-                  { value: 'true', label: '开启（推荐）' },
-                  { value: 'false', label: '关闭（仅实体批抽取顺带关系）' },
-                ]}
-                allowClear
-              />
-            </Form.Item>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <Form.Item
-              name="graph_relation_candidate_max"
-              label="关系候选上限"
-              extra="单文档进入 LLM 验证的关系候选数上限，成本保险丝（推荐 80）"
-            >
-              <Input placeholder={ph('graph_relation_candidate_max', '默认: 80')} />
-            </Form.Item>
-
-            <Form.Item
-              name="graph_relation_verify_batch"
-              label="关系验证批大小"
-              extra="单次验证调用包含的候选数（推荐 12）"
-            >
-              <Input placeholder={ph('graph_relation_verify_batch', '默认: 12')} />
-            </Form.Item>
-          </div>
+                    <Form.Item
+                      name="graph_relation_verify_batch"
+                      label="关系验证批大小"
+                      extra="单次验证调用包含的候选数（推荐 12）"
+                    >
+                      <Input placeholder={ph('graph_relation_verify_batch', '默认: 12')} />
+                    </Form.Item>
+                  </div>
+                </>
+              ),
+            }]}
+          />
         </Form>
       </Card>
     </div>

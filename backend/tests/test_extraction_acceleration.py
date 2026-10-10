@@ -20,7 +20,7 @@ class ExtractionAccelerationTest(unittest.IsolatedAsyncioTestCase):
             llm_api_url="http://fake-llm.test/v1/chat/completions",
             llm_model="fake-test-model",
             llm_graph_batch_size=3,
-            llm_graph_max_entities=10,
+            graph_section_candidate_limit=10,
             llm_extract_max_concurrency=4,
         )
         settings.ensure_dirs()

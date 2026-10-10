@@ -175,10 +175,9 @@ class Settings(BaseSettings):
     # Entity identification mode: "auto" (adaptively select strategy based on document structure),
     # "core_only" (focus strictly on main primary entities covered in detail), or "all" (recall-first, list all entities).
     llm_entity_identify_mode: str = "auto"
-    # Max graph entities to extract per document (caps long-tail noise).
-    # Deprecated: kept for config compatibility; the graph pipeline now uses
-    # graph_section_candidate_limit / graph_candidate_budget instead.
-    llm_graph_max_entities: int = 40
+    # NOTE: the deprecated llm_graph_max_entities knob was removed — the
+    # graph pipeline is bounded by graph_section_candidate_limit /
+    # graph_candidate_budget below (same default cap of 40 per section).
     # Number of graph entities to extract in one batched LLM call.
     llm_graph_batch_size: int = 4
 
