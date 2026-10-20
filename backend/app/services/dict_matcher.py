@@ -120,6 +120,14 @@ class DictMatcher:
 
     def _ensure_built(self) -> bool:
         if not _AHO_AVAILABLE:
+            # 静默降级曾让线上 3 个版本的抽取编码全空（tier1 索引也为空），
+            # 必须留痕：缺依赖时一次 warning，修复安装后重启即恢复。
+            if not getattr(self, "_missing_logged", False):
+                self._missing_logged = True
+                logger.warning(
+                    "pyahocorasick missing: dict linking degraded to zero matches "
+                    "(pip install pyahocorasick and restart)"
+                )
             return False
         with self._db.connect() as conn:
             rows = conn.execute("SELECT COUNT(*) FROM nlp_lexicon_terms").fetchone()[0]
@@ -157,15 +165,38 @@ class DictMatcher:
 
     # ----------------------------------------------------------- matching
 
+    # 节点 label → 期望字典 category（镜像表的 category 值）。
+    # 类别硬约束：跨字典同名词条（"低血压"同时在 ICD10 和症状表）必须按
+    # 节点本体类别取码——症状节点挂 ICD10 码、检查节点挂疾病码都是错配，
+    # 宁可留空待人工补，不挂语义错误的编码。
+    LABEL_TO_CATEGORY: dict[str, str] = {
+        "Disease": "disease",
+        "Complication": "disease",
+        "StandardDiagnosis": "disease",
+        "Symptom": "symptom",
+        "Drug": "drug",
+        "Medication": "drug",
+        "LabCheck": "lab",
+        "LabItem": "lab",
+        "Check": "exam",
+        "ExamItem": "exam",
+        "Treatment": "treatment",
+        "TreatmentItem": "treatment",
+        "Operation": "procedure",
+        "Procedure": "procedure",
+    }
+
     def match_nodes(
         self, nodes: list[dict[str, Any]], document_text: str
     ) -> dict[str, DictMatch]:
         """Link node names to dictionary terms.
 
-        Returns {node_id: DictMatch}. Matching tiers:
+        Matching tiers, each constrained to the node's expected dictionary
+        category when the label maps to one (unmapped labels such as
+        VITAL_SIGNS / Alias get no code rather than a cross-dictionary one):
         1. exact standard name / alias hit (unique) → high confidence
-        2. name is substring of a document hit (the doc mentions the
-           standard term the node is a variant of) → linked, exact=False
+        2. name is substring of a document hit in the same category →
+           linked, exact=False
         """
         results: dict[str, DictMatch] = {}
         if not nodes:
@@ -178,11 +209,23 @@ class DictMatcher:
                 surface_counts[idx] = surface_counts.get(idx, 0) + 1
         for node in nodes:
             name = (node.get("name") or "").strip()
+            label = (node.get("label") or "").strip()
+            want_category = self.LABEL_TO_CATEGORY.get(label)
             match = DictMatch(name=name)
             if name:
+
+                def _accept(idx: int) -> bool:
+                    """Category guard: entry must match the node's expected
+                    dictionary. Nodes without a mapped label (None / empty /
+                    unknown) keep the legacy cross-dictionary behaviour —
+                    tests and ad-hoc callers pass bare names."""
+                    if want_category is None:
+                        return True
+                    return self._terms[idx].category == want_category
+
                 # 1) 名称本身就是标准名或别名
                 idx = self._name_to_idx.get(name)
-                if idx is not None:
+                if idx is not None and _accept(idx):
                     entry = self._terms[idx]
                     match.matched = True
                     match.exact = True
@@ -190,7 +233,11 @@ class DictMatcher:
                     match.term_code = entry.code
                     match.standard_term = entry.term
                 else:
-                    idxs = self._alias_to_idx.get(name) if built else None
+                    idxs = [
+                        i
+                        for i in (self._alias_to_idx.get(name) or [])
+                        if _accept(i)
+                    ] if built else []
                     if idxs:
                         entry = self._terms[idxs[0]]
                         match.matched = True
@@ -198,11 +245,13 @@ class DictMatcher:
                         match.dict_code = entry.dict_code
                         match.term_code = entry.code
                         match.standard_term = entry.term
-                        match.aliases = [a for a in (self._alias_to_idx.get(name) or [])][:1] and []
                 if not match.matched and built and surface_counts:
-                    # 2) 名称是某标准词的子串且该词在文档中出现（变体→标准）
+                    # 2) 名称是某标准词的子串且该词在文档中出现（变体→标准），
+                    #    同类别内取最长标准词。
                     best_idx, best_len = None, 0
                     for idx, count in surface_counts.items():
+                        if not _accept(idx):
+                            continue
                         standard = self._terms[idx].term
                         if name in standard and len(standard) > best_len and count > 0:
                             best_idx, best_len = idx, len(standard)

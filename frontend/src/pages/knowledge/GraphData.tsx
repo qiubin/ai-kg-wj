@@ -350,13 +350,20 @@ export function GraphData() {
   }, [allNodes, queryFilters, docMap]);
 
   // Open Drawer to review/edit any node
-  const openNodeDrawer = (record: any) => {
+  const openNodeDrawer = (record: {
+    name?: string;
+    label?: string;
+    code?: string;
+    dict_term_code?: string;
+    properties?: Record<string, unknown>;
+  }) => {
     setSelectedNode(record);
     const propsList = Object.entries(record.properties || {}).map(([key, value]) => ({ key, value: String(value) }));
     drawerForm.setFieldsValue({
       name: record.name || '',
       label: record.label || '',
-      code: record.code || '',
+      // 编码回填：字典标准编码（Oracle AC 匹配）优先，手工 code 兜底。
+      code: String(record.dict_term_code || '').trim() || record.code || '',
       properties: propsList,
     });
     newRelForm.resetFields();
@@ -1047,8 +1054,16 @@ export function GraphData() {
                           </Form.Item>
                         </Col>
                         <Col span={10}>
-                          <Form.Item name="code" label={<span style={{ fontWeight: 500 }}>编码 (Code)</span>}>
-                            <Input placeholder="可选编码" style={{ borderRadius: 8 }} />
+                          <Form.Item
+                            name="code"
+                            label={<span style={{ fontWeight: 500 }}>编码 (Code)</span>}
+                            extra={
+                              String(selectedNode.dict_term_code || '').trim()
+                                ? '已自动回填字典标准编码，清空后保存将移除编码'
+                                : undefined
+                            }
+                          >
+                            <Input placeholder="可选编码" style={{ borderRadius: 8 }} allowClear />
                           </Form.Item>
                         </Col>
                       </Row>

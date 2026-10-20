@@ -2663,7 +2663,12 @@ class KnowledgeCenterService:
             # Non-disease: follow template properties directly
             expected = expected_map.get(label)
             if expected is None:
-                return (1.0 if (props or rel_count > 0) else 0.5), flags
+                # 类不在模板 expected_map（如 VITAL_SIGNS）：无属性+无关系时
+                # 返回 0.5 并打 props_empty，否则前端出现"无属性却 100%"矛盾。
+                if props or rel_count > 0:
+                    return 1.0, flags
+                flags.append("props_empty")
+                return 0.5, flags
             if not expected:
                 return 1.0, flags
             filled = sum(
@@ -3044,15 +3049,78 @@ class KnowledgeCenterService:
         total = len(entities)
         done = 0
         batch_size = max(1, int(self._get_config("llm_graph_batch_size", 4)))
-        batches = [entities[i : i + batch_size] for i in range(0, len(entities), batch_size)]
+        # Token-budget packing (LightRAG-style): fixed-N batches put 4
+        # long-evidence entities into one prompt and blow the output budget
+        # (finish=length → whole batch lost, measured 267/356 failures).
+        # Pack by estimated evidence length instead: each entity's evidence
+        # contributes ~retrieval chars; cap keeps prompts under budget while
+        # still merging short entities up to batch_size.
+        batch_char_budget = max(
+            2000,
+            int(self.settings.llm_retrieval_max_context_chars)  # per-call input budget
+            // 2,  # evidence ≈ half the prompt; the rest is template+focus
+        )
+        batches: list[list[dict[str, str]]] = []
+        current: list[dict[str, str]] = []
+        current_chars = 0
 
-        async def extract_batch(batch: list[dict[str, str]]) -> dict[str, Any] | None:
+        def entity_weight(e: dict[str, str]) -> int:
+            # Rough proxy: name + label + query; real evidence is retrieved
+            # per-entity inside the call, top_k=6 × ~700 chars ≈ name×N.
+            # Using the query length keeps packing deterministic without
+            # pre-retrieval cost.
+            return 1600 + 60 * max(1, len(str(e.get("name", ""))))
+
+        for entity in entities:
+            w = entity_weight(entity)
+            if current and (
+                len(current) >= batch_size or current_chars + w > batch_char_budget
+            ):
+                batches.append(current)
+                current, current_chars = [], 0
+            current.append(entity)
+            current_chars += w
+        if current:
+            batches.append(current)
+
+        async def extract_batch(
+            batch: list[dict[str, str]], depth: int = 0
+        ) -> dict[str, Any] | None:
+            """One batch; on failure halve and retry each half (LightRAG-style).
+
+            A 4-entity batch failing wholesale wastes 4 entities' worth of
+            latency; halving localises the failure to the offending entity
+            (truncation-prone long evidence) and rescues the rest. Single
+            entities that still fail are genuinely bad and stay skipped.
+            """
             nonlocal done
             try:
                 result = await self._extract_graph_entities_batch(
                     retriever, payload, node_classes, relation_templates, batch, model
                 )
             except Exception as exc:
+                if len(batch) > 1 and depth < 2:
+                    mid = len(batch) // 2
+                    logger.warning(
+                        "graph batch failed (%d entities), halving and retrying: %s",
+                        len(batch), str(exc)[:120],
+                    )
+                    left = await extract_batch(batch[:mid], depth + 1)
+                    right = await extract_batch(batch[mid:], depth + 1)
+                    done += len(batch)
+                    if progress:
+                        percent = 20 + int(50 * done / max(1, total))
+                        progress(f"graph entities {min(done, total)}/{total}", percent)
+                    if left is None and right is None:
+                        return None
+                    merged: dict[str, Any] = {"nodes": [], "relationships": []}
+                    for part in (left, right):
+                        if part:
+                            merged["nodes"].extend(part.get("nodes") or [])
+                            merged["relationships"].extend(
+                                part.get("relationships") or []
+                            )
+                    return merged
                 names = ", ".join(e.get("name", "") for e in batch)
                 logger.warning(
                     "graph entity batch extraction failed names=[%s]: %s",
@@ -3888,7 +3956,11 @@ class KnowledgeCenterService:
 
             matcher = DictMatcher(self.db)
             link_targets = [
-                {"id": f"{str(n.get('label',''))}|{str(n.get('name',''))}", "name": str(n.get("name", ""))}
+                {
+                    "id": f"{str(n.get('label',''))}|{str(n.get('name',''))}",
+                    "label": str(n.get("label", "")),
+                    "name": str(n.get("name", "")),
+                }
                 for n in (parsed.get("nodes") or [])
                 if str(n.get("name", "")).strip()
             ]
@@ -3915,6 +3987,42 @@ class KnowledgeCenterService:
                 ))
 
         parsed_nodes = parsed.get("nodes") or []
+        # 跨类同名归一：同一实体被分片判成多类别（"蛋白尿"=Disease+Symptom+
+        # Complication 三节点）时按类别优先级折叠为一个——医学本体强的类别
+        # 优先，其余节点的非空属性并入幸存者，关系端点名不变自然指向它。
+        _label_rank = {
+            "Disease": 0, "Complication": 1, "Symptom": 2, "Drug": 3,
+            "Medication": 3, "Treatment": 4, "TreatmentItem": 4,
+            "Check": 5, "ExamItem": 5, "LabCheck": 6, "LabItem": 6,
+            "Operation": 7, "Procedure": 7, "Alias": 9, "VITAL_SIGNS": 8,
+            "VitalSignItem": 8, "TREATMENT_PALN": 4, "TreatmentPlan": 4,
+        }
+        _by_name: dict[str, list[dict[str, Any]]] = {}
+        for n in parsed_nodes:
+            nm = str(n.get("name", "")).strip()
+            if nm:
+                _by_name.setdefault(nm, []).append(n)
+        if any(len(v) > 1 for v in _by_name.values()):
+            folded: list[dict[str, Any]] = []
+            merged_labels = 0
+            for nm, group in _by_name.items():
+                group.sort(key=lambda n: _label_rank.get(str(n.get("label", "")), 9))
+                survivor = group[0]
+                for other in group[1:]:
+                    other_props = other.get("properties") or {}
+                    survivor_props = survivor.setdefault("properties", {})
+                    for k, v in other_props.items():
+                        if str(v or "").strip() and not str(survivor_props.get(k) or "").strip():
+                            survivor_props[k] = v
+                    merged_labels += 1
+                folded.append(survivor)
+            kept = {id(n) for n in folded}
+            parsed_nodes = [n for n in parsed_nodes if id(n) in kept]
+            if merged_labels:
+                logger.info(
+                    "graph cross-label fold: %d duplicate node(s) merged into survivors",
+                    merged_labels,
+                )
         name_label: dict[str, str] = {
             str(n.get("name", "")): str(n.get("label", "")) for n in parsed_nodes if n.get("name")
         }
@@ -4557,9 +4665,12 @@ class KnowledgeCenterService:
             quality_score, quality_flags = self._graph_node_quality(
                 new_label, curr_props, expected_map, rel_count=rel_count
             )
+            # 手工编辑编码：code 列与字典编码列同步——列表/抽屉/业务同步
+            # 都以 dict_term_code 为权威展示，只写 code 会让编号"改完又跳回"。
+            dict_term = new_code if code is not None else row["dict_term_code"]
             conn.execute(
-                "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, updated_at = ? WHERE id = ?",
-                (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status, quality_score, self.db.json_dumps(quality_flags), now, node_id),
+                "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, dict_term_code = ?, updated_at = ? WHERE id = ?",
+                (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status, quality_score, self.db.json_dumps(quality_flags), dict_term, now, node_id),
             )
             if new_name != old_name:
                 conn.execute(

@@ -138,9 +138,11 @@ def import_from_oracle(
     except Exception as exc:
         raise HTTPException(502, f"业务库连接失败: {exc}") from exc
 
-    sql = f"SELECT {code_col}, {name_col} FROM {table}"
+    # 只拉在用词条：业务字典表带 VALID_FLAG（'1' 在用）。停用词条混进镜像会
+    # 让 AC 匹配挂上已作废编码；列不存在时（旧库结构）退回全量。
+    sql = f"SELECT {code_col}, {name_col} FROM {table} WHERE VALID_FLAG = '1'"
     if limit:
-        sql += f" WHERE ROWNUM <= {int(limit)}"
+        sql = f"SELECT * FROM ({sql}) WHERE ROWNUM <= {int(limit)}"
     try:
         rows = conn_oracle.cursor().execute(sql).fetchall()
     except Exception as exc:
@@ -189,7 +191,22 @@ def import_from_oracle(
                 "icd_category, is_core, created_at, updated_at) VALUES (?, ?, ?, '[]', ?, '', 0, ?, ?)",
                 [(i, c, t, category, now, now) for i, c, t, category in batch],
             )
-            inserted += len(batch)
+        # 差集清理：Oracle 侧已停用（VALID_FLAG!=1）或删除的词条从镜像
+        # 移除——只删本类别的、且本次拉到了全量数据（limit=0）才清理，
+        # 试跑模式（limit>0）删了会把没拉到的词误伤。
+        if not limit:
+            incoming_names = {str(name or "").strip() for _code, name in rows}
+            stale_ids = [
+                existing_ids[(name, cat)]
+                for (name, cat) in existing_ids
+                if cat == category and name not in incoming_names
+            ]
+            for i in range(0, len(stale_ids), 5000):
+                chunk = stale_ids[i : i + 5000]
+                conn.executemany(
+                    "DELETE FROM nlp_lexicon_terms WHERE id = ?",
+                    [(sid,) for sid in chunk],
+                )
     # 字典变更后强制下一次匹配时重建自动机。
     matcher = _get_matcher(db)
     matcher._built_rows = -1
