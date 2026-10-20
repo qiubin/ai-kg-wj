@@ -36,6 +36,7 @@ from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.db.oracle import config_from_mapping, connect as oracle_connect
 from app.services.knowledge_center_service import KnowledgeCenterService
+from app.services.dict_identity import DICT_IDENTITIES_BY_CODE, dict_properties
 from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
@@ -646,14 +647,29 @@ class BusinessSyncService:
                         self._update_neo_node(cur, node, bid, batch_id, operator)
                         updated_nodes += 1
                     else:
-                        bid = self._find_neo_node(cur, node)
-                        if bid is not None:
-                            self._update_neo_node(cur, node, bid, batch_id, operator)
-                            updated_nodes += 1
+                        # 字典锚定优先：dict_term_code 命中标准编码的节点用
+                        # 字典身份查重（一次带索引的等值查询），查不到直接
+                        # 插入——不再按 LABEL+NAME 全表扫描兜底，避免把
+                        # 同一标准实体因名称变体重复建节点。
+                        dict_term_code = str(node.get("dict_term_code") or "").strip()
+                        if dict_term_code:
+                            bid = self._find_neo_node_by_dict(cur, node, dict_term_code)
+                            if bid is not None:
+                                self._update_neo_node(cur, node, bid, batch_id, operator)
+                                updated_nodes += 1
+                            else:
+                                bid = _snowflake.next_id()
+                                self._insert_neo_node(cur, node, bid, batch_id, operator)
+                                inserted_nodes += 1
                         else:
-                            bid = _snowflake.next_id()
-                            self._insert_neo_node(cur, node, bid, batch_id, operator)
-                            inserted_nodes += 1
+                            bid = self._find_neo_node(cur, node)
+                            if bid is not None:
+                                self._update_neo_node(cur, node, bid, batch_id, operator)
+                                updated_nodes += 1
+                            else:
+                                bid = _snowflake.next_id()
+                                self._insert_neo_node(cur, node, bid, batch_id, operator)
+                                inserted_nodes += 1
                     id_map[node["id"]] = bid
                     node_log_entries.append((node["id"], "zycdss.neo4j_node", str(bid)))
                 except Exception as exc:
@@ -887,6 +903,28 @@ class BusinessSyncService:
                 props["spellShort"] = short
         if node.get("code") and not props.get("code"):
             props["code"] = node["code"]
+        # 字典身份：label → TableNameEnum（dictCode/dictTable/dictName/dictNo），
+        # 业务侧按字典身份消费节点（zoe-cdss-dict TableNameEnum 口径）。
+        for key, value in dict_properties(node.get("label") or "").items():
+            props.setdefault(key, value)
+        # AC 匹配结果（kg_nodes 列）优先于 label 推断：dict_code 是匹配到的
+        # 具体字典（如 ICD10_DICT），dict_term_code 是标准编码（如 N18）。
+        dict_code = str(node.get("dict_code") or "").strip()
+        dict_term_code = str(node.get("dict_term_code") or "").strip()
+        if dict_code:
+            identity = DICT_IDENTITIES_BY_CODE.get(dict_code)
+            if identity is not None:
+                for key, value in (
+                    ("dictCode", identity.dict_code),
+                    ("dictTable", identity.table),
+                    ("dictName", identity.name),
+                    ("dictNo", identity.seq),
+                ):
+                    props[key] = value
+            else:
+                props["dictCode"] = dict_code
+        if dict_term_code:
+            props["dictTermCode"] = dict_term_code
         return self.db.json_dumps(props)
 
     def _find_neo_node(self, cur: Any, node: dict[str, Any]) -> int | None:
@@ -894,6 +932,22 @@ class BusinessSyncService:
             "SELECT ID FROM zycdss.neo4j_node WHERE LABEL = :1 AND NAME = :2 AND VALID_FLAG = 1 "
             "AND ROWNUM = 1",
             (node["label"], node["name"]),
+        )
+        found = cur.fetchone()
+        return int(found[0]) if found else None
+
+    def _find_neo_node_by_dict(self, cur: Any, node: dict[str, Any], dict_term_code: str) -> int | None:
+        """Dedup by dictionary identity (dictTermCode in PROPERTIES).
+
+        Avoids the LABEL+NAME fallback for dict-anchored nodes: the same
+        standard entity extracted under name variants (CKD / 慢性肾脏病)
+        resolves to one business node via its standard code.
+        """
+        cur.execute(
+            "SELECT ID FROM zycdss.neo4j_node WHERE LABEL = :1 "
+            "AND JSON_VALUE(PROPERTIES, '$.dictTermCode') = :2 "
+            "AND VALID_FLAG = 1 AND ROWNUM = 1",
+            (node["label"], dict_term_code),
         )
         found = cur.fetchone()
         return int(found[0]) if found else None

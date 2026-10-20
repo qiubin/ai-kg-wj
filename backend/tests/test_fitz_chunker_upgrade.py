@@ -275,12 +275,13 @@ class FitzHeadingGuardTest(unittest.TestCase):
 
             result = FitzEngine(path).parse()
             headings = [b.text for b in result.blocks if b.type == BLOCK_HEADING]
-            texts = [b.text for b in result.blocks]
+            joined = "\n".join(b.text for b in result.blocks if b.type == BLOCK_TEXT)
 
             self.assertIn("1.3.5 过量饮酒", headings)
             for frag in ("75523.2b(27.9a)", "2045.1a", "mmHg", "15%", "tissue", "vera,", "719.e8."):
                 self.assertNotIn(frag, headings, f"{frag} 被误判为标题")
-                self.assertIn(frag, texts, f"{frag} 不应丢失")
+                # 段落合并后碎片不再逐块独立存在，但内容不得丢失。
+                self.assertIn(frag, joined, f"{frag} 不应丢失")
 
     def test_english_numbered_heading_is_kept(self):
         self.assertTrue(FitzEngine._is_numbered_heading("9.Pharmacologic treatment"))

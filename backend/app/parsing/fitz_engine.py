@@ -205,17 +205,98 @@ class FitzEngine(ParseEngine):
                     len(first_line) <= _MAX_HEADING_LEN
                     and self._is_numbered_heading(first_line)
                 )
+            heading_level = 0
+            if is_heading:
+                # 编号深度即层级：1.3.2 → 3 级。无编号的字号型标题 = 1。
+                first_line = text.strip().split("\n", 1)[0]
+                numbering = re.match(r"^(\d+(?:\.\d+)*)", first_line)
+                heading_level = (
+                    min(6, len(numbering.group(1).split("."))) if numbering else 1
+                )
             out.append(
                 ParseBlock(
                     type=BLOCK_HEADING if is_heading else BLOCK_TEXT,
                     text=text.strip(),
                     page_no=page_no,
                     section_title=current_section,
-                    level=1 if is_heading else 0,
+                    level=heading_level,
                     order=order + len(out) + 1,
-                    metadata={"block_id": f"block_{order + len(out) + 1}", "content_type": "heading" if is_heading else "text"},
+                    metadata={"block_id": f"block_{order + len(out) + 1}", "content_type": "heading" if is_heading else "text", "bbox": [round(float(v), 2) for v in (raw.get("bbox") or (0, 0, 0, 0))]},
                 )
             )
+        return self._merge_paragraphs(out)
+
+    @staticmethod
+    def _merge_paragraphs(blocks: list[ParseBlock]) -> list[ParseBlock]:
+        """Merge consecutive text fragments of one paragraph into one block.
+
+        Producers of this PDF split every 1-2 visual lines into separate
+        text blocks (~180/page vs ~20 real paragraphs). Two consecutive
+        TEXT blocks belong to the same paragraph when they share a column
+        (x0 within tolerance), the vertical gap stays within ~1.6 line
+        heights, and the earlier fragment does NOT end a sentence — a
+        sentence-final punctuation mark is the strongest paragraph boundary
+        signal and is never merged across. Headings always break the run.
+        """
+        if len(blocks) < 2:
+            return blocks
+        # bbox 直接取自 block.metadata（_page_blocks 已为每个输出块附带）。
+        out: list[ParseBlock] = []
+
+        run: list[ParseBlock] = []
+
+        def flush() -> None:
+            nonlocal run, run_bbox
+            if not run:
+                return
+            if len(run) == 1:
+                out.append(run[0])
+            else:
+                head = run[0]
+                text = ""
+                for member in run:
+                    part = member.text.strip()
+                    if not part:
+                        continue
+                    # CJK 接排不加空格；Latin 尾词与次行首词之间补一个。
+                    if text and text[-1].isascii() and part[0].isascii():
+                        text += " "
+                    text += part
+                head.text = text
+                out.append(head)
+            run = []
+            run_bbox = None
+
+        for block in blocks:
+            bbox = block.metadata.get("bbox") if isinstance(block.metadata, dict) else None
+            if block.type != BLOCK_TEXT or not bbox:
+                flush()
+                out.append(block)
+                continue
+            if run:
+                prev = run[-1]
+                # 同栏判定用横向重叠（续行常有缩进，x0 不对齐）；页眉页脚
+                # (y 差 > 阈值) 自然被 gap 条件排除。
+                x_overlap = bool(run_bbox) and (
+                    min(run_bbox[2], float(bbox[2])) - max(run_bbox[0], float(bbox[0])) > 8.0
+                )
+                gap = float(bbox[1]) - run_bbox[3] if run_bbox else 999.0
+                line_height = max(6.0, float(bbox[3] - bbox[1]) / max(1, block.text.count("\n") + 1))
+                ends_sentence = bool(_SENTENCE_PUNCT_RE.search(prev.text.strip()[-2:] if prev.text.strip() else "")) or prev.text.strip().endswith(("。", "；", "！", "？", "：", ".", ";", "!", "?", ":", ")"))
+                if x_overlap and gap <= line_height * 1.6 and not ends_sentence:
+                    run.append(block)
+                    if run_bbox:
+                        run_bbox = (
+                            min(run_bbox[0], float(bbox[0])),
+                            min(run_bbox[1], float(bbox[1])),
+                            max(run_bbox[2], float(bbox[2])),
+                            max(run_bbox[3], float(bbox[3])),
+                        )
+                    continue
+                flush()
+            run = [block]
+            run_bbox = tuple(float(v) for v in bbox) if bbox else None
+        flush()
         return out
 
     @staticmethod

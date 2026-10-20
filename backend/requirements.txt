@@ -23,7 +23,15 @@ docling==2.119.0
 # Docling 默认选用 ONNX 布局引擎（比 PyTorch 引擎快 2-4 倍）；缺少该依赖时
 # docling 的 onnxruntime 引擎会在 convert() 阶段才报 "No module named 'onnxruntime'"
 # 导致 PDF 回补失败。钉住 ARM64 CPU 可用的版本。
+# 本地表格结构恢复（table_rec.py）：pdfplumber 有框线表（零模型）；
+# lineless-table-rec = LORE ONNX 无框线/三线表 + rapidocr 单元格识别。
+# 全 ONNX，无 torch/paddle，aarch64 有官方 wheel。
+pdfplumber>=0.11
+lineless-table-rec>=0.1
+rapidocr>=3.0
 onnxruntime==1.29.0
+# 字典 AC 实体链接（dict_matcher.py）：10 万级词条构建 0.1s、30 万字匹配 <100ms
+pyahocorasick>=2.0
 # Oracle rule-source backfill (zycdss.r_rules); imported lazily, only needed when ORACLE_* is configured
 oracledb>=2.5.0
 # 拼音首字母码（k_knowledge.SPELL_CODE / neo4j_node PROPERTIES.spellShort）

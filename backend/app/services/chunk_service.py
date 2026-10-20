@@ -522,7 +522,21 @@ class ChunkService:
                 if not trusted:
                     append_text(text, page_no, block_id)
                     continue
-                flush()
+                # 语义分块：换节不立即 flush —— 段落块已在引擎层合并
+                # （~200-400 字），同一节的后续小标题继续装填至软上限再切。
+                # 不同顶级节（level 1-2）仍是硬边界，防止跨节语义混杂。
+                level = int(block.get("level") or 0)
+                same_section = (
+                    buffer_section
+                    and current_section
+                    and buffer_section == current_section
+                )
+                if (
+                    level <= 2
+                    or len("\n".join(buffer)) > self.settings.chunk_size * 0.6
+                    or not same_section
+                ):
+                    flush()
                 current_section = text
                 append_text(text, page_no, block_id)
                 continue

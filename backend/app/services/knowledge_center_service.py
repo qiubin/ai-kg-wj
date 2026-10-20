@@ -845,6 +845,16 @@ class KnowledgeCenterService:
             for table in ("kg_nodes", "kg_relationships"):
                 conn.execute(f"UPDATE {table} SET status='active' WHERE status IS NULL OR status=''")
 
+            # 字典身份列：抽取期 AC 字典匹配写入标准编码，同步期直接消费
+            #（不再回查业务库）。dict_code = TableNameEnum 枚举名。
+            kg_cols = {row["name"] for row in conn.execute("PRAGMA table_info(kg_nodes)").fetchall()}
+            if "dict_code" not in kg_cols:
+                conn.execute("ALTER TABLE kg_nodes ADD COLUMN dict_code TEXT NOT NULL DEFAULT ''")
+            if "dict_name" not in kg_cols:
+                conn.execute("ALTER TABLE kg_nodes ADD COLUMN dict_name TEXT NOT NULL DEFAULT ''")
+            if "dict_term_code" not in kg_cols:
+                conn.execute("ALTER TABLE kg_nodes ADD COLUMN dict_term_code TEXT NOT NULL DEFAULT ''")
+
             # Review-gate migration: knowledge items and graph nodes gain a
             # review status + quality scoring. Legacy rows stay 'active' so
             # previously approved data keeps working; new extractions land as
@@ -1450,6 +1460,11 @@ class KnowledgeCenterService:
             )
             if info:
                 entity_info[(label, name)] = info
+        # 文档全文供 AC 字典匹配（正文出现频次 = 匹配置信证据）。
+        try:
+            parsed["_document_text"], _doc_title = self._document_text(doc_id)
+        except Exception:
+            parsed["_document_text"] = ""
         return self._persist_graph(
             doc_id,
             parsed,
@@ -2465,6 +2480,8 @@ class KnowledgeCenterService:
     GRAPH_NODE_SYSTEM_PROPS = {
         "id", "code", "name", "entityType", "status", "schema_version",
         "source", "valid_from", "valid_to", "display_name",
+        # 字典链接系统属性：不属于模板属性，不进属性视图/期望列表
+        "dictCode", "dictTermCode", "dictMatchExact", "standardTerm",
     }
 
     # 审核工作台排序：可疑项排前面。信号全部来自已有字段，零额外 LLM 成本。
@@ -3861,6 +3878,25 @@ class KnowledgeCenterService:
         expected_map = self._class_expected_props(node_classes or [])
         entity_info = entity_info or {}
 
+        # 字典实体链接：抽取节点 → 本地字典镜像（AC 自动机，零 LLM）。
+        # 命中结果写入 dict_code/dict_term_code 列和 properties，同步期
+        # 直接消费标准编码，不再回查业务库。
+        dict_matches: dict[str, Any] = {}
+        dict_text = ""
+        try:
+            from app.services.dict_matcher import DictMatcher
+
+            matcher = DictMatcher(self.db)
+            link_targets = [
+                {"id": f"{str(n.get('label',''))}|{str(n.get('name',''))}", "name": str(n.get("name", ""))}
+                for n in (parsed.get("nodes") or [])
+                if str(n.get("name", "")).strip()
+            ]
+            sections = parsed.get("_document_text") or ""
+            dict_text = str(sections)[:400_000]
+            dict_matches = matcher.match_nodes(link_targets, dict_text)
+        except Exception as exc:  # 字典链接是增强，绝不让它失败抽取
+            logger.warning("dict matching skipped: %s", exc)
         # ── graph quality gates (graph-only config; knowledge uses llm_*) ──
         min_node_q = float(self._get_config("graph_min_node_quality", 0.6))
         reject_node_q = float(self._get_config("graph_reject_node_quality", 0.3))
@@ -3989,6 +4025,27 @@ class KnowledgeCenterService:
                 confidence = float(info.get("candidate_score") or 0)
                 source_section = str(info.get("section") or "")
 
+                # 字典链接结果只落专用列（dict_code/dict_term_code）——
+                # properties_json 严格保持模板属性，系统元数据同步时由
+                # BusinessSyncService._node_properties 从列生成。
+                dm = dict_matches.get(f"{label}|{name}")
+                if dm is not None and getattr(dm, "matched", False):
+                    dict_code = dm.dict_code
+                    dict_term_code = dm.term_code
+                    props = dict(props)
+                    # ICD10 命中回填模板的 icd10 属性（为空时）：
+                    # 标准编码归位到模板属性，不再让 icd10 空置。
+                    if (
+                        dm.dict_code == "ICD10_DICT"
+                        and "icd10" in (expected_map.get(label) or [])
+                        and not str(props.get("icd10") or "").strip()
+                        and dm.term_code
+                    ):
+                        props["icd10"] = dm.term_code
+                else:
+                    dict_code = ""
+                    dict_term_code = ""
+
                 existing = conn.execute(
                     "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ?",
                     (doc_id, label, name),
@@ -3997,23 +4054,23 @@ class KnowledgeCenterService:
                     nid = existing["id"]
                     conn.execute(
                         "UPDATE kg_nodes SET properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
-                        "evidence_json = ?, confidence = ?, source_section = ?, updated_at = ? WHERE id = ?",
+                        "evidence_json = ?, confidence = ?, source_section = ?, dict_code = ?, dict_term_code = ?, updated_at = ? WHERE id = ?",
                         (self.db.json_dumps(props), status, quality_score, self.db.json_dumps(quality_flags),
-                         evidence_json, confidence, source_section, now, nid),
+                         evidence_json, confidence, source_section, dict_code, dict_term_code, now, nid),
                     )
                 else:
                     nid = f"kg_node_{uuid.uuid4().hex[:12]}"
                     conn.execute(
                         "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
-                        "quality_score, quality_flags, evidence_json, confidence, source_section, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "quality_score, quality_flags, evidence_json, confidence, source_section, dict_code, dict_term_code, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (nid, doc_id, label, name, "", self.db.json_dumps(props), status,
                          quality_score, self.db.json_dumps(quality_flags),
-                         evidence_json, confidence, source_section, now, now),
+                         evidence_json, confidence, source_section, dict_code, dict_term_code, now, now),
                     )
                 node_map[name] = nid
                 node_status_map[name] = status
-                nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": "",
+                nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": dict_term_code,
                               "properties": props, "status": status,
                               "quality_score": quality_score, "quality_flags": quality_flags})
 

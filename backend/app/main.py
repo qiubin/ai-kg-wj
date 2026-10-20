@@ -17,6 +17,7 @@ from app.api.stats import router as stats_router
 from app.api.sys_config import router as sys_config_router
 from app.api.db_explorer import router as db_explorer_router
 from app.api.ws import router as ws_router
+from app.api.dict import router as dict_router
 from app.core.config import get_settings
 
 logging.basicConfig(
@@ -126,6 +127,7 @@ app.include_router(stats_router, prefix=settings.api_prefix)
 app.include_router(sys_config_router, prefix=settings.api_prefix)
 app.include_router(db_explorer_router, prefix=settings.api_prefix)
 app.include_router(ws_router, prefix=settings.api_prefix)
+app.include_router(dict_router, prefix=settings.api_prefix)
 
 
 # ---------------------------------------------------------------------------

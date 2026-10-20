@@ -603,6 +603,54 @@ export function GraphData() {
       render: (v: string) => <Typography.Text strong style={{ fontSize: 14 }}>{v}</Typography.Text>,
     },
     {
+      title: '编号',
+      width: 140,
+      ellipsis: true,
+      render: (_: unknown, row: unknown) => {
+        // 字典标准编码（Oracle 字典 AC 匹配）优先；模板属性 code/icd10 兜底。
+        const r = row as {
+          dict_term_code?: string;
+          dict_name?: string;
+          dict_code?: string;
+          properties?: Record<string, unknown>;
+        };
+        const propStr = (key: string): string => {
+          const v = r.properties?.[key];
+          return typeof v === 'string' ? v.trim() : '';
+        };
+        const dictCode = typeof r.dict_term_code === 'string' ? r.dict_term_code.trim() : '';
+        const code = dictCode || propStr('code') || propStr('icd10');
+        if (!code) {
+          return <Typography.Text type="secondary" style={{ fontSize: 12 }}>—</Typography.Text>;
+        }
+        const fromDict = Boolean(dictCode);
+        return (
+          <Tooltip
+            title={
+              fromDict
+                ? `字典标准编码（${r.dict_name || r.dict_code || '标准字典'}）`
+                : '模板属性编码（未经字典校验）'
+            }
+          >
+            <Tag
+              bordered={false}
+              style={{
+                borderRadius: 6,
+                fontFamily: 'monospace',
+                fontSize: 12,
+                color: fromDict ? '#0E7490' : '#64748B',
+                background: fromDict ? '#ECFEFF' : '#F1F5F9',
+                border: `1px solid ${fromDict ? '#A5F3FC' : '#E2E8F0'}`,
+                maxWidth: '100%',
+              }}
+            >
+              {code}
+            </Tag>
+          </Tooltip>
+        );
+      },
+    },
+    {
       title: '类别',
       dataIndex: 'label',
       width: 120,
