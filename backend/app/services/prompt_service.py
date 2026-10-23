@@ -527,7 +527,7 @@ class PromptService:
             type_pairs.append(f"检验项目只能归 {lab}")
         if type_pairs:
             rules.append("- " + "，".join(type_pairs))
-        rules.append("- evidence 必须是包含该实体的原文片段（不超过 40 字）")
+        rules.append("- evidence 必须是包含该实体的原文片段（截取包含该实体的完整句子，可多句，不超过 120 字）")
         return "\n".join(rules)
 
     def _build_field_descriptions(

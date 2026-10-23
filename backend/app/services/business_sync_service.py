@@ -602,6 +602,8 @@ class BusinessSyncService:
         node_log = self._load_sync_log("kg_node", [n["id"] for n in nodes])
         rel_log = self._load_sync_log("kg_relationship", [r["id"] for r in rels])
         batch_id = str(uuid.uuid4())
+        # doc_id -> 文档标题（溯源 source.doc 脱水用，一次批量预载）
+        doc_titles = self._load_doc_titles([n.get("doc_id") for n in nodes if n.get("doc_id")])
         # local node id -> label（关系端点标签用，一次性预加载）
         label_map = {n["id"]: n["label"] for n in nodes}
 
@@ -644,7 +646,7 @@ class BusinessSyncService:
                     known = node_log.get(node["id"])
                     if known:
                         bid = int(known)
-                        self._update_neo_node(cur, node, bid, batch_id, operator)
+                        self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
                         updated_nodes += 1
                     else:
                         # 字典锚定优先：dict_term_code 命中标准编码的节点用
@@ -655,20 +657,20 @@ class BusinessSyncService:
                         if dict_term_code:
                             bid = self._find_neo_node_by_dict(cur, node, dict_term_code)
                             if bid is not None:
-                                self._update_neo_node(cur, node, bid, batch_id, operator)
+                                self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
                                 updated_nodes += 1
                             else:
                                 bid = _snowflake.next_id()
-                                self._insert_neo_node(cur, node, bid, batch_id, operator)
+                                self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles)
                                 inserted_nodes += 1
                         else:
                             bid = self._find_neo_node(cur, node)
                             if bid is not None:
-                                self._update_neo_node(cur, node, bid, batch_id, operator)
+                                self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
                                 updated_nodes += 1
                             else:
                                 bid = _snowflake.next_id()
-                                self._insert_neo_node(cur, node, bid, batch_id, operator)
+                                self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles)
                                 inserted_nodes += 1
                     id_map[node["id"]] = bid
                     node_log_entries.append((node["id"], "zycdss.neo4j_node", str(bid)))
@@ -688,16 +690,16 @@ class BusinessSyncService:
                     known = rel_log.get(rel["id"])
                     if known:
                         rid = int(known)
-                        self._update_neo_rel(cur, rel, rid, start_bid, end_bid, endpoints, batch_id, operator)
+                        self._update_neo_rel(cur, rel, rid, start_bid, end_bid, endpoints, batch_id, operator, doc_titles)
                         updated_rels += 1
                     else:
                         rid = self._find_neo_rel(cur, rel, start_bid, end_bid)
                         if rid is not None:
-                            self._update_neo_rel(cur, rel, rid, start_bid, end_bid, endpoints, batch_id, operator)
+                            self._update_neo_rel(cur, rel, rid, start_bid, end_bid, endpoints, batch_id, operator, doc_titles)
                             updated_rels += 1
                         else:
                             rid = _snowflake.next_id()
-                            self._insert_neo_rel(cur, rel, rid, start_bid, end_bid, endpoints, batch_id, operator)
+                            self._insert_neo_rel(cur, rel, rid, start_bid, end_bid, endpoints, batch_id, operator, doc_titles)
                             inserted_rels += 1
                     rel_log_entries.append((rel["id"], "zycdss.neo4j_relationship", str(rid)))
                 except Exception as exc:
@@ -892,7 +894,69 @@ class BusinessSyncService:
                     rels.append(rel)
                 return nodes, rels
 
-    def _node_properties(self, node: dict[str, Any]) -> str:
+    def _load_doc_titles(self, doc_ids: list[str]) -> dict[str, str]:
+        """Batch-load doc_id -> title (source.doc dehydration)."""
+        unique = list(dict.fromkeys(doc_ids))
+        if not unique:
+            return {}
+        placeholders = ",".join("?" * len(unique))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, title, filename FROM documents WHERE id IN ({placeholders})",
+                unique,
+            ).fetchall()
+        return {r["id"]: str(r["title"] or r["filename"] or r["id"]) for r in rows}
+
+    @staticmethod
+    def _node_source_evidence(node: dict[str, Any], doc_title: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Dehydrate local evidence_json into self-contained source/evidence.
+
+        Business DB consumers cannot resolve chunk_index/char offsets (no
+        chunks table on their side), so only the verbatim quote + page +
+        section survive. Legacy list-format evidence degrades to mention
+        only; unaligned (paraphrased) properties simply have no entry —
+        absence IS the "no textual basis" signal.
+        """
+        source: dict[str, Any] = {"doc": doc_title}
+        evidence: dict[str, Any] = {}
+        raw: Any = None
+        try:
+            raw = json.loads(node.get("evidence_json") or "")
+        except (json.JSONDecodeError, TypeError):
+            raw = None
+
+        mention: dict[str, Any] = {}
+        prop_spans: dict[str, Any] = {}
+        if isinstance(raw, dict):
+            m = raw.get("mention") or {}
+            if isinstance(m, dict) and str(m.get("quote") or "").strip():
+                mention = {
+                    "quote": str(m["quote"])[:200],
+                    **({"page": int(m["page_no"])} if m.get("page_no") else {}),
+                    **({"section": str(m["section"])} if str(m.get("section") or "").strip() else {}),
+                }
+            spans = raw.get("properties") or {}
+            if isinstance(spans, dict):
+                for pid, span in spans.items():
+                    if not isinstance(span, dict) or not str(span.get("quote") or "").strip():
+                        continue
+                    entry: dict[str, Any] = {"quote": str(span["quote"])[:200]}
+                    if span.get("page_no"):
+                        entry["page"] = int(span["page_no"])
+                    if str(span.get("section_title") or "").strip():
+                        entry["section"] = str(span["section_title"])
+                    evidence[str(pid)] = entry
+        elif isinstance(raw, list) and raw:
+            # 旧格式 [\"...\"]：实体识别引句，无页码。
+            first = str(raw[0] or "").strip()
+            if first:
+                mention = {"quote": first[:200]}
+
+        if mention:
+            source.update({k: v for k, v in mention.items() if k != "quote"})
+            evidence["_mention"] = mention
+        return source, evidence
+    def _node_properties(self, node: dict[str, Any], doc_titles: dict[str, str] | None = None) -> str:
         props = self.db.json_loads(node.get("properties_json"), {}) or {}
         if not isinstance(props, dict):
             props = {}
@@ -925,6 +989,15 @@ class BusinessSyncService:
                 props["dictCode"] = dict_code
         if dict_term_code:
             props["dictTermCode"] = dict_term_code
+        # 溯源脱水：本地 chunk 级 evidence_json -> 自包含 source/evidence
+        # （引句+页码+章节；业务库无法反查 chunk_index/offset，全部丢弃）。
+        doc_titles = doc_titles or {}
+        doc_title = doc_titles.get(str(node.get("doc_id") or "")) or ""
+        source, evidence = self._node_source_evidence(node, doc_title)
+        if source.get("doc"):
+            props["source"] = source
+        if evidence:
+            props["evidence"] = evidence
         return self.db.json_dumps(props)
 
     def _find_neo_node(self, cur: Any, node: dict[str, Any]) -> int | None:
@@ -952,22 +1025,66 @@ class BusinessSyncService:
         found = cur.fetchone()
         return int(found[0]) if found else None
 
-    def _insert_neo_node(self, cur: Any, node: dict[str, Any], bid: int, batch_id: str, operator: str) -> None:
+    def _insert_neo_node(
+        self, cur: Any, node: dict[str, Any], bid: int, batch_id: str, operator: str,
+        doc_titles: dict[str, str] | None = None,
+    ) -> None:
         cur.execute(
             "INSERT INTO zycdss.neo4j_node "
             "(ID, LABEL, NAME, PROPERTIES, AUDIT_FLAG, AUDIT_OPERATOR, VERSION, "
             " SYNC_STATUS, VALID_FLAG, CREATE_TIME, CREATE_OPERATOR, BATCH_ID, CLASS_CODE) "
             "VALUES (:1, :2, :3, :4, 0, :5, 'MANUAL', 1, 1, SYSDATE, :6, :7, 'MANUAL')",
-            (bid, node["label"], node["name"], self._node_properties(node), operator, operator, batch_id),
+            (bid, node["label"], node["name"], self._node_properties(node, doc_titles), operator, operator, batch_id),
         )
 
-    def _update_neo_node(self, cur: Any, node: dict[str, Any], bid: int, batch_id: str, operator: str) -> None:
+    def _update_neo_node(
+        self, cur: Any, node: dict[str, Any], bid: int, batch_id: str, operator: str,
+        doc_titles: dict[str, str] | None = None,
+    ) -> None:
         cur.execute(
             "UPDATE zycdss.neo4j_node SET LABEL = :1, NAME = :2, PROPERTIES = :3, "
             "SYNC_STATUS = 1, VALID_FLAG = 1, BATCH_ID = :4, MODIFY_TIME = SYSDATE, "
             "MODIFY_OPERATOR = :5 WHERE ID = :6",
-            (node["label"], node["name"], self._node_properties(node), batch_id, operator, bid),
+            (node["label"], node["name"], self._node_properties(node, doc_titles), batch_id, operator, bid),
         )
+
+    @staticmethod
+    def _rel_properties(rel: dict[str, Any], doc_titles: dict[str, str] | None = None) -> str:
+        """Relationship PROPERTIES with dehydrated source/evidence appended.
+
+        Local evidence_json (dict with quote/page/section, or legacy list)
+        becomes a self-contained quote; doc_id resolves to the document title.
+        """
+        props = json.loads(rel.get("properties_json") or "{}")
+        if not isinstance(props, dict):
+            props = {}
+        doc_titles = doc_titles or {}
+        doc_title = doc_titles.get(str(rel.get("doc_id") or "")) or ""
+        source: dict[str, Any] = {"doc": doc_title} if doc_title else {}
+        evidence: dict[str, Any] = {}
+        try:
+            raw = json.loads(rel.get("evidence_json") or "")
+        except (json.JSONDecodeError, TypeError):
+            raw = None
+        if isinstance(raw, dict):
+            quote = str(raw.get("quote") or "").strip()
+            if quote:
+                evidence = {"quote": quote[:200]}
+                if raw.get("page_no"):
+                    evidence["page"] = int(raw["page_no"])
+                    source["page"] = int(raw["page_no"])
+                if str(raw.get("section_title") or "").strip():
+                    evidence["section"] = str(raw["section_title"])
+                    source["section"] = str(raw["section_title"])
+        elif isinstance(raw, list) and raw:
+            first = str(raw[0] or "").strip()
+            if first:
+                evidence = {"quote": first[:200]}
+        if source:
+            props["source"] = source
+        if evidence:
+            props["evidence"] = evidence
+        return json.dumps(props, ensure_ascii=False)
 
     def _find_neo_rel(self, cur: Any, rel: dict[str, Any], start_bid: int, end_bid: int) -> int | None:
         cur.execute(
@@ -982,6 +1099,7 @@ class BusinessSyncService:
     def _insert_neo_rel(
         self, cur: Any, rel: dict[str, Any], rid: int, start_bid: int, end_bid: int,
         endpoints: tuple[str, str, str, str], batch_id: str, operator: str,
+        doc_titles: dict[str, str] | None = None,
     ) -> None:
         start_label, start_name, end_label, end_name = endpoints
         rel_cn_name = resolve_relation_cn_name(rel.get("relation_name"), rel.get("relation_type"))
@@ -994,7 +1112,7 @@ class BusinessSyncService:
             " SYSDATE, :11, :12)",
             (
                 rid, rel["relation_type"], rel_cn_name,
-                rel.get("properties_json") or "{}", start_bid, start_label, start_name,
+                self._rel_properties(rel, doc_titles), start_bid, start_label, start_name,
                 end_bid, end_label, end_name, operator, batch_id,
             ),
         )
@@ -1002,6 +1120,7 @@ class BusinessSyncService:
     def _update_neo_rel(
         self, cur: Any, rel: dict[str, Any], rid: int, start_bid: int, end_bid: int,
         endpoints: tuple[str, str, str, str], batch_id: str, operator: str,
+        doc_titles: dict[str, str] | None = None,
     ) -> None:
         start_label, start_name, end_label, end_name = endpoints
         rel_cn_name = resolve_relation_cn_name(rel.get("relation_name"), rel.get("relation_type"))
@@ -1012,7 +1131,7 @@ class BusinessSyncService:
             "MODIFY_TIME = SYSDATE, MODIFY_OPERATOR = :11 WHERE ID = :12",
             (
                 rel["relation_type"], rel_cn_name,
-                rel.get("properties_json") or "{}", start_bid, start_label, start_name,
+                self._rel_properties(rel, doc_titles), start_bid, start_label, start_name,
                 end_bid, end_label, end_name, batch_id, operator, rid,
             ),
         )

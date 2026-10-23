@@ -301,3 +301,10 @@ class EvidenceAligner:
             if match is not None and (best is None or match.score > best.score):
                 best = match
         return best
+
+    def chunk_at(self, chunk_index: int) -> dict[str, Any] | None:
+        """The raw chunk dict for a located span (sentence expansion use)."""
+        for pos, chunk in enumerate(self._chunks):
+            if int(chunk.get("chunk_index") or pos) == chunk_index:
+                return chunk
+        return None

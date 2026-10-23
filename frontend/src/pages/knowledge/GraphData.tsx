@@ -53,7 +53,7 @@ import {
   GraphSyncResult,
   KnowledgeTemplate,
 } from '../../api/knowledge';
-import { listDocuments } from '../../api/documents';
+import { getChunks, listDocuments } from '../../api/documents';
 import type { DocumentItem } from '../../types';
 
 /** 从 axios/Error 里取出可读消息（外部输入，逐层取窄类型）。 */
@@ -167,6 +167,48 @@ export function GraphData() {
   const [savingDrawer, setSavingDrawer] = useState(false);
   const [editingRelId, setEditingRelId] = useState<string | null>(null);
   const [editingRelName, setEditingRelName] = useState<string>('');
+  // 溯源原文查看（RAG 式）：doc chunks + 当前证据 chunk 前后文 + 引句高亮
+  const [sourceView, setSourceView] = useState<{
+    open: boolean;
+    loading: boolean;
+    docId: string;
+    chunkIndex?: number;
+    quote: string;
+    page?: number;
+    section?: string;
+    context: { chunk_index: number; content: string; page_no?: number | null; section_title?: string | null }[];
+  }>({ open: false, loading: false, docId: '', quote: '', context: [] });
+
+  const openSourceView = async (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => {
+    setSourceView({ open: true, loading: true, docId, chunkIndex, quote, page, section, context: [] });
+    try {
+      const allChunks = await getChunks(docId);
+      const idx = allChunks.findIndex(c => c.chunk_index === chunkIndex);
+      // 命中 chunk 居中，前后各 1 个作上下文；找不到（chunk 已重建或存量
+      // mention 无 chunk_index）就按首个内容包含引句的 chunk 兜底，并把
+      // 实际锚点回写 chunkIndex，让 Modal 的锚点样式与高亮正常生效。
+      const norm = (s: string) => s.replace(/\s+/g, '');
+      const probe = quote ? norm(quote).slice(0, 30) : '';
+      const anchor = idx >= 0 ? idx : allChunks.findIndex(c => probe && norm(c.content).includes(probe));
+      const effective = anchor >= 0 ? allChunks[anchor].chunk_index : undefined;
+      let start = Math.max(0, (anchor >= 0 ? anchor : 0) - 2);
+      let end = Math.min(allChunks.length, (anchor >= 0 ? anchor : 0) + 3);
+      if (anchor >= 0) {
+        const anchorSection = allChunks[anchor].section_title;
+        let s = anchor;
+        while (s > 0 && allChunks[s - 1].section_title === anchorSection && (anchor - (s - 1)) < 4) s -= 1;
+        let e = anchor;
+        while (e + 1 < allChunks.length && allChunks[e + 1].section_title === anchorSection && ((e + 1) - anchor) < 3) e += 1;
+        start = Math.max(0, Math.min(start, s));
+        end = Math.min(allChunks.length, Math.max(end, e + 1));
+      }
+      setSourceView(prev => ({ ...prev, loading: false, chunkIndex: effective, context: allChunks.slice(start, end).map(c => ({
+        chunk_index: c.chunk_index, content: c.content, page_no: c.page_no, section_title: c.section_title,
+      })) }));
+    } catch {
+      setSourceView(prev => ({ ...prev, loading: false, context: [] }));
+    }
+  };
   const [drawerForm] = Form.useForm();
   const [newRelForm] = Form.useForm();
 
@@ -664,7 +706,84 @@ export function GraphData() {
       render: (v: string) => <CatPill value={v || ''} labelMap={labelToNameMap} />,
     },
     {
-      title: '质量分',
+      title: (
+        <Tooltip title={<div style={{ fontSize: 12, lineHeight: 1.8 }}><div><b>溯源：这些信息是从原文哪里抄来的？</b></div><div>系统把每个属性值拿回原文逐字找——<b>找得到</b> = 照抄原文某句话；<b>找不到</b> = AI 整理归纳的（多数是正常的规范化改写，也可能有错），机器分不出哪种，标出来请人把关。</div><div>「证据 x/y」= y 个已填属性中 x 个能在原文找到原句。绿 = 照抄原文；黄/红 = 整理归纳的多，建议抽查。</div></div>}>
+          <span>溯源 ℹ️</span>
+        </Tooltip>
+      ),
+      width: 130,
+      render: (_: unknown, r: { evidence_json?: string; properties?: Record<string, unknown>; doc_id: string }) => {
+        // 属性证据覆盖：已对齐属性数 / 已填充属性数。无属性且无实体
+        // 出处显示 —；有属性显示「证据 x/y」胶囊；点击跳实体出处原文。
+        let evDoc: { mention?: { quote?: string; page_no?: number; section?: string; chunk_index?: number }; properties?: Record<string, unknown> } = {};
+        try {
+          const parsed: unknown = JSON.parse(r.evidence_json || '');
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            evDoc = parsed as typeof evDoc;
+          }
+        } catch { evDoc = {}; }
+        const filled = Object.values(r.properties || {}).filter(v => String(v ?? '').trim()).length;
+        const grounded = evDoc.properties ? Object.keys(evDoc.properties).length : 0;
+        const mention = evDoc.mention;
+        const mentionQuote = typeof mention?.quote === 'string' ? mention.quote : '';
+        const hasMention = mentionQuote.trim().length > 0;
+        if (filled === 0) {
+          return hasMention ? (
+            <Tooltip title={<div style={{ fontSize: 12 }}>无属性，仅实体出处；点击查看原文<div style={{ opacity: 0.7, marginTop: 2 }}>{mentionQuote.slice(0, 40)}</div></div>}>
+              <span
+                role="button"
+                tabIndex={0}
+                style={{ cursor: 'pointer' }}
+                onClick={() => openSourceView(
+                  r.doc_id,
+                  typeof mention?.chunk_index === 'number' ? mention.chunk_index : undefined,
+                  mentionQuote,
+                  typeof mention?.page_no === 'number' ? mention.page_no : undefined,
+                  typeof mention?.section === 'string' ? mention.section : undefined,
+                )}
+              >
+                <FileTextOutlined style={{ color: '#0E7490', fontSize: 14 }} />
+              </span>
+            </Tooltip>
+          ) : <Typography.Text type="secondary" style={{ fontSize: 12 }}>—</Typography.Text>;
+        }
+        const ratio = grounded / filled;
+        const color = ratio >= 0.99 ? '#10B981' : ratio >= 0.5 ? '#F59E0B' : '#EF4444';
+        return (
+          <Tooltip title={
+            <div style={{ fontSize: 12 }}>
+              <div>已填 {filled} 个属性：{grounded} 个照抄原文{filled - grounded > 0 ? `，${filled - grounded} 个是 AI 整理归纳的（建议点开原文核对是否正确）` : '，全部照抄原文'}</div>
+              {hasMention && <div style={{ marginTop: 2 }}>实体出处：{mentionQuote.slice(0, 40)}…</div>}
+              <div style={{ opacity: 0.7, marginTop: 2 }}>点击查看原文</div>
+            </div>
+          }>
+            <span
+              role="button"
+              tabIndex={0}
+              onClick={() => hasMention && openSourceView(
+                r.doc_id,
+                typeof mention?.chunk_index === 'number' ? mention.chunk_index : undefined,
+                mentionQuote,
+                typeof mention?.page_no === 'number' ? mention.page_no : undefined,
+                typeof mention?.section === 'string' ? mention.section : undefined,
+              )}
+              style={{ cursor: hasMention ? 'pointer' : 'default' }}
+            >
+              <Tag bordered={false} style={{ borderRadius: 99, color, borderColor: color, fontWeight: 600, fontSize: 11, marginInlineEnd: 0 }}>
+                证据 {grounded}/{filled}
+              </Tag>
+              {hasMention && <FileTextOutlined style={{ color: '#0E7490', fontSize: 13, marginLeft: 4 }} />}
+            </span>
+          </Tooltip>
+        );
+      },
+    },
+    {
+      title: (
+        <Tooltip title={<div style={{ fontSize: 12, lineHeight: 1.8 }}><div><b>质量分：这个节点的资料填得全不全？</b></div><div>只看「填没填」，不看「对不对」——对不对看左边的溯源列。</div><div>· 疾病节点：挂的关系条数占大头（0 条=不及格 / 1 条=50 分起步 / 2 条=满分 70），加上属性填充率（最多 30 分）</div><div>· 其他节点（症状/药品/检查等）：属性填了几个就算几分，填满 = 100%</div><div>分低 = 资料残缺，补属性或挂关系后会自动重算。</div></div>}>
+          <span>质量分 ℹ️</span>
+        </Tooltip>
+      ),
       width: 115,
       sorter: (a: any, b: any) => storedScore(a) - storedScore(b),
       render: (_: any, r: any) => {
@@ -1079,59 +1198,132 @@ export function GraphData() {
                         </Typography.Title>
                       </div>
 
-                      <Form.List name="properties">
-                        {(fields, { add, remove }) => (
+                      {(() => {
+                        // 溯源数据：evidence_json 结构化格式（dict）带 properties
+                        // spans；旧格式（list）或缺失时属性无依据标记。JSON 来自
+                        // 本地库 evidence_json 列，parse 后按已知形状一次断言。
+                        interface EvidenceSpan { quote?: string; page_no?: number; section_title?: string; section?: string; score?: number; chunk_index?: number; }
+                        interface EvidenceDoc { mention?: EvidenceSpan; properties?: Record<string, EvidenceSpan>; }
+                        let evDoc: EvidenceDoc = {};
+                        try {
+                          const parsed: unknown = JSON.parse(selectedNode.evidence_json || '');
+                          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                            evDoc = parsed as EvidenceDoc;
+                          }
+                        } catch { evDoc = {}; }
+                        const propSpans = evDoc.properties || {};
+                        const mention = evDoc.mention;
+                        const spanQuote = (s: EvidenceSpan | undefined): string => (typeof s?.quote === 'string' ? s.quote : '');
+                        const spanPage = (s: EvidenceSpan | undefined): number | undefined => (typeof s?.page_no === 'number' ? s.page_no : undefined);
+                        const spanSection = (s: EvidenceSpan | undefined): string => (typeof s?.section_title === 'string' ? s.section_title : '');
+                        const spanScore = (s: EvidenceSpan | undefined): number => (typeof s?.score === 'number' ? s.score : 0);
+                        const mentionSection = typeof mention?.section === 'string' ? mention.section : '';
+                        const mentionQuote = spanQuote(mention);
+                        return (
                           <>
-                            {fields.map(({ key, name, ...restField }) => (
-                              <div
-                                key={key}
-                                style={{
-                                  display: 'flex',
-                                  gap: 12,
-                                  marginBottom: 12,
-                                  alignItems: 'center',
-                                  background: '#F8FAFC',
-                                  padding: '10px 14px',
-                                  borderRadius: 8,
-                                  border: '1px solid #E2E8F0',
-                                }}
-                              >
-                                <Form.Item
-                                  {...restField}
-                                  name={[name, 'key']}
-                                  rules={[{ required: true, message: '属性名必填' }]}
-                                  style={{ width: '35%', marginBottom: 0 }}
-                                >
-                                  <Input placeholder="属性名 (Key)" style={{ borderRadius: 6, fontSize: 13 }} />
-                                </Form.Item>
-                                <Form.Item
-                                  {...restField}
-                                  name={[name, 'value']}
-                                  style={{ flex: 1, marginBottom: 0 }}
-                                >
-                                  <Input.TextArea autoSize={{ minRows: 1, maxRows: 3 }} placeholder="属性值 (Value)" style={{ borderRadius: 6, fontSize: 13 }} />
-                                </Form.Item>
-                                <Button
-                                  type="text"
-                                  danger
-                                  icon={<DeleteOutlined />}
-                                  onClick={() => remove(name)}
-                                  style={{ padding: '4px 8px' }}
-                                />
+                            {mentionQuote && (
+                              <div style={{ background: '#F0FDFA', border: '1px solid #CCFBF1', borderRadius: 8, padding: '8px 14px', marginBottom: 12, fontSize: 13 }}>
+                                <Space size={6} wrap style={{ justifyContent: 'space-between', width: '100%' }}>
+                                  <Space size={6} wrap>
+                                    <Typography.Text type="secondary">实体出处：</Typography.Text>
+                                    {spanPage(mention) ? <Tag bordered={false} color="cyan" style={{ borderRadius: 99 }}>第 {spanPage(mention)} 页</Tag> : null}
+                                    {mentionSection ? <Tag bordered={false} style={{ borderRadius: 99 }}>{mentionSection}</Tag> : null}
+                                  </Space>
+                                </Space>
+                                <Typography.Paragraph style={{ margin: '6px 0 0', color: '#0F172A' }} ellipsis={{ rows: 6, expandable: true, symbol: '展开' }}>
+                                  {mentionQuote}
+                                </Typography.Paragraph>
                               </div>
-                            ))}
-                            <Button
-                              type="dashed"
-                              onClick={() => add()}
-                              block
-                              icon={<PlusOutlined />}
-                              style={{ borderRadius: 8, marginTop: 6 }}
-                            >
-                              添加自定义属性
-                            </Button>
+                            )}
+                            <Form.List name="properties">
+                              {(fields, { add, remove }) => (
+                                <>
+                                  {fields.map(({ key, name, ...restField }) => {
+                                    const propKey = drawerForm.getFieldValue(['properties', name, 'key']);
+                                    const span = propSpans[propKey];
+                                    return (
+                                      <div
+                                        key={key}
+                                        style={{
+                                          display: 'flex',
+                                          gap: 12,
+                                          marginBottom: 12,
+                                          alignItems: 'center',
+                                          background: '#F8FAFC',
+                                          padding: '10px 14px',
+                                          borderRadius: 8,
+                                          border: '1px solid #E2E8F0',
+                                        }}
+                                      >
+                                        <Form.Item
+                                          {...restField}
+                                          name={[name, 'key']}
+                                          rules={[{ required: true, message: '属性名必填' }]}
+                                          style={{ width: '35%', marginBottom: 0 }}
+                                        >
+                                          <Input placeholder="属性名 (Key)" style={{ borderRadius: 6, fontSize: 13 }} />
+                                        </Form.Item>
+                                        <Form.Item
+                                          {...restField}
+                                          name={[name, 'value']}
+                                          style={{ flex: 1, marginBottom: 0 }}
+                                        >
+                                          <Input.TextArea autoSize={{ minRows: 1, maxRows: 3 }} placeholder="属性值 (Value)" style={{ borderRadius: 6, fontSize: 13 }} />
+                                        </Form.Item>
+                                        {String(drawerForm.getFieldValue(['properties', name, 'value']) ?? '').trim() ? (
+                                          span ? (
+                                            <Tooltip title={
+                                              <div>
+                                                <div style={{ marginBottom: 4 }}>原文依据{spanPage(span) ? `（第 ${spanPage(span)} 页${spanSection(span) ? ` · ${spanSection(span)}` : ''}）` : ''}：</div>
+                                                <div style={{ maxWidth: 360, whiteSpace: 'pre-wrap' }}>{spanQuote(span)}</div>
+                                                <div style={{ marginTop: 4, opacity: 0.7 }}>对齐度 {(spanScore(span) * 100).toFixed(0)}% · 点击图标查看原文上下文</div>
+                                              </div>
+                                            }>
+                                              <Button
+                                                type="text"
+                                                size="small"
+                                                icon={<FileTextOutlined style={{ color: '#0E7490' }} />}
+                                                style={{ padding: '4px 6px' }}
+                                                onClick={() => openSourceView(
+                                                  selectedNode.doc_id,
+                                                  typeof span?.chunk_index === 'number' ? span.chunk_index : undefined,
+                                                  spanQuote(span),
+                                                  spanPage(span),
+                                                  spanSection(span),
+                                                )}
+                                              />
+                                            </Tooltip>
+                                          ) : (
+                                            <Tooltip title="无原文依据：模型改写或人工新增，建议人工核实">
+                                              <Button type="text" size="small" icon={<ExclamationCircleOutlined style={{ color: '#D97706' }} />} style={{ padding: '4px 6px' }} />
+                                            </Tooltip>
+                                          )
+                                        ) : null}
+                                        <Button
+                                          type="text"
+                                          danger
+                                          icon={<DeleteOutlined />}
+                                          onClick={() => remove(name)}
+                                          style={{ padding: '4px 8px' }}
+                                        />
+                                      </div>
+                                    );
+                                  })}
+                                  <Button
+                                    type="dashed"
+                                    onClick={() => add()}
+                                    block
+                                    icon={<PlusOutlined />}
+                                    style={{ borderRadius: 8, marginTop: 6 }}
+                                  >
+                                    添加自定义属性
+                                  </Button>
+                                </>
+                              )}
+                            </Form.List>
                           </>
-                        )}
-                      </Form.List>
+                        );
+                      })()}
                     </Form>
                   </div>
                 ),
@@ -1161,6 +1353,24 @@ export function GraphData() {
                           const otherCat = otherNode?.label || '';
                           const currentNodeName = selectedNode?.name || '';
                           const isEditing = editingRelId === r.id;
+                          // 关系证据：新格式 dict {quote,page_no,section_title}，
+                          // 旧格式 list [quote]。显示在关系行下方。
+                          let relEvidence: { quote: string; page?: number; section?: string } | null = null;
+                          try {
+                            const parsedRel: unknown = JSON.parse(r.evidence_json || '');
+                            if (parsedRel && typeof parsedRel === 'object' && !Array.isArray(parsedRel)) {
+                              const doc = parsedRel as { quote?: unknown; page_no?: unknown; section_title?: unknown };
+                              if (typeof doc.quote === 'string' && doc.quote.trim()) {
+                                relEvidence = {
+                                  quote: doc.quote,
+                                  page: typeof doc.page_no === 'number' ? doc.page_no : undefined,
+                                  section: typeof doc.section_title === 'string' ? doc.section_title : undefined,
+                                };
+                              }
+                            } else if (Array.isArray(parsedRel) && typeof parsedRel[0] === 'string' && parsedRel[0].trim()) {
+                              relEvidence = { quote: parsedRel[0] };
+                            }
+                          } catch { relEvidence = null; }
 
                           return (
                             <div
@@ -1254,6 +1464,18 @@ export function GraphData() {
                                   </Popconfirm>
                                 </Space>
                               </div>
+                          {relEvidence?.quote && (
+                            <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed #E2E8F0' }}>
+                              <Space size={6} wrap align="start">
+                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>依据：</Typography.Text>
+                                {relEvidence.page ? <Tag bordered={false} color="cyan" style={{ borderRadius: 99, fontSize: 11 }}>第 {relEvidence.page} 页</Tag> : null}
+                                {relEvidence.section ? <Tag bordered={false} style={{ borderRadius: 99, fontSize: 11 }}>{relEvidence.section}</Tag> : null}
+                              </Space>
+                              <Typography.Paragraph style={{ margin: '4px 0 0', fontSize: 12, color: '#475569' }} ellipsis={{ rows: 5, expandable: true, symbol: '展开' }}>
+                                {relEvidence.quote}
+                              </Typography.Paragraph>
+                            </div>
+                          )}
                             </div>
                           );
                         })}
@@ -1307,6 +1529,82 @@ export function GraphData() {
           />
         )}
       </Drawer>
+
+      {/* 溯源原文查看（RAG 式）：证据 chunk 前后文 + 引句高亮 */}
+      <Modal
+        open={sourceView.open}
+        onCancel={() => setSourceView(prev => ({ ...prev, open: false }))}
+        footer={null}
+        width={720}
+        title={
+          <Space size={8}>
+            <FileTextOutlined style={{ color: '#0E7490' }} />
+            <span>溯源原文</span>
+            {sourceView.page ? <Tag bordered={false} color="cyan" style={{ borderRadius: 99 }}>第 {sourceView.page} 页</Tag> : null}
+            {sourceView.section ? <Tag bordered={false} style={{ borderRadius: 99 }}>{sourceView.section}</Tag> : null}
+          </Space>
+        }
+      >
+        {sourceView.loading ? (
+          <div style={{ padding: 32, textAlign: 'center', color: '#94A3B8' }}>加载原文中…</div>
+        ) : sourceView.context.length === 0 ? (
+          <Empty description="未找到原文切片（文档可能已重新解析，请重新抽取）" />
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {sourceView.context.map(chunk => {
+              const isAnchor = chunk.chunk_index === sourceView.chunkIndex;
+              return (
+                <div
+                  key={chunk.chunk_index}
+                  style={{
+                    background: isAnchor ? '#F0FDFA' : '#F8FAFC',
+                    border: `1px solid ${isAnchor ? '#99F6E4' : '#E2E8F0'}`,
+                    borderRadius: 8,
+                    padding: '10px 14px',
+                  }}
+                >
+                  <Space size={6} wrap style={{ marginBottom: 4 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      {isAnchor ? '证据所在段落' : '上下文'}
+                    </Typography.Text>
+                    {chunk.page_no ? <Tag bordered={false} style={{ fontSize: 11, borderRadius: 99, padding: '0 6px' }}>第 {chunk.page_no} 页</Tag> : null}
+                    {chunk.section_title ? <Typography.Text type="secondary" style={{ fontSize: 11 }}>{chunk.section_title}</Typography.Text> : null}
+                  </Space>
+                  <div style={{ fontSize: 13, lineHeight: 1.8, color: '#0F172A', whiteSpace: 'pre-wrap' }}>
+                    {(() => {
+                      // 空格归一化定位：解析期 chunk 与证据 quote 的空白差异
+                      // （换行/全半角空格）会让裸 indexOf 落空；归一化后按
+                      // 首段定位，再把归一化偏移映射回原文区间高亮。
+                      if (!sourceView.quote) return chunk.content;
+                      const norm = (s: string) => s.replace(/\s+/g, '');
+                      const contentN = norm(chunk.content);
+                      const quoteN = norm(sourceView.quote);
+                      const probe = quoteN.slice(0, Math.min(30, quoteN.length));
+                      const posN = contentN.indexOf(probe);
+                      if (posN < 0) return chunk.content;
+                      let count = -1, start = -1, end = -1;
+                      for (let i = 0; i < chunk.content.length; i++) {
+                        if (/\s/.test(chunk.content[i])) continue;
+                        count++;
+                        if (count === posN) start = i;
+                        if (count === posN + quoteN.length - 1) { end = i + 1; break; }
+                      }
+                      if (start < 0 || end < 0) return chunk.content;
+                      return (
+                        <>
+                          {chunk.content.slice(0, start)}
+                          <mark style={{ background: '#FEF08A', padding: '0 2px', borderRadius: 3 }}>{chunk.content.slice(start, end)}</mark>
+                          {chunk.content.slice(end)}
+                        </>
+                      );
+                    })()}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Modal>
 
       {/* 业务库同步结果弹窗 */}
       <Modal

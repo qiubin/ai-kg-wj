@@ -1450,16 +1450,25 @@ class KnowledgeCenterService:
             )
             self._cache_put(cache_key, parsed)
         # Attach identification evidence/section/confidence to merged nodes so
-        # persistence can record provenance.
+        # persistence can record provenance. 缓存命中时从 parsed 内恢复（类级
+        # _graph_entity_info 会被后续文档覆盖），未命中走实时识别结果。
+        cached_info = parsed.pop("_entity_info_cache", None)
         entity_info: dict[tuple[str, str], dict[str, Any]] = {}
-        for node in parsed.get("nodes") or []:
-            label = str(node.get("label", "")).strip()
-            name = str(node.get("name", "")).strip()
-            info = self._graph_entity_info.get((label, name)) or self._graph_entity_info.get(
-                (label, re.sub(r"\s+", "", name))
-            )
-            if info:
-                entity_info[(label, name)] = info
+        if isinstance(cached_info, dict) and cached_info:
+            for key, value in cached_info.items():
+                # 键格式 "label\u0000name"（_llm_extract_graph 快照）
+                label, sep, name = str(key).partition("\u0000")
+                if sep and isinstance(value, dict):
+                    entity_info[(label, name)] = value
+        else:
+            for node in parsed.get("nodes") or []:
+                label = str(node.get("label", "")).strip()
+                name = str(node.get("name", "")).strip()
+                info = self._graph_entity_info.get((label, name)) or self._graph_entity_info.get(
+                    (label, re.sub(r"\s+", "", name))
+                )
+                if info:
+                    entity_info[(label, name)] = info
         # 文档全文供 AC 字典匹配（正文出现频次 = 匹配置信证据）。
         try:
             parsed["_document_text"], _doc_title = self._document_text(doc_id)
@@ -3188,6 +3197,12 @@ class KnowledgeCenterService:
                     )
             except Exception as exc:
                 logger.warning("graph relation candidate step failed (non-fatal): %s", exc)
+        # 识别证据快照进 parsed：外层抽取缓存命中后 _graph_entity_info 已被
+        # 后续文档覆盖，mention 只能从这里恢复（键拼成字符串以进 JSON）。
+        merged["_entity_info_cache"] = {
+            f"{label}\u0000{name}": info
+            for (label, name), info in self._graph_entity_info.items()
+        }
         return merged
 
     def _existing_graph_entities(self, doc_id: str) -> set[tuple[str, str]]:
@@ -3518,6 +3533,9 @@ class KnowledgeCenterService:
         self._graph_entity_info = {
             (c["label"], re.sub(r"\s+", "", c["name"])): c for c in scored
         }
+        # 识别证据随 parsed 一起外层缓存：抽取缓存命中时 _llm_extract_graph
+        # 被跳过、类级 _graph_entity_info 已被后续文档覆盖，mention 会静默
+        # 丢失（线上现象：重抽节点 evidence_json 只剩 dict 条目）。
         return scored
 
     def _entity_evidence_coverage(
@@ -4055,6 +4073,67 @@ class KnowledgeCenterService:
                 "provisional_active": provisional_active,
             })
 
+        # ── 溯源对齐：节点属性值 + 关系证据引句定位回原文 chunks ──
+        # 结构化 evidence_json（mention + properties / quote spans），本地审核
+        # 反查用；同步期由 BusinessSyncService 脱水为自包含 source/evidence。
+        span_aligner = self._build_evidence_aligner(doc_id)
+
+        def _evidence_entry(value: Any) -> dict[str, Any] | None:
+            """One aligned property/evidence record, or None (no source basis)."""
+            if span_aligner is None:
+                return None
+            try:
+                match = span_aligner.locate(str(value or "").strip())
+            except Exception:  # 溯源是增强，绝不让它失败抽取
+                return None
+            if match is None:
+                return None
+            return {
+                "chunk_index": match.chunk_index,
+                "page_no": match.page_no,
+                "section_title": match.section_title,
+                "start": match.start,
+                "end": match.end,
+                "quote": match.quote[:200],
+                "score": match.score,
+                "status": match.status,
+            }
+
+        def _expand_to_sentence(entry: dict[str, Any] | None) -> dict[str, Any] | None:
+            """Extend a short span to its surrounding sentence(s) in the chunk.
+
+            识别期 evidence 常是表格碎片或残句（"单纯夜间高血压 夜间血压"），
+            展示没有可读上下文。按中文句读符（。；：！？\n）向两侧扩到完整
+            句，保持 start/end 与 quote 一致，Modal 高亮与脱水同步受益。
+            """
+            if entry is None or span_aligner is None:
+                return entry
+            try:
+                chunk = span_aligner.chunk_at(entry["chunk_index"])
+            except Exception:
+                return entry
+            if not chunk:
+                return entry
+            text = str(chunk.get("content") or "")
+            start, end = int(entry["start"]), int(entry["end"])
+            if start >= len(text) or end > len(text) or start >= end:
+                return entry
+            breaks = "。；;！!？?\n"
+            s = start
+            while s > 0 and text[s - 1] not in breaks:
+                s -= 1
+            e = end
+            while e < len(text) and text[e] not in breaks:
+                e += 1
+            if e < len(text) and text[e] in "。；;！!？?":
+                e += 1  # 句读符并入引文
+            if e - s <= (end - start):
+                return entry
+            expanded = text[s:e].strip()
+            if not expanded or len(expanded) > 300:
+                return entry
+            return {**entry, "start": s, "end": e, "quote": expanded[:200]}
+
         with self.db.connect() as conn:
             node_status_map: dict[str, str] = {}
             for n in parsed_nodes:
@@ -4129,14 +4208,11 @@ class KnowledgeCenterService:
                     status = "rejected"
                     if "orphan_alias" not in quality_flags:
                         quality_flags.append("orphan_alias")
-                evidence_json = self.db.json_dumps([info.get("evidence")]) if info.get("evidence") else ""
-                confidence = float(info.get("candidate_score") or 0)
-                source_section = str(info.get("section") or "")
-
                 # 字典链接结果只落专用列（dict_code/dict_term_code）——
                 # properties_json 严格保持模板属性，系统元数据同步时由
                 # BusinessSyncService._node_properties 从列生成。
                 dm = dict_matches.get(f"{label}|{name}")
+                dict_filled_props: set[str] = set()
                 if dm is not None and getattr(dm, "matched", False):
                     dict_code = dm.dict_code
                     dict_term_code = dm.term_code
@@ -4150,9 +4226,50 @@ class KnowledgeCenterService:
                         and dm.term_code
                     ):
                         props["icd10"] = dm.term_code
+                        dict_filled_props.add("icd10")
                 else:
                     dict_code = ""
                     dict_term_code = ""
+
+                # ── 溯源对齐结果 ──
+                # 字典回填的属性（icd10 等标准编码）不参与原文对齐也不进
+                # 分母：编码来自标准字典而非原文，对不齐是必然且正确，
+                # 算进"证据 x/y"会把对的数据标红（噪音）。标记来源即可。
+                evidence_payload: dict[str, Any] = {}
+                mention_quote = str(info.get("evidence") or "").strip()[:200]
+                if mention_quote:
+                    evidence_payload["mention"] = {
+                        "quote": mention_quote,
+                        "section": str(info.get("section") or "").strip()[:100],
+                    }
+                    mention_span = _expand_to_sentence(_evidence_entry(mention_quote))
+                    if mention_span is not None:
+                        evidence_payload["mention"]["page_no"] = mention_span["page_no"]
+                        evidence_payload["mention"]["chunk_index"] = mention_span["chunk_index"]
+                        # 扩句后的完整句覆盖残句（展示与高亮同步受益）
+                        evidence_payload["mention"]["quote"] = mention_span["quote"]
+                        if mention_span["section_title"]:
+                            evidence_payload["mention"]["section_title"] = mention_span["section_title"]
+                prop_spans: dict[str, Any] = {}
+                for pid in dict_filled_props:
+                    # 字典来源的属性：注明出处是字典，不跑对齐
+                    prop_spans[pid] = {
+                        "chunk_index": -1, "page_no": 0, "section_title": "",
+                        "start": 0, "end": 0, "quote": "", "score": 1.0,
+                        "status": "dict",
+                        "source": f"标准字典 {dict_code}",
+                    }
+                for pid, value in (props or {}).items():
+                    if pid in dict_filled_props or not str(value or "").strip():
+                        continue
+                    entry = _evidence_entry(value)
+                    if entry is not None:
+                        prop_spans[pid] = entry
+                if prop_spans:
+                    evidence_payload["properties"] = prop_spans
+                evidence_json = self.db.json_dumps(evidence_payload) if evidence_payload else ""
+                confidence = float(info.get("candidate_score") or 0)
+                source_section = str(info.get("section") or "")
 
                 existing = conn.execute(
                     "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ?",
@@ -4210,7 +4327,15 @@ class KnowledgeCenterService:
                         rel_flags.append("endpoint_missing")
                     rel_status = "rejected"
                 rel_evidence = str(r.get("evidence") or "").strip()
-                rel_evidence_json = self.db.json_dumps([rel_evidence]) if rel_evidence else ""
+                rel_evidence_payload: dict[str, Any] = {}
+                if rel_evidence:
+                    rel_evidence_payload["quote"] = rel_evidence[:200]
+                    rel_span = _evidence_entry(rel_evidence)
+                    if rel_span is not None:
+                        rel_evidence_payload["page_no"] = rel_span["page_no"]
+                        rel_evidence_payload["section_title"] = rel_span["section_title"]
+                        rel_evidence_payload["chunk_index"] = rel_span["chunk_index"]
+                rel_evidence_json = self.db.json_dumps(rel_evidence_payload) if rel_evidence_payload else ""
                 rel_confidence = float(r.get("confidence") or 0)
                 existing = conn.execute(
                     "SELECT id FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
@@ -4648,6 +4773,26 @@ class KnowledgeCenterService:
             curr_props = self.db.json_loads(row["properties_json"], {}) or {}
             if properties is not None:
                 curr_props = dict(properties)
+            # 溯源联动：人工改值的属性不再是抽取原文的产物，对应
+            # evidence 条目作废（改写值=人工断言，保留旧 span 会误导
+            # 审核与同步）。值未变的条目保留；非结构化旧格式不动。
+            evidence_doc = self.db.json_loads(row["evidence_json"], {}) or {}
+            if properties is not None and isinstance(evidence_doc, dict) and evidence_doc.get("properties"):
+                old_props = self.db.json_loads(row["properties_json"], {}) or {}
+                changed = {
+                    pid for pid, val in (properties or {}).items()
+                    if str(val or "").strip() != str(old_props.get(pid) or "").strip()
+                }
+                kept_spans = {
+                    pid: span for pid, span in evidence_doc["properties"].items()
+                    if pid not in changed
+                }
+                if kept_spans != evidence_doc["properties"]:
+                    evidence_doc["properties"] = kept_spans
+                    conn.execute(
+                        "UPDATE kg_nodes SET evidence_json = ? WHERE id = ?",
+                        (self.db.json_dumps(evidence_doc), node_id),
+                    )
             now = utc_now()
             # Recalculate quality_score and quality_flags on update
             all_classes: list[dict[str, Any]] = []
