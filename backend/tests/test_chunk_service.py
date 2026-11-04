@@ -111,6 +111,38 @@ class ChunkMergeTest(unittest.TestCase):
         self.assertEqual(types, ["text", "table", "text"])
         self.assertTrue(chunks[1].content.startswith("[TABLE]"))
 
+    def test_table_chunk_carries_caption_and_footnote(self):
+        parsed = {
+            "blocks": [
+                {"id": "b1", "type": "table", "page_no": 2, "section_title": "",
+                 "text": "表3 全国高血压患病率调查",
+                 "table": [["研究名称", "患病率(%)"], ["全国高血压抽样调查", "13.6"]],
+                 "metadata": {"content_type": "table", "table_footnote": "注:a为患病粗率。"}},
+            ]
+        }
+        chunks = self.chunker.build_chunks(parsed, "指南")
+        self.assertEqual(len(chunks), 1)
+        content = chunks[0].content
+        self.assertTrue(content.startswith("[TABLE] 表3 全国高血压患病率调查"))
+        self.assertIn("注:a为患病粗率。", content)
+        self.assertEqual(chunks[0].metadata["table_caption"], "表3 全国高血压患病率调查")
+
+    def test_table_cells_with_commas_keep_column_positions(self):
+        # 单元格里的半角逗号（"5~100 μg/min ,IV"）若用 ", " 分隔会多切一列。
+        parsed = {
+            "blocks": [
+                {"id": "b1", "type": "table", "page_no": 1, "section_title": "",
+                 "text": "表33 高血压急症常用注射用降压药",
+                 "table": [["降压药", "剂量"], ["硝酸甘油", "5~100 μg/min ,IV"]],
+                 "metadata": {"content_type": "table"}},
+            ]
+        }
+        content = self.chunker.build_chunks(parsed, "指南")[0].content
+        rows = content.splitlines()[1:]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([len(row.split("\t")) for row in rows], [2, 2])
+        self.assertEqual(rows[1].split("\t"), ["硝酸甘油", "5~100 μg/min ,IV"])
+
     def test_noise_blocks_are_dropped(self):
         parsed = {
             "blocks": [

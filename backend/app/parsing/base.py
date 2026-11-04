@@ -111,6 +111,55 @@ class ParseResult:
         }
 
 
+def matrix_to_markdown(rows: list[list[str]]) -> str:
+    """Cell matrix -> GitHub-flavoured markdown table (ragged rows padded)."""
+    if not rows:
+        return ""
+    width = max(len(row) for row in rows)
+
+    def line(cells: list[str]) -> str:
+        padded = [str(c) for c in cells] + [""] * (width - len(cells))
+        return "| " + " | ".join(c.replace("|", "\\|").replace("\n", " ").strip() for c in padded) + " |"
+
+    header = line(rows[0])
+    separator = "| " + " | ".join("---" for _ in range(width)) + " |"
+    body = [line(row) for row in rows[1:]]
+    return "\n".join([header, separator, *body])
+
+
+def matrix_to_text(rows: list[list[str]]) -> str:
+    """Cell matrix -> lossless text form used by the `text` field."""
+    return "[TABLE]\n" + "\n".join(", ".join(str(c) for c in row) for row in rows)
+
+
+def table_block_to_markdown(block: ParseBlock) -> str:
+    """Caption line + markdown table + footnote, as one markdown unit."""
+    parts: list[str] = []
+    caption = (block.text or "").strip()
+    if caption and caption != "表格":
+        parts.append(caption)
+    if block.table:
+        parts.append(matrix_to_markdown(block.table))
+    footnote = (block.metadata or {}).get("table_footnote")
+    if footnote:
+        parts.append(str(footnote))
+    return "\n\n".join(parts)
+
+
+def table_block_to_text(block: ParseBlock) -> str:
+    """Caption line + `[TABLE]` matrix + footnote, as one text unit."""
+    parts: list[str] = []
+    caption = (block.text or "").strip()
+    if caption and caption != "表格":
+        parts.append(caption)
+    if block.table:
+        parts.append(matrix_to_text(block.table))
+    footnote = (block.metadata or {}).get("table_footnote")
+    if footnote:
+        parts.append(str(footnote))
+    return "\n\n".join(parts)
+
+
 class ParseEngine:
     """Base class for document engines. Implementations are synchronous CPU
     work; callers should wrap them with `asyncio.to_thread` when running

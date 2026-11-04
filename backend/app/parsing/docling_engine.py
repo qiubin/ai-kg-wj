@@ -29,6 +29,8 @@ from app.parsing.base import (
     ParseBlock,
     ParseEngine,
     ParseResult,
+    table_block_to_markdown,
+    table_block_to_text,
 )
 
 # docling 2.x runs torch layout/OCR models through torchdynamo; on Windows
@@ -437,8 +439,7 @@ class DoclingEngine(ParseEngine):
             if block.type == BLOCK_HEADING:
                 parts.append(f"## {block.text}")
             elif block.type == BLOCK_TABLE and block.table:
-                rows = [", ".join(str(c) for c in row) for row in block.table]
-                parts.append("[TABLE]\n" + "\n".join(rows))
+                parts.append(table_block_to_text(block))
             elif block.text:
                 parts.append(block.text)
         return "\n\n".join(p for p in parts if p)
@@ -450,13 +451,7 @@ class DoclingEngine(ParseEngine):
             if block.type == BLOCK_HEADING:
                 parts.append(f"{'#' * max(1, block.level)} {block.text}")
             elif block.type == BLOCK_TABLE and block.table:
-                rows = block.table
-                if not rows:
-                    continue
-                header = "| " + " | ".join(str(c) for c in rows[0]) + " |"
-                sep = "| " + " | ".join("---" for _ in rows[0]) + " |"
-                body = ["| " + " | ".join(str(c) for c in row) + " |" for row in rows[1:]]
-                parts.append("\n".join([header, sep, *body]))
+                parts.append(table_block_to_markdown(block))
             elif block.text:
                 parts.append(block.text)
-        return "\n\n".join(parts)
+        return "\n\n".join(p for p in parts if p)

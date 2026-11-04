@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.parsing.base import normalize_noise
+
 logger = logging.getLogger("zoe-cdss")
 
 # 行首「表12 / Table 3」锚点：表格 caption，也是无框线表的区域线索。
@@ -38,9 +40,23 @@ _MAX_TABLE_ROWS = 40
 _HLINE_GAP_MAX = 120.0
 _MAX_EMPTY_RATIO = 0.8
 _MIN_CELL_DENSITY = 1.5
-# 三线表定位：等宽横线组（宽 > 60% 页宽、高 < 2pt）。
-_HLINE_MIN_WIDTH_RATIO = 0.6
+# 三线表定位：横线只做长度下限（排除下划线），不要求全宽——双栏页里的
+# 栏宽表（实测 p2 表3 仅 241pt = 40% 页宽）同样是真表。同组判定改用
+# 两条线的 x 覆盖重合率，全宽线与栏宽线自然分到两组。
+_HLINE_MIN_WIDTH = 30.0
+_HLINE_OVERLAP_RATIO = 0.6
 _HLINE_MAX_HEIGHT = 2.0
+# caption 与表体的最大垂直间距：caption 紧贴表格顶线（实测 ≤ 12pt），
+# 留 40pt 容差覆盖"表N"与顶线之间夹一行小字的情况。kern 会把 caption 拆成
+# 多行，合并后的 bbox 常压到表格顶线上（实测 -7.7pt），故下界放宽。
+_CAPTION_GAP_MAX = 40.0
+_CAPTION_OVERLAP_MAX = 15.0
+# 行内出现的句末标点说明这是正文提到"表3)"，不是 caption。
+_CAPTION_SENTENCE_PUNCT = "。！？；;!?"
+_CAPTION_MAX_LEN = 40
+# 表注（注: a为患病粗率）与表底线的最大间距。
+_FOOTNOTE_GAP_MAX = 36.0
+_FOOTNOTE_PREFIX = ("注", "說明", "说明", "Note", "NOTE", "Note:")
 
 
 @dataclass
@@ -55,10 +71,24 @@ class TableRegion:
     method: str  # "ruled" | "hlines" | "caption"
 
 
+_ROMAN_CELL_RE = re.compile(r"^([IVX]{1,4})\s*类$")
+_ROMAN_CN = {
+    "I": "Ⅰ", "II": "Ⅱ", "III": "Ⅲ", "IV": "Ⅳ", "V": "Ⅴ",
+    "VI": "Ⅵ", "VII": "Ⅶ", "VIII": "Ⅷ", "IX": "Ⅸ", "X": "Ⅹ",
+}
+
+
 def _clean_cell(value: Any) -> str:
     if value is None:
         return ""
-    return re.sub(r"\s+", " ", str(value)).strip()
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    # 医学指南的推荐类别用 CJK 罗马数字（Ⅰ类/Ⅱ类），OCR 常把 Ⅰ 读成 ASCII
+    # "I"，同一文档表格与正文就分裂成两种写法、检索词命不中；只在整格就是
+    # "I类/II类/III类" 时归一。
+    match = _ROMAN_CELL_RE.match(text)
+    if match and match.group(1) in _ROMAN_CN:
+        return _ROMAN_CN[match.group(1)] + "类"
+    return text
 
 
 def gate_matrix(matrix: list[list[str]]) -> bool:
@@ -86,6 +116,22 @@ def gate_matrix(matrix: list[list[str]]) -> bool:
     # 密度下限：平均每格 <1.5 字符的"表"多为把正文行拉平的伪矩阵。
     if sum(len(c) for c in non_empty) / len(cells) < _MIN_CELL_DENSITY:
         return False
+    # 正文伪表：LORE 把双栏正文切成两列时会把整句整句地填进单元格，且同一
+    # 行两列内容完全重复（实测 p11 2×6，6 行里 5 行是同一句话）。真表即便
+    # 有长"定义"列也不会有这种重复，故两个条件同时成立才拒收。
+    long_cells = [c for c in non_empty if len(c) >= 20]
+    prose_ratio = len(long_cells) / len(non_empty)
+    duplicated = 0
+    data_rows = 0
+    for row in matrix:
+        values = [c for c in row if len(c) >= 10]
+        if not values:
+            continue
+        data_rows += 1
+        if len(values) != len(set(values)):
+            duplicated += 1
+    if prose_ratio > 0.75 and data_rows and duplicated / data_rows >= 0.3:
+        return False
     # 空列过滤：整页正文被 LORE 拉平的伪矩阵特征是"多数列几乎全空"
     # （p1 实测 33x3 中第 2、3 列空率 >90%）；真表每列都承载内容。
     # 要求至少 2 列非空率 >= 50%，否则拒收。
@@ -98,13 +144,19 @@ def gate_matrix(matrix: list[list[str]]) -> bool:
     return True
 
 
-def extract_ruled_tables(pdf_path: Path, page_no: int) -> list[list[list[str]]]:
-    """Ruled tables on one page via pdfplumber lines strategy (no model)."""
+def extract_ruled_tables(
+    pdf_path: Path, page_no: int
+) -> list[tuple[tuple[float, float, float, float], list[list[str]]]]:
+    """Ruled tables on one page via pdfplumber lines strategy (no model).
+
+    Each result pairs the table's bbox with its matrix: the bbox is what
+    lets the caller replace just the table area instead of the whole page.
+    """
     try:
         import pdfplumber
     except ImportError:
         return []
-    matrices: list[list[list[str]]] = []
+    tables: list[tuple[tuple[float, float, float, float], list[list[str]]]] = []
     try:
         with pdfplumber.open(str(pdf_path)) as pdf:
             page = pdf.pages[page_no - 1]
@@ -114,65 +166,98 @@ def extract_ruled_tables(pdf_path: Path, page_no: int) -> list[list[list[str]]]:
                 data = table.extract() or []
                 matrix = [[_clean_cell(c) for c in row] for row in data]
                 if gate_matrix(matrix):
-                    matrices.append(matrix)
+                    x0, y0, x1, y1 = (float(v) for v in table.bbox)
+                    tables.append(((x0, y0, x1, y1), matrix))
     except Exception as exc:
         logger.warning("pdfplumber table extract p%s failed: %s", page_no, exc)
-    return matrices
+    return tables
 
 
-def find_hline_regions(page: Any) -> list[tuple[float, float, float, float]]:
-    """Group horizontal ruling lines into candidate table bands (x0,y0,x1,y1).
-
-    Three-line tables draw 2+ full-width hairlines around the header/body;
-    running text never does. Groups need >=2 lines of similar x-extent.
-    """
-    page_width = page.rect.width
-    hlines: list[tuple[float, float, float]] = []  # (x0, x1, y)
+def _rule_lines(page: Any) -> list[tuple[float, float, float, float]]:
+    """Horizontal vector rules as (x0, y0, x1, y1), any width."""
+    rules: list[tuple[float, float, float, float]] = []
     for drawing in page.get_drawings():
         rect = drawing.get("rect")
-        if rect is None:
+        if rect is None or rect.height > _HLINE_MAX_HEIGHT:
             continue
-        if rect.height <= _HLINE_MAX_HEIGHT and rect.width >= page_width * _HLINE_MIN_WIDTH_RATIO:
-            hlines.append((rect.x0, rect.x1, rect.y0))
-    if len(hlines) < 2:
+        if rect.width < _HLINE_MIN_WIDTH:
+            continue
+        rules.append((float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y0)))
+    return rules
+
+
+def _overlap_ratio(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    """Share of the narrower line covered by the wider one (x-axis)."""
+    inner = min(a[2], b[2]) - max(a[0], b[0])
+    narrower = min(a[2] - a[0], b[2] - b[0])
+    if narrower <= 0:
+        return 0.0
+    return inner / narrower
+
+
+def _caption_between(
+    captions: list[tuple[float, float, float, float, str]],
+    upper: tuple[float, float, float, float],
+    lower: tuple[float, float, float, float],
+) -> bool:
+    """True when a table caption sits between two rules (adjacent tables)."""
+    for cx0, cy0, cx1, _cy1, _text in captions:
+        if cy0 <= upper[1] + 1 or cy0 >= lower[1]:
+            continue
+        if _overlap_ratio((cx0, cy0, cx1, cy0), upper) > 0:
+            return True
+    return False
+
+
+def find_hline_regions(
+    page: Any,
+    captions: list[tuple[float, float, float, float, str]] | None = None,
+) -> list[tuple[float, float, float, float]]:
+    """Group horizontal ruling lines into per-table bands (x0,y0,x1,y1).
+
+    Mirrors MinerU's layout contract: one bbox per table, not per page.
+    Two rules belong to the same table when their x-extent overlaps
+    (``_HLINE_OVERLAP_RATIO``), the vertical gap stays within the header
+    +row bound, and no 表N caption sits between them — the caption is the
+    hard boundary between two stacked tables (实测 p1 表1 底线 668 与表2
+    顶线 698 只隔 30pt，靠 x/y 分不开，只有 caption 能切开).
+    """
+    rules = _rule_lines(page)
+    if len(rules) < 2:
         return []
-    hlines.sort(key=lambda h: h[2])
-    groups: list[list[tuple[float, float, float]]] = [[hlines[0]]]
-    for line in hlines[1:]:
+    captions = captions or []
+    rules.sort(key=lambda r: (r[1], r[0]))
+    groups: list[list[tuple[float, float, float, float]]] = [[rules[0]]]
+    for line in rules[1:]:
         prev = groups[-1][-1]
-        # 同组：x 覆盖相近（容差 12pt）且 y 间距在表内行距范围（页眉/页脚线
-        # 与表区之间隔着整栏正文，间距 500pt+，断开防止整页并成一个 clip）。
-        if (
-            abs(line[0] - prev[0]) <= 12
-            and abs(line[1] - prev[1]) <= 12
-            and line[2] - prev[2] <= _HLINE_GAP_MAX
-        ):
+        same_span = _overlap_ratio(line, prev) >= _HLINE_OVERLAP_RATIO
+        in_band = line[1] - prev[1] <= _HLINE_GAP_MAX
+        if same_span and in_band and not _caption_between(captions, prev, line):
             groups[-1].append(line)
         else:
             groups.append([line])
     # 三线表常只有"顶线+表头线"两条近距线和一条远距底线（表体无行线，
     # 实测 p66 表33: 388/402/629，表头带到底线 227pt）：断组后紧随的单线
     # 是上一组的表底，收编进上一组，否则表体被截走只留表头。
-    merged: list[list[tuple[float, float, float]]] = []
+    merged: list[list[tuple[float, float, float, float]]] = []
     for group in groups:
         if (
             len(group) == 1
             and merged
-            and abs(group[0][0] - merged[-1][-1][0]) <= 12
-            and abs(group[0][1] - merged[-1][-1][1]) <= 12
-            and group[0][2] - merged[-1][-1][2] <= 320
+            and _overlap_ratio(group[0], merged[-1][-1]) >= _HLINE_OVERLAP_RATIO
+            and group[0][1] - merged[-1][-1][1] <= 320
+            and not _caption_between(captions, merged[-1][-1], group[0])
         ):
             merged[-1].append(group[0])
         else:
             merged.append(group)
-    groups = merged
     regions: list[tuple[float, float, float, float]] = []
-    for group in groups:
+    for group in merged:
         if len(group) < 2:
             continue
         x0 = min(g[0] for g in group)
-        x1 = max(g[1] for g in group)
-        regions.append((x0 - 2, group[0][2] - 4, x1 + 2, group[-1][2] + 4))
+        x1 = max(g[2] for g in group)
+        regions.append((x0 - 2, group[0][1] - 4, x1 + 2, group[-1][1] + 4))
     return regions
 
 
@@ -216,9 +301,17 @@ class LinelessRecognizer:
         try:
             np = self._np
             result = self._ocr(np.ascontiguousarray(image))
+            # 空白区域（误检出的纯线条/纯图带）OCR 返回 None，RapidOCR 直接
+            # 给 (None, None, None)，zip 会 TypeError；按"无单元格"处理。
+            boxes = getattr(result, "boxes", None)
+            texts = getattr(result, "txts", None)
+            scores = getattr(result, "scores", None)
+            boxes = [] if boxes is None else boxes
+            texts = [] if texts is None else texts
+            scores = [] if scores is None else scores
             pairs = [
                 [np.array(box), text, float(score)]
-                for box, text, score in zip(result.boxes, result.txts, result.scores)
+                for box, text, score in zip(boxes, texts, scores)
             ]
             out = self._rec(np.ascontiguousarray(image), ocr_result=pairs)
             html = getattr(out, "pred_html", "") or ""
@@ -229,22 +322,46 @@ class LinelessRecognizer:
 
 
 _TR_ROW_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S | re.I)
-_TR_CELL_RE = re.compile(r"<t[dh][^>]*>(.*?)</t[dh]>", re.S | re.I)
+_TR_CELL_FULL_RE = re.compile(r"<t([dh])([^>]*)>(.*?)</t\1>", re.S | re.I)
+_SPAN_RE = re.compile(r"(rowspan|colspan)\s*=\s*[\"']?(\d+)", re.I)
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
 def html_to_matrix(html: str) -> list[list[str]]:
+    """HTML table -> dense cell matrix, expanding rowspan/colspan.
+
+    Table-structure models (LORE/RapidTable, MinerU's TSR) emit merged
+    header cells as ``rowspan``/``colspan`` attributes. Dropping them
+    shifts every following column left and leaves holes in header rows,
+    so the span is materialised: the anchor cell's text is repeated into
+    the covered grid positions.
+    """
     import html as html_lib
 
-    rows: list[list[str]] = []
-    for row_html in _TR_ROW_RE.findall(html or ""):
-        cells = []
-        for cell in _TR_CELL_RE.findall(row_html):
-            text = _TAG_RE.sub("", cell)
-            cells.append(_clean_cell(html_lib.unescape(text)))
-        if any(cells):
-            rows.append(cells)
-    return rows
+    grid: list[list[str]] = []
+    carry: dict[tuple[int, int], str] = {}
+    for row_index, row_html in enumerate(_TR_ROW_RE.findall(html or "")):
+        row: list[str] = []
+        col = 0
+        for _tag, attrs, cell_html in _TR_CELL_FULL_RE.findall(row_html):
+            while (row_index, col) in carry:
+                row.append(carry[(row_index, col)])
+                col += 1
+            text = _clean_cell(html_lib.unescape(_TAG_RE.sub("", cell_html)))
+            span = {key.lower(): int(value) for key, value in _SPAN_RE.findall(attrs)}
+            rowspan = max(1, span.get("rowspan", 1))
+            colspan = max(1, span.get("colspan", 1))
+            for offset in range(colspan):
+                row.append(text)
+                for depth in range(1, rowspan):
+                    carry[(row_index + depth, col + offset)] = text
+            col += colspan
+        while (row_index, col) in carry:
+            row.append(carry[(row_index, col)])
+            col += 1
+        if any(cell for cell in row):
+            grid.append(row)
+    return grid
 
 
 def extract_lineless_tables(
@@ -280,17 +397,9 @@ def extract_lineless_tables(
         return []
 
 
-def find_caption_regions(page: Any) -> list[tuple[float, float, float, float]]:
-    """Borderless-table bands anchored at a caption line (表N / Table N).
-
-    Kerned caption lines arrive shredded ("表" / "7" / "…标准" as separate
-    lines), so same-baseline lines are merged by y-overlap and re-ordered
-    by x before matching. The caption marks the table's top edge; the band
-    ends at the next prose-like line (wide, margin-aligned) or the page
-    bottom margin.
-    """
+def _visual_rows(page: Any) -> list[dict[str, Any]]:
+    """Text lines merged into visual rows (kerned fragments re-joined)."""
     data = page.get_text("dict")
-    page_rect = page.rect
     lines: list[tuple[float, float, float, float, str]] = []
     for block in data.get("blocks", []):
         if block.get("type") != 0:
@@ -302,9 +411,8 @@ def find_caption_regions(page: Any) -> list[tuple[float, float, float, float]]:
             bbox = line.get("bbox") or (0, 0, 0, 0)
             lines.append((bbox[0], bbox[1], bbox[2], bbox[3], text))
 
-    # 同 baseline（y 重叠 ≥50%）且同栏（x 中心同侧）合并为视觉行，x 排序拼接
-    # 还原被 kern 拆开的 caption；跨栏同高行是不同视觉行，不能合并。
-    mid = page_rect.width / 2
+    # 同 baseline（y 重叠 ≥50%）且水平相邻的行合并为视觉行，x 排序拼接还原
+    # 被 kern 拆开的 caption；跨栏同高行是不同视觉行，不能按居中判定合并。
     lines.sort(key=lambda l: (l[1], l[0]))
     visual: list[dict[str, Any]] = []
     for x0, y0, x1, y1, text in lines:
@@ -335,12 +443,122 @@ def find_caption_regions(page: Any) -> list[tuple[float, float, float, float]]:
                 continue
         visual.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "parts": [(x0, text)]})
     visual.sort(key=lambda r: (r["y0"], r["x0"]))
+    for row in visual:
+        row["parts"].sort()
+    return visual
+
+
+def _row_text(row: dict[str, Any]) -> str:
+    return "".join(text for _, text in row["parts"])
+
+
+def _compact_caption(text: str) -> str:
+    """Join kerned caption fragments into one readable line ("表3 全国…")."""
+    joined = re.sub(r"\s+", " ", text).strip()
+    joined = re.sub(r"(表|Table)\s+(?=[0-9０-９])", r"\1", joined, flags=re.IGNORECASE)
+    return normalize_noise(joined)
+
+
+def _caption_text(row: dict[str, Any]) -> str | None:
+    """Caption string for a visual row, or None when it is body text.
+
+    Prose that mentions a table lands in the same visual shape ("（表8、",
+    "表9)。影响…"): a caption is a standalone line starting with 表N whose
+    remainder is a title — never punctuation, never a sentence tail.
+    """
+    text = _row_text(row)
+    compact = re.sub(r"\s+", "", text)
+    match = re.match(r"^(?:表|Table)\s*([0-9０-９]+)", compact, re.IGNORECASE)
+    if not match:
+        return None
+    if len(compact) > _CAPTION_MAX_LEN:
+        return None
+    rest = compact[match.end():]
+    if rest and rest[0] in "、，。；;,.）)]】:：":
+        return None
+    if any(punct in text for punct in _CAPTION_SENTENCE_PUNCT):
+        return None
+    return _compact_caption(text)
+
+
+def find_caption_lines(
+    page: Any,
+    rows: list[dict[str, Any]] | None = None,
+) -> list[tuple[float, float, float, float, str]]:
+    """Table captions on a page as visual rows (x0,y0,x1,y1,text).
+
+    MinerU emits these as ``table_caption`` blocks; the router binds each
+    one to the table whose top edge sits beneath it.
+    """
+    out: list[tuple[float, float, float, float, str]] = []
+    for row in rows if rows is not None else _visual_rows(page):
+        caption = _caption_text(row)
+        if caption:
+            out.append((row["x0"], row["y0"], row["x1"], row["y1"], caption))
+    return out
+
+
+def bind_caption(
+    captions: list[tuple[float, float, float, float, str]],
+    region: tuple[float, float, float, float],
+) -> tuple[float, float, float, float, str] | None:
+    """Caption directly above a table region (nearest wins, same column).
+
+    MinerU pairs ``table_caption`` with ``table_body`` by layout proximity;
+    the geometric version is: caption bottom above the region top, within
+    ``_CAPTION_GAP_MAX``, horizontally overlapping the table band.
+    """
+    best: tuple[float, float, float, float, str] | None = None
+    for caption in captions:
+        cx0, cy0, cx1, cy1, _text = caption
+        gap = region[1] - cy1
+        if gap < -_CAPTION_OVERLAP_MAX or gap > _CAPTION_GAP_MAX:
+            continue
+        if _overlap_ratio((cx0, cy0, cx1, cy0), region) <= 0:
+            continue
+        if best is None or cy1 > best[3]:
+            best = caption
+    return best
+
+
+def find_table_footnote(
+    page: Any,
+    region: tuple[float, float, float, float],
+    rows: list[dict[str, Any]] | None = None,
+) -> tuple[float, float, float, float, str] | None:
+    """Table footnote ("注: a为患病粗率") directly under a table band."""
+    for row in rows if rows is not None else _visual_rows(page):
+        text = _row_text(row).strip()
+        if not text:
+            continue
+        gap = row["y0"] - region[3]
+        if gap < -2 or gap > _FOOTNOTE_GAP_MAX:
+            continue
+        if _overlap_ratio(
+            (row["x0"], row["y0"], row["x1"], row["y0"]), region
+        ) <= 0:
+            continue
+        if text.startswith(_FOOTNOTE_PREFIX):
+            return (row["x0"], row["y0"], row["x1"], row["y1"], _compact_caption(text))
+    return None
+
+
+def find_caption_regions(page: Any) -> list[tuple[float, float, float, float]]:
+    """Borderless-table bands anchored at a caption line (表N / Table N).
+
+    Kerned caption lines arrive shredded ("表" / "7" / "…标准" as separate
+    lines), so same-baseline lines are merged by y-overlap and re-ordered
+    by x before matching. The caption marks the table's top edge; the band
+    ends at the next prose-like line (wide, margin-aligned) or the page
+    bottom margin.
+    """
+    page_rect = page.rect
+    mid = page_rect.width / 2
+    visual = _visual_rows(page)
 
     caption_bands: list[tuple[float, float, float, float]] = []
     for row in visual:
-        row["parts"].sort()
-        compact = re.sub(r"\s+", "", "".join(t for _, t in row["parts"]))
-        if re.match(r"^(?:表|Table)\d+", compact, re.IGNORECASE) and len(compact) <= 60:
+        if _caption_text(row):
             caption_bands.append((row["x0"], row["y0"], row["x1"], row["y1"]))
 
     bands: list[tuple[float, float, float, float]] = []

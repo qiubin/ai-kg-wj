@@ -34,10 +34,13 @@ from app.parsing.docling_engine import DoclingEngine
 from app.parsing.fitz_engine import FitzEngine, FitzUnsuitableError
 from app.parsing.table_rec import (
     LinelessRecognizer,
+    bind_caption,
     extract_lineless_tables,
     extract_ruled_tables,
+    find_caption_lines,
     find_caption_regions,
     find_hline_regions,
+    find_table_footnote,
 )
 from app.parsing.table_rec import TABLE_CAPTION_RE as TABLE_CAPTION_PROBE_RE
 from app.parsing.text_engine import TextEngine
@@ -59,25 +62,33 @@ def _lineless_recognizer() -> LinelessRecognizer | None:
     return _LINELESS_RECOGNIZER
 
 
-def _table_caption_text(page: Any) -> str:
-    """First leading 表N/Table N line on the page, kept as table context."""
-    import re as _re
+def _rect_overlap(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> float:
+    """Intersection area of two (x0,y0,x1,y1) rects; 0 when disjoint."""
+    width = min(a[2], b[2]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[1], b[1])
+    if width <= 0 or height <= 0:
+        return 0.0
+    return width * height
 
-    try:
-        from app.parsing.table_rec import TABLE_CAPTION_RE
 
-        for block in page.get_text("dict").get("blocks", []):
-            if block.get("type") != 0:
-                continue
-            for line in block.get("lines", []):
-                text = "".join(
-                    s.get("text", "") for s in line.get("spans", [])
-                ).strip()
-                if text and TABLE_CAPTION_RE.match(text.split("\n", 1)[0]):
-                    return text
-    except Exception:
-        pass
-    return ""
+def _block_covered(
+    block: ParseBlock, rect: tuple[float, float, float, float]
+) -> bool:
+    """True when a text block sits inside a table region.
+
+    Half the block's height must fall inside the band: a paragraph that
+    merely touches the table (a caption carried in the same block) is kept,
+    while the per-cell fragments the text layer emits are dropped.
+    """
+    bbox = (block.metadata or {}).get("bbox")
+    if not bbox or len(bbox) < 4:
+        return False
+    bx0, by0, bx1, by1 = (float(v) for v in bbox[:4])
+    if bx1 <= rect[0] or bx0 >= rect[2] or by1 <= rect[1] or by0 >= rect[3]:
+        return False
+    return (min(by1, rect[3]) - max(by0, rect[1])) >= max(1.0, (by1 - by0) * 0.5)
 
 
 class ParseRouter:
@@ -135,7 +146,10 @@ class ParseRouter:
                 # v7: 表格页探测增加 caption 命中，路由/质量口径变化。
                 # v8: 本地表格恢复（真矩阵替换 1×1）+ 段落合并 + heading 层级，
                 #     产物语义全变，旧缓存条目一律失效。
-                "parse-router-v8",
+                # v9: 表格按区域（bbox）替换而非整页；caption/footnote 逐表绑定；
+                #     规则区域支持栏宽表；markdown 里表格不再丢矩阵。
+                # v10: 单元格罗马数字归一（I类 → Ⅰ类），与正文写法一致。
+                "parse-router-v10",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",
@@ -361,14 +375,16 @@ class ParseRouter:
     ) -> list[int]:
         """Rebuild table blocks in-place; returns pages still needing Docling.
 
-        For each probe-flagged table page the local extractors (pdfplumber
-        for ruled tables, LORE+OCR for borderless/three-line ones) produce
-        gated cell matrices. A page resolves when it yields at least one
-        matrix: its fitz text blocks are dropped and replaced by table
-        blocks (the fast path linearises tables into garbled prose, so
-        replacement is the correct semantics) plus the caption line kept
-        for retrieval. Unresolved pages stay in the return list for the
-        Docling retry.
+        MinerU-style block semantics: every table is one region (bbox) with
+        its own caption and footnote, and only the text inside that region
+        is replaced by the matrix. The fast path's linearised table rows are
+        the only blocks dropped; the page's prose survives.
+
+        Region proposals come from vector rules first (pdfplumber when the
+        table has vertical rules, else horizontal-rule bands), with caption
+        bands as the fallback for tables that draw no rules at all. Pages
+        that yield no gated matrix stay in the return list for the Docling
+        retry.
         """
         if not table_pages:
             return []
@@ -379,56 +395,31 @@ class ParseRouter:
         recognizer = _lineless_recognizer()
         if recognizer is None:
             return table_pages
+
         remaining: list[int] = []
         recovered_pages: list[int] = []
-        new_blocks: list[ParseBlock] = []
+        tables_by_page: dict[int, list[dict[str, Any]]] = {}
         try:
             with fitz.open(str(file_path)) as doc:
                 for page_no in table_pages:
                     if not 1 <= page_no <= doc.page_count:
                         continue
                     page = doc.load_page(page_no - 1)
-                    matrices = extract_ruled_tables(file_path, page_no)
-                    method = "ruled"
-                    if not matrices:
-                        regions = find_hline_regions(page) or find_caption_regions(page)
-                        matrices = [
-                            m
-                            for clip in regions
-                            for m in extract_lineless_tables(
-                                file_path, page_no, recognizer, clip
-                            )
-                        ]
-                        method = "local-model"
-                    if not matrices:
+                    tables = self._page_tables(
+                        file_path, page_no, page, recognizer
+                    )
+                    if not tables:
                         remaining.append(page_no)
                         continue
-                    # Keep the caption line (if any) for retrieval context.
-                    caption = _table_caption_text(page)
+                    tables_by_page[page_no] = tables
                     recovered_pages.append(page_no)
-                    for matrix in matrices:
-                        new_blocks.append(
-                            ParseBlock(
-                                type=BLOCK_TABLE,
-                                text=caption or "表格",
-                                page_no=page_no,
-                                order=0,
-                                table=matrix,
-                                metadata={
-                                    "content_type": "table",
-                                    "table_method": method,
-                                },
-                            )
-                        )
         except Exception as exc:
             logger.warning("local table recovery failed: %s", exc)
             return table_pages
         if not recovered_pages:
             return table_pages
-        resolved = set(recovered_pages)
-        base.blocks = [b for b in base.blocks if b.page_no not in resolved]
-        base.blocks.extend(new_blocks)
-        base.blocks.sort(key=lambda b: (b.page_no, b.order))
+
+        base.blocks = self._splice_table_blocks(base.blocks, tables_by_page)
         for order, block in enumerate(base.blocks, start=1):
             block.order = order
         metadata = base.metadata or {}
@@ -440,6 +431,110 @@ class ParseRouter:
             len(recovered_pages), recovered_pages,
         )
         return remaining
+
+    def _page_tables(
+        self,
+        file_path: Path,
+        page_no: int,
+        page: Any,
+        recognizer: LinelessRecognizer,
+    ) -> list[dict[str, Any]]:
+        """Detect + recognise every table on one page (bbox, caption, matrix)."""
+        captions = find_caption_lines(page)
+        found: list[dict[str, Any]] = []
+        ruled = extract_ruled_tables(file_path, page_no)
+        for bbox, matrix in ruled:
+            found.append({"rect": bbox, "matrix": matrix, "method": "ruled"})
+        if not ruled:
+            regions = find_hline_regions(page, captions)
+            # 无横线的表（纯 caption 定位）只在该 caption 尚未被规则区域覆盖
+            # 时补进来：两套线索取并集，而不是二选一。
+            for band in find_caption_regions(page):
+                if not any(_rect_overlap(band, region) > 0 for region in regions):
+                    regions.append(band)
+            for clip in regions:
+                for matrix in extract_lineless_tables(
+                    file_path, page_no, recognizer, clip
+                ):
+                    found.append({"rect": clip, "matrix": matrix, "method": "local-model"})
+        if not found:
+            return []
+
+        for entry in found:
+            rect = entry["rect"]
+            caption = bind_caption(captions, rect)
+            footnote = find_table_footnote(page, rect)
+            entry["caption"] = caption
+            entry["footnote"] = footnote
+            drop = [rect]
+            if caption:
+                drop.append(caption[:4])
+            if footnote:
+                drop.append(footnote[:4])
+            entry["drop"] = drop
+            entry["block"] = ParseBlock(
+                type=BLOCK_TABLE,
+                text=(caption[4] if caption else "表格"),
+                page_no=page_no,
+                order=0,
+                table=entry["matrix"],
+                metadata={
+                    "content_type": "table",
+                    "table_method": entry["method"],
+                    "bbox": [round(float(v), 2) for v in rect],
+                    "table_caption": caption[4] if caption else "",
+                    "table_footnote": footnote[4] if footnote else "",
+                },
+            )
+        return found
+
+    @staticmethod
+    def _splice_table_blocks(
+        blocks: list[ParseBlock],
+        tables_by_page: dict[int, list[dict[str, Any]]],
+    ) -> list[ParseBlock]:
+        """Swap table-region text fragments for their matrix blocks in place.
+
+        Reading order is preserved by construction: a table block takes the
+        position of the first fragment inside its region, so column-major
+        and content-stream orders are untouched (sorting by y would scramble
+        two-column pages).
+        """
+        by_page: dict[int, list[ParseBlock]] = {}
+        page_order: list[int] = []
+        for block in blocks:
+            if block.page_no not in by_page:
+                page_order.append(block.page_no)
+            by_page.setdefault(block.page_no, []).append(block)
+
+        for page_no, tables in tables_by_page.items():
+            page_blocks = by_page.setdefault(page_no, [])
+            inserted = [False] * len(tables)
+            kept: list[ParseBlock] = []
+            for block in page_blocks:
+                hit = None
+                for index, entry in enumerate(tables):
+                    if any(_block_covered(block, rect) for rect in entry["drop"]):
+                        hit = index
+                        break
+                if hit is None:
+                    kept.append(block)
+                    continue
+                if not inserted[hit]:
+                    inserted[hit] = True
+                    kept.append(tables[hit]["block"])
+                # 其余碎片块（同表的后续文本行）直接丢弃。
+            for index, entry in enumerate(tables):
+                if not inserted[index]:
+                    kept.append(entry["block"])
+            by_page[page_no] = kept
+            if page_no not in page_order:
+                page_order.append(page_no)
+
+        output: list[ParseBlock] = []
+        for page_no in sorted(by_page):
+            output.extend(by_page[page_no])
+        return output
 
     def _retry_pages_with_docling(
         self,
@@ -500,18 +595,18 @@ class ParseRouter:
 
             # Temp-PDF page numbers -> original page numbers.
             original_of = {position + 1: indices[position] + 1 for position in range(len(indices))}
+            retry_blocks: list[ParseBlock] = []
             for block in retry_result.blocks:
                 block.page_no = original_of.get(block.page_no, block.page_no)
                 # Docling 的表格结构默认关闭，产出的 table 块是整表压平的
-                # 1×1 单元格 —— 本地恢复已出真矩阵的页不允许这种垃圾混入，
-                # 其余页的 1×1 也无行列语义，降级为普通文本块。
+                # 1×1 单元格。本地恢复已出真矩阵的页上，这种块再混进来就是
+                # 同一张表的第二份文本（实测 p22 文本量 2.5× 于原文），直接
+                # 丢弃；真正带行列结构的 docling 表格仍然保留。
                 if block.type == BLOCK_TABLE and block.table:
                     flat = len(block.table) == 1 and len(block.table[0]) == 1
                     if flat and keep_pages and block.page_no in keep_pages:
-                        block.type = "text"
-                        block.text = (block.table[0][0] or "")[:2000] or block.text
-                        block.table = None
-                        block.metadata = {**(block.metadata or {}), "content_type": "text"}
+                        continue
+                retry_blocks.append(block)
 
             replaced = set(failed_pages)
             if keep_pages:
@@ -521,7 +616,7 @@ class ParseRouter:
                 if replace
                 else base.blocks
             )
-            merged = [*base_blocks, *retry_result.blocks]
+            merged = [*base_blocks, *retry_blocks]
             merged.sort(key=lambda b: (b.page_no, b.order))
             for order, block in enumerate(merged, start=1):
                 block.order = order
@@ -661,13 +756,20 @@ class ParseRouter:
                     total_chars += char_count
                     if char_count < 20:
                         low_text_pages.append(index + 1)
-                    if detect_tables and (
-                        len(page.get_drawings()) >= min_drawings
-                        # Borderless tables have few drawings but almost
-                        # always carry a leading 表N/Table N caption.
-                        or TABLE_CAPTION_PROBE_RE.search(page.get_text())
-                    ):
-                        table_like_pages.append(index + 1)
+                    if detect_tables:
+                        table_like = len(page.get_drawings()) >= min_drawings
+                        if not table_like:
+                            # Borderless tables have few drawings but carry a
+                            # standalone 表N/Table N caption line. Prose that
+                            # merely mentions "（表3)。" is not a table page,
+                            # so the probe uses the caption detector rather
+                            # than a bare regex hit.
+                            try:
+                                table_like = bool(find_caption_lines(page))
+                            except Exception:
+                                table_like = bool(TABLE_CAPTION_PROBE_RE.search(page.get_text()))
+                        if table_like:
+                            table_like_pages.append(index + 1)
                 chars_per_page = total_chars / page_count
             low_ratio = len(low_text_pages) / page_count
             result.update(

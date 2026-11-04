@@ -24,11 +24,14 @@ from typing import Any
 
 from app.parsing.base import (
     BLOCK_HEADING,
+    BLOCK_TABLE,
     BLOCK_TEXT,
     ParseBlock,
     ParseEngine,
     ParseResult,
     normalize_noise,
+    table_block_to_markdown,
+    table_block_to_text,
 )
 
 logger = logging.getLogger("zoe-cdss")
@@ -491,6 +494,8 @@ class FitzEngine(ParseEngine):
         for block in blocks:
             if block.type == BLOCK_HEADING:
                 parts.append(f"## {block.text}")
+            elif block.type == BLOCK_TABLE and block.table:
+                parts.append(table_block_to_text(block))
             elif block.text:
                 parts.append(block.text)
         return "\n\n".join(p for p in parts if p)
@@ -501,6 +506,8 @@ class FitzEngine(ParseEngine):
         for block in blocks:
             if block.type == BLOCK_HEADING:
                 parts.append(f"{'#' * max(1, block.level)} {block.text}")
+            elif block.type == BLOCK_TABLE and block.table:
+                parts.append(table_block_to_markdown(block))
             elif block.text:
                 parts.append(block.text)
-        return "\n\n".join(parts)
+        return "\n\n".join(p for p in parts if p)

@@ -8,7 +8,9 @@ from app.parsing.base import normalize_noise  # noqa: F401  (re-exported for cal
 # Bumped whenever the chunking algorithm changes materially; task_service
 # uses it to detect stale chunk sets produced by an older chunker.
 # v5: 跑马页眉按「忽略页码/空白」的指纹去重（此前每页页码不同导致去重失效）。
-CHUNKER_VERSION = 5
+# v6: 表格切片带上表名（[TABLE] 表1 推荐类别）与表注。
+# v7: 表格行改用制表符分列（单元格里的半角逗号不再让列右移）。
+CHUNKER_VERSION = 7
 
 
 @dataclass
@@ -487,15 +489,26 @@ class ChunkService:
                 rendered = self._render_table(block.get("table"))
                 if len(rendered.strip()) < 10:
                     continue
+                # 表名与表注是表格语义的一部分（"表1 推荐类别" 决定这张表
+                # 说的是什么；"注:a为患病粗率" 决定数字怎么读），必须进切片，
+                # 否则检索和抽取只看到一堆裸单元格。
+                block_meta = block.get("metadata") or {}
+                caption = (block.get("text") or "").strip()
+                header = "[TABLE]" if not caption or caption == "表格" else f"[TABLE] {caption}"
+                footnote = str(block_meta.get("table_footnote") or "").strip()
+                content = f"{header}\n{rendered}"
+                if footnote:
+                    content += f"\n{footnote}"
                 chunks.append(
                     ChunkDraft(
-                        content=f"[TABLE]\n{rendered}",
+                        content=content,
                         page_no=page_no,
-                        section_title=current_section or "table",
+                        section_title=current_section or caption or "table",
                         content_type="table",
                         metadata={
                             "doc_title": doc_title,
                             "block_id": block_id,
+                            "table_caption": caption,
                             "section_title": current_section or "",
                             "page_no": page_no or 0,
                             "content_type": "table",
@@ -661,12 +674,19 @@ class ChunkService:
 
     @staticmethod
     def _render_table(table: Any) -> str:
+        """Cell matrix -> tab-separated lines for the LLM.
+
+        The delimiter must not appear inside a cell: half-width commas do
+        (实测 54 张表里 40 个单元格，如"5~100 μg/min ,IV"、"1, 10 肾功能
+        受损")，用 ", " 分隔会让这些行多出一列，抽取时整列语义右移；
+        制表符在单元格文本里不存在，列位置因此是唯一可信的对齐依据。
+        """
         if isinstance(table, list) and table and isinstance(table[0], list):
-            return "\n".join(", ".join(str(cell) for cell in row) for row in table)
+            return "\n".join("\t".join(str(cell) for cell in row) for row in table)
         if isinstance(table, list) and table and isinstance(table[0], dict):
             keys = list(table[0].keys())
-            lines = [", ".join(keys)]
-            lines.extend(", ".join(str(row.get(k, "")) for k in keys) for row in table)
+            lines = ["\t".join(keys)]
+            lines.extend("\t".join(str(row.get(k, "")) for k in keys) for row in table)
             return "\n".join(lines)
         return str(table) if table else ""
 
