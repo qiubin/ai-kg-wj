@@ -231,7 +231,7 @@ export function GraphData() {
 
   // Filter conditions: 疾病类是图谱的主实体与审核入口，默认只看疾病，
   // 清空类型即回到全部类别。
-  const DEFAULT_FILTERS = { keyword: '', nodeType: 'Disease' as string | undefined, status: 'all' };
+  const DEFAULT_FILTERS = { keyword: '', nodeType: 'Disease' as string | undefined, status: 'all', docId: undefined as string | undefined };
   const [inputValues, setInputValues] = useState(DEFAULT_FILTERS);
   const [queryFilters, setQueryFilters] = useState(DEFAULT_FILTERS);
 
@@ -391,19 +391,20 @@ export function GraphData() {
       if (queryFilters.status === 'synced' && !n.is_synced) return false;
       if (queryFilters.status === 'unsynced' && n.is_synced) return false;
       if (queryFilters.status === 'pending' && n.status !== 'pending') return false;
+      // 源文档精确筛选：与关键字、类型是 AND 关系，用于定位某篇文档的某类实体。
+      if (queryFilters.docId && n.doc_id !== queryFilters.docId) return false;
       if (queryFilters.keyword) {
+        // 定位实体用：只匹配节点名称；文档维度交给左侧「源文档」下拉，
+        // 避免同一个输入框同时承担两种语义。
         const kw = queryFilters.keyword.toLowerCase();
-        const docName = (docMap[n.doc_id]?.filename || '').toLowerCase();
-        if (!(n.name || '').toLowerCase().includes(kw) && !(n.doc_id || '').toLowerCase().includes(kw) && !docName.includes(kw)) {
-          return false;
-        }
+        if (!(n.name || '').toLowerCase().includes(kw)) return false;
       }
       if (queryFilters.nodeType) {
         if ((n.label || '').toLowerCase() !== queryFilters.nodeType.toLowerCase()) return false;
       }
       return true;
     });
-  }, [allNodes, queryFilters, docMap]);
+  }, [allNodes, queryFilters]);
 
   // Open Drawer to review/edit any node
   const openNodeDrawer = (record: {
@@ -1042,8 +1043,18 @@ export function GraphData() {
       <div style={{ padding: '10px 14px', background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 12, marginBottom: 10 }}>
 
         <Space size="middle" wrap style={{ width: '100%' }}>
+          <Select
+            placeholder="源文档（全部）"
+            style={{ width: 240 }}
+            value={inputValues.docId}
+            onChange={val => setInputValues(prev => ({ ...prev, docId: val }))}
+            allowClear
+            showSearch
+            optionFilterProp="label"
+            options={docs.map(d => ({ value: d.id, label: d.filename }))}
+          />
           <Input
-            placeholder="关键字 / 节点名称"
+            placeholder="实体名称"
             prefix={<SearchOutlined style={{ color: '#9CA3AF' }} />}
             style={{ width: 220, borderRadius: 99 }}
             value={inputValues.keyword}

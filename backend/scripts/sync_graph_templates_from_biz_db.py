@@ -13,8 +13,10 @@
 属性：保留业务侧定义，但剔除纯字典 / 机构治理字段（拼音码、机构与字典归属、审核状态、
       排序等）——这些抽取时填不了，留着只会把质量分分母摊薄。
 
-注：抽取时选「疾病 图谱模型」即可 —— 运行时会按关系定义自动补齐关联类（类型闭包），
+注：抽取时选「疾病」即可 —— 运行时会按关系定义自动补齐关联类（类型闭包），
     效果等同于"疾病 + 症状/检查/检验/药品/手术/治疗/并发症/危险因素…"，无需另建合并模板。
+    模板名直接用业务类名，不再追加「 图谱模型」后缀（2026-11 起，页面/抽取下拉
+    只显示类名；历史数据由 scripts/trim_graph_template_name_suffix.py 迁移）。
 
 用法：
     python scripts/sync_graph_templates_from_biz_db.py                  # 预演（只打印）
@@ -96,7 +98,7 @@ def build(classes, attrs, rels) -> tuple[list[tuple[str, str, dict]], dict[str, 
             })
         built.append((
             f"{PER_CLASS_PREFIX}{code}",
-            f"{classes[cid][1]} 图谱模型",
+            f"{classes[cid][1]}",
             {
                 "node_classes": [{
                     "classCode": code,

@@ -101,7 +101,7 @@ def _exam_basis_rel() -> dict[str, Any]:
 def _lab_basis_template() -> dict[str, Any]:
     return {
         "id": "tpl_v3_lab_basis",
-        "name": "检验依据 图谱模型",
+        "name": "检验依据",
         "node_classes": [{
             # 节点只有 code/name：code=K_LAB_SUBITEM_DICT.CODE（如 3193），
             # 字典锚定挂标准码；方向/引句/出处/权重在依据边属性上。
@@ -122,7 +122,7 @@ def _lab_basis_template() -> dict[str, Any]:
 def _exam_basis_template() -> dict[str, Any]:
     return {
         "id": "tpl_v3_exam_basis",
-        "name": "检查依据 图谱模型",
+        "name": "检查依据",
         "node_classes": [{
             # 节点只有 code/name：code=归一所见名（如 st段抬高），全图共享一份；
             # 极性/引句/出处/权重在依据边属性上。

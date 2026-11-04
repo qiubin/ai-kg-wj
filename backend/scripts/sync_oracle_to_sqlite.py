@@ -82,7 +82,7 @@ def sync_oracle():
                 "properties": properties
             }
             
-            template_name = f"{class_name} 图谱模型"
+            template_name = f"{class_name}"
             kc_service.save_template(template_name, "graph", payload)
             print(f"Saved template: {template_name} with {len(properties)} properties.")
             

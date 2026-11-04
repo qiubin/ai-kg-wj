@@ -1,5 +1,5 @@
 import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
-import { Button, Col, Input, Row, Space, Typography, message, Modal, Form, Select, InputNumber, Tree, Collapse, Divider } from 'antd';
+import { Button, Col, Input, InputNumber, Row, Space, Typography, message, Modal, Form, Select, Tree, Collapse, Divider } from 'antd';
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { listKnowledgeTemplates, saveKnowledgeTemplate, updateKnowledgeTemplate, deleteKnowledgeTemplate } from '../../api/knowledge';
@@ -10,7 +10,7 @@ interface PropertyItem {
   code: string;
   order: number;
   field_type: string;
-  display: string;
+  display?: string;
   targetClassCode?: string;
 }
 
@@ -24,28 +24,59 @@ interface PageModel {
   relations: PropertyItem[];
 }
 
+/** 全库去重后的属性定义，供"添加"时选择并回显。 */
+interface PropertyDef {
+  key: string;
+  name: string;
+  code: string;
+  field_type: string;
+}
+
 function stripModelSuffix(name: string): string {
   return (name || '').replace(/\s*图谱模型\s*$/, '').trim() || name || '';
+}
+
+/** 按 order 升序展示；缺失/非法的保持原始相对顺序。 */
+function sortByOrder<T extends { order?: number }>(list: T[]): T[] {
+  return list
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => {
+      const ao = Number(a.item.order);
+      const bo = Number(b.item.order);
+      const av = Number.isFinite(ao) && ao > 0 ? ao : Number.MAX_SAFE_INTEGER;
+      const bv = Number.isFinite(bo) && bo > 0 ? bo : Number.MAX_SAFE_INTEGER;
+      return av - bv || a.index - b.index;
+    })
+    .map(({ item }) => item);
+}
+
+/** 展示状态没有消费方，保存时不再写回。 */
+function withoutDisplay<T extends { display?: string }>(item: T): T {
+  const next = { ...item };
+  delete next.display;
+  return next;
 }
 
 function toPageModel(payload: any): PageModel {
   const nc = Array.isArray(payload?.node_classes) ? payload.node_classes[0] : null;
   if (nc) {
-    const properties: PropertyItem[] = (nc.properties || []).map((p: any) => ({
-      name: p.label || p.name || p.id || '',
-      code: p.id || p.code || '',
-      order: p.order,
-      field_type: p.type || 'string',
-      display: p.display || '展示',
-    }));
-    const relations: PropertyItem[] = (payload.relation_templates || []).map((r: any) => ({
-      name: r.relationName || r.relation_name || r.relationCode || r.relation_code || '',
-      code: r.relationCode || r.relation_code || '',
-      order: r.order,
-      field_type: 'relation',
-      display: '展示',
-      targetClassCode: r.targetClassCode || r.target_class_code || '',
-    }));
+    const properties: PropertyItem[] = sortByOrder(
+      (nc.properties || []).map((p: any) => ({
+        name: p.label || p.name || p.id || '',
+        code: p.id || p.code || '',
+        order: Number(p.order) || 0,
+        field_type: p.type || 'string',
+      })),
+    );
+    const relations: PropertyItem[] = sortByOrder(
+      (payload.relation_templates || []).map((r: any) => ({
+        name: r.relationName || r.relation_name || r.relationCode || r.relation_code || '',
+        code: r.relationCode || r.relation_code || '',
+        order: Number(r.order) || 0,
+        field_type: 'relation',
+        targetClassCode: r.targetClassCode || r.target_class_code || '',
+      })),
+    );
     return {
       code: nc.classCode || nc.class_code || '',
       name: nc.className || nc.class_name || '',
@@ -54,7 +85,15 @@ function toPageModel(payload: any): PageModel {
     };
   }
   // 旧格式兼容
-  const legacy: PropertyItem[] = (payload?.properties || []).map((p: any) => ({ ...p }));
+  const legacy: PropertyItem[] = sortByOrder(
+    (payload?.properties || []).map((p: any) => ({
+      name: p.name || p.label || '',
+      code: p.code || p.id || '',
+      order: Number(p.order) || 0,
+      field_type: p.field_type || 'string',
+      targetClassCode: p.targetClassCode || '',
+    })),
+  );
   return {
     code: payload?.node_label || '',
     name: payload?.node_name || '',
@@ -63,28 +102,27 @@ function toPageModel(payload: any): PageModel {
   };
 }
 
-function toPayload(payload: any, model: PageModel): any {
+function toPayload(payload: any, model: PageModel, allowEmpty = false): any {
   // 防"整体覆盖式保存"清空模板：model 为空快照（页面状态未就绪/编辑弹窗
   // 未带出内容）时，保留原 payload 的属性与关系，只允许改 code/name。
   // 曾两次把疾病模板的 7 属性/14 关系存成空——保存必须是有意的编辑，
   // 而不是"顺手抹掉没加载出来的内容"。
+  // allowEmpty：表单已完整加载（用户在列表里明确删光）时，允许保存空列表。
   const nc = Array.isArray(payload?.node_classes) ? payload.node_classes[0] : null;
   const next: any = { ...payload };
-  const modelProps = model.properties?.length ? model.properties
+  const modelProps = (allowEmpty || model.properties?.length) ? model.properties
     : (nc?.properties || []).map((p: any) => ({
         name: p.label || p.name || p.id || '',
         code: p.id || p.code || '',
-        order: p.order,
+        order: Number(p.order) || 0,
         field_type: p.type || 'string',
-        display: p.display || '展示',
       }));
-  const modelRels = model.relations?.length ? model.relations
+  const modelRels = (allowEmpty || model.relations?.length) ? model.relations
     : (payload?.relation_templates || []).map((r: any) => ({
         name: r.relationName || r.relationName || r.relationCode || '',
         code: r.relationCode || r.relation_code || '',
-        order: r.order,
+        order: Number(r.order) || 0,
         field_type: 'relation',
-        display: '展示',
         targetClassCode: r.targetClassCode || r.target_class_code || '',
       }));
   next.node_classes = [
@@ -94,27 +132,26 @@ function toPayload(payload: any, model: PageModel): any {
       className: model.name,
       properties: modelProps.map((p: PropertyItem) => {
         const old = (nc?.properties || []).find((x: any) => (x.id || x.code) === p.code);
-        return {
+        return withoutDisplay({
           ...(old || {}),
           id: p.code,
           label: p.name,
           order: p.order,
           type: p.field_type || 'string',
-          display: p.display || '展示',
-        };
+        });
       }),
     },
   ];
   next.relation_templates = modelRels.map((r: PropertyItem) => {
     const old = (payload?.relation_templates || []).find((x: any) => (x.relationCode || x.relation_code) === r.code);
-    return {
+    return withoutDisplay({
       ...(old || {}),
       relationCode: r.code,
       relationName: r.name,
       sourceClassCode: model.code || (old?.sourceClassCode || old?.source_class_code || ''),
       targetClassCode: r.targetClassCode || (old?.targetClassCode || old?.target_class_code || ''),
       order: r.order,
-    };
+    });
   });
   delete next.node_label;
   delete next.node_name;
@@ -147,6 +184,50 @@ export function GraphTemplates() {
     if (!selectedTemplate) return null;
     return toPageModel(selectedTemplate.payload || {});
   }, [selectedTemplate]);
+
+  // ── 现有定义库：全部图谱模板的属性并集 ──
+  const propertyLibrary = useMemo<PropertyDef[]>(() => {
+    const map = new Map<string, PropertyDef>();
+    for (const template of templates) {
+      for (const nc of template.payload?.node_classes || []) {
+        for (const p of nc.properties || []) {
+          const code = String(p.id || p.code || '').trim();
+          const name = String(p.label || p.name || code || '').trim();
+          if (!code && !name) continue;
+          const key = `${code}|${name}`;
+          if (!map.has(key)) {
+            map.set(key, {
+              key,
+              name,
+              code,
+              field_type: String(p.type || p.field_type || 'string'),
+            });
+          }
+        }
+      }
+    }
+    return [...map.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+  }, [templates]);
+
+  const classOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const template of templates) {
+      for (const nc of template.payload?.node_classes || []) {
+        const code = String(nc.classCode || nc.class_code || nc.code || '').trim();
+        const name = String(nc.className || nc.class_name || nc.name || code || '').trim();
+        if (code && !map.has(code)) map.set(code, name);
+      }
+    }
+    return [...map.entries()]
+      .map(([value, label]) => ({ value, label: `${label} (${value})` }))
+      .sort((a, b) => a.label.localeCompare(b.label, 'zh-Hans-CN'));
+  }, [templates]);
+
+  // 添加属性/关系的选择弹窗
+  const [addPropOpen, setAddPropOpen] = useState(false);
+  const [addPropValues, setAddPropValues] = useState<string[]>([]);
+  const [addRelOpen, setAddRelOpen] = useState(false);
+  const [addRelTargets, setAddRelTargets] = useState<string[]>([]);
 
   async function fetchTemplates(selectId?: string) {
     setLoading(true);
@@ -272,6 +353,118 @@ export function GraphTemplates() {
     });
   };
 
+  // ── 添加属性：先选现有定义，选中即回显编码/类型 ──
+  // 添加关系：选目标节点类型，自动生成关系名/编码（来源类恒为当前模板）。
+  const nextOrder = (list: any[]) =>
+    list.reduce((max, item) => Math.max(max, Number(item?.order) || 0), 0) + 1;
+
+  /** 手输顺序：正整数才算数，空/非法回退到行位置。 */
+  const normalizeOrder = (value: unknown, fallback: number) => {
+    const number = Number(value);
+    return Number.isFinite(number) && number > 0 ? Math.floor(number) : fallback;
+  };
+
+  const openAddProperty = () => {
+    setAddPropValues([]);
+    setAddPropOpen(true);
+  };
+
+  const openAddRelation = () => {
+    setAddRelTargets([]);
+    setAddRelOpen(true);
+  };
+
+  const handleAddProperties = () => {
+    const current = (itemForm.getFieldValue('node_properties') || []) as PropertyItem[];
+    const codes = new Set(current.map((item) => item.code).filter(Boolean));
+    const names = new Set(current.map((item) => item.name).filter(Boolean));
+    let order = nextOrder(current);
+    let skipped = 0;
+    const nextList = [...current];
+    for (const value of addPropValues) {
+      const def = propertyLibrary.find((item) => item.key === value);
+      const name = String(def?.name || value || '').trim();
+      const code = String(def?.code || '').trim();
+      if (!name || names.has(name) || (code && codes.has(code))) {
+        skipped += 1;
+        continue;
+      }
+      nextList.push({
+        name,
+        code,
+        field_type: def?.field_type || 'string',
+        order: order++,
+      });
+      names.add(name);
+      if (code) codes.add(code);
+    }
+    if (nextList.length === current.length) {
+      message.warning('没有可添加的属性：名称或编码已存在');
+      return;
+    }
+    itemForm.setFieldValue('node_properties', nextList);
+    message.success(
+      `已添加 ${nextList.length - current.length} 个属性` +
+        (skipped ? `，跳过 ${skipped} 个重复项` : ''),
+    );
+    setAddPropOpen(false);
+    setAddPropValues([]);
+  };
+
+  const handleAddRelations = () => {
+    const current = (itemForm.getFieldValue('node_relations') || []) as PropertyItem[];
+    const currentCode = String(pageModel?.code || '').trim();
+    const existingTargets = new Set(
+      current.map((item) => String(item.targetClassCode || '').trim()).filter(Boolean),
+    );
+    const codes = new Set(current.map((item) => item.code).filter(Boolean));
+    const names = new Set(current.map((item) => item.name).filter(Boolean));
+    let order = nextOrder(current);
+    let skipped = 0;
+    const nextList = [...current];
+    for (const target of addRelTargets) {
+      const targetCode = String(target || '').trim();
+      if (!targetCode || existingTargets.has(targetCode)) {
+        skipped += 1;
+        continue;
+      }
+      const option = classOptions.find((item) => item.value === targetCode);
+      const baseName =
+        (option?.label || targetCode).replace(/\s*\([^)]*\)\s*$/, '') || targetCode;
+      let name = baseName;
+      if (names.has(name)) name = `${baseName}（${targetCode}）`;
+      // 关系编码按"当前类_HAS_目标类"生成，避免把别的类的关系码复制过来；
+      // 生成后仍可在表格里改。
+      let code = `${currentCode || 'RELATION'}_HAS_${targetCode}`.toUpperCase();
+      let suffix = 2;
+      while (codes.has(code)) {
+        code = `${currentCode || 'RELATION'}_HAS_${targetCode}_${suffix}`.toUpperCase();
+        suffix += 1;
+      }
+      nextList.push({
+        name,
+        code,
+        targetClassCode: targetCode,
+        field_type: 'relation',
+        order: order++,
+      });
+      existingTargets.add(targetCode);
+      codes.add(code);
+      names.add(name);
+    }
+    if (nextList.length === current.length) {
+      message.warning('没有可添加的关系：所选目标类型已存在关系');
+      return;
+    }
+    itemForm.setFieldValue('node_relations', nextList);
+    message.success(
+      `已添加 ${nextList.length - current.length} 条关系` +
+        (skipped ? `，跳过 ${skipped} 个已存在目标类型` : ''),
+    );
+    setAddRelOpen(false);
+    setAddRelTargets([]);
+  };
+
   const handleItemOk = async () => {
     try {
       const values = await itemForm.validateFields();
@@ -282,48 +475,125 @@ export function GraphTemplates() {
       let templateNameToSave = selectedTemplate.name;
 
       if (editingItem?.type === 'full_node') {
-        templateNameToSave = values.name;
+        templateNameToSave = stripModelSuffix(values.name);
         const existingProps = model.properties;
         const existingRels = model.relations;
         model.code = values.code;
         model.name = stripModelSuffix(values.name);
-        model.properties = (values.node_properties || []).map((p: any) => {
-          const old = existingProps.find(x => x.code === p.code);
-          return { ...(old || {}), ...p, field_type: p.field_type || 'string', display: p.display || '展示' };
-        });
-        model.relations = (values.node_relations || []).map((r: any) => {
-          const old = existingRels.find(x => x.code === r.code);
-          return { ...(old || {}), ...r, field_type: 'relation', display: r.display || '展示' };
-        });
-        payloadToSave = toPayload(currentPayload, model);
-        // Build prompt_config：与默认值相同即视为"未覆盖"（这样默认提示词日后
-        // 升级仍能生效），只有真正改过的内容才落到模板上。
-        const promptConfig: Record<string, unknown> = {};
-        const systemVal = String(values.prompt_system ?? '').trim();
-        const instructionVal = String(values.prompt_instruction ?? '').trim();
-        if (systemVal && systemVal !== (promptDefaults.graph_system ?? '').trim()) {
-          promptConfig.system = systemVal;
+
+        // 折叠面板未打开时 Form.List 不会挂载，validateFields() 里就没有对应字段。
+        // 这种"没碰过"的面板必须保留原数据，不能当作用户清空。
+        const propsTouched = Array.isArray(values.node_properties);
+        const relsTouched = Array.isArray(values.node_relations);
+        model.properties = propsTouched
+          ? values.node_properties.map((p: any, index: number) => {
+              const old = existingProps.find(x => x.code === p.code);
+              return withoutDisplay({
+                ...(old || {}),
+                ...p,
+                order: normalizeOrder(p.order, index + 1),
+                field_type: p.field_type || 'string',
+              }) as PropertyItem;
+            })
+          : existingProps;
+        model.relations = relsTouched
+          ? values.node_relations.map((r: any, index: number) => {
+              const old = existingRels.find(x => x.code === r.code);
+              return withoutDisplay({
+                ...(old || {}),
+                ...r,
+                order: normalizeOrder(r.order, index + 1),
+                field_type: 'relation',
+                targetClassCode: String(r.targetClassCode || '').trim(),
+              }) as PropertyItem;
+            })
+          : existingRels;
+
+        // 保存前校验：编码/名称不重复；目标类型必须能在某个模板里找到。
+        const duplicateMessage = (items: PropertyItem[], label: string) => {
+          const codes = new Set<string>();
+          const names = new Set<string>();
+          for (const item of items) {
+            const code = String(item.code || '').trim();
+            const name = String(item.name || '').trim();
+            if (!code || !name) return `${label}存在空的名称或编码`;
+            if (codes.has(code)) return `${label}编码重复：${code}`;
+            if (names.has(name)) return `${label}名称重复：${name}`;
+            codes.add(code);
+            names.add(name);
+          }
+          return '';
+        };
+        const propertyError = duplicateMessage(model.properties, '属性');
+        if (propertyError) {
+          message.error(propertyError);
+          return;
         }
-        if (instructionVal && instructionVal !== (promptDefaults.graph_instruction ?? '').trim()) {
-          promptConfig.instruction = instructionVal;
+        const relationError = duplicateMessage(model.relations, '关系');
+        if (relationError) {
+          message.error(relationError);
+          return;
         }
-        if (values.few_shot_examples?.length) {
-          promptConfig.few_shot_examples = values.few_shot_examples.filter(
-            (ex: any) => ex && (ex.input || ex.output)
+        const classCodes = new Set(classOptions.map(option => option.value));
+        const badTarget = model.relations.find(
+          relation => relation.targetClassCode && !classCodes.has(relation.targetClassCode),
+        );
+        if (badTarget) {
+          message.error(
+            `目标类型不存在：${badTarget.targetClassCode}（请先在某个模板里定义该类）`,
           );
+          return;
         }
-        if (Object.keys(promptConfig).length > 0) {
-          payloadToSave.prompt_config = promptConfig;
-        } else {
-          delete payloadToSave.prompt_config;
+        payloadToSave = toPayload(currentPayload, model, true);
+        // 提示词面板同样可能没打开：没碰过就保留模板里已有的 prompt_config，
+        // 不能因为表单里没有字段就删掉覆盖值。
+        const promptTouched =
+          values.prompt_system !== undefined ||
+          values.prompt_instruction !== undefined ||
+          Array.isArray(values.few_shot_examples);
+        if (promptTouched) {
+          // Build prompt_config：与默认值相同即视为"未覆盖"（这样默认提示词日后
+          // 升级仍能生效），只有真正改过的内容才落到模板上。
+          const promptConfig: Record<string, unknown> = {};
+          const systemVal = String(values.prompt_system ?? '').trim();
+          const instructionVal = String(values.prompt_instruction ?? '').trim();
+          if (systemVal && systemVal !== (promptDefaults.graph_system ?? '').trim()) {
+            promptConfig.system = systemVal;
+          }
+          if (instructionVal && instructionVal !== (promptDefaults.graph_instruction ?? '').trim()) {
+            promptConfig.instruction = instructionVal;
+          }
+          if (values.few_shot_examples?.length) {
+            promptConfig.few_shot_examples = values.few_shot_examples.filter(
+              (ex: any) => ex && (ex.input || ex.output)
+            );
+          }
+          if (Object.keys(promptConfig).length > 0) {
+            payloadToSave.prompt_config = promptConfig;
+          } else {
+            delete payloadToSave.prompt_config;
+          }
         }
       } else if ((editingItem?.type === 'property' || editingItem?.type === 'relation') && editingItem.index !== undefined) {
         if (editingItem.type === 'relation') {
+          const target = String(values.targetClassCode || '').trim();
+          if (target && !classOptions.some(option => option.value === target)) {
+            message.error(`目标类型不存在：${target}（请先在某个模板里定义该类）`);
+            return;
+          }
           const old = model.relations[editingItem.index] || {};
-          model.relations[editingItem.index] = { ...old, ...values, field_type: 'relation' };
+          model.relations[editingItem.index] = withoutDisplay({
+            ...old,
+            ...values,
+            field_type: 'relation',
+            targetClassCode: target,
+          }) as PropertyItem;
         } else {
           const old = model.properties[editingItem.index] || {};
-          model.properties[editingItem.index] = { ...old, ...values };
+          model.properties[editingItem.index] = withoutDisplay({
+            ...old,
+            ...values,
+          }) as PropertyItem;
         }
         payloadToSave = toPayload(currentPayload, model);
       }
@@ -538,8 +808,8 @@ export function GraphTemplates() {
         destroyOnClose
       >
         <Form form={basicForm} layout="vertical">
-          <Form.Item name="name" label="实体名称 (如: 疾病 图谱模型)" rules={[{ required: true }]}>
-            <Input placeholder="输入中文名称" />
+          <Form.Item name="name" label="实体名称 (如: 疾病)" rules={[{ required: true }]}>
+            <Input placeholder="输入中文名称，无需加「 图谱模型」" />
           </Form.Item>
           <Form.Item name="code" label="实体编号 (如: Disease)" rules={[{ required: true }]}>
             <Input placeholder="输入英文编号" />
@@ -565,8 +835,8 @@ export function GraphTemplates() {
             <>
               <Row gutter={16}>
                 <Col span={12}>
-                  <Form.Item name="name" label="实体名称 (如: 疾病 图谱模型)" rules={[{ required: true }]}>
-                    <Input placeholder="输入中文名称" />
+                  <Form.Item name="name" label="实体名称 (如: 疾病)" rules={[{ required: true }]}>
+                    <Input placeholder="输入中文名称，无需加「 图谱模型」" />
                   </Form.Item>
                 </Col>
                 <Col span={12}>
@@ -579,34 +849,33 @@ export function GraphTemplates() {
               <Collapse defaultActiveKey={[]} ghost style={{ marginTop: 16 }}>
                 <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#1677ff' }}>节点属性</Typography.Text>} key="1" style={{ border: '1px solid #e8e8e8', borderRadius: 8, marginBottom: 16, background: '#fafafa' }}>
                   <Row gutter={8} style={{ paddingBottom: 8, marginBottom: 8, borderBottom: '1px solid #f0f0f0', fontWeight: 500, color: '#666' }}>
-                    <Col span={5}>名称</Col>
+                    <Col span={6}>名称</Col>
                     <Col span={6}>字段编号 (Code)</Col>
-                    <Col span={3}>排序</Col>
-                    <Col span={5}>类型</Col>
-                    <Col span={4}>展示状态</Col>
+                    <Col span={3}>顺序</Col>
+                    <Col span={6}>类型</Col>
                     <Col span={1}></Col>
                   </Row>
                   <Form.List name="node_properties">
-                    {(fields, { add, remove }) => (
+                    {(fields, { remove }) => (
                       <>
                         {fields.map(({ key, name, ...restField }) => (
                           <Row key={key} gutter={8} style={{ marginBottom: 12 }} align="middle">
-                            <Col span={5}>
+                            <Col span={6}>
                               <Form.Item {...restField} name={[name, 'name']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
                                 <Input placeholder="属性名称" />
                               </Form.Item>
                             </Col>
                             <Col span={6}>
-                              <Form.Item {...restField} name={[name, 'code']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
+                              <Form.Item {...restField} name={[name, 'code']} rules={[{ required: true, message: '编码必填' }]} style={{ marginBottom: 0 }}>
                                 <Input placeholder="英文字段名" />
                               </Form.Item>
                             </Col>
                             <Col span={3}>
-                              <Form.Item {...restField} name={[name, 'order']} style={{ marginBottom: 0 }}>
-                                <InputNumber placeholder="排序" min={1} style={{ width: '100%' }} />
+                              <Form.Item {...restField} name={[name, 'order']} rules={[{ required: true, message: '序号必填' }]} style={{ marginBottom: 0 }}>
+                                <InputNumber min={1} placeholder="序号" style={{ width: '100%' }} />
                               </Form.Item>
                             </Col>
-                            <Col span={5}>
+                            <Col span={6}>
                               <Form.Item {...restField} name={[name, 'field_type']} initialValue="string" style={{ marginBottom: 0 }}>
                                 <Select style={{ width: '100%' }}>
                                   <Select.Option value="string">文本</Select.Option>
@@ -616,22 +885,17 @@ export function GraphTemplates() {
                                 </Select>
                               </Form.Item>
                             </Col>
-                            <Col span={4}>
-                              <Form.Item {...restField} name={[name, 'display']} initialValue="展示" style={{ marginBottom: 0 }}>
-                                <Select style={{ width: '100%' }}>
-                                  <Select.Option value="展示">展示</Select.Option>
-                                  <Select.Option value="不展示">隐藏</Select.Option>
-                                </Select>
-                              </Form.Item>
-                            </Col>
                             <Col span={1} style={{ textAlign: 'center' }}>
                               <DeleteOutlined onClick={() => remove(name)} style={{ color: '#ff4d4f', cursor: 'pointer', fontSize: 16 }} title="删除" />
                             </Col>
                           </Row>
                         ))}
-                        <Button type="dashed" onClick={() => add({ field_type: 'string', display: '展示' })} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
+                        <Button type="dashed" onClick={openAddProperty} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
                           添加节点属性
                         </Button>
+                        <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 6 }}>
+                          从现有属性中选择会自动回填编码/类型；输入新名称则编码留空，保存前需补齐。
+                        </Typography.Text>
                       </>
                     )}
                   </Form.List>
@@ -640,14 +904,13 @@ export function GraphTemplates() {
                 <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#52c41a' }}>节点关系</Typography.Text>} key="2" style={{ border: '1px solid #e8e8e8', borderRadius: 8, background: '#fafafa' }}>
                   <Row gutter={8} style={{ paddingBottom: 8, marginBottom: 8, borderBottom: '1px solid #f0f0f0', fontWeight: 500, color: '#666' }}>
                     <Col span={5}>名称</Col>
-                    <Col span={6}>字段编号 (Code)</Col>
-                    <Col span={3}>排序</Col>
-                    <Col span={5}>类型</Col>
-                    <Col span={4}>展示状态</Col>
+                    <Col span={5}>字段编号 (Code)</Col>
+                    <Col span={3}>顺序</Col>
+                    <Col span={9}>目标类型</Col>
                     <Col span={1}></Col>
                   </Row>
                   <Form.List name="node_relations">
-                    {(fields, { add, remove }) => (
+                    {(fields, { remove }) => (
                       <>
                         {fields.map(({ key, name, ...restField }) => (
                           <Row key={key} gutter={8} style={{ marginBottom: 12 }} align="middle">
@@ -656,29 +919,25 @@ export function GraphTemplates() {
                                 <Input placeholder="关系名称" />
                               </Form.Item>
                             </Col>
-                            <Col span={6}>
-                              <Form.Item {...restField} name={[name, 'code']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
+                            <Col span={5}>
+                              <Form.Item {...restField} name={[name, 'code']} rules={[{ required: true, message: '编码必填' }]} style={{ marginBottom: 0 }}>
                                 <Input placeholder="英文关系名" />
                               </Form.Item>
                             </Col>
                             <Col span={3}>
-                              <Form.Item {...restField} name={[name, 'order']} style={{ marginBottom: 0 }}>
-                                <InputNumber placeholder="排序" min={1} style={{ width: '100%' }} />
+                              <Form.Item {...restField} name={[name, 'order']} rules={[{ required: true, message: '序号必填' }]} style={{ marginBottom: 0 }}>
+                                <InputNumber min={1} placeholder="序号" style={{ width: '100%' }} />
                               </Form.Item>
                             </Col>
-                            <Col span={5}>
-                              <Form.Item {...restField} name={[name, 'field_type']} initialValue="relation" style={{ marginBottom: 0 }}>
-                                <Select style={{ width: '100%' }}>
-                                  <Select.Option value="relation">关联图谱节点</Select.Option>
-                                </Select>
-                              </Form.Item>
-                            </Col>
-                            <Col span={4}>
-                              <Form.Item {...restField} name={[name, 'display']} initialValue="展示" style={{ marginBottom: 0 }}>
-                                <Select style={{ width: '100%' }}>
-                                  <Select.Option value="展示">展示</Select.Option>
-                                  <Select.Option value="不展示">隐藏</Select.Option>
-                                </Select>
+                            <Col span={9}>
+                              <Form.Item {...restField} name={[name, 'targetClassCode']} style={{ marginBottom: 0 }}>
+                                <Select
+                                  allowClear
+                                  showSearch
+                                  optionFilterProp="label"
+                                  placeholder="选择目标类型（留空=不限）"
+                                  options={classOptions}
+                                />
                               </Form.Item>
                             </Col>
                             <Col span={1} style={{ textAlign: 'center' }}>
@@ -686,9 +945,12 @@ export function GraphTemplates() {
                             </Col>
                           </Row>
                         ))}
-                        <Button type="dashed" onClick={() => add({ field_type: 'relation', display: '展示' })} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
+                        <Button type="dashed" onClick={openAddRelation} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
                           添加节点关系
                         </Button>
+                        <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 6 }}>
+                          添加时选择目标节点类型，关系名/编码自动生成；保存前可在本行调整。
+                        </Typography.Text>
                       </>
                     )}
                   </Form.List>
@@ -755,47 +1017,103 @@ export function GraphTemplates() {
               </Form.Item>
               <Row gutter={16}>
                 <Col span={8}>
-                  <Form.Item name="order" label="排序">
+                  <Form.Item name="order" label="顺序" rules={[{ required: true, message: '必填' }]}>
                     <InputNumber min={1} style={{ width: '100%' }} />
                   </Form.Item>
                 </Col>
-                <Col span={8}>
-                  <Form.Item name="field_type" label="类型">
-                    <Select>
-                      {editingItem?.type === 'relation' ? (
-                        <Select.Option value="relation">关系类型</Select.Option>
-                      ) : (
-                        <>
-                          <Select.Option value="string">文本</Select.Option>
-                          <Select.Option value="textarea">文本域</Select.Option>
-                          <Select.Option value="select">下拉单选</Select.Option>
-                          <Select.Option value="number">数字</Select.Option>
-                        </>
-                      )}
-                    </Select>
-                  </Form.Item>
-                </Col>
-                <Col span={8}>
-                  <Form.Item name="display" label="展示状态">
-                    <Select>
-                      <Select.Option value="展示">展示</Select.Option>
-                      <Select.Option value="不展示">不展示</Select.Option>
-                    </Select>
-                  </Form.Item>
+                <Col span={16}>
+                  {editingItem?.type === 'relation' ? (
+                    <Form.Item
+                      name="targetClassCode"
+                      label="目标类型"
+                      tooltip="关系指向的节点类型编码，如 Symptom / Drug / Check；留空表示不限"
+                    >
+                      <Select
+                        allowClear
+                        showSearch
+                        optionFilterProp="label"
+                        placeholder="选择目标类型（留空=不限）"
+                        options={classOptions}
+                      />
+                    </Form.Item>
+                  ) : (
+                    <Form.Item name="field_type" label="类型">
+                      <Select>
+                        <Select.Option value="string">文本</Select.Option>
+                        <Select.Option value="textarea">文本域</Select.Option>
+                        <Select.Option value="select">下拉单选</Select.Option>
+                        <Select.Option value="number">数字</Select.Option>
+                      </Select>
+                    </Form.Item>
+                  )}
                 </Col>
               </Row>
-              {editingItem?.type === 'relation' && (
-                <Form.Item
-                  name="targetClassCode"
-                  label="目标节点类别 (可选)"
-                  tooltip="关系指向的节点类型编码，如 Symptom / Drug / Check；留空表示不限"
-                >
-                  <Input placeholder="如 Symptom / Drug / Check" />
-                </Form.Item>
-              )}
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                数字越小越靠前；新增时默认接在末尾，可在此或列表里直接改。
+              </Typography.Text>
             </>
           )}
         </Form>
+      </Modal>
+
+      {/* 添加节点属性：多选现有定义，或输入新名称 */}
+      <Modal
+        title="添加节点属性"
+        open={addPropOpen}
+        onOk={handleAddProperties}
+        onCancel={() => {
+          setAddPropOpen(false);
+          setAddPropValues([]);
+        }}
+        okText="添加"
+        destroyOnClose
+      >
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+          可多选已有属性，也可直接输入新属性名称后回车。选中已有属性会自动回填编码和类型；
+          新属性的编码留空，添加后在列表里补齐即可。
+        </Typography.Paragraph>
+        <Select
+          mode="tags"
+          style={{ width: '100%' }}
+          value={addPropValues}
+          onChange={(values) => setAddPropValues(values as string[])}
+          options={propertyLibrary.map((item) => ({
+            value: item.key,
+            label: `${item.name}（${item.code || '无编码'}）`,
+          }))}
+          placeholder="选择已有属性，或输入新属性名称"
+          tokenSeparators={[',', '，']}
+          optionFilterProp="label"
+        />
+      </Modal>
+
+      {/* 添加节点关系：选择要关联的目标节点类型 */}
+      <Modal
+        title="添加节点关系"
+        open={addRelOpen}
+        onOk={handleAddRelations}
+        onCancel={() => {
+          setAddRelOpen(false);
+          setAddRelTargets([]);
+        }}
+        okText="添加"
+        destroyOnClose
+      >
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+          选择要关联的节点类型（可多选）。关系名称默认取目标类名，编码按
+          「当前类_HAS_目标类」生成，排序自动接在末尾；添加后仍可在表格里改名/改编码。
+          已有该目标类型关系的关系会自动跳过。
+        </Typography.Paragraph>
+        <Select
+          mode="multiple"
+          style={{ width: '100%' }}
+          value={addRelTargets}
+          onChange={(values) => setAddRelTargets(values as string[])}
+          options={classOptions}
+          placeholder="选择目标节点类型，如 Symptom / Drug / Check"
+          optionFilterProp="label"
+          allowClear
+        />
       </Modal>
     </Row>
   );
