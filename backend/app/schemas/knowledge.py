@@ -68,6 +68,15 @@ class GraphReviewRequest(BaseModel):
     node_ids: list[str] | None = None  # If None, applies to all pending for the doc.
 
 
+class GraphMergeRequest(BaseModel):
+    """人工合并同类型节点：source 并入 target（target 为主名称）。"""
+
+    source_id: str
+    target_id: str
+    # 同时把 source 名称写入字典镜像同义词（target 有标准码时生效），
+    # 下一篇文档抽取期即自动归并
+    also_dict_synonym: bool = False
+
 class KnowledgeReviewRequest(BaseModel):
     doc_id: str
     item_ids: list[str] | None = None  # If None, applies to all pending for the doc.

@@ -46,6 +46,7 @@ import {
   deleteKgRelationship,
   getGeneratedKnowledge,
   listKnowledgeTemplates,
+  mergeGraphNodes,
   rejectGraph,
   syncGraphToBusiness,
   updateKgNode,
@@ -55,6 +56,15 @@ import {
 } from '../../api/knowledge';
 import { getChunks, listDocuments } from '../../api/documents';
 import type { DocumentItem } from '../../types';
+
+
+/** 合并交互消费的节点行最小形状（表格行来自宽松列表，按此断言）。 */
+interface MergeNodeRow {
+  id: string;
+  name: string;
+  label: string;
+  status?: string;
+}
 
 /** 从 axios/Error 里取出可读消息（外部输入，逐层取窄类型）。 */
 function errorText(err: unknown): string {
@@ -167,6 +177,10 @@ export function GraphData() {
   const [savingDrawer, setSavingDrawer] = useState(false);
   const [editingRelId, setEditingRelId] = useState<string | null>(null);
   const [editingRelName, setEditingRelName] = useState<string>('');
+  const [mergeCandidates, setMergeCandidates] = useState<MergeNodeRow[]>([]);
+  const [mergeTargetId, setMergeTargetId] = useState<string>('');
+  const [mergeAlsoSynonym, setMergeAlsoSynonym] = useState(true);
+  const [merging, setMerging] = useState(false);
   // 溯源原文查看（RAG 式）：doc chunks + 当前证据 chunk 前后文 + 引句高亮
   const [sourceView, setSourceView] = useState<{
     open: boolean;
@@ -607,6 +621,50 @@ export function GraphData() {
     }
   };
 
+  /** 工具栏"合并"入口：勾选 ≥2 个同类型节点后打开，从勾选集取候选。 */
+  const openMergeModal = () => {
+    const picked = (allNodes as MergeNodeRow[]).filter(n => selectedRowKeys.includes(n.id));
+    const labels = new Set(picked.map(n => n.label));
+    if (picked.length < 2) {
+      message.warning('请先勾选至少 2 个要合并的节点');
+      return;
+    }
+    if (labels.size > 1) {
+      message.warning('只能合并同类型节点（当前勾选包含多种类型）');
+      return;
+    }
+    setMergeCandidates(picked);
+    setMergeTargetId('');
+    setMergeAlsoSynonym(true);
+  };
+
+  const handleMergeNodes = async () => {
+    const sources = mergeCandidates.filter(n => n.id !== mergeTargetId);
+    if (!mergeTargetId || sources.length === 0) return;
+    setMerging(true);
+    let ok = 0;
+    let migrated = 0;
+    let synonymAdded = false;
+    try {
+      for (const src of sources) {
+        const res = await mergeGraphNodes(src.id, mergeTargetId, mergeAlsoSynonym);
+        ok += 1;
+        migrated += res.migrated_relationships;
+        synonymAdded = synonymAdded || res.dict_synonym_added;
+      }
+      message.success(`已合并 ${ok} 个节点（迁移关系 ${migrated} 条${synonymAdded ? '，同义词已记入字典' : ''}）`);
+      const mergedIds = new Set(sources.map(s => s.id));
+      setMergeCandidates([]);
+      setSelectedRowKeys(prev => prev.filter(k => !mergedIds.has(String(k))));
+      await fetchData();
+    } catch (err: unknown) {
+      message.error(`合并失败（已完成 ${ok}/${sources.length}）：${errorText(err)}`);
+      await fetchData();
+    } finally {
+      setMerging(false);
+    }
+  };
+
   const handleDeleteNode = async (node: any) => {
     try {
       const result = await deleteKgNode(node.id);
@@ -900,40 +958,44 @@ export function GraphData() {
       title: '操作',
       width: 190,
       fixed: 'right' as const,
-      render: (_: any, record: any) => (
+      render: (_: unknown, record: unknown) => {
+        // antd 从 dataSource 推断的行类型不含 id/name/label；运行时行具备
+        // 这些字段，按最小形状断言（MergeNodeRow）。
+        const row = record as MergeNodeRow;
+        return (
         <Space size={2}>
           <Button
             type="link"
             size="small"
-            onClick={() => openNodeDrawer(record)}
+            onClick={() => openNodeDrawer(row)}
           >
             审查
           </Button>
 
           <Popconfirm
-            title={`同步节点 [${record.name}] 到业务库？`}
+            title={`同步节点 [${row.name}] 到业务库？`}
             description="将同步该节点及其关联关系写入业务库（zycdss.neo4j_node / neo4j_relationship）"
             okText="同步"
             cancelText="取消"
-            onConfirm={() => executeSync([record.id])}
+            onConfirm={() => executeSync([row.id])}
           >
             <Button type="link" size="small" icon={<CloudUploadOutlined />} style={{ color: '#0E7490' }}>
               同步
             </Button>
           </Popconfirm>
-
           <Popconfirm
-            title={`删除节点 [${record.name}]?`}
+            title={`删除节点 [${row.name}]?`}
             description="将同时清理所有关联关系与向量索引"
             okText="删除"
             okType="danger"
             cancelText="取消"
-            onConfirm={() => handleDeleteNode(record)}
+            onConfirm={() => handleDeleteNode(row)}
           >
             <Button danger type="link" size="small" icon={<DeleteOutlined />}>删除</Button>
           </Popconfirm>
         </Space>
-      ),
+        );
+      },
     },
   ];
   const currentRelations = selectedNode ? (relationsByNodeId[selectedNode.id] || []) : [];
@@ -1054,6 +1116,16 @@ export function GraphData() {
           >
             {selectedRowKeys.length > 0 ? `同步 (已选 ${selectedRowKeys.length} 项)` : '同步'}
           </Button>
+          <Tooltip title="勾选多个同类型节点（如同一疾病的异名节点）后合并为一个">
+            <Button
+              icon={<NodeIndexOutlined />}
+              style={{ borderRadius: 99 }}
+              disabled={selectedRowKeys.length < 2}
+              onClick={openMergeModal}
+            >
+              合并{selectedRowKeys.length >= 2 ? ` (已选 ${selectedRowKeys.length} 项)` : ''}
+            </Button>
+          </Tooltip>
           {selectedRowKeys.length > 0 && (
             <Typography.Text type="secondary" style={{ fontSize: 13 }}>
               已选择 <b style={{ color: '#0E7490' }}>{selectedRowKeys.length}</b> 项
@@ -1640,6 +1712,51 @@ export function GraphData() {
                 ))}
               </div>
             )}
+          </div>
+        )}
+      </Modal>
+
+      {/* 同病异名节点合并（工具栏入口）：勾选的多个同类型节点并入所选主名称 */}
+      <Modal
+        open={mergeCandidates.length >= 2}
+        title={<Space><NodeIndexOutlined style={{ color: '#0E7490' }} />合并 {mergeCandidates.length} 个节点</Space>}
+        onCancel={() => setMergeCandidates([])}
+        onOk={handleMergeNodes}
+        okText="合并"
+        cancelText="取消"
+        okButtonProps={{ disabled: !mergeTargetId, loading: merging }}
+        width={560}
+      >
+        {mergeCandidates.length >= 2 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <Alert
+              type="info"
+              showIcon
+              message={`已勾选 ${mergeCandidates.length} 个同类型节点，选择主名称（保留者），其余并入`}
+              description="被并入节点的关系全部迁移到主名称节点（重复边去重、自环删除），属性按主名称空缺补齐；被并入节点保留合并溯源标记。"
+            />
+            <Select
+              showSearch
+              placeholder="选择主名称节点（其余并入它）"
+              value={mergeTargetId || undefined}
+              onChange={setMergeTargetId}
+              optionFilterProp="label"
+              options={mergeCandidates.map(n => ({
+                value: n.id,
+                label: `${n.name}（${n.label}）`,
+              }))}
+            />
+            <div style={{ fontSize: 12, color: '#64748B' }}>
+              待合并：{mergeCandidates.filter(n => n.id !== mergeTargetId).map(n => n.name).join('、')}
+            </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#334155' }}>
+              <input
+                type="checkbox"
+                checked={mergeAlsoSynonym}
+                onChange={e => setMergeAlsoSynonym(e.target.checked)}
+              />
+              把被并入的名称记入字典同义词（主名称有标准编码时生效，下一篇文档自动归并）
+            </label>
           </div>
         )}
       </Modal>

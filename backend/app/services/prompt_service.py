@@ -352,11 +352,12 @@ class PromptService:
                 class_lines.append(f"- {name}（{code}）")
         classes_str = "\n".join(class_lines)
         system = (
-            "你是一个中文医学知识图谱类型探测助手。判断文档片段中实际出现了哪些类型的实体。\n"
+            "你是一个中文医学知识图谱类型探测助手。判断文档片段中可能出现哪些类型的实体。\n"
             "规则：\n"
             "1. 只输出类型编码，不要输出任何实体名称\n"
-            "2. 只选择片段中真实出现的类型，宁缺毋滥\n"
-            "3. 只返回 JSON 对象，不要 markdown 代码块"
+            "2. 只要片段中存在该类型实体的可能就列出，宁多勿漏——漏掉一个类型会整类丢失，多列只会多一次识别\n"
+            "3. 语义相近的类型（如治疗方案/治疗项目、检查方案/检查项目）必须同时列出\n"
+            "4. 只返回 JSON 对象，不要 markdown 代码块"
         )
         codes = [
             str(nc.get("classCode") or nc.get("class_code") or nc.get("code") or nc.get("label") or "").strip()
@@ -364,7 +365,7 @@ class PromptService:
         ]
         example_codes = [code for code in codes if code][:2]
         prompt = (
-            f"判断下方文档片段中出现了哪些类型的实体。\n\n"
+            f"判断下方文档片段中可能出现哪些类型的实体。\n\n"
             f"候选类型：\n{classes_str}\n\n"
             f'返回格式（示例）：{{"items": {json.dumps(example_codes, ensure_ascii=False)}}}\n'
             f"（无匹配类型时返回 {{\"items\": []}}）\n\n"
@@ -479,6 +480,9 @@ class PromptService:
         "check": ("检查项目", "检查", "Check", "ExamItem"),
         "lab": ("检验项目", "检验", "LabCheck", "LabItem"),
         "alias": ("别名", "Alias", "别称", "同义词"),
+        # 类码 TREATMENT_PALN 是业务库的历史拼写（PALN），按中文名/常见变体挑
+        "treatment_plan": ("治疗方案", "TreatmentPlan", "TREATMENT_PALN", "TREATMENT_PLAN"),
+        "treatment_item": ("治疗项目", "Treatment"),
     }
 
     @staticmethod
@@ -500,8 +504,18 @@ class PromptService:
         disease, symptom = pick("disease"), pick("symptom")
         drug, check, lab = pick("drug"), pick("check"), pick("lab")
         alias = pick("alias")
+        plan, item = pick("treatment_plan"), pick("treatment_item")
 
         rules = ["类型判定硬性规则：", "- label 只能使用上述目标类型编码之一，禁止自造类型"]
+        if plan and item:
+            # 实测误标方向：溶栓治疗/抗凝治疗/PCI 等单一操作全被归成治疗项目是对的，
+            # 但章节级组合疗法（再灌注策略、分期治疗路径）也需要能归方案。
+            # 方案=组合/分期/策略层级的疗法名，项目=单一具体操作。
+            rules.append(
+                f"- {plan} 指组合式、分阶段或策略层级的疗法（如「再灌注治疗策略」"
+                f"「急性期治疗」「一般治疗+溶栓+抗凝」的组合条目、带分期的治疗路径）；"
+                f"单一具体操作（如溶栓治疗、抗凝治疗、PCI、电除颤）只能归 {item}，不得归 {plan}"
+            )
         if alias:
             # 实测误标来源：中医句式「头痛，又称头风」把症状当成了别名、
             # 括号缩写（ISH/IDH）和检查项目也被归入 Alias。
@@ -621,6 +635,18 @@ class PromptService:
         if not relation_templates:
             return ""
 
+        # 常见临床关系的语义提示：纯结构描述（A → B）无法让验证模型理解
+        # "治疗方案包含药品"意味着"该方案执行中使用/推荐该药品"，方案下钻
+        # 关系曾因此被整类否决。业务码 → 判定口径，未知码回退结构描述。
+        semantic_hints = {
+            "TREATMENT_PALN_HAS_DRUG": "方案执行中使用或推荐的药品（方案的组成部分）",
+            "TREATMENT_PALN_HAS_TREATMENT": "方案中包含的具体治疗操作",
+            "TREATMENT_PALN_HAS_OPERATION": "方案中包含的手术/操作",
+            "DISEASE_HAS_TREATMENT_PALN": "针对该疾病的整体治疗策略/方案",
+            "SYMPTOM_HAS_TREATMENT_PLAN": "针对该症状的治疗方案",
+            "EXAM_PLAN_HAS_DRUG": "检查方案中涉及/使用的药品",
+        }
+
         lines = ["关系类型定义（含约束）："]
         for rt in relation_templates:
             code = rt.get("relationCode") or rt.get("relation_code") or rt.get("code") or ""
@@ -629,7 +655,10 @@ class PromptService:
             target = rt.get("targetClassCode") or rt.get("target_class_code") or ""
 
             line = f"- {name}({code})"
-            if source and target:
+            hint = semantic_hints.get(str(code))
+            if hint:
+                line += f"：{hint}"
+            elif source and target:
                 line += f"：{source} → {target}"
             elif source:
                 line += f"：起始类型 {source}"
@@ -638,3 +667,41 @@ class PromptService:
             lines.append(line)
 
         return "\n".join(lines)
+
+    def build_entity_merge_prompt(
+        self,
+        groups: list[tuple[str, list[dict[str, Any]]]],
+    ) -> tuple[str, str]:
+        """同义 surface form 归并判定：每组同类型名称里挑出严格同义组合。
+
+        抽取按原文抽 surface form，同一实体在指南里缩写/全称混用
+        （STEMI 134 次 vs 急性ST段抬高型心肌梗死 4 次）会各自成节点、
+        知识重复挂。这里每文档一次调用判定归并；**只许合并严格同义**，
+        上下位/包含关系（心肌梗死⊃急性心肌梗死⊃STEMI）必须保持独立——
+        把亚型知识挂到泛称上在 CDSS 层面是医疗错误。
+        """
+        group_lines = []
+        for label, items in groups:
+            parts = [
+                f"「{it.get('name', '')}」(出现{int(it.get('mentions', 0) or 0)}次)"
+                for it in items
+            ]
+            group_lines.append(f"- 类型 {label}：{'、'.join(parts)}")
+        system = (
+            "你是医学实体名称归一助手。判断每组内哪些名称指向**同一个实体**"
+            "（严格同义：缩写/全称/中文译名/书写变体），并把它们合并到最常用的主名称。\n"
+            "规则：\n"
+            "1. 只合并严格同义的名称；上下位/包含关系绝对不得合并"
+            "（如「心肌梗死」与「急性心肌梗死」与「STEMI」是包含关系，三个都保留，不合并）\n"
+            "2. 主名称选出现次数最多的名称\n"
+            "3. 拿不准是否同义时一律不合并\n"
+            "4. 只返回 JSON 对象，不要 markdown 代码块"
+        )
+        prompt = (
+            "对下方每组实体名称做同义归并判断。\n\n"
+            "实体组：\n" + "\n".join(group_lines) + "\n\n"
+            '返回格式（没有需要合并的组时 groups 为空数组）：\n'
+            '{"groups": [{"label": "Disease", "canonical": "STEMI", '
+            '"aliases": ["急性ST段抬高型心肌梗死"]}]}\n'
+        )
+        return system, prompt

@@ -854,6 +854,9 @@ class KnowledgeCenterService:
                 conn.execute("ALTER TABLE kg_nodes ADD COLUMN dict_name TEXT NOT NULL DEFAULT ''")
             if "dict_term_code" not in kg_cols:
                 conn.execute("ALTER TABLE kg_nodes ADD COLUMN dict_term_code TEXT NOT NULL DEFAULT ''")
+            # 人工合并标记：被并入的节点指向保留节点（不物理删，保溯源）
+            if "merged_into" not in kg_cols:
+                conn.execute("ALTER TABLE kg_nodes ADD COLUMN merged_into TEXT NOT NULL DEFAULT ''")
 
             # Review-gate migration: knowledge items and graph nodes gain a
             # review status + quality scoring. Legacy rows stay 'active' so
@@ -1381,6 +1384,53 @@ class KnowledgeCenterService:
                 )
             raise
 
+    @staticmethod
+    def _payload_fingerprint(payload: dict[str, Any]) -> str:
+        """Stable 16-hex fingerprint of a JSON payload (sort_keys)."""
+        return hashlib.md5(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:16]
+
+    def _knowledge_cache_strategy(self, spec: dict[str, Any]) -> str:
+        """Knowledge-side cache strategy, incl. template-spec fingerprint.
+
+        模板改动必须击穿缓存：strategy 只含检索/门限参数时，改模板后重抽
+        会命中旧结果（图谱侧同型事故：方案模板关系被清空后重抽仍为空，
+        旧缓存把修复完全掩盖）。k 侧用 spec 指纹，v2 起并入。
+        """
+        return (
+            f"retrieval-v2:tpl={self._payload_fingerprint(spec)}:"
+            f"{min(3, max(1, self._get_config('llm_retrieval_top_k', 3)))}:"
+            f"{max(1, self._get_config('llm_retrieval_group_fields', 6))}:"
+            f"{self._get_config('llm_retrieval_max_context_chars', 10000)}:"
+            f"{self._get_config('llm_extract_max_tokens', 4096)}:"
+            f"evf={1 if self._get_config('llm_entity_evidence_filter', True) else 0}:"
+            f"cov={self._get_config('llm_min_evidence_coverage', 0.6)}:"
+            f"minq={self._get_config('llm_min_quality_score', 0.6)}"
+        )
+
+    def _graph_cache_strategy(self, payload: dict[str, Any]) -> str:
+        """Graph-side cache strategy, incl. post-closure template fingerprint.
+
+        指纹取**闭包后** payload：模板本体或闭包引用的类/关系（其他模板的
+        出边定义）任一变化都会改变闭包结果，进而击穿缓存。
+        g-v5: 并入模板指纹（g-v4 只含门限参数，模板变化被旧缓存掩盖）。
+        """
+        return (
+            f"g-v5:tpl={self._payload_fingerprint(payload)}:"
+            f"merge={1 if self._get_config('graph_auto_merge_enabled', True) else 0}:"
+            f"minq={self._get_config('graph_min_node_quality', 0.6)}:"
+            f"rej={self._get_config('graph_reject_node_quality', 0.3)}:"
+            f"relq={self._get_config('graph_min_relation_quality', 0.5)}:"
+            f"cov={self._get_config('graph_min_evidence_coverage', 0.2)}:"
+            f"budget={self._get_config('graph_candidate_budget', 0)}:"
+            f"seg={self._get_config('graph_section_candidate_limit', 0)}:"
+            f"batch={self._get_config('llm_graph_batch_size', 4)}:"
+            f"mode={self._get_config('llm_entity_identify_mode', 'auto')}:"
+            f"relcand={self._get_config('graph_relation_candidates_enabled', True)}:"
+            f"relmax={self._get_config('graph_relation_candidate_max', 80)}"
+        )
+
     async def _extract_with_llm(
         self, doc_id: str, title: str, knowledge_type: str,
         template_id: str, spec: dict[str, Any], text: str,
@@ -1393,15 +1443,7 @@ class KnowledgeCenterService:
         property_records is a list of (prop_id, label, value) tuples suitable
         for vector indexing.
         """
-        strategy = (
-            f"retrieval-v1:{min(3, max(1, self._get_config('llm_retrieval_top_k', 3)))}:"
-            f"{max(1, self._get_config('llm_retrieval_group_fields', 6))}:"
-            f"{self._get_config('llm_retrieval_max_context_chars', 10000)}:"
-            f"{self._get_config('llm_extract_max_tokens', 4096)}:"
-            f"evf={1 if self._get_config('llm_entity_evidence_filter', True) else 0}:"
-            f"cov={self._get_config('llm_min_evidence_coverage', 0.6)}:"
-            f"minq={self._get_config('llm_min_quality_score', 0.6)}"
-        )
+        strategy = self._knowledge_cache_strategy(spec)
         cache_key = self._cache_key(
             "k", doc_id, template_id, model, f"{content_hash}:{strategy}"
         )
@@ -1427,21 +1469,9 @@ class KnowledgeCenterService:
         # 图类型闭包：单类模板的关系模板引用了大量未声明的类，端点不存在时
         # 关系恒产出 0 个候选，节点也拿不到关系分。抽之前按关系定义补类。
         payload = self._expand_graph_template_closure(payload)
-        # Strategy in the cache key: tuning gates or budgets must invalidate
-        # cached results (mirrors the knowledge-side cache key behaviour).
-        # g-v4: 闭包扩张（v3 的结果只含所选单类的节点，不能复用）。
-        strategy = (
-            f"g-v4:minq={self._get_config('graph_min_node_quality', 0.6)}:"
-            f"rej={self._get_config('graph_reject_node_quality', 0.3)}:"
-            f"relq={self._get_config('graph_min_relation_quality', 0.5)}:"
-            f"cov={self._get_config('graph_min_evidence_coverage', 0.2)}:"
-            f"budget={self._get_config('graph_candidate_budget', 0)}:"
-            f"seg={self._get_config('graph_section_candidate_limit', 0)}:"
-            f"batch={self._get_config('llm_graph_batch_size', 4)}:"
-            f"mode={self._get_config('llm_entity_identify_mode', 'auto')}:"
-            f"relcand={self._get_config('graph_relation_candidates_enabled', True)}:"
-            f"relmax={self._get_config('graph_relation_candidate_max', 80)}"
-        )
+        # Strategy in the cache key: tuning gates, budgets, and the template
+        # fingerprint all invalidate cached results (see _graph_cache_strategy).
+        strategy = self._graph_cache_strategy(payload)
         cache_key = self._cache_key("g", doc_id, graph_template_id, model, f"{content_hash}:{strategy}")
         parsed = self._cache_get(cache_key)
         if parsed is None:
@@ -2548,12 +2578,17 @@ class KnowledgeCenterService:
         return catalog
 
     def _expand_graph_template_closure(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """把关系模板引用到、但未声明的节点类补进 node_classes（一层闭包）。
+        """把关系模板引用到、但未声明的节点类补进 node_classes（迭代闭包）。
 
         单类模板（如 `疾病 图谱模型` 只声明 Disease）的 32 条关系里有 31 条指向
         Symptom/Sign/ExamItem/… —— 这些不是抽取范围声明，只是关系类型约束。端点
         类不在 node_classes 里时：模型拿不到它们的属性定义、`_generate_relation_candidates`
         也找不到目标节点，于是关系恒为 0，疾病节点拿不到关系分（上限 0.30 < 0.55）。
+
+        补类的同时把新增类的出边关系也并入关系集合（迭代到不动点）：
+        Disease -> TREATMENT_PALN 补进方案类后，方案 -> 药品/治疗项目/手术
+        （TREATMENT_PALN_HAS_*）必须一并可用，否则方案节点仍是孤立叶子，
+        二层结构（疾病-方案-药品）抽不出来。
 
         用户侧不需要改选择：选「疾病」即自动带出它关系里的症状/体征/检查/检验/
         药物/并发症等类。元数据/规则类由 graph_closure_exclude_classes 排除。
@@ -2561,7 +2596,7 @@ class KnowledgeCenterService:
         if not bool(self._get_config("graph_closure_enabled", True)):
             return payload
         node_classes = list(payload.get("node_classes") or payload.get("nodeClasses") or [])
-        relation_templates = (
+        relation_templates = list(
             payload.get("relation_templates") or payload.get("relationTemplates") or []
         )
         if not node_classes or not relation_templates:
@@ -2572,43 +2607,105 @@ class KnowledgeCenterService:
                 node_class.get("classCode") or node_class.get("code") or node_class.get("label") or ""
             ).strip()
 
-        declared = {code for code in (_code_of(nc) for nc in node_classes) if code}
-        needed: set[str] = set()
-        for relation in relation_templates:
-            for key in ("sourceClassCode", "source_class_code", "targetClassCode", "target_class_code"):
-                code = str(relation.get(key) or "").strip()
-                if code:
-                    needed.add(code)
+        def _rel_codes(relations: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
+            codes: set[tuple[str, str, str]] = set()
+            for relation in relations or []:
+                code = str(relation.get("relationCode") or relation.get("code") or "").strip()
+                src = str(relation.get("sourceClassCode") or relation.get("source_class_code") or "").strip()
+                tgt = str(relation.get("targetClassCode") or relation.get("target_class_code") or "").strip()
+                if code and src and tgt:
+                    codes.add((code, src, tgt))
+            return codes
+
         excluded = {
             item.strip()
             for item in str(self._get_config("graph_closure_exclude_classes", "") or "").split(",")
             if item.strip()
         }
-        missing = sorted(needed - declared - excluded)
-        if not missing:
-            return payload
-
         catalog = self._graph_class_catalog()
+
+        declared = {code for code in (_code_of(nc) for nc in node_classes) if code}
+        existing_rels = _rel_codes(relation_templates)
         added: list[str] = []
-        for code in missing:
-            node_class = catalog.get(code)
-            if node_class is None:
-                logger.warning(
-                    "graph closure: class %s 无定义可补（跳过其关系）", code
-                )
-                continue
-            node_classes.append(node_class)
-            added.append(code)
-        if not added:
+        added_rels: list[dict[str, Any]] = []
+
+        # 迭代闭包：新补的类可能还有出边（治疗方案 -> 药品），继续并入
+        # 直到不再出现缺失类。每轮先补类，再并入新类的出边关系。
+        while True:
+            needed: set[str] = set()
+            for relation in relation_templates + added_rels:
+                for key in ("sourceClassCode", "source_class_code", "targetClassCode", "target_class_code"):
+                    code = str(relation.get(key) or "").strip()
+                    if code:
+                        needed.add(code)
+            missing = sorted(needed - declared - excluded)
+            if not missing and not added_rels:
+                break
+            if not missing:
+                break
+            round_added = False
+            for code in missing:
+                node_class = catalog.get(code)
+                if node_class is None:
+                    logger.warning(
+                        "graph closure: class %s 无定义可补（跳过其关系）", code
+                    )
+                    continue
+                node_classes.append(node_class)
+                declared.add(code)
+                added.append(code)
+                round_added = True
+                # 并入该类的出边关系（类目录模板里声明的关系）
+                for rel in self._graph_class_relations(code):
+                    key = (
+                        str(rel.get("relationCode") or rel.get("code") or "").strip(),
+                        str(rel.get("sourceClassCode") or rel.get("source_class_code") or "").strip(),
+                        str(rel.get("targetClassCode") or rel.get("target_class_code") or "").strip(),
+                    )
+                    if key in existing_rels:
+                        continue
+                    existing_rels.add(key)
+                    added_rels.append(rel)
+            if not round_added:
+                break
+
+        if not added and not added_rels:
             return payload
 
         logger.info(
-            "graph closure: declared=%d added=%d classes=%s excluded=%s",
-            len(declared), len(added), added, sorted(excluded & needed),
+            "graph closure: declared=%d added=%d classes=%s rels_added=%d excluded=%s",
+            len(declared) - len(added), len(added), added, len(added_rels),
+            sorted(excluded & needed),
         )
         merged = dict(payload)
         merged["node_classes"] = node_classes
+        merged["relation_templates"] = relation_templates + added_rels
         return merged
+
+    def _graph_class_relations(self, class_code: str) -> list[dict[str, Any]]:
+        """classCode -> 该类模板声明的关系模板（出边），供闭包扩展并入。
+
+        模板族一类一模板（tpl_biz_*），模板声明的唯一 node_class 的
+        relation_templates 就是该类的全部出边定义。
+        """
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM knowledge_templates WHERE template_type = 'graph'"
+            ).fetchall()
+        relations: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                tpl = json.loads(row["payload_json"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                continue
+            classes = tpl.get("node_classes") or tpl.get("nodeClasses") or []
+            codes = {
+                str(nc.get("classCode") or nc.get("code") or nc.get("label") or "").strip()
+                for nc in classes
+            }
+            if class_code in codes:
+                relations.extend(tpl.get("relation_templates") or tpl.get("relationTemplates") or [])
+        return relations
 
     @staticmethod
     def _class_expected_props(
@@ -2685,6 +2782,15 @@ class KnowledgeCenterService:
             )
             score = round(filled / len(expected), 3)
             if filled == 0:
+                # 方案类（TREATMENT_PALN）模板只有 name/examPlanCode/examPlanDesc，
+                # LLM 几乎只回名字——属性恒空但拓扑关系（疾病->方案、方案->药品）
+                # 才是它的价值。有关系时关系分（0.55/条，封顶1.0）兜底，
+                # 打 props_empty 供审核，不再因此卡 pending（端点联动会连锁
+                # 拒掉它的全部出边，方案下钻整棵子图全灭）。
+                if rel_count > 0 and (
+                    (label or "").strip().upper() in ("TREATMENT_PALN", "TREATMENT_PLAN", "TREATMENTPLAN")
+                ):
+                    score = max(score, min(1.0, 0.55 * rel_count))
                 flags.append("props_empty")
             elif score < 0.3:
                 flags.append("low_fill")
@@ -3006,6 +3112,9 @@ class KnowledgeCenterService:
         # the old order-based head truncation, then the pre-gates drop
         # candidates with no evidence presence / insufficient coverage.
         entities = self._score_graph_candidates(entities, chunks)
+        # 同义 surface form 归并（STEMI↔急性ST段抬高型心肌梗死 这类缩写/全称
+        # 混用）：合并在批量抽取**之前**，重复节点与重复边从根上不会产生。
+        entities = await self._merge_synonym_entities(doc_id, entities, model)
         # Evidence-coverage pre-gate: the entity's own evidence must back the
         # class's expected properties (mirrors the knowledge-side rule, which
         # counts fields whose evidence mentions the entity).
@@ -3162,14 +3271,30 @@ class KnowledgeCenterService:
         # recovers relations the entity-batch pass misses and keeps endpoint
         # types valid by construction (no free-form endpoints).
         if bool(self._get_config("graph_relation_candidates_enabled", True)) and relation_templates:
+            norm_chunk_texts = [
+                re.sub(r"\s+", "", f"{c.get('section_title') or ''}{c.get('content') or ''}")
+                for c in chunks
+            ]
+
+            def occurrence_backed(node: dict[str, Any]) -> bool:
+                """名称在至少一个检索 chunk 里出现（零属性但证据支撑）。"""
+                key = re.sub(r"\s+", "", str(node.get("name") or ""))
+                return bool(key) and any(key in t for t in norm_chunk_texts)
+
             try:
                 # Candidates only from nodes that will plausibly survive the
                 # quality gate — relations anchored to junk nodes would dangle.
+                # 属性为空但已识别成节点（label 合法、有证据出现）的端点保留：
+                # 治疗方案类模板只有 name/examPlanCode/examPlanDesc 三个属性，
+                # LLM 常只回名字不填属性——把这类节点挡在候选外会死锁
+                # （属性空 -> 无关系候选 -> 拿不到关系分 -> 永远 pending），
+                # 关系验证阶段（LLM confirm/deny）本身就是防垃圾的兜底。
                 gate_nodes = [
                     n for n in merged["nodes"]
-                    if (n.get("properties") or {}).values() and any(
-                        str(v or "").strip() for v in (n.get("properties") or {}).values()
-                    )
+                    if any(
+                        str(v or "").strip()
+                        for v in (n.get("properties") or {}).values()
+                    ) or occurrence_backed(n)
                 ]
                 candidates = self._generate_relation_candidates(
                     gate_nodes or merged["nodes"], relation_templates, chunks
@@ -3474,6 +3599,88 @@ class KnowledgeCenterService:
             expected[label] = names
         return expected
 
+    async def _merge_synonym_entities(
+        self, doc_id: str, entities: list[dict[str, str]], model: str,
+    ) -> list[dict[str, str]]:
+        """同义 surface form 归并（识别后、批量抽取前，每文档一次 LLM 调用）。
+
+        指南里同一实体缩写/全称混用（STEMI 134 次 vs 急性ST段抬高型心肌梗死
+        4 次），识别按原文抽会各自成节点、知识重复挂。这里按类型分组让
+        模型判定"严格同义"组合并到主名称（词频最高者）；上下位/包含关系
+        （心肌梗死⊃急性心肌梗死⊃STEMI）不合并——亚型知识挂到泛称上在
+        CDSS 层面是医疗错误。被合并的别名记录进 entity['merged_aliases']，
+        落库时写入 evidence_json.aliases 供审核页展示与追溯。
+        """
+        if not bool(self._get_config("graph_auto_merge_enabled", True)):
+            return entities
+        groups: dict[str, dict[str, dict[str, str]]] = {}
+        for e in entities:
+            label = str(e.get("label", "")).strip()
+            name = str(e.get("name", "")).strip()
+            if label and name:
+                groups.setdefault(label, {}).setdefault(name, e)
+        prompt_groups = [
+            (label, list(named.values()))
+            for label, named in groups.items()
+            if len(named) >= 2
+        ]
+        if not prompt_groups:
+            return entities
+
+        allowed: dict[tuple[str, str], dict[str, str]] = {
+            (label, str(it.get("name", ""))): it
+            for label, items in prompt_groups
+            for it in items
+        }
+        system, prompt = self.prompt_service.build_entity_merge_prompt(prompt_groups)
+        try:
+            result_text = await self.llm._chat(
+                prompt, system=system,
+                model=self.llm.light_model() or model,
+                temperature=0.0, max_tokens=2048, json_mode=True,
+            )
+            data = SchemaValidator.parse_llm_json(result_text)
+        except Exception as exc:
+            logger.warning("graph synonym merge skipped (non-fatal): %s", exc)
+            return entities
+
+        removed: set[int] = set()
+        merged_groups = 0
+        for g in (data.get("groups") or []) if isinstance(data, dict) else []:
+            if not isinstance(g, dict):
+                continue
+            label = str(g.get("label", "")).strip()
+            canonical_name = str(g.get("canonical", "")).strip()
+            aliases = [str(a).strip() for a in (g.get("aliases") or []) if str(a).strip()]
+            canonical = allowed.get((label, canonical_name))
+            alias_ents = [allowed[(label, a)] for a in aliases if (label, a) in allowed]
+            if not canonical or not aliases or len(alias_ents) != len(aliases):
+                continue  # 主名称或别名不在本组候选里：模型幻觉，丢弃
+            if any(ae is canonical for ae in alias_ents):
+                continue
+            merged_aliases = [str(x) for x in (canonical.get("merged_aliases") or [])]
+            for ae in alias_ents:
+                merged_aliases.append(ae["name"])
+                merged_aliases.extend(str(x) for x in (ae.get("merged_aliases") or []))
+                removed.add(id(ae))
+                # 主名称无证据时借用别名证据，覆盖率预门要检查原文出现
+                if not str(canonical.get("evidence") or "").strip() and ae.get("evidence"):
+                    canonical["evidence"] = ae["evidence"]
+                    canonical["section"] = ae.get("section", "")
+            canonical["merged_aliases"] = merged_aliases
+            info = self._graph_entity_info.get(
+                (label, re.sub(r"\s+", "", canonical_name))
+            )
+            if info is not None:
+                info["merged_aliases"] = merged_aliases
+            merged_groups += 1
+        if merged_groups:
+            logger.info(
+                "graph synonym merge doc=%s merged=%d groups, removed %d aliases",
+                doc_id, merged_groups, len(removed),
+            )
+        return [e for e in entities if id(e) not in removed]
+
     def _score_graph_candidates(
         self,
         entities: list[dict[str, str]],
@@ -3633,18 +3840,44 @@ class KnowledgeCenterService:
                         continue
                     seen.add(triple)
                     chunk_text = raw_texts[shared[0]]
+                    # 证据窗口围绕两端实体：chunk 头 150 字常被章节标题占满，
+                    # 真正支撑关系的句子（"尤其适合院前溶栓时使用"）不在其中，
+                    # 验证模型只见共现不见语义只能否认。以先出现实体为中心截窗。
+                    norm_chunk = re.sub(r"\s+", "", chunk_text)
+                    center = norm_chunk.find(re.sub(r"\s+", "", s["name"]))
+                    if center > 60:
+                        start_pos = center - 60
+                        chunk_text = "…" + norm_chunk[start_pos:start_pos + 210]
                     candidates.append({
                         "start": s["name"], "end": t["name"], "type": code,
                         "src_label": src, "tgt_label": tgt,
-                        "evidence": chunk_text[:150],
+                        "evidence": chunk_text[:220],
                         "trigger": bool(rel_name) and rel_name in chunk_text,
                         "shared": len(shared),
                     })
         candidates.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
         cap = int(self._get_config("graph_relation_candidate_max", 80))
         if cap > 0 and len(candidates) > cap:
-            logger.info("relation candidates capped: %d -> %d", len(candidates), cap)
-            candidates = candidates[:cap]
+            # 按关系类型均衡截断：全局 top-N 会被高频关系（疾病->症状 110 条）
+            # 挤占，低频关系（疾病->治疗方案、方案->药品）整类出局，产出结构性
+            # 缺失。每个关系类型先保底配额，再按原排序补满总配额。
+            by_type: dict[str, list[dict[str, Any]]] = {}
+            for cand in candidates:
+                by_type.setdefault(cand["type"], []).append(cand)
+            per_type_quota = max(1, cap // max(1, len(by_type)))
+            kept: list[dict[str, Any]] = []
+            rest: list[dict[str, Any]] = []
+            for group in by_type.values():
+                kept.extend(group[:per_type_quota])
+                rest.extend(group[per_type_quota:])
+            rest.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
+            kept.extend(rest[: max(0, cap - len(kept))])
+            kept.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
+            logger.info(
+                "relation candidates capped: %d -> %d (types=%d, per-type floor=%d)",
+                len(candidates), len(kept), len(by_type), per_type_quota,
+            )
+            candidates = kept
         return candidates
 
     async def _verify_relation_candidates(
@@ -4236,6 +4469,11 @@ class KnowledgeCenterService:
                 # 分母：编码来自标准字典而非原文，对不齐是必然且正确，
                 # 算进"证据 x/y"会把对的数据标红（噪音）。标记来源即可。
                 evidence_payload: dict[str, Any] = {}
+                merged_aliases = [str(a) for a in (info.get("merged_aliases") or []) if str(a).strip()]
+                if merged_aliases:
+                    # 同义归并的别名记录（抽取期自动归并 / 人工合并都会写这里），
+                    # 审核页展示"已合并：xxx"用，同步侧不消费。
+                    evidence_payload["aliases"] = merged_aliases
                 mention_quote = str(info.get("evidence") or "").strip()[:200]
                 if mention_quote:
                     evidence_payload["mention"] = {
@@ -4486,6 +4724,146 @@ class KnowledgeCenterService:
         return segments or [text]
 
     # ── graph review workflow ──
+    def merge_graph_nodes(
+        self, source_id: str, target_id: str, also_dict_synonym: bool = False,
+    ) -> dict[str, Any]:
+        """人工合并同类型节点：source 并入 target（target 为主名称保留）。
+
+        审核期发现同病异名节点（抽取归并漏掉的）在图谱页一键合并：
+        - 关系端点全部改写到 target，自环删除，(doc, start, type, end)
+          重复边去重；
+        - 属性按"target 空缺取 source 值"合并，字典码保留命中方；
+        - source 标记 merged_into=target、status='merged'（不物理删，溯源）；
+        - 可选把 source 名称记入字典同义词——审核员在看见重复的此刻
+          顺手沉淀字典，下一篇文档抽取期即自动归并（graph_auto_merge）。
+        """
+        if source_id == target_id:
+            raise ValueError("源节点与目标节点相同")
+        with self.db.connect() as conn:
+            src = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (source_id,)).fetchone()
+            tgt = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (target_id,)).fetchone()
+            if src is None or tgt is None:
+                raise ValueError("源/目标节点不存在")
+            if src["merged_into"]:
+                raise ValueError(f"源节点已合并过（into {src['merged_into']}）")
+            if (src["label"] or "").strip() != (tgt["label"] or "").strip():
+                raise ValueError("只能合并同类型节点")
+
+            now = utc_now()
+            tgt_name = str(tgt["name"] or "")
+            # 1) 关系端点改写 + 自环清理
+            migrated_start = conn.execute(
+                "UPDATE kg_relationships SET start_node_id = ?, start_node_name = ? WHERE start_node_id = ?",
+                (target_id, tgt_name, source_id),
+            ).rowcount
+            migrated_end = conn.execute(
+                "UPDATE kg_relationships SET end_node_id = ?, end_node_name = ? WHERE end_node_id = ?",
+                (target_id, tgt_name, source_id),
+            ).rowcount
+            loops = conn.execute(
+                "DELETE FROM kg_relationships WHERE start_node_id = end_node_id"
+            ).rowcount
+            # (doc, start, type, end) 唯一：合并后出现的重复边只留一条
+            dupes = conn.execute(
+                "DELETE FROM kg_relationships WHERE id NOT IN ("
+                " SELECT MIN(id) FROM kg_relationships"
+                " GROUP BY doc_id, start_node_id, relation_type, end_node_id)"
+            ).rowcount
+
+            # 2) 属性合并（target 空缺补 source 值）+ 字典码保留 + 别名记录
+            try:
+                tgt_props = json.loads(tgt["properties_json"] or "{}")
+            except (TypeError, ValueError):
+                tgt_props = {}
+            try:
+                src_props = json.loads(src["properties_json"] or "{}")
+            except (TypeError, ValueError):
+                src_props = {}
+            for key, value in (src_props or {}).items():
+                if str(value or "").strip() and not str(tgt_props.get(key) or "").strip():
+                    tgt_props[key] = value
+            try:
+                tgt_ev = json.loads(tgt["evidence_json"] or "{}")
+            except (TypeError, ValueError):
+                tgt_ev = {}
+            try:
+                src_ev = json.loads(src["evidence_json"] or "{}")
+            except (TypeError, ValueError):
+                src_ev = {}
+            aliases = {str(a) for a in (tgt_ev.get("aliases") or [])}
+            aliases |= {str(a) for a in (src_ev.get("aliases") or [])}
+            if str(src["name"] or "").strip() and src["name"] != tgt_name:
+                aliases.add(src["name"])
+            tgt_ev["aliases"] = sorted(a for a in aliases if a)
+            dict_code = str(tgt["dict_code"] or "") or str(src["dict_code"] or "")
+            dict_term_code = str(tgt["dict_term_code"] or "") or str(src["dict_term_code"] or "")
+            conn.execute(
+                "UPDATE kg_nodes SET properties_json = ?, evidence_json = ?, dict_code = ?, "
+                "dict_term_code = ?, updated_at = ? WHERE id = ?",
+                (self.db.json_dumps(tgt_props), self.db.json_dumps(tgt_ev),
+                 dict_code, dict_term_code, now, target_id),
+            )
+            # 3) source 标记合并（保留行，同步/列表按 merged 过滤）
+            conn.execute(
+                "UPDATE kg_nodes SET merged_into = ?, status = 'merged', updated_at = ? WHERE id = ?",
+                (target_id, now, source_id),
+            )
+
+        # 4) 可选：把源名称沉淀为字典同义词（有标准码才挂，防脏字典）
+        dict_synonym_added = False
+        if also_dict_synonym and dict_term_code and tgt_name:
+            dict_synonym_added = self._add_dict_synonym(dict_code, dict_term_code, str(src["name"] or ""))
+
+        return {
+            "merged": source_id, "into": target_id, "canonical": tgt_name,
+            "migrated_relationships": migrated_start + migrated_end,
+            "removed_self_loops": loops,
+            "deduplicated_relationships": dupes,
+            "dict_synonym_added": dict_synonym_added,
+        }
+
+    def _add_dict_synonym(self, dict_code: str, term_code: str, synonym: str) -> bool:
+        """把人工合并确认的同义词写入字典镜像（nlp_lexicon_terms.synonyms_json）。
+
+        只在词条已有标准编码时挂靠；写入后失效匹配器缓存（行数不变，
+        _built_rows 比对感知不到 synonyms 变化，必须显式置脏）。
+        """
+        synonym = (synonym or "").strip()
+        if not synonym or not term_code:
+            return False
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, term, synonyms_json FROM nlp_lexicon_terms WHERE code = ? LIMIT 1",
+                (term_code,),
+            ).fetchone()
+            if row is None:
+                return False
+            try:
+                synonyms = json.loads(row["synonyms_json"] or "[]")
+            except (TypeError, ValueError):
+                synonyms = []
+            if synonym == row["term"] or synonym in synonyms:
+                return False
+            synonyms.append(synonym)
+            conn.execute(
+                "UPDATE nlp_lexicon_terms SET synonyms_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(synonyms, ensure_ascii=False), utc_now(), row["id"]),
+            )
+        try:
+            self._dict_matcher_reset()
+        except Exception:
+            pass
+        return True
+
+    def _dict_matcher_reset(self) -> None:
+        """Invalidate the cached dict matcher so new synonyms take effect.
+
+        抽取路径每次 new DictMatcher 都从镜像表重建，无需失效；只有
+        app.api.dict 的进程级单例持有旧自动机，置空让它下次重建。
+        """
+        from app.api import dict as dict_api  # noqa: PLC0415
+
+        dict_api._matcher = None
 
     async def approve_pending_graph(self, doc_id: str, node_ids: list[str] | None = None) -> dict[str, int]:
         """Flip pending nodes/relationships for a doc to active and index them.

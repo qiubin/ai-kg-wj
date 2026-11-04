@@ -164,6 +164,36 @@ class GraphTemplateClosureTest(unittest.IsolatedAsyncioTestCase):
             expanded = service._expand_graph_template_closure(payload)
             self.assertEqual(len(expanded["node_classes"]), 2)
 
+    async def test_cache_strategy_sensitive_to_template_changes(self):
+        """模板变化必须击穿抽取缓存：strategy 含模板指纹。
+
+        事故背景：治疗方案模板关系被清空后修复重抽，旧缓存（strategy 只含
+        门限参数）直接命中，修复被完全掩盖，线上表现为"改了模板没生效"。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self.make_service(Path(tmp))
+            base = self.payload()
+            s1 = service._graph_cache_strategy(base)
+            s2 = service._graph_cache_strategy(self.payload())  # 等价 payload
+            self.assertEqual(s1, s2, "相同模板的 strategy 必须稳定")
+            self.assertIn("tpl=", s1)
+
+            changed = self.payload()
+            changed["relation_templates"].append(
+                {"relationCode": "has_drug", "sourceClassCode": "Disease", "targetClassCode": "Drug"}
+            )
+            s3 = service._graph_cache_strategy(changed)
+            self.assertNotEqual(s1, s3, "关系模板变化必须改变 strategy（击穿缓存）")
+
+            # 知识侧同型防护：spec 变化 -> strategy 变化
+            spec_a = {"properties": [{"id": "name"}], "catalog": []}
+            spec_b = {"properties": [{"id": "name"}, {"id": "definition"}], "catalog": []}
+            self.assertIn("tpl=", service._knowledge_cache_strategy(spec_a))
+            self.assertNotEqual(
+                service._knowledge_cache_strategy(spec_a),
+                service._knowledge_cache_strategy(spec_b),
+            )
+
 
 class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
     def make_settings(self, root: Path) -> Settings:
@@ -1063,6 +1093,81 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("主要对象进行详细阐述的核心实体" in s for s, u in captured_prompts))
             self.assertTrue(any("重点阐述的核心「疾病名称」主体名称" in u for s, u in captured_prompts))
 
+
+class SynonymEntityMergeTest(unittest.IsolatedAsyncioTestCase):
+    """抽取期同义归并：严格同义合并到主名称，层级词不合并，模型幻觉丢弃。"""
+
+    def make_service(self, root: Path) -> KnowledgeCenterService:
+        settings = Settings(
+            data_dir=root,
+            upload_dir=root / "uploads",
+            parsed_dir=root / "parsed",
+            sqlite_path=root / "sqlite" / "test.db",
+        )
+        settings.ensure_dirs()
+        return KnowledgeCenterService(Database(settings.sqlite_path), settings)
+
+    async def test_strict_synonyms_merged_to_canonical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self.make_service(Path(tmp))
+
+            async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
+                self.assertIn("同义归并", user)
+                self.assertIn("不得合并", system)
+                return json.dumps({
+                    "groups": [{
+                        "label": "Disease",
+                        "canonical": "STEMI",
+                        "aliases": ["急性ST段抬高型心肌梗死"],
+                    }],
+                }, ensure_ascii=False)
+
+            service.llm._chat = fake_chat  # type: ignore[method-assign]
+            entities = [
+                {"name": "STEMI", "label": "Disease", "evidence": "STEMI 溶栓", "mentions": 134},
+                {"name": "急性ST段抬高型心肌梗死", "label": "Disease", "evidence": "急性ST段抬高型心肌梗死患者", "mentions": 4},
+                {"name": "心肌梗死", "label": "Disease", "evidence": "心肌梗死", "mentions": 46},
+            ]
+            service._graph_entity_info = {
+                ("Disease", n["name"]): dict(n) for n in entities
+            }
+            merged = await service._merge_synonym_entities("doc_x", entities, "m")
+            names = [e["name"] for e in merged]
+            self.assertEqual(names, ["STEMI", "心肌梗死"], "层级词心肌梗死保留，全称并入 STEMI")
+            stemi = next(e for e in merged if e["name"] == "STEMI")
+            self.assertEqual(stemi["merged_aliases"], ["急性ST段抬高型心肌梗死"])
+
+    async def test_hallucinated_names_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self.make_service(Path(tmp))
+
+            async def fake_chat(user: str, system: str = "", model: str | None = None, temperature: float = 0.2, max_tokens: int = 2048, json_mode: bool = False, json_schema: dict | None = None, **kwargs) -> str:
+                return json.dumps({
+                    "groups": [{
+                        "label": "Disease",
+                        "canonical": "STEMI",
+                        "aliases": ["不存在的病"],
+                    }],
+                }, ensure_ascii=False)
+
+            service.llm._chat = fake_chat  # type: ignore[method-assign]
+            entities = [
+                {"name": "STEMI", "label": "Disease", "evidence": "x", "mentions": 3},
+                {"name": "心肌梗死", "label": "Disease", "evidence": "y", "mentions": 2},
+            ]
+            merged = await service._merge_synonym_entities("doc_x", entities, "m")
+            self.assertEqual([e["name"] for e in merged], ["STEMI", "心肌梗死"], "幻觉别名整组丢弃")
+
+    async def test_disabled_by_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = self.make_service(Path(tmp))
+            service.sys_config.save_configs_batch({"graph_auto_merge_enabled": False})
+            entities = [
+                {"name": "STEMI", "label": "Disease", "evidence": "x", "mentions": 3},
+                {"name": "心肌梗死", "label": "Disease", "evidence": "y", "mentions": 2},
+            ]
+            merged = await service._merge_synonym_entities("doc_x", entities, "m")
+            self.assertEqual(len(merged), 2)
 
 if __name__ == "__main__":
     unittest.main()

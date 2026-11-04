@@ -8,6 +8,7 @@ from app.schemas.knowledge import (
     ExtractRequest,
     ExtractResponse,
     GeneratedDataResponse,
+    GraphMergeRequest,
     GraphReviewRequest,
     GraphSyncRequest,
     GraphSyncResponse,
@@ -136,6 +137,19 @@ async def approve_graph(payload: GraphReviewRequest, service: KnowledgeCenterSer
 def reject_graph(payload: GraphReviewRequest, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):
     return service.reject_pending_graph(payload.doc_id, payload.node_ids)
 
+
+@router.post("/graph/merge")
+def merge_graph_nodes(
+    payload: GraphMergeRequest,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """人工合并同类型图谱节点（source 并入 target），可选记入字典同义词。"""
+    try:
+        return {"success": True, **service.merge_graph_nodes(
+            payload.source_id, payload.target_id, payload.also_dict_synonym,
+        )}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @router.post("/items/approve")
 def approve_knowledge(payload: KnowledgeReviewRequest, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):

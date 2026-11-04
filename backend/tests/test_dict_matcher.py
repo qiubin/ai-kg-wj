@@ -48,7 +48,14 @@ class DictMatcherTest(unittest.TestCase):
         res = self.matcher.match_nodes([{"id": f"x|{name}", "name": name}], text)
         return res[f"x|{name}"]
 
-    def test_exact_standard_name(self):
+    def test_whitespace_in_name_and_text_normalized(self):
+        """PDF 空格归一：带空格的名称/正文仍能精确锚定与计频。"""
+        m = self._match("高 血 压", "高 血 压 是最常见的心血管疾病")
+        self.assertTrue(m.matched)
+        self.assertTrue(m.exact)
+        self.assertEqual(m.term_code, "I10")
+        self.assertGreater(m.doc_frequency, 0)
+
         m = self._match("高血压", "高血压是最常见的心血管疾病")
         self.assertTrue(m.matched)
         self.assertTrue(m.exact)

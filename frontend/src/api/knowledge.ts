@@ -145,6 +145,29 @@ export async function deleteKgNode(nodeId: string) {
   return data;
 }
 
+export interface GraphMergeResult {
+  merged: string;
+  into: string;
+  canonical: string;
+  migrated_relationships: number;
+  removed_self_loops: number;
+  deduplicated_relationships: number;
+  dict_synonym_added: boolean;
+}
+
+export async function mergeGraphNodes(
+  sourceId: string,
+  targetId: string,
+  alsoDictSynonym = false,
+): Promise<GraphMergeResult> {
+  const { data } = await api.post('/knowledge/graph/merge', {
+    source_id: sourceId,
+    target_id: targetId,
+    also_dict_synonym: alsoDictSynonym,
+  });
+  return data;
+}
+
 export async function createKgRelationship(payload: {
   doc_id?: string;
   start_node_id: string;

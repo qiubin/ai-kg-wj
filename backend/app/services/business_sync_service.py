@@ -36,7 +36,6 @@ from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.db.oracle import config_from_mapping, connect as oracle_connect
 from app.services.knowledge_center_service import KnowledgeCenterService
-from app.services.dict_identity import DICT_IDENTITIES_BY_CODE, dict_properties
 from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
@@ -956,7 +955,18 @@ class BusinessSyncService:
             source.update({k: v for k, v in mention.items() if k != "quote"})
             evidence["_mention"] = mention
         return source, evidence
+
     def _node_properties(self, node: dict[str, Any], doc_titles: dict[str, str] | None = None) -> str:
+        """Build business PROPERTIES strictly along the business class template.
+
+        模板契约（zoe-cdss-web 属性页按 NEO4J_NODE_RELATION 声明的属性渲染）：
+        - 标准编码字段是 ``code``（模板属性"代码"），字典锚定命中时写入标准码；
+        - ``source`` 是"文献/数据来源名称"——字符串（文档标题），不是嵌套对象
+          （对象曾被业务属性页解析失败，整块属性渲染不出来）；
+        - 不发明模板外字段：dictCode/dictTable/dictName/dictNo/dictTermCode/
+          嵌套 evidence 全部不写（业务库 9.5 万节点无一带这些字段）。
+        溯源引句按模板字段 ``evidence``（"溯源"）写纯字符串。
+        """
         props = self.db.json_loads(node.get("properties_json"), {}) or {}
         if not isinstance(props, dict):
             props = {}
@@ -967,37 +977,28 @@ class BusinessSyncService:
                 props["spellShort"] = short
         if node.get("code") and not props.get("code"):
             props["code"] = node["code"]
-        # 字典身份：label → TableNameEnum（dictCode/dictTable/dictName/dictNo），
-        # 业务侧按字典身份消费节点（zoe-cdss-dict TableNameEnum 口径）。
-        for key, value in dict_properties(node.get("label") or "").items():
-            props.setdefault(key, value)
-        # AC 匹配结果（kg_nodes 列）优先于 label 推断：dict_code 是匹配到的
-        # 具体字典（如 ICD10_DICT），dict_term_code 是标准编码（如 N18）。
-        dict_code = str(node.get("dict_code") or "").strip()
+        # 标准编码：字典锚定（kg_nodes.dict_term_code 列，AC 匹配产物）写入
+        # 模板的 code 字段——业务侧节点身份与属性页展示都认 code。
         dict_term_code = str(node.get("dict_term_code") or "").strip()
-        if dict_code:
-            identity = DICT_IDENTITIES_BY_CODE.get(dict_code)
-            if identity is not None:
-                for key, value in (
-                    ("dictCode", identity.dict_code),
-                    ("dictTable", identity.table),
-                    ("dictName", identity.name),
-                    ("dictNo", identity.seq),
-                ):
-                    props[key] = value
-            else:
-                props["dictCode"] = dict_code
-        if dict_term_code:
-            props["dictTermCode"] = dict_term_code
-        # 溯源脱水：本地 chunk 级 evidence_json -> 自包含 source/evidence
-        # （引句+页码+章节；业务库无法反查 chunk_index/offset，全部丢弃）。
+        if dict_term_code and not props.get("code"):
+            props["code"] = dict_term_code
+        # 溯源脱水：文档标题进 source（字符串），引句进 evidence（字符串）。
         doc_titles = doc_titles or {}
         doc_title = doc_titles.get(str(node.get("doc_id") or "")) or ""
-        source, evidence = self._node_source_evidence(node, doc_title)
-        if source.get("doc"):
-            props["source"] = source
-        if evidence:
-            props["evidence"] = evidence
+        if doc_title:
+            props["source"] = doc_title
+        _source, evidence_ev = self._node_source_evidence(node, doc_title)
+        mention = evidence_ev.get("_mention") if isinstance(evidence_ev, dict) else None
+        if isinstance(mention, dict) and str(mention.get("quote") or "").strip():
+            parts = [str(mention["quote"])[:200]]
+            if mention.get("page"):
+                suffix = f"（P{int(mention['page'])}"
+                if mention.get("section"):
+                    suffix += f" {mention['section']}"
+                parts.append(suffix + "）")
+            elif mention.get("section"):
+                parts.append(f"（{mention['section']}）")
+            props["evidence"] = "".join(parts)
         return self.db.json_dumps(props)
 
     def _find_neo_node(self, cur: Any, node: dict[str, Any]) -> int | None:
@@ -1010,15 +1011,17 @@ class BusinessSyncService:
         return int(found[0]) if found else None
 
     def _find_neo_node_by_dict(self, cur: Any, node: dict[str, Any], dict_term_code: str) -> int | None:
-        """Dedup by dictionary identity (dictTermCode in PROPERTIES).
+        """Dedup by dictionary identity (template ``code`` in PROPERTIES).
 
-        Avoids the LABEL+NAME fallback for dict-anchored nodes: the same
-        standard entity extracted under name variants (CKD / 慢性肾脏病)
-        resolves to one business node via its standard code.
+        业务节点的标准编码写在模板字段 ``code``（9.5 万节点无一携带
+        dictTermCode），字典身份查重必须查 ``$.code``；``$.dictTermCode``
+        仅作为旧同步产物的兜底——同码名称变体（CKD/慢性肾脏病）归并到
+        同一业务节点。
         """
         cur.execute(
             "SELECT ID FROM zycdss.neo4j_node WHERE LABEL = :1 "
-            "AND JSON_VALUE(PROPERTIES, '$.dictTermCode') = :2 "
+            "AND (JSON_VALUE(PROPERTIES, '$.code') = :2 "
+            "     OR JSON_VALUE(PROPERTIES, '$.dictTermCode') = :2) "
             "AND VALID_FLAG = 1 AND ROWNUM = 1",
             (node["label"], dict_term_code),
         )

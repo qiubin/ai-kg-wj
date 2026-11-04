@@ -10,7 +10,17 @@ properties), so business sync no longer needs Oracle lookups for identity
 resolution — matched nodes carry their standard codes end to end.
 """
 
-from __future__ import annotations
+
+import re
+
+
+def _norm(surface: str) -> str:
+    """Whitespace-stripped lookup key.
+
+    PDF 解析残留的空格（“急性 ST 段抬高型心肌梗死”）曾让全称精确匹配
+    全部落空——索引与查询两侧统一去空白，对干净名称是零开销的恒等变换。
+    """
+    return re.sub(r"\s+", "", surface or "")
 
 import logging
 import threading
@@ -142,11 +152,14 @@ class DictMatcher:
             self._name_to_idx = {}
             automaton = ahocorasick.Automaton()
             for idx, entry in enumerate(self._terms):
-                self._name_to_idx.setdefault(entry.term, idx)
+                self._name_to_idx.setdefault(_norm(entry.term), idx)
                 for surface in (entry.term, *self._aliases_of(idx)):
-                    if surface and len(surface) >= 2:
-                        automaton.add_word(surface, (surface, idx))
-                        self._alias_to_idx.setdefault(surface, []).append(idx)
+                    key = _norm(surface)
+                    if key and len(key) >= 2:
+                        # 自动机词条同样存去空白形态：文档文本在 iter 前
+                        # 已整体归一，带空格的原词在这里永远匹配不到。
+                        automaton.add_word(key, (key, idx))
+                        self._alias_to_idx.setdefault(key, []).append(idx)
             if not len(automaton):
                 self._automaton = None
                 return False
@@ -203,9 +216,11 @@ class DictMatcher:
             return results
         built = self._ensure_built()
         # 文本命中频次（证据强度）：同一标准词在文中出现次数。
+        # 自动机词条存的是去空白形态，文档文本同步归一后再扫（PDF 空格
+        # 不归一则全称在正文中永远扫不到，tier2 与词频全部失效）。
         surface_counts: dict[int, int] = {}
         if built and document_text:
-            for _end, (surface, idx) in self._automaton.iter(document_text):
+            for _end, (_surface, idx) in self._automaton.iter(_norm(document_text)):
                 surface_counts[idx] = surface_counts.get(idx, 0) + 1
         for node in nodes:
             name = (node.get("name") or "").strip()
@@ -213,6 +228,7 @@ class DictMatcher:
             want_category = self.LABEL_TO_CATEGORY.get(label)
             match = DictMatch(name=name)
             if name:
+                key = _norm(name)
 
                 def _accept(idx: int) -> bool:
                     """Category guard: entry must match the node's expected
@@ -223,8 +239,8 @@ class DictMatcher:
                         return True
                     return self._terms[idx].category == want_category
 
-                # 1) 名称本身就是标准名或别名
-                idx = self._name_to_idx.get(name)
+                # 1) 名称本身就是标准名或别名（两侧去空白比对）
+                idx = self._name_to_idx.get(key)
                 if idx is not None and _accept(idx):
                     entry = self._terms[idx]
                     match.matched = True
@@ -235,7 +251,7 @@ class DictMatcher:
                 else:
                     idxs = [
                         i
-                        for i in (self._alias_to_idx.get(name) or [])
+                        for i in (self._alias_to_idx.get(key) or [])
                         if _accept(i)
                     ] if built else []
                     if idxs:
@@ -247,13 +263,13 @@ class DictMatcher:
                         match.standard_term = entry.term
                 if not match.matched and built and surface_counts:
                     # 2) 名称是某标准词的子串且该词在文档中出现（变体→标准），
-                    #    同类别内取最长标准词。
+                    #    同类别内取最长标准词（去空白比对）。
                     best_idx, best_len = None, 0
                     for idx, count in surface_counts.items():
                         if not _accept(idx):
                             continue
-                        standard = self._terms[idx].term
-                        if name in standard and len(standard) > best_len and count > 0:
+                        standard = _norm(self._terms[idx].term)
+                        if key and key in standard and len(standard) > best_len and count > 0:
                             best_idx, best_len = idx, len(standard)
                     if best_idx is not None:
                         entry = self._terms[best_idx]
@@ -263,7 +279,7 @@ class DictMatcher:
                         match.standard_term = entry.term
                 if match.matched:
                     match.doc_frequency = surface_counts.get(
-                        self._name_to_idx.get(match.standard_term, -1), 0
+                        self._name_to_idx.get(_norm(match.standard_term), -1), 0
                     )
             results[node["id"]] = match
         return results

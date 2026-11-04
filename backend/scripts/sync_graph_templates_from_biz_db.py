@@ -112,6 +112,30 @@ def build(classes, attrs, rels) -> tuple[list[tuple[str, str, dict]], dict[str, 
         ))
     return built, dropped
 
+def relation_wipe_guard(
+    tpl_id: str,
+    new_payload: dict,
+    existing_payloads: dict[str, str],
+) -> list[str] | None:
+    """关系清空守卫：本地该类模板已有关系、而业务库本次读到 0 条时，返回将被
+    清掉的关系码列表（调用方跳过覆盖）；其余情况返回 None（正常写）。
+
+    业务库类定义编辑中（如先把出边置 VALID_FLAG=-1 再调整）跑同步，会把本地
+    模板的关系整组清空——曾实际发生：TREATMENT_PALN 出边被写空，治疗方案
+    下钻关系随闭包一起消失，且被抽取旧缓存掩盖。
+    """
+    old = existing_payloads.get(tpl_id)
+    if not old:
+        return None
+    try:
+        old_payload = json.loads(old)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    old_rels = old_payload.get("relation_templates") or []
+    new_rels = new_payload.get("relation_templates") or []
+    if old_rels and not new_rels:
+        return [str(r.get("relationCode") or "?") for r in old_rels]
+    return None
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="从业务库同步图谱模板（一类一模板）")
@@ -123,8 +147,9 @@ def main() -> None:
     parser.add_argument("--write", action="store_true", help="写入 SQLite（默认只打印）")
     parser.add_argument("--replace", action="store_true",
                         help="先删除现有**全部图谱模板**再写入（旧模板去掉，以业务库为准）")
+    parser.add_argument("--force-empty-relations", action="store_true",
+                        help="业务库确实清空了类出边时，强制覆盖（绕过关系清空守卫）")
     args = parser.parse_args()
-
     classes, attrs, rels = fetch(args.host, args.port, args.sid, args.user, args.password)
     built, dropped = build(classes, attrs, rels)
 
@@ -145,6 +170,25 @@ def main() -> None:
         existing = [r[0] for r in conn.execute(
             "SELECT id FROM knowledge_templates WHERE template_type = 'graph'"
         ).fetchall()]
+        existing_payloads = {
+            str(r["id"]): str(r["payload_json"] or "")
+            for r in conn.execute(
+                "SELECT id, payload_json FROM knowledge_templates WHERE template_type = 'graph'"
+            ).fetchall()
+        }
+
+    guarded: dict[str, list[str]] = {}
+    for tpl_id, _name, payload in built:
+        if args.force_empty_relations:
+            break
+        wiped = relation_wipe_guard(tpl_id, payload, existing_payloads)
+        if wiped:
+            guarded[tpl_id] = wiped
+    if guarded:
+        print("\n⚠️ 关系清空守卫触发（本地已有关系、业务库本次读到 0 条，跳过覆盖；")
+        print("   业务库确认已清空这些类出边后可加 --force-empty-relations 重跑）:")
+        for tpl_id, codes in guarded.items():
+            print(f"   {tpl_id}: 保留 {codes}")
     if args.replace:
         print(f"\n[--replace] 将删除现有图谱模板 {len(existing)} 个: {existing}")
     else:
@@ -158,11 +202,22 @@ def main() -> None:
     with db.connect() as conn:
         if args.replace:
             for tpl_id in existing:
+                if tpl_id in guarded:
+                    continue  # 守卫保留的模板不删（--replace 也不清空其关系）
                 conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (tpl_id,))
                 conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (tpl_id,))
-            conn.execute("DELETE FROM knowledge_templates WHERE template_type = 'graph'")
+            if guarded:
+                ph = ",".join("?" * len(guarded))
+                conn.execute(
+                    f"DELETE FROM knowledge_templates WHERE template_type = 'graph' AND id NOT IN ({ph})",
+                    list(guarded.keys()),
+                )
+            else:
+                conn.execute("DELETE FROM knowledge_templates WHERE template_type = 'graph'")
 
         for tpl_id, name, payload in built:
+            if tpl_id in guarded:
+                continue  # 守卫：保留本地现有关系，跳过本次覆盖
             body = json.dumps(payload, ensure_ascii=False)
             if conn.execute("SELECT id FROM knowledge_templates WHERE id = ?", (tpl_id,)).fetchone():
                 conn.execute(
