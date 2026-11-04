@@ -30,6 +30,10 @@ DICT_IDENTITIES: dict[str, DictIdentity] = {
     "StandardDiagnosis": DictIdentity("ICD10_DICT", "K_ICD10_DICT", "ICD-10疾病标准字典", "7"),
     "Disease": DictIdentity("KNOWLEDGE_DISEASE", "K_DISEASE_DICT", "疾病分类", "2"),
     "Drug": DictIdentity("KNOWLEDGE_DRUG", "K_DRUG_DICT", "药品通用字典", "3"),
+    # 2026-11 图谱单源：检验依据节点锚定 K_LAB_SUBITEM_DICT
+    # （TableNameEnum.KNOWLEDGE_LAB_SUBITEM，业务侧 seq=14）。
+    # ExamBasis 无外部字典（code=归一所见名，节点自写），不参与锚定。
+    "LabBasis": DictIdentity("KNOWLEDGE_LAB_SUBITEM", "K_LAB_SUBITEM_DICT", "检验项目指标", "14"),
     "LabCheck": DictIdentity("KNOWLEDGE_LAB_ITEM", "K_LAB_ITEM_DICT", "检验字典", "4"),
     "Check": DictIdentity("KNOWLEDGE_EXAM", "K_EXAM_ITEM_DICT", "检查字典", "5"),
     "Symptom": DictIdentity("KNOWLEDGE_SYMPTOM", "K_SYMPTOM_DICT", "症状字典", "6"),
@@ -47,7 +51,13 @@ _LABEL_ALIASES = {
     "药品": "Drug",
     "药品项目": "Drug",
     "检验项目": "LabCheck",
+    "检验依据": "LabBasis",
+    "检验细项": "LabBasis",
+    "LabSubitem": "LabBasis",
     "检查项目": "Check",
+    "检查依据": "ExamBasis",
+    "检查发现": "ExamBasis",
+    "ExamObservation": "ExamBasis",
     "症状": "Symptom",
     "手术项目": "Operation",
     "治疗项目": "Treatment",

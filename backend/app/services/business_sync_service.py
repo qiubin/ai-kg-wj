@@ -68,12 +68,13 @@ RELATION_TYPE_CN_MAP: dict[str, str] = {
     # 检查与检验
     "has_exam_plan": "检查方案",
     "has_exam_item": "检查项目",
-    "has_exam_observation": "检查发现",
-    "exam_item_has_observation": "检查发现",
+    "DISEASE_HAS_EXAM_BASIS": "疾病有检查依据",
+    "has_exam_observation": "疾病有检查依据",
     "includes_exam_item": "包含检查项目",
     "has_lab_plan": "检验方案",
     "has_lab_item": "检验项目",
-    "has_lab_subitem": "检验细项",
+    "DISEASE_HAS_LAB_BASIS": "疾病有检验依据",
+    "has_lab_subitem": "疾病有检验依据",
     "lab_item_has_subitem": "包含检验细项",
     "includes_lab_item": "包含检验项目",
     "uses_lab_sample": "使用标本",
@@ -647,6 +648,26 @@ class BusinessSyncService:
                         bid = int(known)
                         self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
                         updated_nodes += 1
+                    elif str(node.get("label") or "").strip() in self._DICT_ID_TABLES:
+                        # 2026-11 图谱单源：Disease/LabBasis 必须锚到标准码
+                        # （ICD10 / K_LAB_SUBITEM_DICT），锚不上不同步——
+                        # DICT_ID 空的 Disease 在 CDSS 融合按 dictId 合并会失败，
+                        # LabBasis 无标准码则码域闸不过。宁缺毋错。
+                        # identity 解析一次并复用（insert/update 不再重复查字典）。
+                        identity = self._resolve_dict_identity(cur, node)
+                        if not identity or not identity[0]:
+                            raise ValueError(
+                                "锚定失败：dict_term_code 缺失或字典查无此码，"
+                                "按图谱单源方案不同步（先补字典锚定再同步）"
+                            )
+                        bid = self._find_neo_node_by_dict(cur, node, str(node.get("dict_term_code")).strip())
+                        if bid is not None:
+                            self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles, identity)
+                            updated_nodes += 1
+                        else:
+                            bid = _snowflake.next_id()
+                            self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles, identity)
+                            inserted_nodes += 1
                     else:
                         # 字典锚定优先：dict_term_code 命中标准编码的节点用
                         # 字典身份查重（一次带索引的等值查询），查不到直接
@@ -1001,6 +1022,40 @@ class BusinessSyncService:
             props["evidence"] = "".join(parts)
         return self.db.json_dumps(props)
 
+
+    # 字典身份表（label → 字典表），同步 DICT_ID/DICT_NAME 用。
+    # 2026-11 图谱单源：Disease 取 ICD10 域（CDSS 融合按 dictId 合并），
+    # LabBasis 取检验子项字典；ExamBasis 无外部字典，不参与。
+    _DICT_ID_TABLES: dict[str, tuple[str, str]] = {
+        "Disease": ("K_ICD10_DICT", "CODE"),
+        "LabBasis": ("K_LAB_SUBITEM_DICT", "CODE"),
+    }
+
+    def _resolve_dict_identity(
+        self, cur: Any, node: dict[str, Any]
+    ) -> tuple[str | None, str | None] | None:
+        """节点 → (DICT_ID, DICT_NAME)：按标准码查字典表。
+
+        无字典身份的 label 返回 None（不写 DICT_ID 列，维持现状）；
+        有身份但锚不上码（dict_term_code 为空/查无此码）→ ("", "")，
+        调用方对 Disease/LabBasis 拒绝同步（宁缺毋错，方案"锚不上不建节点"）。
+        """
+        table_info = self._DICT_ID_TABLES.get(str(node.get("label") or "").strip())
+        if table_info is None:
+            return None
+        table, code_col = table_info
+        dict_term_code = str(node.get("dict_term_code") or "").strip()
+        if not dict_term_code:
+            return ("", "")
+        cur.execute(
+            f"SELECT ID, NAME FROM zycdss.{table} WHERE {code_col} = :1 AND VALID_FLAG = 1 AND ROWNUM = 1",
+            (dict_term_code,),
+        )
+        found = cur.fetchone()
+        if not found:
+            return ("", "")
+        return (str(found[0]), str(found[1] or ""))
+
     def _find_neo_node(self, cur: Any, node: dict[str, Any]) -> int | None:
         cur.execute(
             "SELECT ID FROM zycdss.neo4j_node WHERE LABEL = :1 AND NAME = :2 AND VALID_FLAG = 1 "
@@ -1021,9 +1076,9 @@ class BusinessSyncService:
         cur.execute(
             "SELECT ID FROM zycdss.neo4j_node WHERE LABEL = :1 "
             "AND (JSON_VALUE(PROPERTIES, '$.code') = :2 "
-            "     OR JSON_VALUE(PROPERTIES, '$.dictTermCode') = :2) "
+            "     OR JSON_VALUE(PROPERTIES, '$.dictTermCode') = :3) "
             "AND VALID_FLAG = 1 AND ROWNUM = 1",
-            (node["label"], dict_term_code),
+            (node["label"], dict_term_code, dict_term_code),
         )
         found = cur.fetchone()
         return int(found[0]) if found else None
@@ -1031,46 +1086,99 @@ class BusinessSyncService:
     def _insert_neo_node(
         self, cur: Any, node: dict[str, Any], bid: int, batch_id: str, operator: str,
         doc_titles: dict[str, str] | None = None,
+        identity: tuple[str | None, str | None] | None = None,
     ) -> None:
+        dict_id, dict_name = identity if identity is not None else (
+            self._resolve_dict_identity(cur, node) or (None, None)
+        )
         cur.execute(
             "INSERT INTO zycdss.neo4j_node "
-            "(ID, LABEL, NAME, PROPERTIES, AUDIT_FLAG, AUDIT_OPERATOR, VERSION, "
+            "(ID, LABEL, NAME, PROPERTIES, DICT_ID, DICT_NAME, AUDIT_FLAG, AUDIT_OPERATOR, VERSION, "
             " SYNC_STATUS, VALID_FLAG, CREATE_TIME, CREATE_OPERATOR, BATCH_ID, CLASS_CODE) "
-            "VALUES (:1, :2, :3, :4, 0, :5, 'MANUAL', 1, 1, SYSDATE, :6, :7, 'MANUAL')",
-            (bid, node["label"], node["name"], self._node_properties(node, doc_titles), operator, operator, batch_id),
+            "VALUES (:1, :2, :3, :4, :5, :6, 0, :7, 'MANUAL', 1, 1, SYSDATE, :8, :9, 'MANUAL')",
+            (bid, node["label"], node["name"], self._node_properties(node, doc_titles),
+             dict_id, dict_name, operator, operator, batch_id),
         )
 
     def _update_neo_node(
         self, cur: Any, node: dict[str, Any], bid: int, batch_id: str, operator: str,
         doc_titles: dict[str, str] | None = None,
+        identity: tuple[str | None, str | None] | None = None,
     ) -> None:
-        cur.execute(
-            "UPDATE zycdss.neo4j_node SET LABEL = :1, NAME = :2, PROPERTIES = :3, "
-            "SYNC_STATUS = 1, VALID_FLAG = 1, BATCH_ID = :4, MODIFY_TIME = SYSDATE, "
-            "MODIFY_OPERATOR = :5 WHERE ID = :6",
-            (node["label"], node["name"], self._node_properties(node, doc_titles), batch_id, operator, bid),
+        dict_id, dict_name = identity if identity is not None else (
+            self._resolve_dict_identity(cur, node) or (None, None)
         )
+        if dict_id is None:
+            # 无字典身份的 label：不动 DICT_ID 列（存量 9.5 万节点维持原值）
+            cur.execute(
+                "UPDATE zycdss.neo4j_node SET LABEL = :1, NAME = :2, PROPERTIES = :3, "
+                "SYNC_STATUS = 1, VALID_FLAG = 1, BATCH_ID = :4, MODIFY_TIME = SYSDATE, "
+                "MODIFY_OPERATOR = :5 WHERE ID = :6",
+                (node["label"], node["name"], self._node_properties(node, doc_titles), batch_id, operator, bid),
+            )
+        else:
+            cur.execute(
+                "UPDATE zycdss.neo4j_node SET LABEL = :1, NAME = :2, PROPERTIES = :3, "
+                "DICT_ID = :4, DICT_NAME = :5, "
+                "SYNC_STATUS = 1, VALID_FLAG = 1, BATCH_ID = :6, MODIFY_TIME = SYSDATE, "
+                "MODIFY_OPERATOR = :7 WHERE ID = :8",
+                (node["label"], node["name"], self._node_properties(node, doc_titles),
+                 dict_id, dict_name, batch_id, operator, bid),
+            )
 
-    @staticmethod
-    def _rel_properties(rel: dict[str, Any], doc_titles: dict[str, str] | None = None) -> str:
-        """Relationship PROPERTIES with dehydrated source/evidence appended.
+    # 2026-11 图谱单源：依据边类型（属性在边上的两类关系）
+    BASIS_REL_TYPES = {"DISEASE_HAS_LAB_BASIS", "DISEASE_HAS_EXAM_BASIS"}
 
-        Local evidence_json (dict with quote/page/section, or legacy list)
-        becomes a self-contained quote; doc_id resolves to the document title.
+    @classmethod
+    def _rel_properties(cls, rel: dict[str, Any], doc_titles: dict[str, str] | None = None) -> str:
+        """Relationship PROPERTIES（依据边与普通边两套口径）。
+
+        依据边（DISEASE_HAS_*_BASIS，2026-11 图谱单源）：输出 CDSS
+        recommendBasis Cypher 消费的**平铺键**——direction|polarity/
+        evidence_text/source_name/role/strength。缺省：role=SUPPORT、
+        strength=1.0、EXAM polarity=POS；evidence_text 回落本地证据引句、
+        source_name 回落文档标题。不输出嵌套对象，也不用 ``source`` 键
+        （CDSS 同步器对 source 键做字符串拼接，嵌套会写坏 Neo4j 边）。
+
+        普通边：维持原脱水口径（source/evidence 对象），不动存量语义。
         """
         props = json.loads(rel.get("properties_json") or "{}")
         if not isinstance(props, dict):
             props = {}
         doc_titles = doc_titles or {}
         doc_title = doc_titles.get(str(rel.get("doc_id") or "")) or ""
-        source: dict[str, Any] = {"doc": doc_title} if doc_title else {}
-        evidence: dict[str, Any] = {}
         try:
             raw = json.loads(rel.get("evidence_json") or "")
         except (json.JSONDecodeError, TypeError):
             raw = None
+        quote = ""
         if isinstance(raw, dict):
             quote = str(raw.get("quote") or "").strip()
+        elif isinstance(raw, list) and raw:
+            quote = str(raw[0] or "").strip()
+
+        rel_type = str(rel.get("relation_type") or "").strip()
+        if rel_type in cls.BASIS_REL_TYPES:
+            flat: dict[str, Any] = {}
+            if rel_type == "DISEASE_HAS_LAB_BASIS":
+                direction = str(props.get("direction") or "").strip().upper()
+                if direction:
+                    flat["direction"] = direction
+            else:
+                flat["polarity"] = str(props.get("polarity") or "POS").strip().upper() or "POS"
+            flat["evidence_text"] = str(props.get("evidence_text") or quote)[:200]
+            flat["source_name"] = str(props.get("source_name") or doc_title)
+            flat["role"] = str(props.get("role") or "SUPPORT").strip().upper() or "SUPPORT"
+            try:
+                flat["strength"] = float(props.get("strength") or 1.0)
+            except (TypeError, ValueError):
+                flat["strength"] = 1.0
+            return json.dumps(flat, ensure_ascii=False)
+
+        # 普通边：原脱水逻辑
+        source: dict[str, Any] = {"doc": doc_title} if doc_title else {}
+        evidence: dict[str, Any] = {}
+        if isinstance(raw, dict):
             if quote:
                 evidence = {"quote": quote[:200]}
                 if raw.get("page_no"):
@@ -1079,10 +1187,8 @@ class BusinessSyncService:
                 if str(raw.get("section_title") or "").strip():
                     evidence["section"] = str(raw["section_title"])
                     source["section"] = str(raw["section_title"])
-        elif isinstance(raw, list) and raw:
-            first = str(raw[0] or "").strip()
-            if first:
-                evidence = {"quote": first[:200]}
+        elif quote:
+            evidence = {"quote": quote[:200]}
         if source:
             props["source"] = source
         if evidence:
@@ -1090,12 +1196,31 @@ class BusinessSyncService:
         return json.dumps(props, ensure_ascii=False)
 
     def _find_neo_rel(self, cur: Any, rel: dict[str, Any], start_bid: int, end_bid: int) -> int | None:
-        cur.execute(
-            "SELECT ID FROM zycdss.neo4j_relationship "
-            "WHERE LABEL = :1 AND START_ID = :2 AND END_ID = :3 AND VALID_FLAG = 1 "
-            "AND ROWNUM = 1",
-            (rel["relation_type"], start_bid, end_bid),
-        )
+        """按 LABEL+端点查重；依据边额外比 direction/polarity。
+
+        同一 Disease 与同一 LabBasis 概念节点间可以有 HIGH/LOW 两条依据边
+        （同一检验项不同方向各自成依据），只按端点查重会把第二条当更新
+        吞掉——方向键入查重条件，两条边各归各行。
+        """
+        rel_type = str(rel.get("relation_type") or "")
+        if rel_type in self.BASIS_REL_TYPES:
+            props = json.loads(rel.get("properties_json") or "{}")
+            key = "direction" if rel_type == "DISEASE_HAS_LAB_BASIS" else "polarity"
+            value = str((props or {}).get(key) or ("POS" if key == "polarity" else "")).strip().upper()
+            cur.execute(
+                "SELECT ID FROM zycdss.neo4j_relationship "
+                "WHERE LABEL = :1 AND START_ID = :2 AND END_ID = :3 AND VALID_FLAG = 1 "
+                "AND JSON_VALUE(PROPERTIES, '$." + key + "') = :4 "
+                "AND ROWNUM = 1",
+                (rel_type, start_bid, end_bid, value or None),
+            )
+        else:
+            cur.execute(
+                "SELECT ID FROM zycdss.neo4j_relationship "
+                "WHERE LABEL = :1 AND START_ID = :2 AND END_ID = :3 AND VALID_FLAG = 1 "
+                "AND ROWNUM = 1",
+                (rel_type, start_bid, end_bid),
+            )
         found = cur.fetchone()
         return int(found[0]) if found else None
 

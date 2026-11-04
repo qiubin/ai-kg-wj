@@ -4,6 +4,8 @@
 
 ---
 
+> 2026-11 图谱单源改造（LabBasis/ExamBasis 依据边属性模型）的 knowledge 侧改动清单：[docs/architecture/lab-exam-basis-migration.md](docs/architecture/lab-exam-basis-migration.md)
+
 ## 核心功能与架构
 
 - **文档管理与解析**：支持 TXT / MD / CSV / JSON / PDF / DOCX 文档上传、解析与智能切片。

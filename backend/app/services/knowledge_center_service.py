@@ -108,16 +108,22 @@ GRAPH_LABEL_ALIASES: dict[str, str] = {
     "ExamItem": "ExamItem",
     "Check": "ExamItem",
     "Exam": "ExamItem",
-    "检查发现": "ExamObservation",
-    "ExamObservation": "ExamObservation",
-    "ExamIndicator": "ExamObservation",
+    # 2026-11 图谱单源：检查发现/ExamObservation（旧概念节点）→ ExamBasis（依据节点）
+    "检查发现": "ExamBasis",
+    "检查依据": "ExamBasis",
+    "ExamBasis": "ExamBasis",
+    "ExamObservation": "ExamBasis",
+    "ExamIndicator": "ExamBasis",
     "检验项目": "LabItem",
     "检验": "LabItem",
     "LabItem": "LabItem",
     "LabCheck": "LabItem",
     "LabTest": "LabItem",
-    "检验细项": "LabSubitem",
-    "LabSubitem": "LabSubitem",
+    # 2026-11 图谱单源：检验细项/LabSubitem（旧概念节点）→ LabBasis（依据节点）
+    "检验细项": "LabBasis",
+    "检验依据": "LabBasis",
+    "LabBasis": "LabBasis",
+    "LabSubitem": "LabBasis",
     "检验标本": "LabSample",
     "LabSample": "LabSample",
     "治疗方案": "TreatmentPlan",
@@ -275,10 +281,17 @@ GRAPH_RELATION_ALIASES: dict[str, str] = {
     "疾病有检查项目": "has_exam_item",
     "has_lab_item": "has_lab_item",
     "疾病有检验项目": "has_lab_item",
-    "has_exam_observation": "has_exam_observation",
-    "疾病有检查发现": "has_exam_observation",
-    "has_lab_subitem": "has_lab_subitem",
-    "疾病有检验细项": "has_lab_subitem",
+    # 2026-11 图谱单源：旧概念关系 → 依据边（大写终态码，与 CDSS Cypher 同名）
+    "DISEASE_HAS_EXAM_BASIS": "DISEASE_HAS_EXAM_BASIS",
+    "疾病有检查依据": "DISEASE_HAS_EXAM_BASIS",
+    "has_exam_basis": "DISEASE_HAS_EXAM_BASIS",
+    "has_exam_observation": "DISEASE_HAS_EXAM_BASIS",
+    "疾病有检查发现": "DISEASE_HAS_EXAM_BASIS",
+    "DISEASE_HAS_LAB_BASIS": "DISEASE_HAS_LAB_BASIS",
+    "疾病有检验依据": "DISEASE_HAS_LAB_BASIS",
+    "has_lab_basis": "DISEASE_HAS_LAB_BASIS",
+    "has_lab_subitem": "DISEASE_HAS_LAB_BASIS",
+    "疾病有检验细项": "DISEASE_HAS_LAB_BASIS",
     "has_medication": "has_medication",
     "疾病有推荐药物": "has_medication",
     "has_procedure": "has_procedure",
@@ -390,12 +403,14 @@ RELATION_TYPE_CN_MAP: dict[str, str] = {
     # 检查与检验
     "has_exam_plan": "检查方案",
     "has_exam_item": "检查项目",
-    "has_exam_observation": "检查发现",
+    "DISEASE_HAS_EXAM_BASIS": "疾病有检查依据",
+    "has_exam_observation": "疾病有检查依据",
     "exam_item_has_observation": "检查发现",
     "includes_exam_item": "包含检查项目",
     "has_lab_plan": "检验方案",
     "has_lab_item": "检验项目",
-    "has_lab_subitem": "检验细项",
+    "DISEASE_HAS_LAB_BASIS": "疾病有检验依据",
+    "has_lab_subitem": "疾病有检验依据",
     "lab_item_has_subitem": "包含检验细项",
     "includes_lab_item": "包含检验项目",
     "uses_lab_sample": "使用标本",
@@ -1161,14 +1176,13 @@ class KnowledgeCenterService:
             conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (template_id,))
             conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (template_id,))
 
-    @staticmethod
-    def _validate_graph_template_closure(payload: dict[str, Any]) -> None:
-        """Reject graph templates whose relations reference undeclared classes.
+    def _validate_graph_template_closure(self, payload: dict[str, Any]) -> None:
+        """Reject graph templates whose relations reference unknown classes.
 
-        A relation with a source/target class outside node_classes makes the
-        extraction type system non-closured: the model can never emit the
-        endpoint node, so the relation is structurally unfillable (this is
-        exactly what produced isolated Disease-only graphs before).
+        模板族是"一类一模板"（Disease 模板只声明 Disease，关系指向
+        Symptom/Drug 等兄弟模板里的类）——合法引用的宇宙是**全库模板声明过
+        的类**，不是本模板内部。本模板声明的类天然合法；跨模板引用必须能在
+        其他模板里找到定义（防手滑写错类名导致关系结构上永远无法填充）。
         """
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
@@ -1177,15 +1191,17 @@ class KnowledgeCenterService:
             code = str(nc.get("classCode") or nc.get("code") or nc.get("label") or "").strip()
             if code:
                 declared.add(code)
+        if relation_templates:
+            declared |= set(self._graph_class_catalog().keys())
         violations: list[str] = []
         for rt in relation_templates:
             rel_code = str(rt.get("relationCode") or rt.get("code") or "").strip()
             source = str(rt.get("sourceClassCode") or rt.get("source_class_code") or "").strip()
             target = str(rt.get("targetClassCode") or rt.get("target_class_code") or "").strip()
             if source and source not in declared:
-                violations.append(f"关系 {rel_code} 的源类型 {source} 未在 node_classes 中声明")
+                violations.append(f"关系 {rel_code} 的源类型 {source} 未在任何图谱模板中声明")
             if target and target not in declared:
-                violations.append(f"关系 {rel_code} 的目标类型 {target} 未在 node_classes 中声明")
+                violations.append(f"关系 {rel_code} 的目标类型 {target} 未在任何图谱模板中声明")
         if violations:
             raise ValueError(
                 "图谱模板类型闭包校验失败（关系引用了未声明的节点类型）：\n- "
@@ -2547,7 +2563,8 @@ class KnowledgeCenterService:
 
         模板族是"一类一模板"，把每个模板声明的那一个类汇总起来就是完整的类目录
         （Disease/Symptom/ExamItem/…），属性定义与抽取时使用的完全同源。
-        DB 为空时回退到代码里的标准模板集。
+        2026-11-04 起 v3 内置模板精简为仅检验/检查依据两个，DB 为空时兜底也只
+        带出这两个类——完整类目录随模板表（tpl_biz_* 等）存在，不在代码里。
         """
         catalog: dict[str, dict[str, Any]] = {}
 

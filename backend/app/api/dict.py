@@ -37,7 +37,9 @@ ORACLE_DICT_SOURCES: dict[str, tuple[str, str, str, str]] = {
     "ICD10_DICT": ("K_ICD10_DICT", "CODE", "NAME", "disease"),
     "KNOWLEDGE_DRUG": ("K_DRUG_DICT", "CODE", "NAME", "drug"),
     "KNOWLEDGE_SYMPTOM": ("K_SYMPTOM_DICT", "CODE", "NAME", "symptom"),
-    "KNOWLEDGE_LAB_ITEM": ("K_LAB_ITEM_DICT", "CODE", "NAME", "lab"),
+    # 2026-11 图谱单源：检验子项字典——LabBasis 节点的码域
+    # （LabBasis.code = K_LAB_SUBITEM_DICT.CODE，患者 LIS 归一同域）。
+    "KNOWLEDGE_LAB_SUBITEM": ("K_LAB_SUBITEM_DICT", "CODE", "NAME", "lab_subitem"),
     "KNOWLEDGE_EXAM": ("K_EXAM_ITEM_DICT", "CODE", "NAME", "exam"),
     "KNOWLEDGE_TREATMENT": ("K_TREATMENT_DICT", "CODE", "NAME", "treatment"),
     "KNOWLEDGE_OPERATION": ("K_OPERATION_HANDLE_DICT", "CODE", "NAME", "procedure"),

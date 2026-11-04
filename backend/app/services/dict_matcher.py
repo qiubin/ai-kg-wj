@@ -92,6 +92,7 @@ class DictMatcher:
             "procedure": "Operation",
             "drug": "Drug",
             "lab": "LabCheck",
+            "lab_subitem": "LabBasis",
             "exam": "Check",
             "treatment": "Treatment",
         }
@@ -191,6 +192,8 @@ class DictMatcher:
         "Medication": "drug",
         "LabCheck": "lab",
         "LabItem": "lab",
+        "LabBasis": "lab_subitem",
+        "LabSubitem": "lab_subitem",
         "Check": "exam",
         "ExamItem": "exam",
         "Treatment": "treatment",

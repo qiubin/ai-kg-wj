@@ -108,7 +108,24 @@ class GraphTemplateClosureTest(unittest.IsolatedAsyncioTestCase):
             sqlite_path=root / "sqlite" / "test.db",
         )
         settings.ensure_dirs()
-        return KnowledgeCenterService(Database(settings.sqlite_path), settings)
+        service = KnowledgeCenterService(Database(settings.sqlite_path), settings)
+        # 类目录取自模板表（v3 内置模板 2026-11 起仅剩依据两个），
+        # 闭包测试用到的 Symptom/ExamItem 需要模板表里有定义。
+        with service.db.connect() as conn:
+            now = "2026-11-04T00:00:00Z"
+            for code, name in [("Symptom", "症状"), ("ExamItem", "检查项目")]:
+                conn.execute(
+                    "INSERT INTO knowledge_templates(id, name, template_type, payload_json, created_at, updated_at) "
+                    "VALUES (?, ?, 'graph', ?, ?, ?)",
+                    (f"tpl_test_{code}", f"{name} 图谱模型", json.dumps({
+                        "node_classes": [{
+                            "classCode": code, "className": name,
+                            "properties": [{"code": "name", "name": "标准主名称"}],
+                        }],
+                        "relation_templates": [],
+                    }, ensure_ascii=False), now, now),
+                )
+        return service
 
     def payload(self) -> dict:
         return {

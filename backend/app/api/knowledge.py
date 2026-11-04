@@ -60,6 +60,9 @@ def update_template(template_id: str, payload: TemplateCreate, service: Knowledg
         return service.update_template(template_id, payload.name, payload.payload)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        # 闭包校验等业务错误 → 400，让页面拿到具体原因而不是 500
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @router.delete("/templates/{template_id}")
 def delete_template(template_id: str, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):

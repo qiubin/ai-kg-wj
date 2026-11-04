@@ -64,14 +64,35 @@ function toPageModel(payload: any): PageModel {
 }
 
 function toPayload(payload: any, model: PageModel): any {
+  // 防"整体覆盖式保存"清空模板：model 为空快照（页面状态未就绪/编辑弹窗
+  // 未带出内容）时，保留原 payload 的属性与关系，只允许改 code/name。
+  // 曾两次把疾病模板的 7 属性/14 关系存成空——保存必须是有意的编辑，
+  // 而不是"顺手抹掉没加载出来的内容"。
   const nc = Array.isArray(payload?.node_classes) ? payload.node_classes[0] : null;
   const next: any = { ...payload };
+  const modelProps = model.properties?.length ? model.properties
+    : (nc?.properties || []).map((p: any) => ({
+        name: p.label || p.name || p.id || '',
+        code: p.id || p.code || '',
+        order: p.order,
+        field_type: p.type || 'string',
+        display: p.display || '展示',
+      }));
+  const modelRels = model.relations?.length ? model.relations
+    : (payload?.relation_templates || []).map((r: any) => ({
+        name: r.relationName || r.relationName || r.relationCode || '',
+        code: r.relationCode || r.relation_code || '',
+        order: r.order,
+        field_type: 'relation',
+        display: '展示',
+        targetClassCode: r.targetClassCode || r.target_class_code || '',
+      }));
   next.node_classes = [
     {
       ...(nc || {}),
       classCode: model.code,
       className: model.name,
-      properties: model.properties.map(p => {
+      properties: modelProps.map((p: PropertyItem) => {
         const old = (nc?.properties || []).find((x: any) => (x.id || x.code) === p.code);
         return {
           ...(old || {}),
@@ -84,14 +105,14 @@ function toPayload(payload: any, model: PageModel): any {
       }),
     },
   ];
-  next.relation_templates = model.relations.map(r => {
+  next.relation_templates = modelRels.map((r: PropertyItem) => {
     const old = (payload?.relation_templates || []).find((x: any) => (x.relationCode || x.relation_code) === r.code);
     return {
       ...(old || {}),
       relationCode: r.code,
       relationName: r.name,
-      sourceClassCode: model.code,
-      targetClassCode: r.targetClassCode || '',
+      sourceClassCode: model.code || (old?.sourceClassCode || old?.source_class_code || ''),
+      targetClassCode: r.targetClassCode || (old?.targetClassCode || old?.target_class_code || ''),
       order: r.order,
     };
   });
@@ -198,7 +219,7 @@ export function GraphTemplates() {
         setIsBasicModalOpen(false);
         fetchTemplates(selectedTemplate.id);
       }
-    } catch (error: any) {
+    } catch {
       message.error('保存失败，请检查表单');
     }
   };
@@ -311,8 +332,10 @@ export function GraphTemplates() {
       message.success('保存成功');
       setIsItemModalOpen(false);
       fetchTemplates(selectedTemplate.id);
-    } catch (error: any) {
-      message.error('保存失败，请检查表单');
+    } catch (error: unknown) {
+      const detail = (error as { response?: { data?: { detail?: unknown } } } | null)
+        ?.response?.data?.detail;
+      message.error(typeof detail === 'string' && detail ? `保存失败：${detail}` : '保存失败，请检查表单');
     }
   };
 

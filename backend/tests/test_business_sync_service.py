@@ -118,15 +118,20 @@ class BusinessSyncServiceTest(unittest.TestCase):
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 ("k-2", "doc-1", "通用条目", "9999", "tpl-1", json.dumps({"properties": {}, "catalog": [], "content": {}}, ensure_ascii=False), NOW, NOW),
             )
-            for node_id, label, name, status in (
-                ("n-1", "Disease", "糖尿病", "active"),
-                ("n-2", "Symptom", "多饮", "active"),
-                ("n-3", "Symptom", "待审核症状", "pending"),
+            # dict_term_code：Disease 需 ICD10 锚定码（2026-11 图谱单源：
+            # 锚不上的 Disease 不同步），FakeOracleConn 的字典查询返回
+            # (DICT_ID, DICT_NAME) 支撑 DICT_ID/DICT_NAME 写入。
+            for node_id, label, name, status, dict_term_code in (
+                ("n-1", "Disease", "糖尿病", "active", "E10"),
+                ("n-2", "Symptom", "多饮", "active", ""),
+                ("n-3", "Symptom", "待审核症状", "pending", ""),
             ):
                 conn.execute(
-                    "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (node_id, "doc-1", label, name, "", json.dumps({"icd10": "E10"} if label == "Disease" else {}, ensure_ascii=False), status, NOW, NOW),
+                    "INSERT INTO kg_nodes(id, doc_id, label, name, code, dict_term_code, properties_json, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (node_id, "doc-1", label, name, "", dict_term_code,
+                     json.dumps({"icd10": "E10"} if label == "Disease" else {}, ensure_ascii=False),
+                     status, NOW, NOW),
                 )
             conn.execute(
                 "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
@@ -255,7 +260,7 @@ class BusinessSyncServiceTest(unittest.TestCase):
             # Sync ONLY n-1 ("糖尿病")
             # Should sync n-1, associated rel r-1, and endpoint n-2 ("多饮")
             # Should NOT sync n-3 (isolated), n-4, n-5, or r-2
-            fake = FakeOracleConn([None, None, None])  # n-1 miss, n-2 miss, r-1 miss
+            fake = FakeOracleConn([("DICTID1", "糖尿病"), None, None, None])  # n-1 字典锚定+查重miss, n-2 miss, r-1 miss
             with patch.object(service, "_connect", return_value=fake):
                 result = service.sync_graph(node_ids=["n-1"])
 
@@ -282,7 +287,7 @@ class BusinessSyncServiceTest(unittest.TestCase):
                 conn.execute(
                     "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    ("d-1", "doc-1", "Disease", "1级高血压", "", "{}", "active", NOW, NOW),
+                    ("d-1", "doc-1", "Disease", "1级高血压", "", "{}", "active", NOW, NOW),  # dict_term_code 在下方 UPDATE 补
                 )
                 conn.execute(
                     "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
@@ -321,8 +326,13 @@ class BusinessSyncServiceTest(unittest.TestCase):
                     ("rel-3", "doc-1", "d-3", "3级高血压", "d-1", "1级高血压", "has_clinical_subtype", "临床亚型", "{}", "active", NOW, NOW),
                 )
 
+            with db.connect() as conn:
+                conn.execute(
+                    "UPDATE kg_nodes SET dict_term_code = ? WHERE id = ?",
+                    ("I10", "d-1"),
+                )
             # Sync ONLY d-1 ("1级高血压")
-            fake = FakeOracleConn([None, None, None])  # d-1 miss, s-1 miss, rel-1 miss
+            fake = FakeOracleConn([("DICTID1", "1级高血压"), None, None, None])  # d-1 字典锚定+查重miss, s-1 miss, rel-1 miss
             with patch.object(service, "_connect", return_value=fake):
                 result = service.sync_graph(node_ids=["d-1"])
 
@@ -344,7 +354,7 @@ class BusinessSyncServiceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db, service = self.make_service(tmp)
             # In seed: n-1, n-2 active + n-3 pending (审核闸门：pending 不同步), r-1 (1 relation)
-            fake = FakeOracleConn([None, None, None])  # 2 active nodes + 1 rel
+            fake = FakeOracleConn([("DICTID1", "糖尿病"), None, None, None])  # n-1 字典锚定+查重miss, n-2 miss, r-1 miss
             with patch.object(service, "_connect", return_value=fake):
                 result = service.sync_graph()
             self.assertEqual(result["status"], "success")
@@ -391,7 +401,7 @@ class BusinessSyncServiceTest(unittest.TestCase):
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     ("r-med-1", "doc-1", "n-1", "糖尿病", "n-med-1", "二甲双胍", "has_medication", "has_medication", "{}", "active", NOW, NOW),
                 )
-            fake = FakeOracleConn([None, None, None])
+            fake = FakeOracleConn([("DICTID1", "糖尿病"), None, None, None])
             with patch.object(service, "_connect", return_value=fake):
                 result = service.sync_graph(node_ids=["n-1"])
 
@@ -407,7 +417,7 @@ class BusinessSyncServiceTest(unittest.TestCase):
             db, service = self.make_service(tmp)
             # n-1 命中已有业务节点(111)，n-2 未命中 -> 插入；r-1 命中已有关系(999)
             # （n-3 为 pending，审核闸门拦截，不参与同步）
-            fake = FakeOracleConn([("111",), None, ("999",)])
+            fake = FakeOracleConn([("DICTID1", "糖尿病"), ("111",), None, ("999",)])
             with patch.object(service, "_connect", return_value=fake):
                 result = service.sync_graph()
             self.assertEqual(result["updated_nodes"], 1)
