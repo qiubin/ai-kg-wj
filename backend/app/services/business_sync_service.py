@@ -35,6 +35,7 @@ from typing import Any
 from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.db.oracle import config_from_mapping, connect as oracle_connect
+from app.db.schema import ensure_once
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.sys_config_service import SysConfigService
 
@@ -227,6 +228,9 @@ class BusinessSyncService:
         self._tpl_cache: dict[str, dict[str, Any]] = {}
 
     def _ensure_tables(self) -> None:
+        ensure_once(self.db.path, "business-sync", self._create_sync_log_table)
+
+    def _create_sync_log_table(self) -> None:
         with self.db.connect() as conn:
             conn.executescript(
                 """

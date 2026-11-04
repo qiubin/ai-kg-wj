@@ -44,11 +44,6 @@ export async function listKnowledgeTemplates(templateType?: 'knowledge' | 'graph
   return data as KnowledgeTemplate[];
 }
 
-export async function syncGraphMetaModel() {
-  const { data } = await api.post('/knowledge/sync_meta_model');
-  return data;
-}
-
 export async function extractKnowledge(payload: {
   doc_id?: string;
   doc_ids?: string[];
@@ -80,16 +75,6 @@ export interface ExtractJob {
 export async function listExtractJobs(limit = 20) {
   const { data } = await api.get('/knowledge/extract/jobs', { params: { limit } });
   return data as ExtractJob[];
-}
-
-export async function getExtractJob(jobId: string) {
-  const { data } = await api.get('/knowledge/extract/jobs/' + jobId);
-  return data as ExtractJob;
-}
-
-export async function retryExtractJob(jobId: string) {
-  const { data } = await api.post('/knowledge/extract/jobs/' + jobId + '/retry');
-  return data;
 }
 
 export async function getGeneratedKnowledge(pageSize = 2000) {

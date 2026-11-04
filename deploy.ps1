@@ -121,6 +121,16 @@ fi
 echo "==> Target Deployment Directory: $REMOTE_DIR"
 mkdir -p "$REMOTE_DIR"
 
+# The local archive may contain backend/data (the dev SQLite DB and uploads).
+# Back up the server's runtime data before extraction so a deploy cannot
+# silently replace production documents/knowledge. Keep the latest 3 copies.
+if [ -d "$REMOTE_DIR/backend/data" ]; then
+    DATA_BACKUP="$REMOTE_DIR/backend/data_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
+    echo "==> Backing up backend/data to $DATA_BACKUP"
+    tar -czf "$DATA_BACKUP" -C "$REMOTE_DIR/backend" data
+    ls -1t "$REMOTE_DIR"/backend/data_backup_*.tar.gz 2>/dev/null | tail -n +4 | xargs -r rm -f
+fi
+
 # Preserve existing backend/.env on server if present
 if [ -f "$REMOTE_DIR/backend/.env" ]; then
     echo "==> Backing up existing backend/.env"

@@ -18,6 +18,7 @@ from app.clients.llm_client import (  # noqa: E501
 )
 from app.core.config import Settings
 from app.db.database import Database, utc_now
+from app.db.schema import ensure_once
 from app.services.evidence_aligner import EvidenceAligner
 from app.services.evidence_retrieval_service_v2 import (
     EvidenceRetriever,
@@ -730,6 +731,12 @@ class KnowledgeCenterService:
         return await asyncio.gather(*tasks, return_exceptions=True)
 
     def ensure_tables(self) -> None:
+        # Services are constructed per request; run the idempotent DDL once per
+        # database instead of on every API call.  A versioned migration runner
+        # is still the intended long-term replacement.
+        ensure_once(self.db.path, "knowledge-center", self._ensure_tables)
+
+    def _ensure_tables(self) -> None:
         with self.db.connect() as conn:
             conn.executescript(
                 """
@@ -891,10 +898,10 @@ class KnowledgeCenterService:
                 if "quality_flags" not in cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN quality_flags TEXT NOT NULL DEFAULT '[]'")
 
-            # 自动激活历史 pending 的知识条目（保持既有知识链路行为）。
-            # 注意：图谱节点/关系不再自动激活——三态门禁
-            # （active/pending/rejected）要求 pending 数据留在待审核态。
-            conn.execute("UPDATE knowledge_items SET status='active' WHERE status='pending'")
+            # Do NOT auto-activate legacy `pending` knowledge items here.
+            # `pending` is the human review queue; the review API flips it to
+            # active explicitly.  This used to run on every service
+            # construction and silently bypassed the review gate.
 
             # Graph evidence/provenance migration: nodes & relationships gain
             # evidence + confidence + source section columns (idempotent).

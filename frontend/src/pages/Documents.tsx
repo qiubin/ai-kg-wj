@@ -4,7 +4,7 @@ import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState, type Key } from 'react';
 import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocument } from '../api/documents';
-import { backfillRuleSources, extractKnowledge, getExtractJob, listExtractJobs, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
+import { backfillRuleSources, extractKnowledge, listExtractJobs, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
 
 const statusColor: Record<string, string> = {

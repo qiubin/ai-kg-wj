@@ -11,6 +11,7 @@ import json
 from typing import Any
 
 from app.db.database import Database, utc_now
+from app.db.schema import ensure_once
 
 # ── Built-in defaults (used when nothing is configured) ──
 
@@ -100,6 +101,9 @@ class PromptService:
         self.ensure_tables()
 
     def ensure_tables(self) -> None:
+        ensure_once(self.db.path, "prompt-configs", self._ensure_tables)
+
+    def _ensure_tables(self) -> None:
         with self.db.connect() as conn:
             conn.executescript(
                 """

@@ -29,33 +29,3 @@ export async function getChunks(docId: string): Promise<ChunkItem[]> {
   const { data } = await api.get(`/documents/${docId}/chunks`);
   return data;
 }
-
-export async function getAllChunks(page: number = 1, pageSize: number = 20, keyword: string = ''): Promise<{total: number, items: ChunkItem[]}> {
-  const params: Record<string, any> = { page, page_size: pageSize };
-  if (keyword) {
-    params.keyword = keyword;
-  }
-  const { data } = await api.get('/documents/chunks', { params });
-  return data;
-}
-
-export interface ChunkSearchItem {
-  chunk_id: string;
-  doc_id: string;
-  doc_title: string;
-  section_title: string;
-  page_no: number;
-  chunk_index: number;
-  content: string;
-  score: number;
-  preview: string;
-}
-
-export async function searchChunks(q: string, page: number = 1, pageSize: number = 20, docId?: string): Promise<{total: number, items: ChunkSearchItem[]}> {
-  const params: Record<string, any> = { q, page, page_size: pageSize };
-  if (docId) {
-    params.doc_id = docId;
-  }
-  const { data } = await api.get('/documents/search', { params });
-  return data;
-}

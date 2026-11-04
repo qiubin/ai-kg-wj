@@ -4,6 +4,9 @@
 backend/data
 backend/dist
 frontend/dist
+frontend/tsconfig.tsbuildinfo
+*.db-shm
+*.db-wal
 __pycache__
 .pytest_cache
 .DS_Store

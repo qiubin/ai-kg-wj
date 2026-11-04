@@ -287,4 +287,3 @@ score = 已填属性 / 该类声明属性数          # 该类不在模板里 �
 | 爬虫 | ✅ | `api/crawler.py` + `CrawlerService` |
 | 端到端自验证脚本 | ✅ 本次重写，覆盖 上传→解析→切片→检索→抽取→审核→同步(dry-run)；⚠️ 必须对着运行中的服务跑 | `scripts/e2e_smoke.py` |
 | 检索验证（生成数据可被检索） | ✅ 由 `/api/documents/search`（FTS5）承担；早期的向量库/RAG 已随轻量化移除 | `fts_search_service.py` |
-| Oracle 抽样同步（作为数据来源） | ✅ `KnowledgeSyncService`（⚠️ 会**整表替换**本地 `kg_nodes`，仅限验证用途） | `knowledge_sync_service.py` |
