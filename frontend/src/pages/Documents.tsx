@@ -4,7 +4,7 @@ import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState, type Key } from 'react';
 import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocument } from '../api/documents';
-import { backfillRuleSources, extractKnowledge, listExtractJobs, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
+import { backfillRuleSources, extractGraph, listExtractJobs, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
 
 const statusColor: Record<string, string> = {
@@ -35,10 +35,9 @@ export function Documents() {
   const [jobFailures, setJobFailures] = useState<Record<string, string>>({});
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
   
-  // Extraction Modal State
+  // Graph Extraction Modal State
   const [extractModalOpen, setExtractModalOpen] = useState(false);
   const [extractDocs, setExtractDocs] = useState<DocumentItem[]>([]);
-  const [knowledgeTemplates, setKnowledgeTemplates] = useState<KnowledgeTemplate[]>([]);
   const [graphTemplates, setGraphTemplates] = useState<KnowledgeTemplate[]>([]);
   const [form] = Form.useForm();
 
@@ -70,7 +69,7 @@ export function Documents() {
               nextProgress[id] = job.progress;
             }
           } else if (job.status === 'failed') {
-            nextFailures[id] = job.message || '抽取失败';
+            nextFailures[id] = job.message || '图谱抽取失败';
           }
         }
       }
@@ -78,7 +77,7 @@ export function Documents() {
       setJobProgress(nextProgress);
       setJobFailures(nextFailures);
     } catch (e) {
-      console.error('加载抽取任务失败', e);
+      console.error('加载图谱抽取任务失败', e);
     }
   }
 
@@ -94,14 +93,10 @@ export function Documents() {
 
   async function fetchTemplates() {
     try {
-      const [kt, gt] = await Promise.all([
-        listKnowledgeTemplates('knowledge'),
-        listKnowledgeTemplates('graph')
-      ]);
-      setKnowledgeTemplates(kt);
+      const gt = await listKnowledgeTemplates('graph');
       setGraphTemplates(gt);
     } catch (e) {
-      console.error('加载模板失败', e);
+      console.error('加载图谱模板失败', e);
     }
   }
 
@@ -154,11 +149,11 @@ export function Documents() {
               return next;
             });
             const suffix = typeof progress === 'number' ? `（${progress}）` : '';
-            const stage = status === 'parsing' ? `文档解析中（首次解析较慢，请耐心等待）${suffix}` : ((msg || 'LLM 结构化抽取中') + suffix);
+            const stage = status === 'parsing' ? `文档解析中（首次解析较慢，请耐心等待）${suffix}` : ((msg || 'LLM 图谱抽取中') + suffix);
             const messageKey = `extract_process_${targetIds.join('_')}`;
             message.loading({ content: stage, key: messageKey });
           } else if (status === 'success') {
-            message.success({ content: '抽取完成，请到「知识资产库」查看结果', key: `extract_process_${targetIds.join('_')}` });
+            message.success({ content: '图谱抽取完成，请到「知识资产库 → 图谱节点实例」查看结果', key: `extract_process_${targetIds.join('_')}` });
             setExtractingDocs(prev => {
               const next = { ...prev };
               for (const id of targetIds) delete next[id];
@@ -176,7 +171,7 @@ export function Documents() {
             });
             refresh();
           } else if (status === 'failed') {
-            message.error({ content: `抽取失败：${msg || '未知错误'}`, key: `extract_process_${targetIds.join('_')}`, duration: 8 });
+            message.error({ content: `图谱抽取失败：${msg || '未知错误'}`, key: `extract_process_${targetIds.join('_')}`, duration: 8 });
             setExtractingDocs(prev => {
               const next = { ...prev };
               for (const id of targetIds) delete next[id];
@@ -189,7 +184,7 @@ export function Documents() {
             });
             setJobFailures(prev => {
               const next = { ...prev };
-              for (const id of targetIds) next[id] = msg || '抽取失败';
+              for (const id of targetIds) next[id] = msg || '图谱抽取失败';
               return next;
             });
             refresh();
@@ -266,7 +261,7 @@ export function Documents() {
     });
   }
 
-  // Extraction handling
+  // Graph extraction handling
   function openExtractModal(record: DocumentItem) {
     setExtractDocs([record]);
     form.resetFields();
@@ -276,7 +271,7 @@ export function Documents() {
   function openBulkExtractModal() {
     const selectedDocs = docs.filter((doc) => selectedRowKeys.includes(doc.id));
     if (selectedDocs.length === 0) {
-      message.warning('请先勾选要抽取的文档');
+      message.warning('请先勾选要做图谱抽取的文档');
       return;
     }
     setExtractDocs(selectedDocs);
@@ -288,8 +283,8 @@ export function Documents() {
     if (extractDocs.length === 0) return;
     try {
       const values = await form.validateFields();
-      if (!values.knowledge_template_id && !values.graph_template_id) {
-        message.error('请至少选择一种抽取模板（知识结构或图谱节点）');
+      if (!values.graph_template_id) {
+        message.error('请选择图谱模板');
         return;
       }
       setLoading(true);
@@ -302,20 +297,18 @@ export function Documents() {
       }
 
       const docIds = extractDocs.map((doc) => doc.id);
-      message.loading({ content: '正在提交抽取任务...', key: 'extract_process' });
-      await extractKnowledge({
+      message.loading({ content: '正在提交图谱抽取任务...', key: 'extract_process' });
+      await extractGraph({
         doc_ids: docIds,
-        knowledge_template_id: values.knowledge_template_id,
         graph_template_id: values.graph_template_id,
-        knowledge_type: '9999',
       });
-      message.success({ content: '抽取任务已提交（后台执行），完成后自动提示', key: `extract_process_${docIds.join('_')}` });
+      message.success({ content: '图谱抽取任务已提交（后台执行），完成后自动提示', key: `extract_process_${docIds.join('_')}` });
       setExtractModalOpen(false);
       setSelectedRowKeys([]);
       await refresh();
     } catch (error: any) {
       const failKey = `extract_process_${extractDocs.map((d) => d.id).join('_')}`;
-      message.error({ content: error?.response?.data?.detail || '抽取失败', key: failKey });
+      message.error({ content: error?.response?.data?.detail || '图谱抽取失败', key: failKey });
     } finally {
       setLoading(false);
     }
@@ -370,13 +363,13 @@ export function Documents() {
         if (extractingDocs[record.id]) {
           return (
             <Tag color="processing" icon={<LoadingOutlined />}>
-              抽取中{typeof progress === 'number' ? ` ${progress}%` : ''}
+              图谱抽取中{typeof progress === 'number' ? ` ${progress}%` : ''}
             </Tag>
           );
         }
         const failure = jobFailures[record.id];
         if (failure) {
-          return <Tooltip title={failure}><Tag color="error">抽取失败</Tag></Tooltip>;
+          return <Tooltip title={failure}><Tag color="error">图谱抽取失败</Tag></Tooltip>;
         }
         return <Tag color={statusColor[v] || 'default'}>{statusText[v] || v}</Tag>;
       } },
@@ -418,7 +411,7 @@ export function Documents() {
               icon={<BuildOutlined />}
               onClick={() => openExtractModal(record)}
             >
-              ✨ 抽取
+              ✨ 图谱抽取
             </Button>
             <Button icon={<LinkOutlined />} onClick={() => openSourceModal(record)}>
               溯源
@@ -445,7 +438,7 @@ export function Documents() {
           disabled={selectedRowKeys.length === 0}
           onClick={openBulkExtractModal}
         >
-          批量抽取（{selectedRowKeys.length}）
+          批量图谱抽取（{selectedRowKeys.length}）
         </Button>
       </Space>
       <Table
@@ -473,25 +466,31 @@ export function Documents() {
       </Drawer>
 
       <Modal
-        title="✨ 配置知识+图谱抽取任务"
+        title="✨ 图谱数据抽取"
         open={extractModalOpen}
         onOk={handleExtractSubmit}
         onCancel={() => setExtractModalOpen(false)}
         confirmLoading={loading}
-        okText="开始抽取"
+        okText="开始图谱抽取"
       >
+        <div style={{ marginBottom: 16 }}>
+          <Typography.Text type="secondary">当前仅支持图谱数据抽取（节点 + 关系），静态知识抽取已停用。</Typography.Text>
+        </div>
         <div style={{ marginBottom: 24 }}>
           <Typography.Text type="secondary">当前目标文档：</Typography.Text>
           <Typography.Text strong style={{ marginLeft: 8 }}>{extractDocs.length === 1 ? extractDocs[0].filename : `${extractDocs.length} 个文档`}</Typography.Text>
         </div>
         <Form form={form} layout="vertical">
-          <Form.Item name="knowledge_template_id" label="请选择知识结构模板（可选）">
-            <Select placeholder="请选择结构化知识模板" allowClear>
-              {knowledgeTemplates.map(t => <Select.Option key={t.id} value={t.id}>{t.name}</Select.Option>)}
-            </Select>
-          </Form.Item>
-          <Form.Item name="graph_template_id" label="请选择图谱节点模板（可选）">
-            <Select placeholder="请选择图谱点边关系模板" allowClear>
+          <Form.Item
+            name="graph_template_id"
+            label="请选择图谱模板"
+            rules={[{ required: true, message: '请选择图谱模板' }]}
+          >
+            <Select
+              placeholder="请选择图谱点边关系模板"
+              allowClear
+              notFoundContent="暂无图谱模板，请先到模板管理创建"
+            >
               {graphTemplates.map(t => <Select.Option key={t.id} value={t.id}>{t.name}</Select.Option>)}
             </Select>
           </Form.Item>

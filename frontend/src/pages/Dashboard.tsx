@@ -2,7 +2,6 @@ import { Card, Col, Row, Statistic, Typography, Timeline, Tag, Space, Spin, Empt
 import { 
   FileTextOutlined, 
   NodeIndexOutlined, 
-  DatabaseOutlined, 
   CheckCircleOutlined,
   ClockCircleOutlined,
   SyncOutlined,
@@ -74,7 +73,7 @@ export function Dashboard() {
     return <Empty description="无法加载统计数据，请确认后端服务已启动" />;
   }
 
-  const { documents, chunks, knowledge, graph, templates, crawler } = stats;
+  const { documents, graph, templates } = stats;
   const totalNodes = graph.nodes_active;
 
   return (
@@ -82,12 +81,12 @@ export function Dashboard() {
       <div style={{ marginBottom: 24 }}>
         <Typography.Title level={3} style={{ margin: 0, color: '#1f2937' }}>工作台概览</Typography.Title>
         <Typography.Text type="secondary">
-          专科知识生产平台 — 共 {documents.total} 份文档，{totalNodes} 个图谱实体，{knowledge.total} 条知识档案
+          专科知识生产平台 — 共 {documents.total} 份文档，{totalNodes} 个图谱实体
         </Typography.Text>
       </div>
 
       <Row gutter={[16, 16]}>
-        <Col span={6}>
+        <Col span={8}>
           <Card bordered={false} style={{ height: '100%' }}>
             <Statistic 
               title={<span style={{ color: '#6b7280' }}>源文档 (份)</span>} 
@@ -100,7 +99,7 @@ export function Dashboard() {
             </div>
           </Card>
         </Col>
-        <Col span={6}>
+        <Col span={8}>
           <Card bordered={false} style={{ height: '100%' }}>
             <Statistic 
               title={<span style={{ color: '#6b7280' }}>图谱实体 (个)</span>} 
@@ -113,20 +112,7 @@ export function Dashboard() {
             </div>
           </Card>
         </Col>
-        <Col span={6}>
-          <Card bordered={false} style={{ height: '100%' }}>
-            <Statistic 
-              title={<span style={{ color: '#6b7280' }}>知识档案 (条)</span>} 
-              value={knowledge.total}
-              prefix={<DatabaseOutlined style={{ color: '#8b5cf6', marginRight: 8 }} />} 
-              valueStyle={{ color: '#1f2937', fontWeight: 600 }}
-            />
-            <div style={{ marginTop: 12, fontSize: 12, color: '#6b7280' }}>
-              对应模板 {templates.total} 个
-            </div>
-          </Card>
-        </Col>
-        <Col span={6}>
+        <Col span={8}>
           <Card bordered={false} style={{ height: '100%' }}>
             <Statistic 
               title={<span style={{ color: '#6b7280' }}>图谱关系 (条)</span>} 

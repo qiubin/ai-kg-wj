@@ -2,7 +2,6 @@ import {
   AppstoreOutlined,
   DashboardOutlined,
   SettingOutlined,
-  ProfileOutlined,
   DatabaseOutlined,
   NodeIndexOutlined,
   CloudUploadOutlined,
@@ -48,8 +47,9 @@ export function AppLayout() {
   
   const baseKey = pathParts[0] || 'dashboard';
   const selectedKey = pathParts.join('/');
-  
-  const openKeys = [baseKey];
+
+  // 默认展开全部分组；只想展开当前路由时改成 [baseKey]。
+  const defaultOpenKeys = ['templates', 'knowledge-data', 'settings'];
 
   return (
     <Layout className="app-shell">
@@ -62,7 +62,7 @@ export function AppLayout() {
           theme="light"
           mode="inline"
           selectedKeys={[selectedKey, baseKey]}
-          defaultOpenKeys={openKeys}
+          defaultOpenKeys={defaultOpenKeys}
           style={{ borderRight: 0, padding: '0 8px' }}
           items={[
             { key: 'dashboard', icon: <DashboardOutlined />, label: <Link to="/dashboard">仪表盘</Link> },
@@ -74,7 +74,6 @@ export function AppLayout() {
               icon: <AppstoreOutlined />, 
               label: '模板管理',
               children: [
-                { key: 'templates/knowledge', icon: <ProfileOutlined />, label: <Link to="/templates/knowledge">知识模板</Link> },
                 { key: 'templates/graph', icon: <ShareAltOutlined />, label: <Link to="/templates/graph">图谱模板</Link> }
               ]
             },
@@ -84,8 +83,7 @@ export function AppLayout() {
               icon: <DatabaseOutlined />, 
               label: '知识资产库',
               children: [
-                { key: 'knowledge-data/graph', icon: <NodeIndexOutlined />, label: <Link to="/knowledge-data/graph">图谱节点实例</Link> },
-                { key: 'knowledge-data/structured', icon: <DatabaseOutlined />, label: <Link to="/knowledge-data/structured">结构化知识</Link> }
+                { key: 'knowledge-data/graph', icon: <NodeIndexOutlined />, label: <Link to="/knowledge-data/graph">图谱节点实例</Link> }
               ]
             },
             { 

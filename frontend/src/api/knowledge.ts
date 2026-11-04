@@ -44,12 +44,10 @@ export async function listKnowledgeTemplates(templateType?: 'knowledge' | 'graph
   return data as KnowledgeTemplate[];
 }
 
-export async function extractKnowledge(payload: {
+export async function extractGraph(payload: {
   doc_id?: string;
   doc_ids?: string[];
-  knowledge_template_id?: string;
-  graph_template_id?: string;
-  knowledge_type?: string;
+  graph_template_id: string;
 }) {
   const { data } = await api.post('/knowledge/extract', {
     knowledge_type: '9999',
