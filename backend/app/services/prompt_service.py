@@ -48,11 +48,14 @@ DEFAULT_GRAPH_INSTRUCTION = (
     "从下方文档中提取实体和关系，严格按 JSON 格式返回。\n\n"
     "返回结构（注意：外层只有一层花括号）：\n"
     '{"nodes": [{"label": "<实体类型>", "name": "<实体名称>", "properties": {"<属性编码>": "<属性值>"}}], '
-    '"relationships": [{"start": "<起始实体名>", "type": "<关系类型>", "end": "<目标实体名>"}]}\n\n'
+    '"relationships": [{"start": "<起始实体名>", "type": "<关系类型>", "end": "<目标实体名>", '
+    '"evidence": "<支持该关系的原文原句>"}]}\n\n'
     "要求：\n"
     "- label 必须使用实体类型定义中括号内的英文编码（如 Disease），禁止使用中文名称（如 疾病）\n"
     "- type 必须使用关系类型定义中括号内的英文编码（如 HAS_SYMPTOM），禁止使用中文名称（如 症状）\n"
     "- relationships 中的 start/end 必须是 nodes 中已列出的实体名称\n"
+    "- **每条关系都必须带 evidence：从原文逐字摘录、能同时支撑起点和终点关系的原句**"
+    "（不要改写、不要概括、不要拼接）；找不到这样的原句就不要输出该关系\n"
     "- 不要提取文档中未明确提及的实体或关系\n"
     "- properties 只使用实体类型定义中列出的属性编码，只填原文中明确出现的信息，找不到的一律留空字符串，禁止编造\n"
 )
@@ -405,9 +408,12 @@ class PromptService:
             "判断下列关系候选是否成立。\n\n"
             f"关系类型定义：\n{relation_desc or '（无）'}\n\n"
             "关系候选：\n" + "\n".join(cand_lines) + "\n\n"
-            '返回格式（示例）：{"items": [{"index": 1, "confirmed": true, "type": "has_medication"}, '
+            '返回格式（示例）：{"items": [{"index": 1, "confirmed": true, "type": "has_medication", '
+            '"evidence": "<逐字摘录的原文原句>"}, '
             '{"index": 2, "confirmed": false}]}\n'
-            "（每条候选一项；confirmed=false 时可省略 type）"
+            "（每条候选一项；confirmed=false 时可省略 type/evidence；"
+            "confirmed=true 必须给 evidence：逐字摘录原文中同时支撑两端关系的原句，"
+            "给不出原句时 confirmed 必须为 false）"
         )
         return system, prompt
 
@@ -481,21 +487,49 @@ class PromptService:
         "disease": ("疾病", "Disease"),
         "symptom": ("症状", "Symptom"),
         "drug": ("药品项目", "药品", "药物", "Drug", "Medication"),
-        "check": ("检查项目", "检查", "Check", "ExamItem"),
-        "lab": ("检验项目", "检验", "LabCheck", "LabItem"),
+        "check": ("检查项目", "Check", "ExamItem"),
+        "lab": ("检验项目", "LabCheck", "LabItem"),
+        # 2026-11 依据类：检查/检验的"所见/指标"与"项目/方法"是两类东西，
+        # 必须各自成类，否则依据边（DISEASE_HAS_*_BASIS）永远没有终点。
+        "exam_basis": ("检查依据", "ExamBasis", "检查所见", "检查发现"),
+        "lab_basis": ("检验依据", "LabBasis", "检验细项", "检验指标"),
+        "imageology": ("影像学表现", "Imageology"),
         "alias": ("别名", "Alias", "别称", "同义词"),
         # 类码 TREATMENT_PALN 是业务库的历史拼写（PALN），按中文名/常见变体挑
         "treatment_plan": ("治疗方案", "TreatmentPlan", "TREATMENT_PALN", "TREATMENT_PLAN"),
         "treatment_item": ("治疗项目", "Treatment"),
     }
 
+    # 依据类节点的语义提示：抽取阶段必须让模型知道方向/极性填哪儿、填什么值。
+    _BASIS_HINTS: dict[str, str] = {
+        "LabBasis": (
+            "具体检验指标/细项（中文名或缩写，如肌钙蛋白/cTn、CK-MB、肌红蛋白、LDL-C）。"
+            "direction 填 HIGH（原文说增高/升高/高于正常值上限）或 LOW（降低/低于）；"
+            "evidence_text 逐字摘录原文；source_name 填所在章节"
+        ),
+        "ExamBasis": (
+            "检查所见/征象（如 ST 段抬高、病理性 Q 波、ST 段压低、T 波倒置）。"
+            "polarity 填 POS（存在该征象）或 NEG（排除/阴性）；"
+            "evidence_text 逐字摘录原文；source_name 填所在章节"
+        ),
+    }
+
     @staticmethod
     def _class_code_by_alias(node_classes: list[dict[str, Any]], aliases: tuple[str, ...]) -> str:
+        """按别名挑类码：**先精确匹配，再退化为包含匹配**。
+
+        只做包含匹配会串类——"检验依据"含"检验"，而 LabBasis 在类列表里排在
+        LabCheck 前面，于是 `pick("lab")` 曾返回 LabBasis，规则被写成
+        "检验项目只能归 LabBasis"，依据类反而一条都抽不出来。
+        """
         for nc in node_classes or []:
             code = str(nc.get("classCode") or nc.get("class_code") or nc.get("code") or "").strip()
             name = str(nc.get("className") or nc.get("class_name") or nc.get("name") or "").strip()
             if code in aliases or name in aliases:
                 return code
+        for nc in node_classes or []:
+            code = str(nc.get("classCode") or nc.get("class_code") or nc.get("code") or "").strip()
+            name = str(nc.get("className") or nc.get("class_name") or nc.get("name") or "").strip()
             if any(alias in name for alias in aliases if len(alias) > 1):
                 return code
         return ""
@@ -509,6 +543,8 @@ class PromptService:
         drug, check, lab = pick("drug"), pick("check"), pick("lab")
         alias = pick("alias")
         plan, item = pick("treatment_plan"), pick("treatment_item")
+        exam_basis, lab_basis = pick("exam_basis"), pick("lab_basis")
+        imageology = pick("imageology")
 
         rules = ["类型判定硬性规则：", "- label 只能使用上述目标类型编码之一，禁止自造类型"]
         if plan and item:
@@ -538,13 +574,43 @@ class PromptService:
             if disease:
                 line += f"，不得归 {disease}"
             rules.append(line)
-        type_pairs = []
+        # 依据类 vs 项目类：这两组名字高度重叠（"检验依据/检验项目"），不给硬边界
+        # 时模型会把 ST 段抬高归影像学表现、把肌钙蛋白归检验项目，依据边永远为 0。
+        if exam_basis:
+            line = (
+                f"- 检查所见/征象（如 ST 段抬高、ST 段压低、病理性 Q 波、T 波倒置、R 波减低）"
+                f"只能归 {exam_basis}"
+            )
+            if check:
+                line += f"，不得归 {check}"
+            if imageology:
+                line += f"，也不得归 {imageology}"
+            rules.append(line)
+        if lab_basis:
+            rules.append(
+                f"- 具体检验指标/细项（中文名或缩写，如肌钙蛋白/cTn、CK-MB、肌红蛋白、"
+                f"低密度脂蛋白胆固醇/LDL-C、糖化血红蛋白/HbA1c）只能归 {lab_basis}"
+            )
         if check:
-            type_pairs.append(f"检查项目只能归 {check}")
+            rules.append(
+                f"- 检查方法/项目（如心电图、动态心电图、冠脉造影、超声心动图）只能归 {check}"
+            )
         if lab:
-            type_pairs.append(f"检验项目只能归 {lab}")
-        if type_pairs:
-            rules.append("- " + "，".join(type_pairs))
+            rules.append(
+                f"- 检验项目/组合与检测类别（如血脂全套、口服葡萄糖耐量试验、心肌损伤标志物检测）只能归 {lab}"
+            )
+        rules.append(
+            "- 依据类节点必须带方向/极性：原文出现「增高/升高/高于正常值上限」时 "
+            "direction=HIGH，出现「降低/下降/低于」时 LOW；检查所见有该征象填 polarity=POS，"
+            "明确阴性/排除填 NEG"
+        )
+        if exam_basis or lab_basis:
+            # 实测缺口：依据多写在"检查/检验/心电图"章节或表格里，模型常只列疾病名和
+            # 药名，整类指标被跳过（心指数、SaO2、PaO2 时有时无）。明确要求逐项列举。
+            rules.append(
+                "- 在「检查、检验、心电图、影像学、诊断标准、实验室」等章节或表格中出现的"
+                "每一个指标和所见，都要单独列成实体，不要只挑代表性的几个"
+            )
         rules.append("- evidence 必须是包含该实体的原文片段（截取包含该实体的完整句子，可多句，不超过 120 字）")
         return "\n".join(rules)
 
@@ -618,6 +684,12 @@ class PromptService:
             line = f"- {name}({code})"
             if definition:
                 line += f"：{definition}"
+            else:
+                # 依据类补一句语义说明：模板本身没有 definition 字段，
+                # 模型只知道"检验依据"四个字，不知道 direction/polarity 该填什么。
+                hint = PromptService._BASIS_HINTS.get(str(code))
+                if hint:
+                    line += f"：{hint}"
             if examples:
                 line += f"。例如：{examples}"
             extractable = []

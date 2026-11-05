@@ -14,8 +14,6 @@ export interface GeneratedData {
   knowledge_sections: any[];
   kg_nodes: any[];
   kg_relationships: any[];
-  kg_pending_nodes?: any[];
-  kg_pending_relationships?: any[];
   merged_knowledge_items?: any[];
   sync_stats?: {
     synced_knowledge_count?: number;

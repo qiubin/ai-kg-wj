@@ -167,8 +167,6 @@ export function GraphData() {
   // Graph nodes & relationships
   const [nodes, setNodes] = useState<any[]>([]);
   const [relations, setRelations] = useState<any[]>([]);
-  const [pendingNodes, setPendingNodes] = useState<any[]>([]);
-  const [pendingRelations, setPendingRelations] = useState<any[]>([]);
 
   // Documents & Graph Templates
   const [docs, setDocs] = useState<DocumentItem[]>([]);
@@ -254,8 +252,6 @@ export function GraphData() {
       ]);
       setNodes(generated.kg_nodes || []);
       setRelations(generated.kg_relationships || []);
-      setPendingNodes(generated.kg_pending_nodes || []);
-      setPendingRelations(generated.kg_pending_relationships || []);
       setDocs(docList);
       setTemplates(tpls);
       setSyncStats(generated.sync_stats || {});
@@ -275,7 +271,7 @@ export function GraphData() {
   // 后端审核优先级口径（可疑项优先，同级时间倒序）。
   const allNodes = useMemo(() => {
     const map = new Map<string, any>();
-    [...pendingNodes, ...nodes].forEach(n => { if (n?.id) map.set(n.id, n); });
+    nodes.forEach(n => { if (n?.id) map.set(n.id, n); });
     return [...map.values()].sort((a, b) => {
       const diseaseFirst = (String(a?.label || '').toLowerCase() === 'disease' ? 0 : 1)
         - (String(b?.label || '').toLowerCase() === 'disease' ? 0 : 1);
@@ -284,7 +280,7 @@ export function GraphData() {
       if (risk !== 0) return risk;
       return String(b.created_at || '').localeCompare(String(a.created_at || ''));
     });
-  }, [pendingNodes, nodes]);
+  }, [nodes]);
 
   // Translation map for category labels (template classes + default dictionary)
   const labelToNameMap = useMemo(() => {
@@ -336,24 +332,24 @@ export function GraphData() {
   // Combined relations map by node name (legacy: display-only fallbacks)
   const relationsByNodeName = useMemo(() => {
     const map: Record<string, any[]> = {};
-    [...pendingRelations, ...relations].forEach((r: any) => {
+    relations.forEach((r: any) => {
       (map[r.start_node_name] ||= []).push({ ...r, direction: 'outbound', target: r.end_node_name });
       (map[r.end_node_name] ||= []).push({ ...r, direction: 'inbound', target: r.start_node_name });
     });
     return map;
-  }, [pendingRelations, relations]);
+  }, [relations]);
 
   // Relations indexed by node ID: the source of truth for the review drawer.
   // 同名异类节点（如「头痛」同时存在 Symptom 与 Alias 两个实例）按名字索引
   // 会拿错端点类别，关系表端点存的是节点 id，按 id 匹配才是正确语义。
   const relationsByNodeId = useMemo(() => {
     const map: Record<string, any[]> = {};
-    [...pendingRelations, ...relations].forEach((r: any) => {
+    relations.forEach((r: any) => {
       (map[r.start_node_id] ||= []).push({ ...r, direction: 'outbound' });
       (map[r.end_node_id] ||= []).push({ ...r, direction: 'inbound' });
     });
     return map;
-  }, [pendingRelations, relations]);
+  }, [relations]);
 
   // 质量分单一事实来源：后端 _graph_node_quality 落库时算好的存储分
   // （0~1，身份/内容/证据加权；边数不参与）。展示/排序/均值全部读它。
@@ -387,7 +383,6 @@ export function GraphData() {
     return allNodes.filter(n => {
       if (queryFilters.status === 'synced' && !n.is_synced) return false;
       if (queryFilters.status === 'unsynced' && n.is_synced) return false;
-      if (queryFilters.status === 'pending' && n.status !== 'pending') return false;
       // 源文档精确筛选：与关键字、类型是 AND 关系，用于定位某篇文档的某类实体。
       if (queryFilters.docId && n.doc_id !== queryFilters.docId) return false;
       if (queryFilters.keyword) {
@@ -501,8 +496,8 @@ export function GraphData() {
   };
 
   // ── 入图资格（后端 status）──
-  // 状态只有两态：active=已入图 / pending=未挂接（没连到主干）。
-  // 没有“通过/驳回”：未挂接节点补一条关系就自动并入图谱；清理用删除。
+  // 状态只有一态：active=已入图。挂不上的节点在落库阶段就被拒绝删除，
+  // 不会再以“未挂接”的形式留在库里（见 knowledge_center_service._persist_graph）。
 
   // Sync execution
   const executeSync = async (nodeIds?: string[]) => {
@@ -653,11 +648,7 @@ export function GraphData() {
       title: '同步状态',
       width: 100,
       render: (_: any, r: any) => (
-        r.status === 'pending' ? (
-          <Tooltip title="未挂接：还没连到图谱的根（疾病/方案）。补一条「从疾病/方案指向本节点」的关系后自动入图并进入同步队列">
-            <Tag color="warning" bordered={false} style={{ borderRadius: 99 }}>未挂接</Tag>
-          </Tooltip>
-        ) : r.is_synced ? (
+        r.is_synced ? (
           <Tag color="blue" bordered={false} style={{ borderRadius: 99 }}>已同步</Tag>
         ) : (
           <Tag color="default" bordered={false} style={{ borderRadius: 99 }}>未同步</Tag>
@@ -945,7 +936,7 @@ export function GraphData() {
   const stats = [
     { title: '图谱节点总数', value: allNodes.length, color: '#16A34A', icon: <NodeIndexOutlined /> },
     { title: '平均抽取可信度', value: `${avgNodeCoverage}%`, color: '#10B981', icon: <SafetyCertificateOutlined /> },
-    { title: '图谱关系总数', value: relations.length + pendingRelations.length, color: '#6366F1', icon: <ShareAltOutlined /> },
+    { title: '图谱关系总数', value: relations.length, color: '#6366F1', icon: <ShareAltOutlined /> },
     { title: '已同步业务库', value: syncedNodesCount, color: '#0E7490', icon: <CloudUploadOutlined /> },
     { title: '来源文档', value: docs.length, color: '#8B5CF6', icon: <FileTextOutlined /> },
   ];
@@ -1017,7 +1008,6 @@ export function GraphData() {
             onChange={val => setInputValues(prev => ({ ...prev, status: val }))}
             options={[
               { value: 'all', label: '全部状态' },
-              { value: 'pending', label: '未挂接' },
               { value: 'synced', label: '已同步' },
               { value: 'unsynced', label: '未同步' },
             ]}
@@ -1104,11 +1094,6 @@ export function GraphData() {
               <Tag color="blue" bordered={false} style={{ borderRadius: 99 }}>已同步</Tag>
             ) : (
               <Tag color="default" bordered={false} style={{ borderRadius: 99 }}>未同步</Tag>
-            )}
-            {selectedNode?.status === 'pending' && (
-              <Tooltip title="没有连到图谱的根：在下方「关联关系」里补一条「从疾病/方案指向本节点」的关系，保存后自动入图（反过来加不生效）">
-                <Tag color="warning" bordered={false} style={{ borderRadius: 99 }}>未挂接</Tag>
-              </Tooltip>
             )}
           </Space>
         }

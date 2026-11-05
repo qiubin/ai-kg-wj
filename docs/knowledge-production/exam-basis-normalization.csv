@@ -1,0 +1,18 @@
+﻿canonical_code,canonical_name,aliases,category,note
+st段抬高(弓背向上),ST段抬高(弓背向上),ST段抬高|ST段弓背向上型抬高|ST段斜直型升高|广泛ST段抬高|新发的广泛ST段抬高,EXAM,形态限定必须保留：弓背向上=心肌梗死特征；斜直型是早期表现，同一征象不同时相
+st段抬高(弓背向下),ST段抬高(弓背向下),ST段呈弓背向下型抬高|ST段弓背向下抬高,EXAM,弓背向下=心包炎特征，绝不可与弓背向上合并
+st段抬高(右胸前导联),ST段抬高(右胸前导联),右胸前导联ST段抬高≥0.1 mV|V4R导联ST段抬高,EXAM,右室梗死专用判据，带导联与幅度阈值，保留原样
+st段压低,ST段压低,ST段压低|镜像性ST段压低,EXAM,镜像性改变建议用 role=SUPPORT 标注，不单独建节点
+st段回落,ST段回落,ST段回落≥50%|抬高的ST段回落,EXAM,溶栓成功判据，role=MONITOR，不是诊断依据
+病理性q波,病理性Q波,病理性Q波|异常Q波|Q波,EXAM,
+超急性t波,超急性T波,超急性T波|T波高尖,EXAM,早期征象，不并入笼统的T波改变
+t波倒置,T波倒置,T波倒置|T波反复动态改变|T波改变,EXAM,
+pr段压低,PR段压低,PR段压低|急性期PR段压低,EXAM,
+r波减低,R波减低,R波减低|R波丢失,EXAM,
+无镜像改变,无对应导联镜像性改变,无对应导联镜像性改变|无镜像性改变,EXAM,NEG 极性，是心包炎与心梗的鉴别点
+
+# 归属校验规则（防错类）,,,,
+1,名称含 ST段 / T波 / Q波 / PR段 / R波 / 导联 的，只能是 ExamBasis，不得是 LabBasis,,RULE,实测出现过 ST段抬高 被归成 LabBasis，必须拦
+2,名称含 峰值提前 / 回落 / 目标值 的，role 应为 MONITOR，方向不作为诊断依据,,RULE,
+3,LAB 名称必须能在 K_LAB_SUBITEM_DICT 找到（否则 code 为空），找不到的进 pending 等人工,,RULE,
+4,同一 canonical_code 只能有一个中文名；不同 canonical_code 不得互为别名,,RULE,

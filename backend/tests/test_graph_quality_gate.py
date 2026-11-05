@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from app.core.config import Settings
-from app.db.database import Database
+from app.db.database import Database, utc_now
 from app.services.knowledge_center_service import KnowledgeCenterService
 
 NODE_CLASSES = [
@@ -175,11 +175,12 @@ class GraphQualityGateTest(unittest.TestCase):
                 self.assertEqual(row["source_section"], "概述")
                 self.assertIn('"identity"', row["score_detail_json"])
 
-            # 关系：真实评分写库，不再是默认 1.0
+            # 关系：合规但没写引句 → 结构分 0.6（引句那 0.4 见 RelationScoring 用例）
             rel_map = {(r["start_node_name"], r["relation_type"], r["end_node_name"]): r for r in relationships}
             good = rel_map[("糖尿病", "has_symptom", "口干")]
             self.assertEqual(good["status"], "active")
-            self.assertGreater(good["quality_score"], 0.9)
+            self.assertAlmostEqual(good["quality_score"], 0.6, places=2)
+            self.assertIn("no_relation_evidence", good["quality_flags"])
             # 方向错配（Symptom->Medication 不在模板）的关系被拒
             direction = rel_map[("口干", "has_medication", "二甲双胍")]
             self.assertEqual(direction["status"], "rejected")
@@ -214,10 +215,13 @@ class GraphQualityGateTest(unittest.TestCase):
             }
             nodes, _ = service._persist_graph("doc_orphan", parsed, NODE_CLASSES, RELATION_TEMPLATES)
             by_name = {n["name"]: n for n in nodes}
-            # 状态=入图资格：没有边的主干/叶子都停在“未挂接”，与分数无关
-            self.assertEqual(by_name["高血压"]["status"], "pending")
-            self.assertEqual(by_name["头晕"]["status"], "pending")
-            self.assertNotIn("isolated_disease_node", by_name["高血压"]["quality_flags"])
+            # 2026-11 策略：**未挂接 = 删除**（疾病与子节点一视同仁）。
+            # CDSS 的查询永远是"疾病 → X"，挂不到任何已入图疾病上的节点，
+            # 没有任何查询路径能到达它，留着只会误导审核。
+            self.assertEqual(by_name["高血压"]["status"], "rejected")
+            self.assertIn("unattached", by_name["高血压"]["quality_flags"])
+            self.assertEqual(by_name["头晕"]["status"], "rejected")
+            self.assertIn("unattached", by_name["头晕"]["quality_flags"])
             # 属性填满但无编码无证据：内容满分也拉不到“可信”
             self.assertGreater(by_name["高血压"]["quality_score"], 0.4)
             self.assertIn("no_code", by_name["高血压"]["quality_flags"])
@@ -268,11 +272,13 @@ class GraphQualityGateTest(unittest.TestCase):
                 statuses = {r["name"]: r["status"] for r in conn.execute(
                     "SELECT name, status FROM kg_nodes WHERE doc_id = ?", ("doc_detach",),
                 ).fetchall()}
-            # 唯一挂靠被删：节点保留，状态退回未挂接
-            self.assertEqual(statuses, {"糖尿病": "pending", "口干": "pending"})
+            # 唯一挂靠被删 → 按"未挂接即删除"策略，两个节点都被连带删除，
+            # 不再退回 pending（没有人会去补一条已经没有依据的关系）。
+            self.assertEqual(statuses, {})
 
 
-# 三层检验模板：根类 LabPlan 不在任何硬编码名单里，根必须从模板关系推导。LAB_NODE_CLASSES = [
+# 三层检验模板：根类 LabPlan 不在任何硬编码名单里，根必须从模板关系推导。
+LAB_NODE_CLASSES = [
     {"classCode": "LabPlan", "className": "检验方案", "properties": [
         {"code": "plan_desc", "name": "方案说明"}]},
     {"classCode": "LabItem", "className": "检验项目", "properties": [
@@ -340,8 +346,9 @@ class GraphRootClassDerivationTest(unittest.TestCase):
             self.assertEqual(by_name["血常规检验方案"]["status"], "active")
             self.assertEqual(by_name["白细胞计数"]["status"], "active")
             self.assertEqual(by_name["白细胞升高"]["status"], "active")
-            # 没有连到任何根：仍是未挂接
-            self.assertEqual(by_name["糖尿病"]["status"], "pending")
+            # 没有连到任何根：按"未挂接即删除"策略落 rejected（不再保留 pending），
+            # 但**不能把上面的检验链连坐** —— 检验链按自己的根（LabPlan）入图。
+            self.assertEqual(by_name["糖尿病"]["status"], "rejected")
 
     def test_store_roots_union_covers_every_template(self):
         """人工改动后重算用库里的模板并集，单类模板也能各自推出自己的根。"""
@@ -420,6 +427,13 @@ class GraphSameCodeMergeTest(unittest.TestCase):
         now = utc_now()
         with db.connect() as conn:
             conn.execute(
+                "CREATE TABLE IF NOT EXISTS nlp_lexicon_terms ("
+                "id TEXT PRIMARY KEY, code TEXT NOT NULL DEFAULT '', term TEXT NOT NULL, "
+                "synonyms_json TEXT NOT NULL DEFAULT '[]', category TEXT NOT NULL DEFAULT 'disease', "
+                "icd_category TEXT NOT NULL DEFAULT '', is_core INTEGER NOT NULL DEFAULT 0, "
+                "extra_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            conn.execute(
                 "INSERT INTO nlp_lexicon_terms(id, code, term, synonyms_json, category, "
                 "icd_category, is_core, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '', 0, ?, ?)",
                 ("t1", "I21.900", "急性心肌梗死", json.dumps(["AMI"], ensure_ascii=False),
@@ -434,7 +448,8 @@ class GraphSameCodeMergeTest(unittest.TestCase):
             parsed = {
                 "nodes": [
                     {"label": "Disease", "name": "急性心肌梗死", "properties": {"aliases": "AMI"}},
-                    {"label": "Disease", "name": "AMI", "properties": {}},
+                    # 缩写节点带了全称节点没有的属性：合并后不能丢
+                    {"label": "Disease", "name": "AMI", "properties": {"icd10": "I21.9"}},
                     {"label": "Symptom", "name": "胸痛", "properties": {"symptom_desc": "胸痛"}},
                 ],
                 "relationships": [
@@ -449,6 +464,8 @@ class GraphSameCodeMergeTest(unittest.TestCase):
             self.assertIn("急性心肌梗死", names)
             self.assertNotIn("AMI", names)
             self.assertEqual(len(nodes), 2)
+            survivor = next(n for n in nodes if n["name"] == "急性心肌梗死")
+            self.assertEqual(survivor["properties"].get("icd10"), "I21.9")
             self.assertEqual(rels[0]["start_node_name"], "急性心肌梗死")
             self.assertEqual(rels[0]["status"], "active")
 
@@ -474,6 +491,28 @@ class GraphSameCodeMergeTest(unittest.TestCase):
             nodes, _ = service._persist_graph(
                 "doc_merge2", parsed, NODE_CLASSES, RELATION_TEMPLATES)
             self.assertEqual({n["name"] for n in nodes}, {"急性心肌梗死", "心肌梗死"})
+
+
+class GraphMergeEvidenceTest(unittest.TestCase):
+    """同一条关系在多批结果里重复出现时，保留带原文引句的那条。"""
+
+    def test_duplicate_relation_keeps_the_one_with_evidence(self):
+        merged = KnowledgeCenterService._merge_graph([
+            {"nodes": [], "relationships": [{"start": "A", "type": "has_symptom", "end": "B"}]},
+            {"nodes": [], "relationships": [
+                {"start": "A", "type": "has_symptom", "end": "B", "evidence": "原文原句"},
+            ]},
+        ])
+        self.assertEqual(merged["relationships"][0]["evidence"], "原文原句")
+
+    def test_evidence_not_lost_when_first_has_it(self):
+        merged = KnowledgeCenterService._merge_graph([
+            {"nodes": [], "relationships": [
+                {"start": "A", "type": "has_symptom", "end": "B", "evidence": "先到的证据"},
+            ]},
+            {"nodes": [], "relationships": [{"start": "A", "type": "has_symptom", "end": "B"}]},
+        ])
+        self.assertEqual(merged["relationships"][0]["evidence"], "先到的证据")
 
 
 class GraphRelationScoringTest(unittest.TestCase):

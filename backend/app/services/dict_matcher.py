@@ -11,22 +11,29 @@ resolution — matched nodes carry their standard codes end to end.
 """
 
 
+import logging
 import re
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any
+
+# 查询键里视为噪声的字符：空白、连字符、下划线、间隔号、引号。
+# 字典词条写 "D-二聚体"，临床写 "D二聚体"；"β 受体阻滞剂" 也多带空格。
+_NOISE_RE = re.compile(r"[\s\-_·'\"“”‘’]")
 
 
 def _norm(surface: str) -> str:
-    """Whitespace-stripped lookup key.
+    """归一化查询键：NFKC 折叠 + 去噪声字符 + 小写。
 
-    PDF 解析残留的空格（“急性 ST 段抬高型心肌梗死”）曾让全称精确匹配
-    全部落空——索引与查询两侧统一去空白，对干净名称是零开销的恒等变换。
+    PDF 解析残留的空格（"急性 ST 段抬高型心肌梗死"）曾让全称精确匹配
+    全部落空；连字符/全角/大小写差异（D-二聚体 vs D二聚体、STEMI vs
+    stemi）同样会让同一个概念对不上。索引与查询两侧统一走这里，
+    对干净名称是恒等变换。
     """
-    return re.sub(r"\s+", "", surface or "")
-
-import logging
-import threading
-import time
-from dataclasses import dataclass, field
-from typing import Any
+    s = unicodedata.normalize("NFKC", surface or "")
+    return _NOISE_RE.sub("", s).lower()
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -55,6 +62,7 @@ class DictMatch:
     name: str
     matched: bool = False
     exact: bool = False            # 名称与标准名完全一致（唯一命中）
+    conflict: bool = False         # 同名命中多个不同标准码：不自动挂码，留人工确认
     dict_code: str = ""
     dict_name: str = ""
     term_code: str = ""
@@ -67,7 +75,8 @@ class DictMatcher:
     """AC-automaton entity linker built from the local dictionary mirror.
 
     The automaton is built once per process (thread-safe, lazy) and rebuilt
-    only when the mirror row count changes. Falls back to exact-name lookup
+    only when the mirror content changes (row count + latest update time).
+    Falls back to exact-name lookup
     when pyahocorasick is missing — matching still works, just without
     substring evidence.
     """
@@ -79,7 +88,7 @@ class DictMatcher:
         self._terms: list[DictTerm] = []
         self._alias_to_idx: dict[str, list[int]] = {}
         self._name_to_idx: dict[str, int] = {}
-        self._built_rows = -1
+        self._built_key: tuple[int, str] = (-1, "")
 
     # ----------------------------------------------------------- building
 
@@ -141,11 +150,16 @@ class DictMatcher:
                 )
             return False
         with self._db.connect() as conn:
-            rows = conn.execute("SELECT COUNT(*) FROM nlp_lexicon_terms").fetchone()[0]
-        if self._automaton is not None and rows == self._built_rows:
+            # 缓存键带上 MAX(updated_at)：补同义词是 UPDATE，行数不变；
+            # 只按行数判断会让常驻实例永远用旧词典。
+            count, latest = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM nlp_lexicon_terms"
+            ).fetchone()
+        build_key = (int(count), str(latest or ""))
+        if self._automaton is not None and build_key == self._built_key:
             return True
         with self._lock:
-            if self._automaton is not None and rows == self._built_rows:
+            if self._automaton is not None and build_key == self._built_key:
                 return True
             started = time.perf_counter()
             self._terms = self._load_terms()
@@ -157,8 +171,8 @@ class DictMatcher:
                 for surface in (entry.term, *self._aliases_of(idx)):
                     key = _norm(surface)
                     if key and len(key) >= 2:
-                        # 自动机词条同样存去空白形态：文档文本在 iter 前
-                        # 已整体归一，带空格的原词在这里永远匹配不到。
+                        # 自动机词条与文档文本都走 _norm：空格、连字符、
+                        # 全半角、大小写差异在两侧同时折叠，才能对上。
                         automaton.add_word(key, (key, idx))
                         self._alias_to_idx.setdefault(key, []).append(idx)
             if not len(automaton):
@@ -166,7 +180,7 @@ class DictMatcher:
                 return False
             automaton.make_automaton()
             self._automaton = automaton
-            self._built_rows = rows
+            self._built_key = build_key
             logger.info(
                 "dict matcher built: %d terms, %d surfaces, %.2fs",
                 len(self._terms), len(self._alias_to_idx), time.perf_counter() - started,
@@ -230,7 +244,11 @@ class DictMatcher:
             label = (node.get("label") or "").strip()
             want_category = self.LABEL_TO_CATEGORY.get(label)
             match = DictMatch(name=name)
-            if name:
+            # 已知类别但没有字典身份（ExamBasis / Alias / 计划 / 影像…）：
+            # 直接不挂码。旧行为会跨字典命中——实测 "ST段抬高"(依据) 命中
+            # "急性非ST段抬高型心肌梗死"(疾病码)，依据节点带着疾病码同步出去
+            # 就是错数据。空 label 的历史调用方仍按旧口径放行。
+            if name and (not label or want_category is not None):
                 key = _norm(name)
 
                 def _accept(idx: int) -> bool:
@@ -257,7 +275,13 @@ class DictMatcher:
                         for i in (self._alias_to_idx.get(key) or [])
                         if _accept(i)
                     ] if built else []
-                    if idxs:
+                    codes = {str(self._terms[i].code or "").strip() for i in idxs}
+                    codes.discard("")
+                    if len(codes) > 1:
+                        # 同一个写法在不同码下都有登记（同义词越补越容易撞车）。
+                        # 宁缺毋错：不自动挂码，标记 conflict 交人工确认。
+                        match.conflict = True
+                    elif idxs:
                         entry = self._terms[idxs[0]]
                         match.matched = True
                         match.exact = True

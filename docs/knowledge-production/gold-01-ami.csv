@@ -1,0 +1,19 @@
+﻿disease,basis_kind,basis_name,direction_or_polarity,role,evidence_text,source_page,section,node_hit,node_status,edge_hit,edge_dir
+急性ST段抬高型心肌梗死,LAB,肌钙蛋白(cTn),HIGH,DIAGNOSTIC,"心肌梗死定义和分型根据第四版""全球心肌梗死定义""标准，心肌梗死是指急性心肌损伤[血清心脏肌钙蛋白（cardiac troponin，cTn）增高和/或回落，且至少1次高于正常值上限（参考值上限值的99百分位值）]，同时有急性心肌缺血的临床证据[5]，包括：（1）急性心肌缺血症状；",1,急性ST段抬高型心肌梗死诊断和治疗指南（2019）,Y,active,N,
+急性ST段抬高型心肌梗死,LAB,肌钙蛋白(cTn),HIGH,DIAGNOSTIC,推荐急性期常规检测心肌损伤标志物水平，优选cTn，但不应因此延迟再灌注治疗（Ⅰ，C），宜动态观察心肌损伤标志物的演变。,2,一、初始诊断,Y,active,N,
+STEMI,LAB,肌酸激酶同工酶(CK-MB),HIGH,MONITOR,（4）心肌坏死标志物峰值提前，如cTn峰值提前至发病后12 h内，肌酸激酶同工酶峰值提前至14 h内。,6,三、溶栓治疗,Y,pending,N,
+STEMI,EXAM,ST段抬高(弓背向上),POS,DIAGNOSTIC,STEMI的特征性心电图表现为ST段弓背向上型抬高（呈单相曲线）伴或不伴病理性Q波、R波减低（正后壁心肌梗死时，ST段变化可以不明显），常伴对应导联镜像性ST段压低。,2,一、初始诊断,Y,active,Y,POS
+STEMI,EXAM,病理性Q波,POS,DIAGNOSTIC,STEMI的特征性心电图表现为ST段弓背向上型抬高（呈单相曲线）伴或不伴病理性Q波、R波减低（正后壁心肌梗死时，ST段变化可以不明显），常伴对应导联镜像性ST段压低。,2,一、初始诊断,Y,active,Y,POS
+STEMI,EXAM,R波减低,POS,DIAGNOSTIC,STEMI的特征性心电图表现为ST段弓背向上型抬高（呈单相曲线）伴或不伴病理性Q波、R波减低（正后壁心肌梗死时，ST段变化可以不明显），常伴对应导联镜像性ST段压低。,2,一、初始诊断,N,,N,
+STEMI,EXAM,ST段压低(镜像),POS,SUPPORT,STEMI的特征性心电图表现为ST段弓背向上型抬高（呈单相曲线）伴或不伴病理性Q波、R波减低（正后壁心肌梗死时，ST段变化可以不明显），常伴对应导联镜像性ST段压低。,2,一、初始诊断,Y,active,Y,POS
+STEMI,EXAM,超急性T波,POS,SUPPORT,但STEMI早期多不出现这种特征性改变，而表现为超急性T波（异常高大且两支不对称）改变和/或ST段斜直型升高，并发展为ST-T融合，伴对应导联的镜像性ST段压低。,2,一、初始诊断,Y,active,Y,POS
+STEMI,EXAM,ST段斜直型升高,POS,SUPPORT,但STEMI早期多不出现这种特征性改变，而表现为超急性T波（异常高大且两支不对称）改变和/或ST段斜直型升高，并发展为ST-T融合，伴对应导联的镜像性ST段压低。,2,一、初始诊断,Y,active,Y,POS
+STEMI,EXAM,ST段回落≥50%,POS,MONITOR,临床评估溶栓成功的指标包括60~90 min内：（1）抬高的ST段回落≥50%；,6,三、溶栓治疗,Y,pending,N,
+急性心包炎,EXAM,PR段压低,POS,DIAGNOSTIC,急性心包炎表现为发热、胸膜刺激性疼痛，向肩部放射，前倾坐位时减轻，部分患者可闻及心包摩擦音，心电图表现PR段压低、ST段呈弓背向下型抬高，无对应导联镜像性改变。,2,一、初始诊断,Y,active,N,
+急性心包炎,EXAM,ST段抬高(弓背向下),POS,DIAGNOSTIC,急性心包炎表现为发热、胸膜刺激性疼痛，向肩部放射，前倾坐位时减轻，部分患者可闻及心包摩擦音，心电图表现PR段压低、ST段呈弓背向下型抬高，无对应导联镜像性改变。,2,一、初始诊断,N,,N,
+急性心包炎,EXAM,无对应导联镜像性改变,NEG,SUPPORT,急性心包炎表现为发热、胸膜刺激性疼痛，向肩部放射，前倾坐位时减轻，部分患者可闻及心包摩擦音，心电图表现PR段压低、ST段呈弓背向下型抬高，无对应导联镜像性改变。,2,一、初始诊断,N,,N,
+右心室梗死,EXAM,右胸前导联ST段抬高≥0.1mV,POS,DIAGNOSTIC,右胸前导联（尤其是V4R导联）ST段抬高≥0.1 mV高度提示右心室梗死，所有下壁STEMI的患者均应记录包括右胸前导联和正后壁导联在内的18导联心电图。,9,五、特殊临床情况患者的治疗,Y,active,Y,POS
+心原性休克,LAB,心指数,LOW,DIAGNOSTIC,血液动力学监测心指数≤2.2 L·min-1·m-2、肺毛细血管楔压≥18 mmHg。,11,二、心原性休克,N,,N,
+心原性休克,LAB,肺毛细血管楔压,HIGH,DIAGNOSTIC,血液动力学监测心指数≤2.2 L·min-1·m-2、肺毛细血管楔压≥18 mmHg。,11,二、心原性休克,N,,N,
+低氧血症,LAB,SaO2,LOW,SUPPORT,"当患者合并低氧血症，且SaO2<90%或PaO 2 <60 mmHg（1 mmHg=0.133 kPa）时应吸氧（Ⅰ，C） [10,11] 。",3,5．吸氧：,N,,N,
+低氧血症,LAB,PaO2,LOW,SUPPORT,"当患者合并低氧血症，且SaO2<90%或PaO 2 <60 mmHg（1 mmHg=0.133 kPa）时应吸氧（Ⅰ，C） [10,11] 。",3,5．吸氧：,N,,N,

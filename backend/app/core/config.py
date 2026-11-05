@@ -151,6 +151,16 @@ class Settings(BaseSettings):
     # whole document instead of only the top-K retrieved chunks, which raises
     # recall for long multi-section guidelines and keeps each call small.
     llm_graph_identify_segment_chars: int = 8000
+    # 识别阶段重复遍数（默认 1 = 不重复）。实测同一份文档两次独立抽取，
+    # 实体召回差异很大（心指数/SaO2/PaO2 时有时无），而识别的成本只占整条
+    # 链路的十几分之一 —— 跑 2 遍取并集是性价比最高的稳定化手段。
+    graph_identify_passes: int = 1
+    # 孤立疾病定向补抽上限（每个疾病一次 LLM 调用）。
+    # 批量抽取按"4 实体/批"打包，疾病常和它的关系不在同一批里，于是抽完一条边
+    # 都没有。这类疾病在落库阶段会被判定为"根未挂接"直接拒绝 —— 但拒绝之前先
+    # 补抽一次：单独为它检索证据、单独要一次"该疾病与哪些实体有关"。
+    # 补不到关系的才拒（数据不将就），补到的就是白捡的。0 = 关闭。
+    graph_orphan_rescue_max: int = 15
     # Entity-dense slices can list hundreds of names; 2048 tokens truncates.
     llm_graph_identify_max_tokens: int = 6144
     # When a graph template declares more classes than this, identification
@@ -204,6 +214,9 @@ class Settings(BaseSettings):
     # `rejected` rows only. `pending` 是“未挂接”态，数据必须保留——补一条
     # 关系就会自动入图；业务同步只推 `active`。
     graph_purge_low_score: bool = True
+    # 启动清理：删除"引用的文档全都已不存在"的历史任务记录。删文档时会
+    # 就地清理，这里只兜历史残留；客户环境若想保留历史，置 false 只打日志。
+    graph_purge_orphan_jobs: bool = True
     # 类闭包排除名单（逗号分隔）：自动补类时跳过这些"元数据/规则"类，它们不是
     # 临床实体，抽出来只会把图谱灌满证据片段/术语别名节点。
     graph_closure_exclude_classes: str = (

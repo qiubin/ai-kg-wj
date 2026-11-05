@@ -17,13 +17,14 @@ flowchart TD
     T -->|knowledge 模板| K[知识链路]
     T -->|graph 模板| G[图谱链路]
     K --> KI[(knowledge_items + knowledge_sections)]
-    G --> NQ{节点质量分 _graph_node_quality}
-    NQ -->|>=0.55| A[active]
-    NQ -->|>=0.30| PD[pending]
-    NQ -->|<0.30| RJ[rejected]
+    G --> NQ{节点质量分 打标/排序}
+    G --> AT{入图资格：挂到根类？}
+    AT -->|是| A[active 已入图]
+    AT -->|否| PD[pending 未挂接·数据保留]
+    NQ -->|模板外/空壳/孤立别名| RJ[rejected]
     A --> LIB[知识资产库 GET /knowledge/generated]
-    PD -->|graph_purge_low_score=true 物理删除| X[丢弃]
-    RJ --> X
+    PD --> LIB
+    RJ -->|graph_purge_low_score=true 物理删除| X[丢弃]
     KI --> LIB
 ```
 
@@ -82,7 +83,7 @@ flowchart TD
 | 6 | `_merge_graph` | 合并各批结果 |
 | 7 | `_generate_relation_candidates` + `_verify_relation_candidates` | 本地按「共现 + 类型闭包 + 触发词」生成候选（≤ `graph_relation_candidate_max(80)`）→ LLM 逐批确认（`verify_batch=12`） |
 | 8 | `_graph_node_quality` | 见 §3.3 |
-| 9 | `_persist_graph` | 幂等 upsert + 状态分级 + `graph_purge_low_score` 物理删除 pending/rejected |
+| 9 | `_persist_graph` | 幂等 upsert + 同码归并 + 状态分级 + `graph_purge_low_score` 只物理删 rejected |
 
 **当前实现是"扁平一层"**：识别 → 每实体一批（属性 + **直接**相关节点关系，即 1 跳）→ 已抽出节点之间连关系。**没有深度/层级/递归概念**（代码中不存在 `depth/frontier/hop`）。
 
@@ -119,7 +120,8 @@ ZYCDSS.NEO4J_NODE / NEO4J_RELATIONSHIP / K_KNOWLEDGE（业务库）
 
 - 端点类不在 `node_classes` → 模型拿不到它们的属性定义；
 - `_generate_relation_candidates` 要求"两端节点都存在" → 这 31 条关系**恒产出 0 个候选**；
-- 没有关系分，Disease 质量分上限 = `0.30 < graph_min_node_quality(0.55)` → 永远不可能 active。
+- 没有关系分，Disease 质量分上限 = `0.30`（旧口径下 < `graph_min_node_quality` → 永远不可能 active；
+  现口径下这种节点停在"未挂接"，补一条关系即可入图）。
 
 `_expand_graph_template_closure`（`graph_closure_enabled`）在抽取前按关系定义补类：
 `疾病 图谱模型` → **1 类扩张到 25 类**（排除 7 个元数据类），用户侧仍然只选「疾病」。
@@ -168,25 +170,34 @@ EvidenceRetriever(chunks).retrieve(FieldQuery(实体, 字段label, ...), top_k)
 
 没有 chunks 时退化为"正文再切段当伪 chunks"，仍走检索。注意**章节标题参与检索并 +12 加权**，所以标题脏会直接污染取数。
 
-### 3.3 节点质量分与状态
+### 3.3 节点质量分与入图状态
+
+**两套东西，互不决定。**
 
 ```python
-# Disease 分支：70% 看关系，30% 看属性填充
-score = (0.70 if 关系数>=2 else 0.50 if 关系数==1 else 0.00) + (已填属性 / 该类声明属性) * 0.30
+# ① 质量分 = 抽取可信度（身份 25 / 内容 15 / 证据 25，按可用维度归一）
+identity = 0.25 if 有标准码 else 0.15
+content  = 必填属性填充率          # 该类没有必填属性 → N/A，不参与归一
+evidence = 0.25 if 有原文引句 else 0.0
+score    = (identity + content*0.15 + evidence) / (0.65 或 0.50)
 
-# 其它类：直接看属性填充率
-score = 已填属性 / 该类声明属性数          # 该类不在模板里 → expected is None → 只要有一个属性就 1.0
+# ② 入图状态 = 结构挂靠（与分数无关）
+根类   = 模板关系里"只当起点、从不被指向"的类（疾病→Disease，检查方案→EXAM_PLAN…）
+active = 根类有 ≥1 条 active 出边，或经 active 关系挂到根上（允许跨叶子中转）
+pending = 其余（前端叫"未挂接"，数据保留，补一条关系即入图）
+rejected = 模板外的类 / 空壳（无码无证据无属性无关系）/ 孤立别名
 ```
 
-- `≥ graph_min_node_quality(0.55)` → `active`
-- `≥ graph_reject_node_quality(0.3)` → `pending`
-- 否则 → `rejected`
-- `graph_purge_low_score=true` → 落库后 `DELETE ... status IN ('pending','rejected')`
+- 质量分只用于**打标与排序**（`low_quality`、`weak_quality`），**不决定入图**；
+- 根类由模板关系推导（`_graph_root_classes`），不再维护硬编码名单；
+- 同码归并：两个节点命中**同一个字典码**就合并（AMI 与 急性心肌梗死 都是 `I21.900`）；
+  码不同不合并（心肌梗死 `I21.900x011` ≠ 急性心肌梗死 `I21.900`），上下位天然隔离；
+- 关系状态只看结构合法性（类型在模板内 + 方向正确 + 端点存在）；
+  关系分 = 结构 0.6 + 原文引句 0.4，没有引句的停在 0.6 并打 `no_relation_evidence`。
 
-**两个结构性推论**：
-
-1. **0 关系的 Disease 节点上限 = 0.30**（属性全填也只有 0.30）< 0.55 → **永远不可能 active**；
-2. **模板外的类免检**（`expected is None` → 0.5 或 1.0）→ 模型随手吐几个模板外标签就能入库。
+配置键含义已调整（见 §4）：`graph_min_node_quality` / `graph_reject_node_quality`
+退化为**标记线**；`graph_min_relation_quality` 不再参与入图判定；`graph_purge_low_score` 只删
+`rejected`，`pending` 永久保留。
 
 ### 3.4 模板类型闭包
 
@@ -202,10 +213,10 @@ score = 已填属性 / 该类声明属性数          # 该类不在模板里 �
 | `llm_min_evidence_coverage` | 0.6 | 知识：实体级 | 低于则 0 次 LLM 调用 |
 | `llm_min_quality_score` | 0.6 | 知识：落库 | 低于则条目不入库 |
 | `graph_min_evidence_coverage` | 0.2 | 图谱：候选 | 低于则候选丢弃 |
-| `graph_min_node_quality` | 0.55 | 图谱：active 线 | 低于进 pending |
-| `graph_reject_node_quality` | 0.3 | 图谱：rejected 线 | 低于直接拒绝 |
-| `graph_min_relation_quality` | 0.5 | 图谱：关系 | 低于则 rejected |
-| `graph_purge_low_score` | true | 落库后 | **物理删除 pending + rejected** |
+| `graph_min_node_quality` | 0.55 | 图谱：标记线 | 低于打 `low_quality`，仅影响排序 |
+| `graph_reject_node_quality` | 0.3 | 图谱：弱质量线 | 低于打 `weak_quality`，仅影响排序 |
+| `graph_min_relation_quality` | 0.5 | —（已退役） | 关系状态改由结构合法性决定，此键不再拦截 |
+| `graph_purge_low_score` | true | 落库后 | **只物理删除 rejected**，pending 永久保留 |
 | `graph_relation_candidates_enabled` | true | 图谱：关系补充 | 关闭则只剩批量抽取顺带的关系 |
 | `llm_graph_batch_size` | 4 | 图谱：属性/关系 | 每批实体数 |
 | `llm_graph_identify_segment_chars` | 8000 | 图谱：识别 | 分段粒度 |

@@ -1,0 +1,15 @@
+disease,basis_kind,basis_name,expected_code,direction_or_polarity,evidence_text,source_page,note
+心肌梗死,LAB,肌钙蛋白,HIGH,"心肌梗死是指急性心肌损伤[血清心脏肌钙蛋白（cTn）增高和/或回落，且至少1次高于正常值上限（参考值上限值的99百分位值）]",1,"示例行，已从 PDF 原文核对；code 待字典锚定确认"
+STEMI,EXAM,ST段抬高,POS,"STEMI的特征性心电图表现为ST段弓背向上型抬高（呈单相曲线）伴或不伴病理性Q波、R波减低",2,"示例行，已从 PDF 原文核对；ExamBasis 无字典，code=归一所见名"
+STEMI,EXAM,病理性Q波,POS,"STEMI的特征性心电图表现为ST段弓背向上型抬高（呈单相曲线）伴或不伴病理性Q波、R波减低",2,"示例行；同一句支撑多条依据，属正常"
+,,,,,,,
+# 填写说明,,,
+# 1) disease：标准病名，与图谱 Disease 节点 name 一致（建议用 ICD10 标准名，如「急性ST段抬高型心肌梗死」）,,,
+# 2) basis_kind：LAB=检验依据→LabBasis→边 DISEASE_HAS_LAB_BASIS；EXAM=检查依据→ExamBasis→边 DISEASE_HAS_EXAM_BASIS,,,
+# 3) basis_name：LAB 必须是 K_LAB_SUBITEM_DICT 里的标准名（可先留空由字典锚定）；EXAM 用归一所见名，小写、无空格（如 st段抬高）,,,
+# 4) expected_code：LAB 填 K_LAB_SUBITEM_DICT.CODE（不知道可留空）；EXAM 留空或自写,,,
+# 5) direction_or_polarity：LAB 取 HIGH/LOW/POS/NEG（数值项高低）；EXAM 取 POS/NEG,,,
+# 6) evidence_text：原文逐字摘录，不改写、不拼接——同步侧会写进边属性 evidence_text，并且要求逐字命中原文,,,
+# 7) source_page：PDF 页码，用于人工回溯,,,
+# 验收口径（migration 文档 §3）：LAB code 命中 ≥70%，方向/极性准确率 ≥95%，出处覆盖 100%，错挂 ≤1%,,,
+# 规模建议：首轮 50 条（覆盖 10~15 个指标 × 3~5 个疾病），跑通后再扩到 200 条,,,

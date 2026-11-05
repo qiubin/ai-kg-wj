@@ -6,9 +6,7 @@ export interface StatsData {
   knowledge: { total: number };
   graph: {
     nodes_active: number;
-    nodes_pending: number;
     relationships_active: number;
-    relationships_pending: number;
   };
   templates: { total: number };
   crawler: { tasks: number; results: number };

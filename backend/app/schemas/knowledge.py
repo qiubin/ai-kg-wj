@@ -57,8 +57,6 @@ class GeneratedDataResponse(BaseModel):
     knowledge_sections: list[dict[str, Any]]
     kg_nodes: list[dict[str, Any]]
     kg_relationships: list[dict[str, Any]]
-    kg_pending_nodes: list[dict[str, Any]] = Field(default_factory=list)
-    kg_pending_relationships: list[dict[str, Any]] = Field(default_factory=list)
     merged_knowledge_items: list[dict[str, Any]] = Field(default_factory=list)
     sync_stats: dict[str, Any] = Field(default_factory=dict)
 

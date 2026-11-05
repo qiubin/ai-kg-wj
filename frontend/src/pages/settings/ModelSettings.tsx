@@ -425,8 +425,8 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
 
                     <Form.Item
                       name="graph_min_relation_quality"
-                      label="关系质量分下限 (0.0 ~ 1.0)"
-                      extra="端点存在性+类型合法性+方向正确性综合评分，低于则拒绝（推荐 0.5）"
+                      label="关系质量分（已不参与入图判定）"
+                      extra="关系状态只看结构合法性（类型在模板内 + 方向正确 + 端点存在）；分数 = 结构 0.6 + 原文引句 0.4，仅用于排序与打标"
                     >
                       <Input placeholder={ph('graph_min_relation_quality', '默认: 0.5')} />
                     </Form.Item>

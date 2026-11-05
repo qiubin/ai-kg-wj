@@ -1,4 +1,4 @@
-﻿import json
+import json
 import re
 import tempfile
 import unittest
@@ -249,20 +249,6 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             order = [n["id"] for n in generated["kg_nodes"]]
             self.assertEqual(order, ["n_unknown", "n_alias", "n_empty", "n_noev", "n_normal"])
 
-    async def test_pending_nodes_also_use_review_priority(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            service, db = self.make_service_impl(tmp)
-            with db.connect() as conn:
-                for node_id, flags in (("p_normal", "[]"), ("p_empty", '["props_empty"]')):
-                    conn.execute(
-                        "INSERT INTO kg_nodes(id, doc_id, label, name, properties_json, status, "
-                        "quality_score, quality_flags, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, 'pending', 0.4, ?, ?, ?)",
-                        (node_id, "doc_x", "Symptom", node_id, "{}", flags,
-                         "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
-                    )
-            generated = service.list_generated(page=1, page_size=10)
-            self.assertEqual([n["id"] for n in generated["kg_pending_nodes"]], ["p_empty", "p_normal"])
 
     def seed_document(self, db: Database) -> str:
         doc_id = "doc_demo"
@@ -766,10 +752,10 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["deleted_kg_nodes"], 1)
             self.assertGreater(result["deleted_kg_relationships"], 0)
             after = service.list_generated()
-            # 删掉一端会带走那条边：幸存节点若因此失去唯一挂靠，会退回未挂接，
-            # 仍留在库里（active + pending 合计少 1）。
-            remaining = after["kg_nodes"] + after["kg_pending_nodes"]
-            self.assertEqual(len(remaining), len(data["kg_nodes"]) - 1)
+            # 删掉一端会带走那条边：幸存节点因此失去唯一挂靠，按"未挂接即删除"
+            # 策略被连带删除 —— 所以整篇文档的节点清零，不会留下 pending。
+            remaining = after["kg_nodes"]
+            self.assertEqual(remaining, [])
             self.assertEqual(len(after["kg_relationships"]), rels_before - result["deleted_kg_relationships"])
 
     async def test_delete_document_cascade_clears_all_artefacts(self):
@@ -791,7 +777,6 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             after = service.list_generated()
             self.assertEqual(after["knowledge_items"], [])
             self.assertEqual(after["kg_nodes"], [])
-            self.assertEqual(after["kg_pending_nodes"], [])
             self.assertEqual(after["kg_relationships"], [])
 
     async def test_update_knowledge_item(self):
@@ -1153,9 +1138,10 @@ class SynonymEntityMergeTest(unittest.IsolatedAsyncioTestCase):
             }
             merged = await service._merge_synonym_entities("doc_x", entities, "m")
             names = [e["name"] for e in merged]
-            self.assertEqual(names, ["STEMI", "心肌梗死"], "层级词心肌梗死保留，全称并入 STEMI")
-            stemi = next(e for e in merged if e["name"] == "STEMI")
-            self.assertEqual(stemi["merged_aliases"], ["急性ST段抬高型心肌梗死"])
+            self.assertEqual(names, ["急性ST段抬高型心肌梗死", "心肌梗死"],
+                             "模型把缩写选成主名时，应让位给中文全称；层级词心肌梗死保留")
+            stemi = next(e for e in merged if e["name"] == "急性ST段抬高型心肌梗死")
+            self.assertEqual(stemi["merged_aliases"], ["STEMI"])
 
     async def test_hallucinated_names_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

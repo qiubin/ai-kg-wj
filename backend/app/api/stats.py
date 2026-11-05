@@ -15,9 +15,7 @@ def get_stats():
         chunk_total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         knowledge_total = conn.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0]
         node_active = conn.execute("SELECT COUNT(*) FROM kg_nodes WHERE status = 'active'").fetchone()[0]
-        node_pending = conn.execute("SELECT COUNT(*) FROM kg_nodes WHERE status = 'pending'").fetchone()[0]
         rel_active = conn.execute("SELECT COUNT(*) FROM kg_relationships WHERE status = 'active'").fetchone()[0]
-        rel_pending = conn.execute("SELECT COUNT(*) FROM kg_relationships WHERE status = 'pending'").fetchone()[0]
         template_total = conn.execute("SELECT COUNT(*) FROM knowledge_templates").fetchone()[0]
         crawler_total = conn.execute("SELECT COUNT(*) FROM crawler_tasks").fetchone()[0]
         crawler_results = conn.execute("SELECT COUNT(*) FROM crawler_results WHERE status = 'success'").fetchone()[0]
@@ -49,9 +47,7 @@ def get_stats():
         "knowledge": {"total": knowledge_total},
         "graph": {
             "nodes_active": node_active,
-            "nodes_pending": node_pending,
             "relationships_active": rel_active,
-            "relationships_pending": rel_pending,
         },
         "templates": {"total": template_total},
         "crawler": {"tasks": crawler_total, "results": crawler_results},

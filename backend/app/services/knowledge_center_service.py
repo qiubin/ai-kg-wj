@@ -968,7 +968,8 @@ class KnowledgeCenterService:
             "(SELECT id FROM knowledge_items)"
         ).rowcount or 0
 
-        # 无主任务记录：它引用的文档全都已不存在。
+        # 无主任务记录：它引用的文档全都已不存在。客户环境可关掉（只打日志），
+        # 避免升级后突然发现历史任务记录被清空。
         job_cols = {r["name"] for r in conn.execute(
             "PRAGMA table_info(knowledge_extraction_jobs)").fetchall()}
         doc_ref = (
@@ -977,13 +978,28 @@ class KnowledgeCenterService:
             if "doc_ids_json" in job_cols
             else "1"
         )
-        orphan_jobs = conn.execute(
-            "DELETE FROM knowledge_extraction_jobs WHERE id IN ("
-            "  SELECT j.id FROM knowledge_extraction_jobs j"
+        orphan_job_sql = (
+            "FROM knowledge_extraction_jobs j"
             "  WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = j.doc_id)"
             f"  AND {doc_ref}"
-            ")"
-        ).rowcount or 0
+        )
+        orphan_jobs = 0
+        if bool(self._get_config("graph_purge_orphan_jobs", True)):
+            orphan_jobs = conn.execute(
+                "DELETE FROM knowledge_extraction_jobs WHERE id IN ("
+                f"  SELECT j.id {orphan_job_sql}"
+                ")"
+            ).rowcount or 0
+        else:
+            orphan_jobs = conn.execute(
+                f"SELECT COUNT(*) {orphan_job_sql}"
+            ).fetchone()[0]
+            if orphan_jobs:
+                logger.warning(
+                    "orphan extraction jobs found but purge disabled "
+                    "(graph_purge_orphan_jobs=false): %d", orphan_jobs,
+                )
+                orphan_jobs = 0
 
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=int(self.EXTRACTION_CACHE_TTL_DAYS))
@@ -1512,7 +1528,6 @@ class KnowledgeCenterService:
                 stats = {
                     "node_total": len(nodes),
                     "node_active": node_statuses.count("active"),
-                    "node_pending": node_statuses.count("pending"),
                     "node_rejected": node_statuses.count("rejected"),
                     "relationship_total": len(relationships),
                     "relationship_active": rel_statuses.count("active"),
@@ -1520,7 +1535,7 @@ class KnowledgeCenterService:
                 }
                 job_msg += (
                     f" nodes={stats['node_total']}(active={stats['node_active']} "
-                    f"pending={stats['node_pending']} rejected={stats['node_rejected']}) "
+                    f"rejected={stats['node_rejected']}) "
                     f"rels={stats['relationship_total']}(active={stats['relationship_active']})"
                 )
 
@@ -2948,6 +2963,21 @@ class KnowledgeCenterService:
         "sexLimit", "ageLimitH", "ageLimitL", "examPlanCode", "examPlanDesc",
     }
 
+    @staticmethod
+    def _dict_codable_label(label: str) -> bool:
+        """该节点类别在字典里有没有身份（决定缺码算缺陷还是常态）。
+
+        DictMatcher.LABEL_TO_CATEGORY 是唯一权威口径：在表里的类（疾病/
+        症状/药品/检验/检查/治疗/手术…）应该有标准码；依据、别名、检查
+        方案、治疗方案、影像表现这些类没有对应字典，缺码是设计如此。
+        """
+        try:
+            from app.services.dict_matcher import DictMatcher
+
+            return str(label or "").strip() in DictMatcher.LABEL_TO_CATEGORY
+        except Exception:  # 缺依赖时退回旧行为，不误标
+            return True
+
     def _graph_node_quality(
         self,
         label: str,
@@ -2956,6 +2986,7 @@ class KnowledgeCenterService:
         *,
         has_code: bool = False,
         has_evidence: bool = False,
+        codable: bool = True,
         min_score: float = 0.6,
         reject_score: float = 0.3,
     ) -> tuple[float, list[str], dict[str, Any]]:
@@ -2967,11 +2998,16 @@ class KnowledgeCenterService:
 
         边数是入库后才产生的结果，不能回头给节点打分；“有没有挂上”
         由入图资格单独判断。总分只用于打标和排序。
+
+        ``codable=False`` 用于本来就没有字典身份的类（依据 / 别名 /
+        检查方案 / 治疗方案 / 影像表现）：这类节点缺码不是缺陷，
+        标记 ``non_codable`` 而不是 ``no_code``，避免审核队列和覆盖率
+        统计被永久污染。
         """
         flags: list[str] = []
         identity = 0.25 if has_code else 0.15
         if not has_code:
-            flags.append("no_code")
+            flags.append("no_code" if codable else "non_codable")
 
         evidence = 0.25 if has_evidence else 0.0
         if not has_evidence:
@@ -3095,11 +3131,16 @@ class KnowledgeCenterService:
                     queue.append(nxt)
         return attached
 
-    def _refresh_graph_attachment(self, doc_id: str, conn=None) -> int:
-        """按挂靠规则重算节点 status，返回状态变化数（rejected 不动）。"""
+    def _refresh_graph_attachment(self, doc_id: str, conn=None, keep_ids: set[str] | None = None) -> int:
+        """按挂靠规则重算节点 status，返回状态变化数。
+
+        **2026-11 决策：未挂接即删除。** 人工删掉一条关系后，失去唯一挂靠的节点
+        不再退回 pending 等待（没有人会去补），而是连带删除 —— 否则"挂不上"的
+        数据会永远留在库里，任何 CDSS 查询都到不了它。
+        """
         if conn is None:
             with self.db.connect() as own:
-                return self._refresh_graph_attachment(doc_id, own)
+                return self._refresh_graph_attachment(doc_id, own, keep_ids)
         attached = self._graph_attached_ids(conn, doc_id)
         rows = conn.execute(
             "SELECT id, status FROM kg_nodes WHERE doc_id = ? AND status IN ('active', 'pending')",
@@ -3107,14 +3148,32 @@ class KnowledgeCenterService:
         ).fetchall()
         changed = 0
         now = utc_now()
+        demoted: list[str] = []
         for row in rows:
-            target = "active" if row["id"] in attached else "pending"
-            if row["status"] != target:
-                conn.execute(
-                    "UPDATE kg_nodes SET status = ?, updated_at = ? WHERE id = ?",
-                    (target, now, row["id"]),
-                )
-                changed += 1
+            if row["id"] in attached:
+                if row["status"] != "active":
+                    conn.execute(
+                        "UPDATE kg_nodes SET status = 'active', updated_at = ? WHERE id = ?",
+                        (now, row["id"]),
+                    )
+                    changed += 1
+            elif row["id"] not in (keep_ids or set()):
+                demoted.append(row["id"])
+        if demoted:
+            placeholders = ",".join("?" * len(demoted))
+            conn.execute(
+                f"DELETE FROM kg_relationships WHERE doc_id = ? AND "
+                f"(start_node_id IN ({placeholders}) OR end_node_id IN ({placeholders}))",
+                (doc_id, *demoted, *demoted),
+            )
+            conn.execute(
+                f"DELETE FROM kg_nodes WHERE id IN ({placeholders})", tuple(demoted)
+            )
+            changed += len(demoted)
+            logger.info(
+                "attachment refresh: deleted %d detached node(s) for doc=%s",
+                len(demoted), doc_id,
+            )
         return changed
 
     def _knowledge_quality(
@@ -3646,6 +3705,27 @@ class KnowledgeCenterService:
                     )
             except Exception as exc:
                 logger.warning("graph relation candidate step failed (non-fatal): %s", exc)
+        # 依据归属兜底（2026-11）：依据节点多出现在"检查/检验"章节，与病名不同片，
+        # 而同片共现才产候选 —— 于是依据节点抽得出来、边却产不出来（实测边召回
+        # 只有节点召回的 1/2）。这里改用**依据节点自己的原文引句**判归属：
+        # 引句里只出现一个疾病名，就把该依据挂到那个疾病上。
+        try:
+            attributed = self._attribute_basis_nodes(merged, chunks)
+            if attributed:
+                logger.info("basis attribution doc=%s added %d relation(s)", doc_id, attributed)
+        except Exception as exc:
+            logger.warning("basis attribution skipped (non-fatal): %s", exc)
+        # 孤立疾病定向补抽：批量抽取按 4 实体/批打包，疾病常和它的关系不在同一批，
+        # 抽完一条边都没有。这类疾病在落库阶段会被"根未挂接"直接拒绝 —— 但拒绝
+        # 之前先补抽一次。补不到的才拒（数据不将就），补到的就是白捡的。
+        try:
+            rescued = await self._rescue_orphan_diseases(
+                merged, retriever, payload, node_classes, relation_templates, model
+            )
+            if rescued:
+                logger.info("orphan disease rescue doc=%s recovered %d disease(s)", doc_id, rescued)
+        except Exception as exc:
+            logger.warning("orphan disease rescue skipped (non-fatal): %s", exc)
         # 识别证据快照进 parsed：外层抽取缓存命中后 _graph_entity_info 已被
         # 后续文档覆盖，mention 只能从这里恢复（键拼成字符串以进 JSON）。
         merged["_entity_info_cache"] = {
@@ -3653,6 +3733,718 @@ class KnowledgeCenterService:
             for (label, name), info in self._graph_entity_info.items()
         }
         return merged
+
+    # 依据类 → 依据边类型
+    BASIS_EDGE_TYPES = {
+        "LabBasis": "DISEASE_HAS_LAB_BASIS",
+        "ExamBasis": "DISEASE_HAS_EXAM_BASIS",
+    }
+
+    # 依据名称的形态判据：检查所见 vs 检验指标。只在该名字已被模型判进
+    # "检查/检验"家族（Basis/Check/LabCheck/Imageology）时用来纠偏，
+    # 绝不改 Disease/Operation 等其它类，避免把"ST段抬高型心肌梗死"误判成依据。
+    _EXAM_BASIS_NAME_RE = re.compile(
+        r"(ST\s*[-－]?\s*T|ST\s*段|PR\s*段|T\s*波|Q\s*波|R\s*波|QRS|导联)", re.IGNORECASE
+    )
+    _LAB_BASIS_NAME_RE = re.compile(
+        r"(肌钙蛋白|cTn|CK|肌酸激酶|肌红蛋白|肌酐|eGFR|LDL|低密度脂蛋白|HbA1c|糖化血红蛋白|"
+        r"血糖|血压|血小板|ACT|SaO2|PaO2|心指数|楔压|LVEF|BNP|钠尿肽|D-二聚体)",
+        re.IGNORECASE,
+    )
+
+    # 依据名称归并：**只合并纯书写变体**，不做语义合并。
+    # 明确不合并（会丢临床鉴别信息）：ST段抬高 ↔ ST段抬高(弓背向上)、
+    # 广泛ST段抬高 ↔ 弓背向上、ST段斜直型升高 ↔ 弓背向上。
+    BASIS_NAME_ALIASES: dict[str, str] = {
+        "急性期PR段压低": "PR段压低",
+        "异常Q波": "病理性Q波",
+        "Q波": "病理性Q波",
+        "镜像性ST段压低": "ST段压低",
+        "ST段弓背向下抬高": "ST段呈弓背向下型抬高",
+        "抬高的ST段回落": "ST段回落",
+        "T波改变": "T波倒置",
+    }
+
+    # 依据边 role：区分诊断依据 / 支持性依据 / 治疗监测指标。
+    # 业务侧 recommendBasis 按 role 区分用法，演示批已有 DIAGNOSTIC/SUPPORT 两档。
+    _BASIS_MONITOR_RE = re.compile(
+        r"(回落|峰值提前|目标值|监测|eGFR|糖化血红蛋白|HbA1c|LVEF|射血分数|血糖|血压|"
+        r"血小板|ACT|SaO2|PaO2|心指数|楔压|肌酐)",
+        re.IGNORECASE,
+    )
+    _BASIS_DIAGNOSTIC_RE = re.compile(
+        r"(ST\s*段.{0,6}抬高|病理性Q波|异常Q波|肌钙蛋白|cTn|CK-?MB|肌酸激酶同工酶|"
+        r"肌红蛋白|R\s*波减低)",
+        re.IGNORECASE,
+    )
+
+    # 实体名合法性：把阈值/单位写进名字的不是实体，是一条判断条件
+    # （实测出现 LabBasis「血肌酐水平>265 μmol/L」「血钾≤5.0 mmol/L」）。
+    _MEASUREMENT_NAME_RE = re.compile(
+        r"[>≥<≤]\s*\d.*(mmol/L|μmol/L|umol/L|mg/dl|mg/dL|mmHg|ml·min|ml/min|g/L|%)"
+        r"|(mmol/L|μmol/L|umol/L|mg/dl|mg/dL|ml·min|ml/min|g/L)\s*[>≥<≤]",
+        re.IGNORECASE,
+    )
+    # 依据边成立性：句子在讲"干扰/鉴别/禁忌/排除"时，不能当诊断依据。
+    # 实测：LBBB 与 RBBB 的原文都是"会让心梗诊断变困难"，却被抽成 DIAGNOSTIC 依据。
+    _BASIS_NEGATION_RE = re.compile(
+        r"(困难|难以|影响.{0,16}(诊断|判断|识别|改变)|鉴别|排除|禁忌|不推荐|不宜|慎用|"
+        r"鉴别诊断|干扰|无法确定|不能确定)"
+    )
+
+    def _looks_like_measurement(self, name: str) -> bool:
+        """节点名是否其实是"数值阈值"或"带方向符号"的记录，而不是术语。
+
+        实测两种形态：
+        - `血肌酐水平>265 μmol/L`（比较符+单位）
+        - `PRA↓` / `PAC↑`（把升降方向写进名字 —— 方向属于边的 direction，不属于实体名）
+        """
+        text = str(name or "")
+        if "↑" in text or "↓" in text:
+            return True
+        return bool(self._MEASUREMENT_NAME_RE.search(text))
+
+    def _classify_basis_role(self, end_name: str) -> str:
+        """按依据名判定 role：MONITOR > DIAGNOSTIC > SUPPORT。
+
+        顺序有意义：「肌酸激酶同工酶**峰值提前**」是溶栓再通的监测指标，
+        不能因为含"肌酸激酶"就算诊断依据，所以 MONITOR 先判。
+        """
+        name = str(end_name or "")
+        if self._BASIS_MONITOR_RE.search(name):
+            return "MONITOR"
+        if self._BASIS_DIAGNOSTIC_RE.search(name):
+            return "DIAGNOSTIC"
+        return "SUPPORT"
+
+    # "中文全称（英文全称，缩写）" 里提取缩写；只用于**已存在于本次抽取节点**的名称，
+    # 所以正则抓到长句也不会误合并（长句永远不是节点名）。
+    _ABBREV_DEF_RE = re.compile(r"([\u4e00-\u9fa5A-Za-z0-9\-]{2,40})[（(]([^）)]{2,90})[）)]")
+    _ACRONYM_RE = re.compile(r"\b([A-Z][A-Z0-9\-]{1,9})\b")
+    # 全称前面被正则"多吃"的必须是虚词/连接符（"是急性ST段抬高型心肌梗死"）；
+    # 否则说明左边界吃掉了限定词（"段抬高型心肌梗死" ← "急性ST段抬高型心肌梗死"），
+    # 后缀会误命中泛称（心肌梗死），把父类并进亚型。
+    _ABBREV_FILLER = "是为即如和与或在对称又名及：:，,、（）()"
+    _ASCII_ONLY_RE = re.compile(r"^[A-Za-z0-9\s\.\-]+$")
+
+    def _merge_abbreviation_aliases(self, data: dict[str, Any], text: str) -> int:
+        """按原文自带的「全称（缩写）」定义合并同义节点。
+
+        实测问题：同一份指南里 `STEMI`、`急性ST段抬高型心肌梗死`、`心肌梗死`
+        同时作为 Disease 存在，各挂一份 cTn / ST段抬高，同步到 Neo4j 就是
+        三个 Disease 节点、三份重复依据。
+
+        做法只用**文档自己的定义**（如"急性ST段抬高型心肌梗死（ST-segment
+        elevation myocardial infarction，STEMI）"），不引入外部常识：
+        上下位关系（心肌梗死 ⊃ 急性ST段抬高型心肌梗死）**不合并** —— 那是
+        亚型与泛称的关系，合并会把亚型知识挂到泛称上，在 CDSS 里是医疗错误。
+        """
+        if not text:
+            return 0
+        nodes = data.get("nodes") or []
+        label_of: dict[str, str] = {}
+        for node in nodes:
+            name = str(node.get("name") or "").strip()
+            if name and name not in label_of:
+                label_of[name] = str(node.get("label") or "")
+
+        parent: dict[str, str] = {}
+
+        def find(x: str) -> str:
+            parent.setdefault(x, x)
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: str, b: str) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        linked = 0
+        # PDF 解析在汉字之间插空格（"急性 ST 段抬高型心肌梗死 （ STEMI ）"），
+        # 带空格的正文会让字符类正则在中途断开，只截到 "段抬高型心肌梗死"，
+        # 后缀匹配于是命中父类"心肌梗死"，把泛称并进了亚型。匹配前压掉空白。
+        flat = re.sub(r"\s+", "", text)
+        for match in self._ABBREV_DEF_RE.finditer(flat):
+            cn = match.group(1).strip()
+            inside = match.group(2)
+            # 正则左边界是贪婪的，常把前几个字一起吃掉（"是急性ST段抬高型心肌梗死"）。
+            # 用**后缀匹配**把真实节点名捞出来，取最长命中。
+            candidates = [n for n in label_of if cn == n or cn.endswith(n)]
+            if not candidates:
+                continue
+            term = max(candidates, key=len)
+            prefix = cn[: len(cn) - len(term)]
+            if prefix and prefix[-1] not in self._ABBREV_FILLER:
+                # 被吃掉的部分不是虚词结尾：说明全称被截断（如"段抬高型心肌梗死"），
+                # 命中的只是泛称，合并会把父类并进亚型 —— 放弃这一组。
+                continue
+            for acronym in self._ACRONYM_RE.findall(inside):
+                if acronym in label_of and acronym != term and label_of[acronym] == label_of[term]:
+                    union(term, acronym)
+                    linked += 1
+        if not linked:
+            return 0
+
+        groups: dict[str, list[str]] = {}
+        for name in list(parent):
+            groups.setdefault(find(name), []).append(name)
+        renamed: dict[str, str] = {}
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            # 主名 = 中文名优先，其次最长；纯 ASCII 缩写永远让位
+            # （旧实现只按长度 + Unicode 排序，'S'(83) < '心'，STEMI 反而胜出）。
+            canonical = sorted(
+                members,
+                key=lambda m: (1 if self._ASCII_ONLY_RE.match(m) else 0, -len(m), m),
+            )[0]
+            for member in members:
+                if member != canonical:
+                    renamed[member] = canonical
+        if not renamed:
+            return 0
+
+        for node in nodes:
+            name = str(node.get("name") or "").strip()
+            if name in renamed:
+                node["name"] = renamed[name]
+                props = node.get("properties")
+                if isinstance(props, dict):
+                    aliases = [str(a) for a in (props.get("aliases") or []) if str(a).strip()]
+                    props["aliases"] = list(dict.fromkeys([*aliases, name]))
+        for rel in data.get("relationships") or []:
+            start = str(rel.get("start") or "").strip()
+            end = str(rel.get("end") or "").strip()
+            if start in renamed:
+                rel["start"] = renamed[start]
+            if end in renamed:
+                rel["end"] = renamed[end]
+        return len(renamed)
+
+    # 同名折叠时的类别优先级（值越小越"本体"）
+    _FOLD_LABEL_RANK = {
+        "Disease": 0, "Complication": 1, "Symptom": 2, "Drug": 3,
+        "Medication": 3, "Treatment": 4, "TreatmentItem": 4,
+        "Check": 5, "ExamItem": 5, "LabCheck": 6, "LabItem": 6,
+        "Operation": 7, "Procedure": 7, "Alias": 9, "VITAL_SIGNS": 8,
+        "VitalSignItem": 8, "TREATMENT_PALN": 4, "TreatmentPlan": 4,
+    }
+
+    def _fold_same_name_nodes(self, parsed_nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """同名节点折叠：同一实体被分片判成多类别时按类别优先级留一个。
+
+        医学本体强的类别优先（Disease > Complication > Symptom > …），其余
+        节点的非空属性并入幸存者；关系端点名不变，自然指向幸存者。
+        归名前跑一次消除模型分片产生的重复；归名后再跑一次，收拾
+        "AMI(Disease) 与 急性心肌梗死(Complication) 改名后同名"这种局面。
+        """
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        for node in parsed_nodes:
+            name = str(node.get("name", "")).strip()
+            if name:
+                by_name.setdefault(name, []).append(node)
+        if not any(len(group) > 1 for group in by_name.values()):
+            return parsed_nodes
+
+        folded: list[dict[str, Any]] = []
+        merged = 0
+        for name, group in by_name.items():
+            group.sort(key=lambda n: self._FOLD_LABEL_RANK.get(str(n.get("label", "")), 9))
+            survivor = group[0]
+            for other in group[1:]:
+                survivor_props = survivor.setdefault("properties", {})
+                for key, value in (other.get("properties") or {}).items():
+                    if str(value or "").strip() and not str(survivor_props.get(key) or "").strip():
+                        survivor_props[key] = value
+                merged += 1
+            folded.append(survivor)
+        kept = {id(n) for n in folded}
+        if merged:
+            logger.info("graph cross-label fold: %d duplicate node(s) merged into survivors", merged)
+        return [n for n in parsed_nodes if id(n) in kept]
+
+    def _canonicalize_dict_names(
+        self,
+        nodes: list[dict[str, Any]],
+        dict_matches: dict[str, Any],
+        entity_info: dict[tuple[str, str], dict[str, Any]],
+        name_redirect: dict[str, str],
+        name_label: dict[str, str],
+    ) -> list[tuple[str, str]]:
+        """把节点名收敛到字典标准名（surface form → standard term）。
+
+        同义词/别名只解决"能不能挂上码"，节点名仍是原文写法（STEMI、
+        替格瑞洛、溶栓治疗……），图谱展示和业务按名字查都对不上。这里在
+        挂码之后、关系评分之前统一改名：
+
+        - 只对「当前名 ≠ 字典标准名」的节点改名，原名写进 merged_aliases；
+        - 同步 dict_matches / entity_info / name_label 的键，否则后续挂码、
+          证据查找、关系方向判定会全部落空（它们都以 "label|name" 为键）；
+        - 改名后如果与既有节点同名，交由调用方的同名折叠处理；
+        - **不同码的上下位不动**（心肌梗死 I21.900x011 ≠ 急性心肌梗死
+          I21.900），它们的标准名本来就不同，改名后自然保持独立。
+
+        返回 [(旧名, 新名)]，调用方负责重定向关系端点。
+        """
+        taken: dict[str, str] = {}
+        for node in nodes:
+            name = str(node.get("name") or "").strip()
+            if name:
+                taken.setdefault(name, str(node.get("label") or ""))
+
+        renamed: list[tuple[str, str]] = []
+        for node in nodes:
+            name = str(node.get("name") or "").strip()
+            label = str(node.get("label") or "")
+            if not name or name in name_redirect:
+                continue
+            match = dict_matches.get(f"{label}|{name}")
+            if match is None or not getattr(match, "matched", False):
+                continue
+            # 只改「字典里有身份的类 + 精确同义命中」：
+            # - 依据/别名这类标签没有字典类别，跨字典撞上的码（"ST段抬高" 命中
+            #   急性非ST段抬高型心肌梗死）是语义错配，改名会直接变成医疗错误；
+            # - tier2 子串命中的标准词只用来挂码，不足以证明"同一个实体"，
+            #   改名风险大于收益（如 尿激酶原 → 重组人尿激酶原 是对的，
+            #   但 ST段抬高 → NSTEMI 是错的，规则无法区分）。
+            if not self._dict_codable_label(label):
+                continue
+            if not getattr(match, "exact", False):
+                continue
+            canonical = str(getattr(match, "standard_term", "") or "").strip()
+            if not canonical or canonical == name:
+                continue
+            # 新名字已被**同标签**的另一个节点占用（不同码）：不抢名字，保留原名挂码。
+            # 跨标签同名不拦——归名后统一走同名折叠（Disease 优先），
+            # 否则 "AMI(Disease)" 会被一个 "急性心肌梗死(Complication)" 挡在门外。
+            holder_label = taken.get(canonical)
+            if holder_label is not None and holder_label == label:
+                logger.info(
+                    "dict canonical naming skipped: %r -> %r 已被同标签节点占用",
+                    name, canonical,
+                )
+                continue
+
+            node["name"] = canonical
+            name_redirect[name] = canonical
+            renamed.append((name, canonical))
+
+            # 原名同时写进模板 aliases 字段：依据边专项闸会拿
+            # properties.aliases 去比对原文引句，只记在 evidence_json 里
+            # 会让"STEMI 的特征性心电图…"这类引句对不上病名，依据边被判
+            # basis_evidence_mismatch 全部降级。
+            node_props = node.get("properties")
+            if isinstance(node_props, dict):
+                aliases = [str(a) for a in (node_props.get("aliases") or []) if str(a).strip()]
+                node_props["aliases"] = list(dict.fromkeys([*aliases, name]))
+
+            # 键迁移：后续 pass1 用 "label|name" 找 match、用 (label,name) 找证据。
+            dict_matches[f"{label}|{canonical}"] = match
+            for key in ((label, name), (label, re.sub(r"\s+", "", name))):
+                # 没有识别信息也要建条目：原名必须能落进 aliases 供审核追溯
+                info = entity_info.pop(key, None) or {}
+                existing = [str(x) for x in (info.get("merged_aliases") or [])]
+                info["merged_aliases"] = list(dict.fromkeys([*existing, name]))
+                entity_info[(label, canonical)] = info
+                entity_info.setdefault((label, re.sub(r"\s+", "", canonical)), info)
+            name_label[canonical] = label
+            taken[canonical] = label
+
+        return renamed
+
+    @staticmethod
+    def _resolve_name_redirect(name: str, name_redirect: dict[str, str]) -> str:
+        """沿重定向链解析到最终名。
+
+        同码归并（A→B）与字典归名（B→C）会叠成两级；只解析一跳会让关系
+        端点停在中间名（STEMI），入库时端点查不到，整批依据边被判
+        endpoint_missing —— 实测一次丢光 5 条检验/检查依据边。
+        """
+        current, seen = str(name or ""), set()
+        while current in name_redirect and current not in seen:
+            seen.add(current)
+            current = str(name_redirect[current])
+        return current
+
+    def _reconcile_renamed_graph(self, doc_id: str, name_redirect: dict[str, str]) -> tuple[int, int]:
+        """把本次归并/归名产生的旧名字就地同步到已落库的图谱行。
+
+        重抽取是"按 (label, name) upsert"：节点一旦改名，新名字查不到旧行，
+        就会插一条新节点、旧行留在库里 —— 同一疾病在图上变成两个。
+        这里在落库前先处理：
+        - 目标名还没有行：**原地改名**（保留 id，业务同步映射不断）；
+        - 目标名已有行：旧行是重复，连同它的关系一起清掉。
+        返回 (改名声数, 清理行数)。
+        """
+        if not name_redirect:
+            return 0, 0
+
+        def _final(target: str) -> str:
+            return self._resolve_name_redirect(target, name_redirect)
+
+        renamed = removed = 0
+        now = utc_now()
+        with self.db.connect() as conn:
+            rows = list(conn.execute(
+                "SELECT id, name FROM kg_nodes WHERE doc_id = ?", (doc_id,)))
+            by_name = {str(r["name"] or ""): r["id"] for r in rows}
+            for old, target in name_redirect.items():
+                old_id = by_name.get(str(old))
+                if not old_id:
+                    continue
+                new = _final(str(target))
+                if not new or new == old:
+                    continue
+                holder = by_name.get(new)
+                if holder is not None and holder != old_id:
+                    conn.execute(
+                        "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?",
+                        (old_id, old_id),
+                    )
+                    conn.execute("DELETE FROM kg_nodes WHERE id = ?", (old_id,))
+                    by_name.pop(str(old), None)
+                    removed += 1
+                    continue
+                conn.execute(
+                    "UPDATE kg_nodes SET name = ?, updated_at = ? WHERE id = ?",
+                    (new, now, old_id),
+                )
+                conn.execute(
+                    "UPDATE kg_relationships SET start_node_name = ? WHERE start_node_id = ?",
+                    (new, old_id),
+                )
+                conn.execute(
+                    "UPDATE kg_relationships SET end_node_name = ? WHERE end_node_id = ?",
+                    (new, old_id),
+                )
+                by_name.pop(str(old), None)
+                by_name[new] = old_id
+                renamed += 1
+        return renamed, removed
+
+    def _canonicalize_basis_names(self, data: dict[str, Any]) -> int:
+        """把依据节点的书写变体收敛到同一名称（只做纯书写归并）。"""
+        renamed: dict[str, str] = {}
+        for node in data.get("nodes") or []:
+            if str(node.get("label") or "") not in self.BASIS_EDGE_TYPES:
+                continue
+            name = str(node.get("name") or "").strip()
+            canonical = self.BASIS_NAME_ALIASES.get(name)
+            if canonical and canonical != name:
+                node["name"] = canonical
+                renamed[name] = canonical
+        if not renamed:
+            return 0
+        for rel in data.get("relationships") or []:
+            end = str(rel.get("end") or "").strip()
+            if end in renamed:
+                rel["end"] = renamed[end]
+        return len(renamed)
+
+    def _normalize_basis_labels(self, data: dict[str, Any]) -> int:
+        """按名称形态把依据节点归到 LabBasis / ExamBasis，并对齐关系类型。
+
+        触发场景（实测）：`cTn` 同时被标成 LabCheck+LabBasis、`ST段抬高` 同时被
+        标成 LabBasis+ExamBasis。`_persist_graph` 的跨类折叠只留一个标签，
+        LabCheck 的类别优先级高于 Basis —— 依据标签被吃掉后，依据边变成
+        `endpoint_missing` 直接拒掉，依据节点永久 pending。
+        """
+        nodes = data.get("nodes") or []
+        family = {"LabBasis", "ExamBasis", "LabCheck", "Check", "Imageology"}
+        relabeled: dict[str, str] = {}
+        for node in nodes:
+            label = str(node.get("label") or "").strip()
+            name = str(node.get("name") or "").strip()
+            if not name or label not in family:
+                continue
+            if "心肌梗死" in name:  # 疾病名里的 ST 段字样，不是所见
+                continue
+            if self._EXAM_BASIS_NAME_RE.search(name):
+                target = "ExamBasis"
+            elif self._LAB_BASIS_NAME_RE.search(name):
+                target = "LabBasis"
+            else:
+                continue
+            if label != target:
+                relabeled[name] = target
+                node["label"] = target
+        if not relabeled:
+            return 0
+        for rel in data.get("relationships") or []:
+            rel_type = str(rel.get("type") or "")
+            if rel_type not in self.BASIS_EDGE_TYPES.values():
+                continue
+            target = relabeled.get(str(rel.get("end") or "").strip())
+            if target:
+                rel["type"] = self.BASIS_EDGE_TYPES[target]
+        return len(relabeled)
+
+    def _repoint_basis_start(self, data: dict[str, Any]) -> int:
+        """依据边的起点不是 Disease 时，改挂到本文档的主疾病上。
+
+        触发场景（实测）：指南写"临床评估**溶栓成功的指标**包括…抬高的 ST 段
+        回落≥50%"，模型如实产出 `溶栓治疗 -[DISEASE_HAS_LAB_BASIS]-> ST段回落≥50%`。
+        语义没错，但模板只允许 `Disease -> Basis`，于是方向判定失败被拒 ——
+        7 条依据边连同 7 个依据节点一起消失。这类指标本质是**治疗监测指标**，
+        改挂主疾病并标 role=MONITOR，业务侧按 role 区分诊断依据与监测指标。
+        """
+        nodes = data.get("nodes") or []
+        relationships = data.get("relationships") or []
+        label_of: dict[str, str] = {}
+        for node in nodes:
+            name = str(node.get("name") or "").strip()
+            if name:
+                label_of.setdefault(name, str(node.get("label") or ""))
+        diseases = [n for n, l in label_of.items() if l == "Disease"]
+        if not diseases:
+            return 0
+        # 主疾病 = 作为关系起点次数最多的 Disease；并列时取更长的名字（更具体）
+        out_degree: dict[str, int] = {}
+        for rel in relationships:
+            start = str(rel.get("start") or "").strip()
+            if label_of.get(start) == "Disease":
+                out_degree[start] = out_degree.get(start, 0) + 1
+        main_disease = max(
+            diseases,
+            key=lambda d: (out_degree.get(d, 0), len(d)),
+        )
+        repointed = 0
+        for rel in relationships:
+            rel_type = str(rel.get("type") or "")
+            if rel_type not in self.BASIS_EDGE_TYPES.values():
+                continue
+            start = str(rel.get("start") or "").strip()
+            if label_of.get(start) == "Disease":
+                continue
+            props = rel.get("properties")
+            if not isinstance(props, dict):
+                props = {}
+            props.setdefault("role", "MONITOR")
+            rel["properties"] = props
+            rel["start"] = main_disease
+            rel["repointed_from"] = start
+            repointed += 1
+        return repointed
+
+    async def _rescue_orphan_diseases(
+        self,
+        merged: dict[str, Any],
+        retriever: Any,
+        payload: dict[str, Any],
+        node_classes: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        model: str,
+    ) -> int:
+        """对"一条关系都没有"的疾病单独补抽一次，补到的就留下，补不到才拒。
+
+        为什么需要：批量抽取按 4 个实体一批打包，疾病往往和它的症状/用药/检查
+        不在同一批里；批内又没有对方实体，模型就不会产出边。落库阶段这类疾病会
+        被判定"根未挂接"直接拒绝 —— 但那等于替模型的打包策略背锅。
+        这里单独为它检索证据、单独要一次"该疾病与哪些实体有关"，能把一部分救回来。
+
+        只保留**与该疾病真正相连**的关系；模型返回的无关节点一律丢弃，避免为了
+        凑数把垃圾灌进图谱（不将就）。
+        """
+        cap = int(self._get_config("graph_orphan_rescue_max", 15))
+        if cap <= 0:
+            return 0
+        nodes = merged.get("nodes") or []
+        relationships = merged.get("relationships") or []
+        connected: set[str] = set()
+        for rel in relationships:
+            connected.add(str(rel.get("start") or ""))
+            connected.add(str(rel.get("end") or ""))
+        orphans = [
+            n for n in nodes
+            if str(n.get("label") or "") == "Disease"
+            and str(n.get("name") or "").strip()
+            and str(n.get("name")) not in connected
+        ][:cap]
+        if not orphans:
+            return 0
+
+        async def rescue(node: dict[str, Any]) -> dict[str, Any] | None:
+            try:
+                return await self._extract_graph_entity(
+                    retriever, payload, node_classes, relation_templates,
+                    {"label": str(node.get("label") or "Disease"), "name": str(node.get("name") or "")},
+                    model,
+                )
+            except Exception as exc:
+                logger.warning("orphan rescue failed for %s: %s", node.get("name"), str(exc)[:120])
+                return None
+
+        results = await self._gather_bounded(
+            [rescue(node) for node in orphans],
+            self._get_config("llm_extract_max_concurrency", 8),
+        )
+
+        existing_nodes = {
+            (str(n.get("label") or ""), str(n.get("name") or "")) for n in nodes
+        }
+        existing_rels = {
+            (str(r.get("start") or ""), str(r.get("type") or ""), str(r.get("end") or ""))
+            for r in relationships
+        }
+        recovered = 0
+        for node, result in zip(orphans, results):
+            if not isinstance(result, dict):
+                continue
+            name = str(node.get("name") or "")
+            fresh_rels = [
+                rel for rel in (result.get("relationships") or [])
+                if name in (str(rel.get("start") or ""), str(rel.get("end") or ""))
+            ]
+            if not fresh_rels:
+                continue  # 补不到就放弃，不拿无关关系凑数
+            # 只并入与该疾病相连的关系，以及这些关系的端点节点
+            endpoint_names = set()
+            for rel in fresh_rels:
+                endpoint_names.add(str(rel.get("start") or ""))
+                endpoint_names.add(str(rel.get("end") or ""))
+            for new_node in result.get("nodes") or []:
+                key = (str(new_node.get("label") or ""), str(new_node.get("name") or ""))
+                if key in existing_nodes or key[1] not in endpoint_names:
+                    continue
+                existing_nodes.add(key)
+                nodes.append(new_node)
+            accepted = 0
+            for rel in fresh_rels:
+                key = (str(rel.get("start") or ""), str(rel.get("type") or ""), str(rel.get("end") or ""))
+                if key in existing_rels:
+                    continue
+                existing_rels.add(key)
+                relationships.append(rel)
+                accepted += 1
+            if accepted:
+                recovered += 1
+        return recovered
+
+    def _attribute_basis_nodes(
+        self, merged: dict[str, Any], chunks: list[dict[str, Any]] | None = None
+    ) -> int:
+        """把没连上疾病的依据节点，按"引句 → 章节窗口"两级判据归属到疾病。
+
+        为什么需要：候选生成器要求两端节点**同片共现**，而依据（ST 段抬高、
+        肌钙蛋白…）通常写在"检查/检验"章节或**表格**里，疾病名出现在别处 ——
+        实测节点召回 61%、边召回只有 33%，缺口全在这里。
+
+        两级判据（从紧到松）：
+        1. **引句归属**：依据节点自己的原文引句里只出现一个病名，且病名在依据名
+           之前（防止"某病也可出现 X"这类鉴别句被误挂）。
+        2. **章节窗口**：引句里没病名（表格碎片很常见）时，取该依据出现的切片，
+           并**继承同章节前两片**的病名（表格片通常紧跟一句带病名的正文）。
+           窗口内只命中一个病名才建边。
+
+        只在**恰好命中一个疾病名**时建边，宁可少建也不串病。
+        """
+        nodes = merged.get("nodes") or []
+        relationships = merged.get("relationships") or []
+        diseases = [
+            str(n.get("name") or "").strip()
+            for n in nodes
+            if str(n.get("label") or "") == "Disease" and str(n.get("name") or "").strip()
+        ]
+        if not diseases:
+            return 0
+        # 长名优先匹配，避免"心肌梗死"抢先吃掉"急性心肌梗死"
+        diseases.sort(key=len, reverse=True)
+
+        linked = {
+            str(r.get("end", "")).strip()
+            for r in relationships
+            if str(r.get("type", "")) in self.BASIS_EDGE_TYPES.values()
+        }
+        existing = {
+            (str(r.get("start", "")), str(r.get("type", "")), str(r.get("end", "")))
+            for r in relationships
+        }
+
+        # 章节窗口：切片 i 的病名集合 = 自己出现的病名 ∪ 同章节前两片出现的病名。
+        norm_disease = {d: re.sub(r"\s+", "", d) for d in diseases}
+        chunk_texts: list[str] = []
+        chunk_sections: list[str] = []
+        for chunk in chunks or []:
+            chunk_sections.append(str(chunk.get("section_title") or ""))
+            chunk_texts.append(
+                re.sub(
+                    r"\s+", "",
+                    f"{chunk.get('section_title') or ''}{chunk.get('content') or ''}",
+                )
+            )
+        window: list[set[str]] = []
+        for index, text in enumerate(chunk_texts):
+            hits = {d for d, nd in norm_disease.items() if nd and nd in text}
+            for back in range(max(0, index - 2), index):
+                if chunk_sections[back] == chunk_sections[index]:
+                    hits |= {d for d in window[back] if d not in hits}
+            window.append(hits)
+
+        added_ref = [0]
+
+        def add_edge(disease: str, rel_type: str, name: str, quote: str, confidence: float, via: str) -> None:
+            key = (disease, rel_type, name)
+            if key in existing:
+                return
+            relationships.append({
+                "start": disease,
+                "type": rel_type,
+                "end": name,
+                "evidence": quote[:200],
+                "confidence": confidence,
+                "attributed_by": via,
+            })
+            existing.add(key)
+            linked.add(name)
+            added_ref[0] += 1
+
+        for node in nodes:
+            label = str(node.get("label") or "")
+            rel_type = self.BASIS_EDGE_TYPES.get(label)
+            if not rel_type:
+                continue
+            name = str(node.get("name") or "").strip()
+            if not name or name in linked:
+                continue
+            props = node.get("properties") or {}
+            quote = str(props.get("evidence_text") or "").strip()
+            if not quote:
+                info = self._graph_entity_info.get((label, name)) or {}
+                quote = str(info.get("evidence") or "").strip()
+
+            # 判据 1：引句归属
+            if quote:
+                hits = [d for d in diseases if d in quote]
+                if len(hits) == 1:
+                    disease = hits[0]
+                    basis_pos = quote.find(name)
+                    disease_pos = quote.find(disease)
+                    if not (basis_pos >= 0 and disease_pos > basis_pos) and not (
+                        basis_pos < 0 and disease_pos > 40
+                    ):
+                        add_edge(disease, rel_type, name, quote, 0.6, "basis_quote")
+                        continue
+                elif len(hits) > 1:
+                    continue  # 归属不唯一，留给人工
+
+            # 判据 2：章节窗口（表格碎片没有病名时）
+            if not window:
+                continue
+            key = re.sub(r"\s+", "", name)
+            if not key:
+                continue
+            candidates: set[str] = set()
+            for index, text in enumerate(chunk_texts):
+                if key in text:
+                    candidates |= window[index]
+            if len(candidates) == 1:
+                disease = next(iter(candidates))
+                anchor = quote or f"{disease} 相关章节中出现「{name}」"
+                add_edge(disease, rel_type, name, anchor, 0.45, "section_context")
+        return added_ref[0]
 
     def _existing_graph_entities(self, doc_id: str) -> set[tuple[str, str]]:
         """(label, name) pairs already persisted as 'active' for this doc.
@@ -3857,10 +4649,22 @@ class KnowledgeCenterService:
                 candidates = candidates[:section_limit]
             return candidates
 
-        results = await self._gather_bounded(
-            [identify_segment(segment) for segment in segments],
-            self._get_config("llm_extract_max_concurrency", 8),
-        )
+        # 识别遍数 > 1 时重复跑并取并集：实测同一文档两次独立抽取，实体召回
+        # 差异明显（心指数/SaO2/PaO2 时有时无）。识别只占整条链路约 1/10 的调用，
+        # 加倍换召回稳定性是划算的。
+        passes = max(1, int(self._get_config("graph_identify_passes", 1)))
+        results: list[Any] = []
+        for pass_index in range(passes):
+            part = await self._gather_bounded(
+                [identify_segment(segment) for segment in segments],
+                self._get_config("llm_extract_max_concurrency", 8),
+            )
+            results.extend(part)
+            if pass_index + 1 < passes:
+                logger.info(
+                    "graph identify pass %d/%d done, rerunning for recall union",
+                    pass_index + 1, passes,
+                )
 
         # Global dedup by (label, name); first evidence/section wins.
         merged: dict[tuple[str, str], dict[str, str]] = {}
@@ -3982,6 +4786,20 @@ class KnowledgeCenterService:
                 continue  # 主名称或别名不在本组候选里：模型幻觉，丢弃
             if any(ae is canonical for ae in alias_ents):
                 continue
+            # 模型把缩写选成主名时纠正：组里有中文全称就让中文名当主名。
+            # 字典归名只覆盖"字典里有标准词"的实体（STEMI→急性ST段抬高型
+            # 心肌梗死），没有字典条目的概念（AD↔主动脉夹层）只能靠这条
+            # 保住可读的中文名，否则图里永远显示缩写。
+            if self._ASCII_ONLY_RE.match(canonical_name):
+                cjk_aliases = [
+                    ae for ae in alias_ents
+                    if not self._ASCII_ONLY_RE.match(str(ae.get("name") or ""))
+                ]
+                if cjk_aliases:
+                    promoted = max(cjk_aliases, key=lambda e: len(str(e.get("name") or "")))
+                    alias_ents = [canonical, *[ae for ae in alias_ents if ae is not promoted]]
+                    canonical = promoted
+                    canonical_name = str(promoted.get("name") or "")
             merged_aliases = [str(x) for x in (canonical.get("merged_aliases") or [])]
             for ae in alias_ents:
                 merged_aliases.append(ae["name"])
@@ -4271,7 +5089,10 @@ class KnowledgeCenterService:
                     rel_type = cand["type"]
                 confirmed.append({
                     "start": cand["start"], "type": rel_type, "end": cand["end"],
-                    "evidence": cand.get("evidence", ""), "confidence": 0.9,
+                    # 模型逐字摘录的原文优先；没给就退回候选生成的共现片段。
+                    # 两者都不算"编造"，但只有原文原句能当依据展示。
+                    "evidence": str(item.get("evidence") or cand.get("evidence") or ""),
+                    "confidence": 0.9,
                     "verified_candidate": True,
                 })
             return confirmed
@@ -4434,6 +5255,7 @@ class KnowledgeCenterService:
         """
         node_map: dict[tuple[str, str], dict[str, Any]] = {}
         rels: list[dict[str, Any]] = []
+        rel_index: dict[tuple[str, str, str], int] = {}
         seen: set[tuple[str, str, str]] = set()
         for r in results:
             for n in r.get("nodes", []):
@@ -4460,7 +5282,15 @@ class KnowledgeCenterService:
                 )
                 if key not in seen:
                     seen.add(key)
+                    rel_index[key] = len(rels)
                     rels.append(rel)
+                    continue
+                # 同一条关系重复出现：保留带原文引句的那条（证据优先于顺序）
+                existing = rels[rel_index[key]]
+                if not str(existing.get("evidence") or "").strip() and str(
+                    rel.get("evidence") or ""
+                ).strip():
+                    rels[rel_index[key]] = rel
         return {"nodes": list(node_map.values()), "relationships": rels}
 
     def _graph_relation_quality(
@@ -4518,7 +5348,32 @@ class KnowledgeCenterService:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         # Final safety net: canonicalize labels/types for any path that did
         # not go through _llm_graph_segment (prioritizing current template definitions).
+        # ⚠️ normalize_graph_output 只返回 {nodes, relationships}，会把 _document_text 丢掉；
+        # 而下面字典锚定（dict_text）和缩写别名合并都依赖它 —— 不在这里保回来，
+        # 字典锚定等于拿空正文跑，has_code 恒 false、同码节点也不会合并。
+        _doc_text = str((parsed or {}).get("_document_text") or "")
         parsed = normalize_graph_output(node_classes or [], relation_templates or [], parsed)
+        if _doc_text:
+            parsed["_document_text"] = _doc_text
+
+        # 依据类先归位，再进下面的同名折叠：同一个名字被模型标成 LabCheck+LabBasis
+        # （cTn、肌酸激酶同工酶）或 LabBasis+ExamBasis（ST段抬高）时，折叠会把
+        # 依据标签吃掉，依据边随即 endpoint_missing 被拒。
+        try:
+            merged_alias = self._merge_abbreviation_aliases(parsed, str(parsed.get("_document_text") or ""))
+            if merged_alias:
+                logger.info("abbreviation alias merge: %d node(s) folded", merged_alias)
+            canonicalized = self._canonicalize_basis_names(parsed)
+            if canonicalized:
+                logger.info("basis name canonicalized: %d node(s)", canonicalized)
+            relabeled = self._normalize_basis_labels(parsed)
+            if relabeled:
+                logger.info("basis label guard: relabeled %d node(s)", relabeled)
+            repointed = self._repoint_basis_start(parsed)
+            if repointed:
+                logger.info("basis start repoint: %d relation(s) -> 主疾病", repointed)
+        except Exception as exc:
+            logger.warning("basis normalization skipped (non-fatal): %s", exc)
         nodes = []
         relationships = []
         now = utc_now()
@@ -4527,6 +5382,13 @@ class KnowledgeCenterService:
         # 根类按本次模板的关系推导：选哪个模板，就按哪个模板的树来挂。
         root_classes = self._graph_root_classes(relation_templates or [])
         entity_info = entity_info or {}
+        # 依据边（2026-11 图谱单源）在业务侧读的是**边属性**：direction/polarity
+        # 等由模型写在依据节点属性上，落边时提升到边，避免同步出去的依据边只有
+        # 端点没有方向（CDSS recommendBasis 的 WHERE 会因此永远匹配不上）。
+        basis_edge_prop = {
+            "DISEASE_HAS_LAB_BASIS": "direction",
+            "DISEASE_HAS_EXAM_BASIS": "polarity",
+        }
 
         # 字典实体链接：抽取节点 → 本地字典镜像（AC 自动机，零 LLM）。
         # 命中结果写入 dict_code/dict_term_code 列和 properties，同步期
@@ -4554,7 +5416,8 @@ class KnowledgeCenterService:
         # ── graph quality gates (graph-only config; knowledge uses llm_*) ──
         min_node_q = float(self._get_config("graph_min_node_quality", 0.6))
         reject_node_q = float(self._get_config("graph_reject_node_quality", 0.3))
-        min_rel_q = float(self._get_config("graph_min_relation_quality", 0.5))
+        # graph_min_relation_quality 不再作为入图门槛：关系状态只看结构合法性
+        # （类型在模板内 + 方向正确 + 端点存在），分数只反映有没有原文引句。
 
         rel_codes: set[str] = set()
         rel_pairs: dict[str, set[tuple[str, str]]] = {}
@@ -4571,42 +5434,119 @@ class KnowledgeCenterService:
         # 跨类同名归一：同一实体被分片判成多类别（"蛋白尿"=Disease+Symptom+
         # Complication 三节点）时按类别优先级折叠为一个——医学本体强的类别
         # 优先，其余节点的非空属性并入幸存者，关系端点名不变自然指向它。
-        _label_rank = {
-            "Disease": 0, "Complication": 1, "Symptom": 2, "Drug": 3,
-            "Medication": 3, "Treatment": 4, "TreatmentItem": 4,
-            "Check": 5, "ExamItem": 5, "LabCheck": 6, "LabItem": 6,
-            "Operation": 7, "Procedure": 7, "Alias": 9, "VITAL_SIGNS": 8,
-            "VitalSignItem": 8, "TREATMENT_PALN": 4, "TreatmentPlan": 4,
-        }
-        _by_name: dict[str, list[dict[str, Any]]] = {}
-        for n in parsed_nodes:
-            nm = str(n.get("name", "")).strip()
-            if nm:
-                _by_name.setdefault(nm, []).append(n)
-        if any(len(v) > 1 for v in _by_name.values()):
-            folded: list[dict[str, Any]] = []
-            merged_labels = 0
-            for nm, group in _by_name.items():
-                group.sort(key=lambda n: _label_rank.get(str(n.get("label", "")), 9))
-                survivor = group[0]
-                for other in group[1:]:
-                    other_props = other.get("properties") or {}
-                    survivor_props = survivor.setdefault("properties", {})
-                    for k, v in other_props.items():
-                        if str(v or "").strip() and not str(survivor_props.get(k) or "").strip():
-                            survivor_props[k] = v
-                    merged_labels += 1
-                folded.append(survivor)
-            kept = {id(n) for n in folded}
-            parsed_nodes = [n for n in parsed_nodes if id(n) in kept]
-            if merged_labels:
-                logger.info(
-                    "graph cross-label fold: %d duplicate node(s) merged into survivors",
-                    merged_labels,
-                )
+        parsed_nodes = self._fold_same_name_nodes(parsed_nodes)
         name_label: dict[str, str] = {
             str(n.get("name", "")): str(n.get("label", "")) for n in parsed_nodes if n.get("name")
         }
+
+        # ── 同码归并（必须在关系评分前：端点名字要先归一）─────────────
+        # 同一个字典码 = 业务字典认定了是同一个实体（AMI 与 急性心肌梗死 都
+        # 命中 I21.900）。识别按字面会各建一个节点，这里按码并成一个：保留
+        # 证据/属性更全、名称更规范的那个，其余名字记为别名，关系端点重定向。
+        # 明确不做：不同码的上下位（心肌梗死 I21.900x011 ≠ 急性心肌梗死
+        # I21.900）——码不同就不合并，亚型知识不会挂到泛称上。
+        code_members: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for node in parsed_nodes:
+            node_name = str(node.get("name", "")).strip()
+            if not node_name:
+                continue
+            match = dict_matches.get(f"{str(node.get('label', ''))}|{node_name}")
+            if match is None or not match.term_code:
+                continue
+            # 同码合并必须限定**同标签**：否则 Disease 与 ExamBasis 命中同一字典码时
+            # 会被合并成一个节点（实测 `ST段抬高` 被并进 `急性ST段抬高型心肌梗死`，
+            # 依据节点的 polarity/evidence_text 被搬进疾病节点，依据边全部消失）。
+            code_members.setdefault(
+                (match.dict_code, match.term_code, str(node.get("label", "")).strip()), []
+            ).append(node)
+
+        _MERGE_LABEL_RANK = {
+            "Disease": 0, "StandardDiagnosis": 0, "Complication": 1, "Symptom": 2,
+            "Drug": 3, "Treatment": 4, "TREATMENT_PALN": 4, "Check": 5,
+            "LabCheck": 6, "Operation": 7, "VITAL_SIGNS": 8, "Alias": 9,
+        }
+
+        def _survivor_key(node: dict[str, Any]) -> tuple[int, int, int, int]:
+            name = str(node.get("name", ""))
+            props = node.get("properties") or {}
+            info = entity_info.get((str(node.get("label", "")), name)) or {}
+            return (
+                _MERGE_LABEL_RANK.get(str(node.get("label", "")), 9),
+                -sum(1 for v in props.values() if str(v or "").strip()),
+                -len(str(info.get("evidence") or "")),
+                -len(name),
+            )
+
+        name_redirect: dict[str, str] = {}
+        merge_aliases: dict[tuple[str, str], list[str]] = {}
+        for members in code_members.values():
+            if len(members) < 2:
+                continue
+            survivor = sorted(members, key=_survivor_key)[0]
+            survivor_name = str(survivor.get("name", "")).strip()
+            survivor_label = str(survivor.get("label", ""))
+            survivor_props = survivor.get("properties")
+            if not isinstance(survivor_props, dict):
+                survivor_props = {}
+                survivor["properties"] = survivor_props
+            for member in members:
+                member_name = str(member.get("name", "")).strip()
+                if not member_name or member_name == survivor_name:
+                    continue
+                name_redirect[member_name] = survivor_name
+                # 被并节点独有的属性并入存活节点（不覆盖已有值），避免"合并丢属性"
+                for key, value in (member.get("properties") or {}).items():
+                    if str(value or "").strip() and not str(survivor_props.get(key) or "").strip():
+                        survivor_props[key] = value
+                # 被并的名字记为别名，evidence_json.aliases 会落到资产库，
+                # 审核页显示"已合并：AMI"可追溯
+                merge_aliases.setdefault((survivor_label, survivor_name), []).extend(
+                    [member_name, *[str(x) for x in (member.get("merged_aliases") or [])]]
+                )
+        for info_key, aliases in merge_aliases.items():
+            info = entity_info.setdefault(info_key, {})
+            existing = [str(x) for x in (info.get("merged_aliases") or [])]
+            info["merged_aliases"] = list(dict.fromkeys(existing + aliases))
+        if name_redirect:
+            logger.info(
+                "graph same-code merge: %d node(s) folded -> %s",
+                len(name_redirect), name_redirect,
+            )
+            for rel in parsed.get("relationships") or []:
+                start = str(rel.get("start", "")).strip()
+                end = str(rel.get("end", "")).strip()
+                rel["start"] = self._resolve_name_redirect(start, name_redirect)
+                rel["end"] = self._resolve_name_redirect(end, name_redirect)
+
+        # ── 字典归名：节点名收敛到标准词典名（挂码之后、关系评分之前）──
+        # 同码归并只保证"同一个码一个节点"，存活节点用的仍是字面名
+        # （STEMI / 溶栓治疗 / 替格瑞洛）。这里统一改成字典标准名，让图谱
+        # 展示、按名查询、业务同步都落到标准词上；原名进 merged_aliases。
+        try:
+            canonical_renames = self._canonicalize_dict_names(
+                parsed_nodes, dict_matches, entity_info, name_redirect, name_label,
+            )
+            if canonical_renames:
+                logger.info(
+                    "dict canonical names: %d node(s) -> %s",
+                    len(canonical_renames), dict(canonical_renames),
+                )
+                for rel in parsed.get("relationships") or []:
+                    start = str(rel.get("start", "")).strip()
+                    end = str(rel.get("end", "")).strip()
+                    rel["start"] = self._resolve_name_redirect(start, name_redirect)
+                    rel["end"] = self._resolve_name_redirect(end, name_redirect)
+        except Exception as exc:  # 归名是增强，失败不应该丢掉整份抽取
+            logger.warning("dict canonical naming skipped (non-fatal): %s", exc)
+
+        # 归名会造成新的跨标签同名（AMI(Disease) → 急性心肌梗死，撞上
+        # Complication 里同名的节点）：再折一次，保证同名唯一，并刷新
+        # name_label —— 关系方向判定按名字取类别，不刷新会拿旧类别。
+        parsed_nodes = self._fold_same_name_nodes(parsed_nodes)
+        for node in parsed_nodes:
+            node_name = str(node.get("name", "")).strip()
+            if node_name:
+                name_label[node_name] = str(node.get("label", ""))
 
         # Pass 1: score relations first so node topology counts only include
         # relations that actually survive the relation gate. Endpoint ids are
@@ -4624,7 +5564,11 @@ class KnowledgeCenterService:
             # 方向错配（端点类型与模板对不上）的关系不得 active：
             # 它们是“降压药被误归 Disease”这类结构错误的直接产物
             direction_ok = "direction_mismatch" not in rel_flags
-            provisional_active = rel_q >= min_rel_q and direction_ok
+            type_ok = (not rel_codes) or rel_type in rel_codes
+            # 状态只由结构是否合法决定（类型在模板内 + 方向对）；分数
+            # 里那 0.4 的原文引句只用于排序/打标。之前用分数当门槛，
+            # 会把"合规但没写引句"的关系误杀，而引句缺失并不改变关系成不成立。
+            provisional_active = bool(rel_type) and direction_ok and type_ok
             if provisional_active:
                 if start_name:
                     rel_counts[start_name] = rel_counts.get(start_name, 0) + 1
@@ -4697,62 +5641,21 @@ class KnowledgeCenterService:
                 return entry
             return {**entry, "start": s, "end": e, "quote": expanded[:200]}
 
-        # ── 同码归并 ────────────────────────────────────────────────
-        # 同一个字典码 = 业务字典认定了是同一个实体（AMI 与 急性心肌梗死 都
-        # 命中 I21.900）。识别按字面会各建一个节点，这里按码并成一个：保留
-        # 证据/属性更全、名称更规范的那个，其余名字记为别名，关系端点重定向。
-        # 明确不做：不同码的上下位（心肌梗死 I21.900x011 ≠ 急性心肌梗死
-        # I21.900）——码不同就不合并，亚型知识不会挂到泛称上。
-        code_members: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for node in parsed_nodes:
-            node_name = str(node.get("name", "")).strip()
-            if not node_name:
-                continue
-            match = dict_matches.get(f"{str(node.get('label', ''))}|{node_name}")
-            if match is None or not match.term_code:
-                continue
-            code_members.setdefault((match.dict_code, match.term_code), []).append(node)
-
-        _MERGE_LABEL_RANK = {
-            "Disease": 0, "StandardDiagnosis": 0, "Complication": 1, "Symptom": 2,
-            "Drug": 3, "Treatment": 4, "TREATMENT_PALN": 4, "Check": 5,
-            "LabCheck": 6, "Operation": 7, "VITAL_SIGNS": 8, "Alias": 9,
-        }
-
-        def _survivor_key(node: dict[str, Any]) -> tuple[int, int, int, int]:
-            name = str(node.get("name", ""))
-            props = node.get("properties") or {}
-            info = entity_info.get((str(node.get("label", "")), name)) or {}
-            return (
-                _MERGE_LABEL_RANK.get(str(node.get("label", "")), 9),
-                -sum(1 for v in props.values() if str(v or "").strip()),
-                -len(str(info.get("evidence") or "")),
-                -len(name),
-            )
-
-        name_redirect: dict[str, str] = {}
-        for members in code_members.values():
-            if len(members) < 2:
-                continue
-            survivor = sorted(members, key=_survivor_key)[0]
-            survivor_name = str(survivor.get("name", "")).strip()
-            for member in members:
-                member_name = str(member.get("name", "")).strip()
-                if member_name and member_name != survivor_name:
-                    name_redirect[member_name] = survivor_name
-        if name_redirect:
-            logger.info(
-                "graph same-code merge: %d node(s) folded -> %s",
-                len(name_redirect), name_redirect,
-            )
-            for rel in parsed.get("relationships") or []:
-                start = str(rel.get("start", "")).strip()
-                end = str(rel.get("end", "")).strip()
-                rel["start"] = name_redirect.get(start, rel.get("start"))
-                rel["end"] = name_redirect.get(end, rel.get("end"))
+        # 改名/归并先同步到已落库的行，避免重抽时"新名字插一行、旧名字留一行"
+        try:
+            moved, dropped = self._reconcile_renamed_graph(doc_id, name_redirect)
+            if moved or dropped:
+                logger.info(
+                    "graph rename reconcile: renamed=%d duplicate_dropped=%d", moved, dropped)
+        except Exception as exc:  # 历史数据异常不应该阻断本次抽取
+            logger.warning("graph rename reconcile skipped (non-fatal): %s", exc)
 
         with self.db.connect() as conn:
             node_status_map: dict[str, str] = {}
+            # 依据边属性提升用：依据节点上已经抽到 direction/polarity/依据原文/出处，
+            # 落边时复制到边属性，供同步侧输出 CDSS recommendBasis 读取的平铺键。
+            node_props_by_name: dict[str, dict[str, Any]] = {}
+            node_section_by_name: dict[str, str] = {}
             for n in parsed_nodes:
                 label = str(n.get("label", ""))
                 name = str(n.get("name", ""))
@@ -4799,9 +5702,13 @@ class KnowledgeCenterService:
                     label, props, expected_map,
                     has_code=bool(dict_term_code or str(props.get("code") or "").strip()),
                     has_evidence=bool(mention_quote),
+                    codable=self._dict_codable_label(label),
                     min_score=min_node_q,
                     reject_score=reject_node_q,
                 )
+                if dm is not None and getattr(dm, "conflict", False):
+                    # 同一写法命中多个标准码：没有自动挂码，显式标记待人工确认
+                    quality_flags.append("dict_conflict")
 
                 # 入图状态：未知类/空壳/孤立别名直接拒；其余先 pending，
                 # 关系落库后按“主干有出边、叶子挂主干”统一激活。
@@ -4812,7 +5719,13 @@ class KnowledgeCenterService:
                     and not props_filled
                     and node_rel_count == 0
                 )
-                if bool(expected_map) and label not in expected_map:
+                if self._looks_like_measurement(name):
+                    # 名字里带阈值+单位（"血肌酐水平>265 μmol/L"）不是实体，是一条判断条件。
+                    # 这类节点进图谱只会变成谁也查不到的怪节点。
+                    status = "rejected"
+                    if "invalid_entity_name" not in quality_flags:
+                        quality_flags.append("invalid_entity_name")
+                elif bool(expected_map) and label not in expected_map:
                     status = "rejected"
                     if "unknown_type" not in quality_flags:
                         quality_flags.append("unknown_type")
@@ -4904,6 +5817,8 @@ class KnowledgeCenterService:
                     )
                 node_map[name] = nid
                 node_status_map[name] = status
+                node_props_by_name[name] = dict(props)
+                node_section_by_name[name] = source_section
                 nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": dict_term_code,
                               "properties": props, "status": status,
                               "quality_score": quality_score, "quality_flags": quality_flags,
@@ -4929,16 +5844,95 @@ class KnowledgeCenterService:
                     and node_status_map.get(end_name) != "rejected"
                 )
                 rel_evidence = str(r.get("evidence") or "").strip()
+                # 依据边属性提升：模型把方向/极性写在**依据节点**上，而同步侧
+                # `_rel_properties` 读的是**边属性**。不提升就会出现"节点有
+                # polarity=POS、边上什么都没有"，CDSS 按 direction 过滤时全丢。
+                rel_props = dict(r.get("properties") or {})
+                basis_key = basis_edge_prop.get(rel_type)
+                if basis_key:
+                    target_props = node_props_by_name.get(end_name) or {}
+                    for key in (basis_key, "evidence_text", "source_name"):
+                        value = str(target_props.get(key) or "").strip()
+                        if value and not str(rel_props.get(key) or "").strip():
+                            rel_props[key] = value
+                    if rel_evidence and not str(rel_props.get("evidence_text") or "").strip():
+                        rel_props["evidence_text"] = rel_evidence
+                    if not str(rel_props.get("source_name") or "").strip():
+                        rel_props["source_name"] = node_section_by_name.get(end_name) or ""
+                    # role/strength：业务侧按 role 区分诊断依据与监测指标（演示批
+                    # 已有 DIAGNOSTIC/SUPPORT 两档、strength 0.75~0.95）。重定向
+                    # 产生的 MONITOR 已在 _repoint_basis_start 里写好，不覆盖。
+                    role = str(rel_props.get("role") or "").strip().upper() or self._classify_basis_role(end_name)
+                    rel_props["role"] = role
+                    if not str(rel_props.get("strength") or "").strip():
+                        rel_props["strength"] = {"DIAGNOSTIC": 0.9, "MONITOR": 0.75}.get(role, 0.8)
                 if endpoints_ok:
-                    # 结构分（≤0.6）在 pass 1 已算；这里只补"有没有原文引句"
-                    # 那 0.4。没有引句就停在 0.6 并打标，不靠补偿分凑满。
-                    if rel_evidence:
-                        rel_q = round(min(1.0, rel_q + 0.4), 3)
-                    elif "no_relation_evidence" not in rel_flags:
+                    # 结构分（≤0.35）在 pass 1 已算；这里补端点存在 0.25
+                    # 与原文引句 0.4。没有引句就停在 0.6 并打标。
+                    rel_q = round(
+                        min(1.0, rel_q + 0.25 + (0.4 if rel_evidence else 0.0)), 3
+                    )
+                    if not rel_evidence and "no_relation_evidence" not in rel_flags:
                         rel_flags.append("no_relation_evidence")
                     if "endpoint_missing" in rel_flags:
                         rel_flags.remove("endpoint_missing")
                     rel_status = "active" if item["provisional_active"] else "rejected"
+                    # 依据专项闸（2026-11）：业务侧按 direction/polarity 过滤依据边
+                    # （recommendBasis 的 WHERE），没有方向的依据边同步出去只会被
+                    # 当成"无方向依据"误用。医疗数据宁可少一条，不能错一条 ——
+                    # 缺方向/极性、或出处未逐字命中原文的，落 pending 等人工，
+                    # 而不是 active 直接进业务库。
+                    if rel_status == "active" and str(rel_type) in basis_edge_prop:
+                        gate_flags: list[str] = []
+                        if not str(rel_props.get(basis_edge_prop[str(rel_type)]) or "").strip():
+                            gate_flags.append("basis_no_direction")
+                        quote_for_check = str(rel_props.get("evidence_text") or rel_evidence or "").strip()
+                        if not quote_for_check:
+                            gate_flags.append("basis_no_evidence")
+                        elif span_aligner is not None and _evidence_entry(quote_for_check) is None:
+                            gate_flags.append("basis_evidence_unaligned")
+                        # 证据成立性：支撑该依据的原句必须能落到这个疾病上。
+                        # 注意上下文取**原文所在整段**（章节标题+全文），不能只看引句——
+                        # 模型常只抄从句（"心电图表现PR段压低…"），主语在前一句里；
+                        # 只看引句会把正确边误杀（实测一次误杀 10 条）。
+                        if quote_for_check:
+                            context = quote_for_check
+                            span = None if span_aligner is None else _evidence_entry(quote_for_check)
+                            if span is not None:
+                                try:
+                                    chunk = span_aligner.chunk_at(span["chunk_index"]) or {}
+                                    context = (
+                                        f"{chunk.get('section_title') or ''}"
+                                        f"{chunk.get('content') or ''}"
+                                    ) or quote_for_check
+                                except Exception:
+                                    context = quote_for_check
+                            names = {start_name}
+                            for alias in (node_props_by_name.get(start_name) or {}).get("aliases") or []:
+                                if str(alias).strip():
+                                    names.add(str(alias).strip())
+                            if not any(n and n in context for n in names):
+                                gate_flags.append("basis_evidence_mismatch")
+                            # 否定/干扰判定只看**模型引用的那一句**，不能看整段：
+                            # 临床指南每段都有"排除/鉴别/禁忌"，按段判定会全灭（实测 22/26 被拦）。
+                            if self._BASIS_NEGATION_RE.search(quote_for_check):
+                                gate_flags.append("basis_negation_context")
+                            # 方向与原文符号矛盾：原文是上限条件（≤/<）却说"升高"，
+                            # 或原文是下限（≥/>）却说"降低"。实测 `肾功能不全→血钾`
+                            # 引的是"血钾≤5.0 mmol/L"（用药条件），方向被抽成 HIGH。
+                            direction_value = str(
+                                rel_props.get(basis_edge_prop[str(rel_type)]) or ""
+                            ).strip().upper()
+                            if direction_value == "HIGH" and re.search(r"[≤<]", quote_for_check):
+                                gate_flags.append("basis_direction_contradicts_quote")
+                            elif direction_value == "LOW" and re.search(r"[≥>]", quote_for_check):
+                                gate_flags.append("basis_direction_contradicts_quote")
+                        if gate_flags:
+                            rel_status = "pending"
+                            for flag in gate_flags:
+                                if flag not in rel_flags:
+                                    rel_flags.append(flag)
+
                 else:
                     # 端点缺失或已被拒：关系拒绝，重抽时重新生成评估
                     if "endpoint_missing" not in rel_flags:
@@ -4965,7 +5959,7 @@ class KnowledgeCenterService:
                         "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
                         "relation_name = ?, properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
                         "evidence_json = ?, confidence = ?, updated_at = ? WHERE id = ?",
-                        (start_id, end_id, rel_cn_name, self.db.json_dumps(r.get("properties", {})),
+                        (start_id, end_id, rel_cn_name, self.db.json_dumps(rel_props),
                          rel_status, rel_q, self.db.json_dumps(rel_flags),
                          rel_evidence_json, rel_confidence, now, rid),
                     )
@@ -4977,13 +5971,13 @@ class KnowledgeCenterService:
                         "evidence_json, confidence, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_cn_name,
-                         self.db.json_dumps(r.get("properties", {})), rel_status, rel_q, self.db.json_dumps(rel_flags),
+                         self.db.json_dumps(rel_props), rel_status, rel_q, self.db.json_dumps(rel_flags),
                          rel_evidence_json, rel_confidence, now, now),
                     )
                 relationships.append({
                     "id": rid, "doc_id": doc_id, "start_node_id": start_id, "start_node_name": start_name,
                     "end_node_id": end_id, "end_node_name": end_name,
-                    "relation_type": rel_type, "relation_name": rel_cn_name, "properties": r.get("properties", {}),
+                    "relation_type": rel_type, "relation_name": rel_cn_name, "properties": rel_props,
                     "status": rel_status, "quality_score": rel_q, "quality_flags": rel_flags,
                 })
 
@@ -5005,6 +5999,68 @@ class KnowledgeCenterService:
             for n in nodes:
                 if n["status"] != "rejected":
                     n["status"] = "active" if n["id"] in attached else "pending"
+
+            # ── 疾病模板专属规则（2026-11 产品决策）─────────────────────
+            # ── 未挂接 = 删除（2026-11 产品决策，取代上一版"只拒疾病"）───────
+            # 判据统一：CDSS 的查询永远是"疾病 → X"，一个节点只要挂不到任何
+            # 已入图疾病上，**没有任何查询路径能到达它** —— 不管它是疾病本身
+            # 还是药品/检验/症状，留着都只是占空间、误导审核（"100% 可信但
+            # 未挂接"这种自相矛盾的展示就是这么来的）。
+            # 所以：判定不过的节点与关系一律并入 rejected，由下面的 purge 清掉。
+            # 代价已知：原文"不推荐用比伐芦定"这类信息会丢，因为模板没有"禁忌"
+            # 这种边能表达它 —— 那是模板要补的事，不是留孤儿节点的理由。
+            detached_nodes = [n for n in nodes if n["status"] == "pending"]
+            if detached_nodes:
+                detached_names = {str(n["name"]) for n in detached_nodes}
+                conn.executemany(
+                    "UPDATE kg_nodes SET status = 'rejected', updated_at = ? WHERE id = ?",
+                    [(now, n["id"]) for n in detached_nodes],
+                )
+                conn.executemany(
+                    "UPDATE kg_relationships SET status = 'rejected', updated_at = ? "
+                    "WHERE doc_id = ? AND (start_node_name = ? OR end_node_name = ?)",
+                    [(now, doc_id, name, name) for name in detached_names],
+                )
+                for node in detached_nodes:
+                    node["status"] = "rejected"
+                    if "unattached" not in node["quality_flags"]:
+                        node["quality_flags"].append("unattached")
+                for rel in relationships:
+                    if rel["status"] == "pending":
+                        rel["status"] = "rejected"
+                        if "unattached" not in rel["quality_flags"]:
+                            rel["quality_flags"].append("unattached")
+                logger.info(
+                    "detached purge: rejected %d unattached node(s) (root=%s)",
+                    len(detached_nodes), "Disease" in root_classes,
+                )
+
+
+        # 同名异类旧行清理：归名/同名折叠只在内存里合并，上一轮落库的行
+        # （如 AMI 改名后与上一轮的 Complication 急性心肌梗死 同名）会留下来，
+        # 因为 upsert 键是 (label, name)。这里只删"名字在本次图里、但
+        # (label, name) 不在本次图里"的行——不碰本次没抽到的其它数据。
+        try:
+            keep_pairs = {(str(n["label"]), str(n["name"])) for n in nodes}
+            keep_names = {name for _, name in keep_pairs}
+            with self.db.connect() as conn:
+                stale_ids = [
+                    row["id"]
+                    for row in conn.execute(
+                        "SELECT id, label, name FROM kg_nodes WHERE doc_id = ?", (doc_id,))
+                    if str(row["name"]) in keep_names
+                    and (str(row["label"]), str(row["name"])) not in keep_pairs
+                ]
+                for stale_id in stale_ids:
+                    conn.execute(
+                        "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?",
+                        (stale_id, stale_id),
+                    )
+                    conn.execute("DELETE FROM kg_nodes WHERE id = ?", (stale_id,))
+            if stale_ids:
+                logger.info("graph stale duplicate purge: %d row(s)", len(stale_ids))
+        except Exception as exc:  # 清理失败不影响本次结果，下轮重抽会再试
+            logger.warning("graph stale duplicate purge skipped (non-fatal): %s", exc)
 
         # Physical purge: drop only outright rejects. `pending`（前端“未挂接”）
         # 是数据保留态——资产库展示 active+pending，人工补一条关系或修改
@@ -5559,6 +6615,7 @@ class KnowledgeCenterService:
                 new_label, curr_props, expected_map,
                 has_code=has_code,
                 has_evidence=has_evidence,
+                codable=self._dict_codable_label(new_label),
                 min_score=float(self._get_config("graph_min_node_quality", 0.6)),
                 reject_score=float(self._get_config("graph_reject_node_quality", 0.3)),
             )
@@ -5584,8 +6641,15 @@ class KnowledgeCenterService:
             # 改标签可能改变主干归属（叶子↔主干）：按挂靠规则重算本文件状态。
             # 人工显式指定 status 时不覆盖。
             if status is None:
-                self._refresh_graph_attachment(row["doc_id"], conn)
-            updated_row = dict(conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (node_id,)).fetchone())
+                self._refresh_graph_attachment(row["doc_id"], conn, keep_ids={node_id})
+            updated_row = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (node_id,)).fetchone()
+            if updated_row is None:
+                # 本次编辑让节点失去唯一挂接 → 已按"未挂接即删除"策略删掉。
+                # 这里必须显式报错，不能返回空（否则调用方拿到 None 会崩在更远的地方）。
+                raise KeyError(
+                    "该节点在本次修改后不再挂接到任何已入图疾病，已按策略删除"
+                )
+            updated_row = dict(updated_row)
             updated_row["properties"] = self.db.json_loads(updated_row.pop("properties_json"), {})
             return updated_row
 
@@ -5661,8 +6725,6 @@ class KnowledgeCenterService:
             sections = [dict(row) for row in conn.execute("SELECT * FROM knowledge_sections ORDER BY sort_no LIMIT ? OFFSET ?", (page_size * 3, offset)).fetchall()]
             active_nodes = [dict(row) for row in conn.execute(f"SELECT * FROM kg_nodes WHERE status = 'active' ORDER BY {self.NODE_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             active_rels = [dict(row) for row in conn.execute(f"SELECT * FROM kg_relationships WHERE status = 'active' ORDER BY {self.REL_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
-            pending_nodes = [dict(row) for row in conn.execute(f"SELECT * FROM kg_nodes WHERE status = 'pending' ORDER BY {self.NODE_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
-            pending_rels = [dict(row) for row in conn.execute(f"SELECT * FROM kg_relationships WHERE status = 'pending' ORDER BY {self.REL_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             
             try:
                 conn.execute(
@@ -5693,28 +6755,26 @@ class KnowledgeCenterService:
             item["content"] = content
             item["is_synced"] = (item["id"], "knowledge") in sync_log_map or (item["id"], "knowledge_item") in sync_log_map
             item["synced_at"] = sync_log_map.get((item["id"], "knowledge")) or sync_log_map.get((item["id"], "knowledge_item"))
-        for node in (*active_nodes, *pending_nodes):
+        for node in active_nodes:
             node["properties"] = self.db.json_loads(node.pop("properties_json"), {})
             # 分项明细：前端展示“身份/内容/证据”三段分，不再猜公式
             node["score_detail"] = self.db.json_loads(node.pop("score_detail_json", "{}"), {}) or {}
             node["is_synced"] = (node["id"], "kg_node") in sync_log_map
             node["synced_at"] = sync_log_map.get((node["id"], "kg_node"))
-        for rel in (*active_rels, *pending_rels):
+        for rel in active_rels:
             rel["properties"] = self.db.json_loads(rel.pop("properties_json"), {})
             rel["is_synced"] = (rel["id"], "kg_relationship") in sync_log_map
             rel["synced_at"] = sync_log_map.get((rel["id"], "kg_relationship"))
 
         synced_knowledge_count = sum(1 for item in knowledge_items if item.get("is_synced"))
-        synced_nodes_count = sum(1 for node in (*active_nodes, *pending_nodes) if node.get("is_synced"))
-        synced_rels_count = sum(1 for rel in (*active_rels, *pending_rels) if rel.get("is_synced"))
+        synced_nodes_count = sum(1 for node in active_nodes if node.get("is_synced"))
+        synced_rels_count = sum(1 for rel in active_rels if rel.get("is_synced"))
 
         return {
             "knowledge_items": knowledge_items,
             "knowledge_sections": sections,
             "kg_nodes": active_nodes,
             "kg_relationships": active_rels,
-            "kg_pending_nodes": pending_nodes,
-            "kg_pending_relationships": pending_rels,
             "merged_knowledge_items": self.list_merged(page=page, page_size=page_size),
             "sync_stats": {
                 "synced_knowledge_count": synced_knowledge_count,

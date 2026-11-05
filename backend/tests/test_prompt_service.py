@@ -41,8 +41,10 @@ class GraphTypeRulesTest(unittest.TestCase):
         )
         system, _ = self.service.build_graph_multi_class_identify_prompt(classes, "文档片段")
         self.assertIn("只能归 Drug", system)
-        self.assertIn("检查项目只能归 Check", system)
-        self.assertIn("检验项目只能归 LabCheck", system)
+        # 2026-11 规则改成带例子的长句（"检查方法/项目（如心电图…）只能归 Check"）。
+        # 断言只锁类码、不锁措辞 —— 改文案不该让测试红。
+        self.assertIn("只能归 Check", system)
+        self.assertIn("只能归 LabCheck", system)
         for absent in ("Medication", "ExamItem", "LabItem"):
             self.assertNotIn(absent, system, f"规则不应提及模板外的类码 {absent}")
 
@@ -53,8 +55,8 @@ class GraphTypeRulesTest(unittest.TestCase):
         )
         system, _ = self.service.build_graph_multi_class_identify_prompt(classes, "文档片段")
         self.assertIn("只能归 Medication", system)
-        self.assertIn("检查项目只能归 ExamItem", system)
-        self.assertIn("检验项目只能归 LabItem", system)
+        self.assertIn("只能归 ExamItem", system)
+        self.assertIn("只能归 LabItem", system)
 
     def test_rules_omit_absent_classes(self):
         system, _ = self.service.build_graph_multi_class_identify_prompt(
