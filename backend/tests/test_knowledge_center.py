@@ -226,13 +226,14 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
         return settings
 
     async def test_generated_nodes_ordered_by_review_priority(self):
-        """审核队列排序：可疑项优先（未知类型 > 空属性 > 孤立节点 > 正常）。"""
+        """审核队列排序：可疑项优先（未知类型 > 孤立别名 > 空属性 > 缺证据 > 正常）。"""
         with tempfile.TemporaryDirectory() as tmp:
             service, db = self.make_service_impl(tmp)
             rows = [
-                ("n_normal", '["connected_by_relation"]', 0.90),
-                ("n_isolated", '["isolated_disease_node"]', 0.50),
+                ("n_normal", '["name_only_class"]', 0.90),
+                ("n_noev", '["no_evidence"]', 0.50),
                 ("n_empty", '["props_empty"]', 0.40),
+                ("n_alias", '["orphan_alias"]', 0.70),
                 ("n_unknown", '["unknown_type"]', 0.80),
             ]
             with db.connect() as conn:
@@ -246,7 +247,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
                     )
             generated = service.list_generated(page=1, page_size=10)
             order = [n["id"] for n in generated["kg_nodes"]]
-            self.assertEqual(order, ["n_unknown", "n_empty", "n_isolated", "n_normal"])
+            self.assertEqual(order, ["n_unknown", "n_alias", "n_empty", "n_noev", "n_normal"])
 
     async def test_pending_nodes_also_use_review_priority(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -753,7 +754,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             doc_id = self.seed_document(db)
             gt = service.save_template("g", "graph", {"node_classes": [{"classCode": "Disease", "className": "疾病"}, {"classCode": "Drug", "className": "药品"}], "relation_templates": [{"sourceClassCode": "Disease", "targetClassCode": "Drug", "relationCode": "RECOMMEND_DRUG", "relationName": "推荐用药"}]})
             await service.extract_document(doc_id=doc_id, knowledge_template_id=None, graph_template_id=gt["id"], knowledge_type="9999")
-            await service.approve_pending_graph(doc_id)
+            # 新模型：Disease 有出边、Drug 挂主干，抽取完即入图，无需人工审批
             data = service.list_generated()
             self.assertGreaterEqual(len(data["kg_nodes"]), 2)
             self.assertGreaterEqual(len(data["kg_relationships"]), 1)
@@ -765,20 +766,22 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["deleted_kg_nodes"], 1)
             self.assertGreater(result["deleted_kg_relationships"], 0)
             after = service.list_generated()
-            self.assertEqual(len(after["kg_nodes"]), len(data["kg_nodes"]) - 1)
+            # 删掉一端会带走那条边：幸存节点若因此失去唯一挂靠，会退回未挂接，
+            # 仍留在库里（active + pending 合计少 1）。
+            remaining = after["kg_nodes"] + after["kg_pending_nodes"]
+            self.assertEqual(len(remaining), len(data["kg_nodes"]) - 1)
             self.assertEqual(len(after["kg_relationships"]), rels_before - result["deleted_kg_relationships"])
 
     async def test_delete_document_cascade_clears_all_artefacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, db = self.make_service_impl(tmp)
             install_fake_llm(service, knowledge_response=KNOWLEDGE_LLM_SINGLE, graph_response=GRAPH_LLM_SINGLE, entity_names=["糖尿病"])
-            # 本用例验证级联删除：关闭低分物理清除，让待审节点留在库里走审批流
+            # 本用例验证级联删除：关闭低分物理清除，让未挂接节点留在库里斯
             service.settings.graph_purge_low_score = False
             doc_id = self.seed_document(db)
             kt = service.save_template("k", "knowledge", {"comment": "x", "properties": [], "catalog": [{"id": "summary", "label": "概述"}], "content": {}})
             gt = service.save_template("g", "graph", {"node_classes": [{"classCode": "Disease", "className": "疾病"}], "relation_templates": []})
             await service.extract_document(doc_id=doc_id, knowledge_template_id=kt["id"], graph_template_id=gt["id"], knowledge_type="1")
-            await service.approve_pending_graph(doc_id)
 
             stats = service.delete_document_cascade(doc_id)
 
@@ -788,6 +791,7 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             after = service.list_generated()
             self.assertEqual(after["knowledge_items"], [])
             self.assertEqual(after["kg_nodes"], [])
+            self.assertEqual(after["kg_pending_nodes"], [])
             self.assertEqual(after["kg_relationships"], [])
 
     async def test_update_knowledge_item(self):
@@ -826,7 +830,6 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
                 "relation_templates": [{"sourceClassCode": "Disease", "targetClassCode": "Drug", "relationCode": "RECOMMEND_DRUG", "relationName": "推荐用药"}]
             })
             await service.extract_document(doc_id=doc_id, knowledge_template_id=None, graph_template_id=gt["id"], knowledge_type="9999")
-            await service.approve_pending_graph(doc_id)
 
             data = service.list_generated()
             node_dm = next(n for n in data["kg_nodes"] if n["name"] == "糖尿病")

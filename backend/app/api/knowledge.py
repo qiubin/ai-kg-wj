@@ -9,7 +9,6 @@ from app.schemas.knowledge import (
     ExtractResponse,
     GeneratedDataResponse,
     GraphMergeRequest,
-    GraphReviewRequest,
     GraphSyncRequest,
     GraphSyncResponse,
     JobOut,
@@ -126,19 +125,6 @@ def generated(
     service: KnowledgeCenterService = Depends(get_knowledge_center_service),
 ):
     return service.list_generated(page=page, page_size=page_size)
-
-
-@router.post("/graph/approve")
-async def approve_graph(payload: GraphReviewRequest, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):
-    try:
-        return await service.approve_pending_graph(payload.doc_id, payload.node_ids)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@router.post("/graph/reject")
-def reject_graph(payload: GraphReviewRequest, service: KnowledgeCenterService = Depends(get_knowledge_center_service)):
-    return service.reject_pending_graph(payload.doc_id, payload.node_ids)
 
 
 @router.post("/graph/merge")

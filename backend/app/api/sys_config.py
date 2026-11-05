@@ -68,7 +68,6 @@ _LLM_KEYS = [
     "graph_min_node_quality",
     "graph_reject_node_quality",
     "graph_min_relation_quality",
-    "graph_allow_orphan_nodes",
     "graph_purge_low_score",
     "graph_relation_candidates_enabled",
     "graph_relation_candidate_max",

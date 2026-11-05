@@ -140,7 +140,8 @@ class GraphPurgeTest(unittest.TestCase):
             self.assertEqual(by_name["糖尿病"]["status"], "active")
             # 口干：空属性但被类型合规关系连接 → 端点保留为 active
             self.assertEqual(by_name["口干"]["status"], "active")
-            self.assertIn("connected_by_relation", by_name["口干"]["quality_flags"])
+            # 入图不等于高分：空属性/无证据的端点分很低，但挂着就能入图
+            self.assertIn("no_evidence", by_name["口干"]["quality_flags"])
             self.assertEqual(rels[0]["status"], "active")
 
             with service.db.connect() as conn:

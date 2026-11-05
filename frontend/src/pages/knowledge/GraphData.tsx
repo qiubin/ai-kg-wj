@@ -1,6 +1,4 @@
 import {
-  CheckOutlined,
-  CloseOutlined,
   CloudUploadOutlined,
   DeleteOutlined,
   ExclamationCircleOutlined,
@@ -40,14 +38,12 @@ import {
 } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import {
-  approveGraph,
   createKgRelationship,
   deleteKgNode,
   deleteKgRelationship,
   getGeneratedKnowledge,
   listKnowledgeTemplates,
   mergeGraphNodes,
-  rejectGraph,
   syncGraphToBusiness,
   updateKgNode,
   updateKgRelationship,
@@ -129,13 +125,19 @@ const getCatColor = (cat: string) => {
 
 const formatTime = (v?: string) => (v ? String(v).replace('T', ' ').slice(0, 19) : '—');
 
-// 质量标记 -> 可读文案（L1 自动门禁产出的可疑原因）
+// 质量标记 -> 可读文案（后端抽取期产出的可疑原因；分低不等于不合格，
+// 只表示“这几项没拿到”）
 const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
-  props_empty: '模板声明属性全部为空',
+  no_code: '没有标准编码',
+  no_evidence: '没有原文出处（AI 归纳，非照抄）',
+  props_empty: '模板必填属性全部为空',
   low_fill: '属性填充率过低',
-  label_not_in_template: '实体类别不在图谱模板声明中',
+  name_only_class: '该类模板只声明名称/编码，内容维度不适用',
   unknown_type: '实体类别不在图谱模板声明中',
-  isolated_disease_node: '孤立疾病实体（无图谱关联关系）',
+  empty_shell: '空壳：无编码、无出处、无属性、无关系',
+  orphan_alias: '孤立别名（别名必须挂在实体上）',
+  weak_quality: '抽取可信度很低',
+  low_quality: '抽取可信度偏低',
 };
 
 /** 审核优先级：数值越小越可疑（与后端 list_generated 的排序口径一致）。 */
@@ -143,10 +145,12 @@ function riskRank(row: { quality_flags?: unknown }): number {
   const raw = typeof row.quality_flags === 'string'
     ? row.quality_flags
     : JSON.stringify(row.quality_flags ?? []);
-  if (raw.includes('unknown_type') || raw.includes('label_not_in_template')) return 0;
-  if (raw.includes('props_empty')) return 1;
-  if (raw.includes('isolated_disease_node')) return 2;
-  return 3;
+  if (raw.includes('unknown_type')) return 0;
+  if (raw.includes('orphan_alias')) return 1;
+  if (raw.includes('props_empty')) return 2;
+  if (raw.includes('no_evidence')) return 3;
+  if (raw.includes('no_code')) return 4;
+  return 5;
 }
 
 function CatPill({ value, labelMap }: { value: string; labelMap?: Record<string, string> }) {
@@ -239,7 +243,6 @@ export function GraphData() {
   const [bizSyncing, setBizSyncing] = useState(false);
   const [bizSyncResult, setBizSyncResult] = useState<GraphSyncResult | null>(null);
   const [syncStats, setSyncStats] = useState<{ synced_nodes_count?: number; synced_relationships_count?: number }>({});
-  const [reviewing, setReviewing] = useState(false);
 
   async function fetchData() {
     setLoading(true);
@@ -330,27 +333,6 @@ export function GraphData() {
     }));
   }, [templates, allNodes, labelToNameMap]);
 
-  // Expected properties mapped by class label / code from graph templates
-  const expectedPropsMap = useMemo(() => {
-    const map: Record<string, string[]> = {};
-    templates.forEach(t => {
-      const payload = (t.payload || {}) as any;
-      const nodeClasses = payload.node_classes || payload.nodeClasses || [];
-      if (Array.isArray(nodeClasses)) {
-        nodeClasses.forEach((nc: any) => {
-          const code = nc.classCode || nc.class_code || nc.code || nc.label;
-          if (code) {
-            const props = (nc.properties || []).map((p: any) => p.code || p.id || p.name).filter(Boolean);
-            map[code] = props;
-            if (nc.className) map[nc.className] = props;
-            if (nc.name) map[nc.name] = props;
-          }
-        });
-      }
-    });
-    return map;
-  }, [templates]);
-
   // Combined relations map by node name (legacy: display-only fallbacks)
   const relationsByNodeName = useMemo(() => {
     const map: Record<string, any[]> = {};
@@ -374,11 +356,26 @@ export function GraphData() {
   }, [pendingRelations, relations]);
 
   // 质量分单一事实来源：后端 _graph_node_quality 落库时算好的存储分
-  // （0~1，与 status/flags 同源同阈值）。展示/排序/均值全部读它，不再
-  // 前端重算——旧重算系数与后端不一致（同一节点后端 0.5、界面 40%），
-  // 且列默认值 1.0 需在缺失时兜底。
+  // （0~1，身份/内容/证据加权；边数不参与）。展示/排序/均值全部读它。
   const storedScore = (node: { quality_score?: number } | null | undefined) =>
     Math.round((typeof node?.quality_score === 'number' ? node.quality_score : 1) * 100);
+
+  // 分项明细：后端 score_detail_json 原样返回（identity/content/evidence，
+  // content 为 null 表示该类模板没有必填属性、内容维度不适用）。旧数据
+  // 没有这列时返回 null，界面只显示总分，不猜公式。
+  const scoreDetail = (node: { score_detail?: unknown } | null | undefined) => {
+    const d = node?.score_detail;
+    if (!d || typeof d !== 'object') return null;
+    const detail = d as {
+      score?: number;
+      identity?: number;
+      content?: number | null;
+      evidence?: number;
+      content_expected?: number;
+      content_filled?: number;
+    };
+    return typeof detail.score === 'number' ? detail : null;
+  };
 
   const avgNodeCoverage = useMemo(() => {
     if (allNodes.length === 0) return 100;
@@ -503,45 +500,9 @@ export function GraphData() {
     }
   };
 
-  // ── 人工审核：pending -> active（通过）/ 删除（驳回）──
-  // 资产库是审核工作台：抽取结果先进待审核，人工确认后再同步业务库
-  // （sync-business/graph 只推 status='active'，所以审核是同步的前置动作）。
-  const pendingSelectedIds = useMemo(
-    () => allNodes.filter(n => selectedRowKeys.includes(n.id) && n.status === 'pending').map(n => n.id),
-    [allNodes, selectedRowKeys],
-  );
-
-  const runReview = async (approve: boolean) => {
-    const targets = allNodes.filter(n => selectedRowKeys.includes(n.id) && n.status === 'pending');
-    if (!targets.length) {
-      message.warning('请先勾选「待审核」状态的节点');
-      return;
-    }
-    const byDoc = new Map<string, string[]>();
-    targets.forEach(n => {
-      const docId = String(n.doc_id || '');
-      byDoc.set(docId, [...(byDoc.get(docId) || []), String(n.id)]);
-    });
-    setReviewing(true);
-    const key = 'kg_review';
-    message.loading({ content: approve ? '正在通过审核…' : '正在驳回…', key, duration: 0 });
-    let ok = 0;
-    try {
-      for (const [docId, ids] of byDoc) {
-        const res = approve ? await approveGraph(docId, ids) : await rejectGraph(docId, ids);
-        ok += Number((approve ? res?.approved_nodes : res?.deleted_nodes) ?? 0);
-      }
-      message.destroy(key);
-      message.success(approve ? `已通过 ${ok} 个节点（可同步业务库）` : `已驳回 ${ok} 个节点`);
-      setSelectedRowKeys([]);
-      await fetchData();
-    } catch (err: unknown) {
-      message.destroy(key);
-      message.error(`${approve ? '审核通过' : '驳回'}失败：${errorText(err)}`);
-    } finally {
-      setReviewing(false);
-    }
-  };
+  // ── 入图资格（后端 status）──
+  // 状态只有两态：active=已入图 / pending=未挂接（没连到主干）。
+  // 没有“通过/驳回”：未挂接节点补一条关系就自动并入图谱；清理用删除。
 
   // Sync execution
   const executeSync = async (nodeIds?: string[]) => {
@@ -693,8 +654,8 @@ export function GraphData() {
       width: 100,
       render: (_: any, r: any) => (
         r.status === 'pending' ? (
-          <Tooltip title="待人工审核：通过后才会进入同步队列">
-            <Tag color="warning" bordered={false} style={{ borderRadius: 99 }}>待审核</Tag>
+          <Tooltip title="未挂接：还没连到图谱的根（疾病/方案）。补一条「从疾病/方案指向本节点」的关系后自动入图并进入同步队列">
+            <Tag color="warning" bordered={false} style={{ borderRadius: 99 }}>未挂接</Tag>
           </Tooltip>
         ) : r.is_synced ? (
           <Tag color="blue" bordered={false} style={{ borderRadius: 99 }}>已同步</Tag>
@@ -839,67 +800,44 @@ export function GraphData() {
     },
     {
       title: (
-        <Tooltip title={<div style={{ fontSize: 12, lineHeight: 1.8 }}><div><b>质量分：这个节点的资料填得全不全？</b></div><div>只看「填没填」，不看「对不对」——对不对看左边的溯源列。</div><div>· 疾病节点：挂的关系条数占大头（0 条=不及格 / 1 条=50 分起步 / 2 条=满分 70），加上属性填充率（最多 30 分）</div><div>· 其他节点（症状/药品/检查等）：属性填了几个就算几分，填满 = 100%</div><div>分低 = 资料残缺，补属性或挂关系后会自动重算。</div></div>}>
-          <span>质量分 ℹ️</span>
+        <Tooltip title={<div style={{ fontSize: 12, lineHeight: 1.8 }}><div><b>质量分：这条抽取结果有多可信？</b></div><div>只看抽取时拿到了什么，<b>不看</b>有没有连上关系——挂没挂上看左边状态列。</div><div>· 身份 25：名称 15 + 标准编码 10</div><div>· 内容 15：模板必填属性的填充率（无必填属性的类按不适用处理）</div><div>· 证据 25：有没有原文出处引句</div><div>分低 = 抽得虚，建议点开审查核对；分数不影响是否入图。</div></div>}>
+          <span>抽取可信度 ℹ️</span>
         </Tooltip>
       ),
-      width: 115,
+      width: 130,
       sorter: (a: any, b: any) => storedScore(a) - storedScore(b),
       render: (_: any, r: any) => {
         const score = storedScore(r);
+        const detail = scoreDetail(r);
         const flags: string[] = Array.isArray(r.quality_flags)
           ? r.quality_flags
           : (() => { try { return JSON.parse(r.quality_flags || '[]'); } catch { return []; } })();
         const flagText = flags.map(f => GRAPH_QUALITY_FLAG_LABELS[f] || f).join('；');
-        const color = score >= 80 ? '#10B981' : score >= 50 ? '#F59E0B' : '#EF4444';
-        const bg = score >= 80 ? '#ECFDF5' : score >= 50 ? '#FFFBEB' : '#FEF2F2';
-        const border = score >= 80 ? '#A7F3D0' : score >= 50 ? '#FDE68A' : '#FECACA';
-
-        const expected = expectedPropsMap[r.label] || [];
-        const filled = expected.length > 0
-          ? expected.filter(k => String(r.properties?.[k] ?? '').trim()).length
-          : Object.values(r.properties || {}).filter(v => String(v ?? '').trim()).length;
-        const total = expected.length > 0 ? expected.length : Object.keys(r.properties || {}).length;
-
-        const isDisease = (r.label || '').trim().toLowerCase() === 'disease' || (r.label || '').trim() === '疾病';
-        const rels = relationsByNodeName[r.name] || [];
-        const relCount = rels.length;
-        // 无属性无关系（props_empty）：质量分为 0 只是噪音，如实标示
-        // 「无属性」而不是红色 0%。
-        if (flags.includes('props_empty') || (score === 0 && filled === 0 && relCount === 0)) {
-          return (
-            <Tooltip title="抽取未产出属性与关系，质量分不适用；补齐属性或挂上关系后自动计算">
-              <span
-                style={{
-                  display: 'inline-flex', alignItems: 'center', gap: 6,
-                  padding: '2px 10px', borderRadius: 99,
-                  background: '#F1F5F9', border: '1px solid #E2E8F0',
-                  color: '#94A3B8', fontWeight: 600, fontSize: 12, cursor: 'default',
-                }}
-              >
-                无属性
-              </span>
-            </Tooltip>
-          );
-        }
+        const color = score >= 60 ? '#10B981' : score >= 30 ? '#F59E0B' : '#EF4444';
+        const bg = score >= 60 ? '#ECFDF5' : score >= 30 ? '#FFFBEB' : '#FEF2F2';
+        const border = score >= 60 ? '#A7F3D0' : score >= 30 ? '#FDE68A' : '#FECACA';
+        const tier = score >= 60 ? '可信' : score >= 30 ? '待补' : '缺依据';
 
         return (
           <Tooltip
             title={
               <div style={{ fontSize: 12, lineHeight: 1.6 }}>
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>节点质量分：{score}%（落库时计算）</div>
-                {isDisease ? (
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>抽取可信度：{score}%（{tier}）</div>
+                {detail ? (
                   <>
-                    <div>• 拓扑关系：已连 {relCount} 条（0条=0 / 1条=50 / 2条及以上=70）</div>
-                    <div>• 模板属性：已填 {filled}/{total} 项（填充率 × 30）</div>
+                    <div>• 身份 {Math.round((detail.identity ?? 0) * 100)}/100：{flags.includes('no_code') ? '只有名称，无标准编码' : '名称 + 标准编码'}</div>
+                    <div>
+                      • 内容 {detail.content === null || detail.content === undefined
+                        ? '不适用（该类模板无必填属性）'
+                        : `${detail.content_filled ?? 0}/${detail.content_expected ?? 0} 项必填属性（${Math.round(detail.content * 100)}%）`}
+                    </div>
+                    <div>• 证据 {Math.round((detail.evidence ?? 0) * 100)}/100：{flags.includes('no_evidence') ? '无原文出处' : '有原文引句'}</div>
                   </>
                 ) : (
-                  <>
-                    <div>• 模板属性：已填 {filled}/{total} 项（填充率 × 100）</div>
-                    {relCount > 0 && <div>• 拓扑关系：已连 {relCount} 条</div>}
-                  </>
+                  <div style={{ opacity: 0.8 }}>历史数据未记录分项，重新抽取后可见</div>
                 )}
-                {flagText && <div style={{ color: '#FCA5A5', marginTop: 4 }}>⚠️ 提示：{flagText}</div>}
+                {flagText && <div style={{ color: '#FCA5A5', marginTop: 4 }}>⚠️ {flagText}</div>}
+                <div style={{ opacity: 0.7, marginTop: 4 }}>分数只表示抽取可信度，不决定是否入图</div>
               </div>
             }
           >
@@ -1006,7 +944,7 @@ export function GraphData() {
 
   const stats = [
     { title: '图谱节点总数', value: allNodes.length, color: '#16A34A', icon: <NodeIndexOutlined /> },
-    { title: '平均质量分', value: `${avgNodeCoverage}%`, color: '#10B981', icon: <SafetyCertificateOutlined /> },
+    { title: '平均抽取可信度', value: `${avgNodeCoverage}%`, color: '#10B981', icon: <SafetyCertificateOutlined /> },
     { title: '图谱关系总数', value: relations.length + pendingRelations.length, color: '#6366F1', icon: <ShareAltOutlined /> },
     { title: '已同步业务库', value: syncedNodesCount, color: '#0E7490', icon: <CloudUploadOutlined /> },
     { title: '来源文档', value: docs.length, color: '#8B5CF6', icon: <FileTextOutlined /> },
@@ -1079,7 +1017,7 @@ export function GraphData() {
             onChange={val => setInputValues(prev => ({ ...prev, status: val }))}
             options={[
               { value: 'all', label: '全部状态' },
-              { value: 'pending', label: '待审核' },
+              { value: 'pending', label: '未挂接' },
               { value: 'synced', label: '已同步' },
               { value: 'unsynced', label: '未同步' },
             ]}
@@ -1094,54 +1032,38 @@ export function GraphData() {
           >
             重置
           </Button>
-          <Tooltip title="勾选待审核节点后通过；通过后即可同步业务库">
-            <Button
-              icon={<CheckOutlined />}
-              style={{ borderRadius: 99, borderColor: '#52C41A', color: '#52C41A' }}
-              loading={reviewing}
-              disabled={pendingSelectedIds.length === 0}
-              onClick={() => runReview(true)}
-            >
-              通过{pendingSelectedIds.length > 0 ? ` (${pendingSelectedIds.length})` : ''}
-            </Button>
-          </Tooltip>
-          <Tooltip title="勾选待审核节点后驳回，直接删除这些节点及其孤立关系">
-            <Button
-              danger
-              icon={<CloseOutlined />}
-              style={{ borderRadius: 99 }}
-              loading={reviewing}
-              disabled={pendingSelectedIds.length === 0}
-              onClick={() => runReview(false)}
-            >
-              驳回{pendingSelectedIds.length > 0 ? ` (${pendingSelectedIds.length})` : ''}
-            </Button>
-          </Tooltip>
-          <Button
-            type="primary"
-            icon={<CloudUploadOutlined />}
-            style={{ background: '#0E7490', borderRadius: 99 }}
-            loading={bizSyncing}
-            disabled={allNodes.length === 0}
-            onClick={handleToolbarSync}
-          >
-            {selectedRowKeys.length > 0 ? `同步 (已选 ${selectedRowKeys.length} 项)` : '同步'}
-          </Button>
-          <Tooltip title="勾选多个同类型节点（如同一疾病的异名节点）后合并为一个">
-            <Button
-              icon={<NodeIndexOutlined />}
-              style={{ borderRadius: 99 }}
-              disabled={selectedRowKeys.length < 2}
-              onClick={openMergeModal}
-            >
-              合并{selectedRowKeys.length >= 2 ? ` (已选 ${selectedRowKeys.length} 项)` : ''}
-            </Button>
-          </Tooltip>
-          {selectedRowKeys.length > 0 && (
-            <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-              已选择 <b style={{ color: '#0E7490' }}>{selectedRowKeys.length}</b> 项
-            </Typography.Text>
-          )}
+          {/* 同步 + 合并是同一组批量操作：包成一个不换行的整体，
+              窄屏换行时两个按钮始终同进同退，不会被拆到两行。 */}
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <Divider type="vertical" style={{ height: 24, margin: '0 4px 0 0' }} />
+            <Tooltip title="勾选则只同步所选节点及其关联关系；未勾选按当前筛选同步，无筛选则全量同步到业务库">
+              <Button
+                type="primary"
+                icon={<CloudUploadOutlined />}
+                style={{ background: '#0E7490', borderRadius: 99 }}
+                loading={bizSyncing}
+                disabled={allNodes.length === 0}
+                onClick={handleToolbarSync}
+              >
+                {selectedRowKeys.length > 0 ? `同步 (已选 ${selectedRowKeys.length} 项)` : '同步'}
+              </Button>
+            </Tooltip>
+            <Tooltip title="勾选多个同类型节点（如同一疾病的异名节点）后合并为一个">
+              <Button
+                icon={<NodeIndexOutlined />}
+                style={{ borderRadius: 99 }}
+                disabled={selectedRowKeys.length < 2}
+                onClick={openMergeModal}
+              >
+                合并{selectedRowKeys.length >= 2 ? ` (已选 ${selectedRowKeys.length} 项)` : ''}
+              </Button>
+            </Tooltip>
+            {selectedRowKeys.length > 0 && (
+              <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+                已选择 <b style={{ color: '#0E7490' }}>{selectedRowKeys.length}</b> 项
+              </Typography.Text>
+            )}
+          </span>
         </Space>
       </div>
 
@@ -1183,6 +1105,11 @@ export function GraphData() {
             ) : (
               <Tag color="default" bordered={false} style={{ borderRadius: 99 }}>未同步</Tag>
             )}
+            {selectedNode?.status === 'pending' && (
+              <Tooltip title="没有连到图谱的根：在下方「关联关系」里补一条「从疾病/方案指向本节点」的关系，保存后自动入图（反过来加不生效）">
+                <Tag color="warning" bordered={false} style={{ borderRadius: 99 }}>未挂接</Tag>
+              </Tooltip>
+            )}
           </Space>
         }
         width={800}
@@ -1222,8 +1149,20 @@ export function GraphData() {
                         <Descriptions.Item label={<span style={{ color: '#64748B' }}>质量分</span>}>
                           {(() => {
                             const score = storedScore(selectedNode);
-                            const color = score >= 80 ? 'green' : score >= 50 ? 'orange' : 'red';
-                            return <Tag color={color} bordered={false} style={{ borderRadius: 99, fontWeight: 600 }}>{score}%</Tag>;
+                            const d = scoreDetail(selectedNode);
+                            const color = score >= 60 ? 'green' : score >= 30 ? 'orange' : 'red';
+                            return (
+                              <Space size={6} wrap>
+                                <Tooltip title={score >= 60 ? '抽取可信' : score >= 30 ? '信息待补' : '缺依据，建议核对原文'}>
+                                  <Tag color={color} bordered={false} style={{ borderRadius: 99, fontWeight: 600, marginInlineEnd: 0 }}>{score}%</Tag>
+                                </Tooltip>
+                                {d && (
+                                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                    身份 {Math.round((d.identity ?? 0) * 100)} · 内容 {d.content === null || d.content === undefined ? '不适用' : `${d.content_filled ?? 0}/${d.content_expected ?? 0}`} · 证据 {Math.round((d.evidence ?? 0) * 100)}
+                                  </Typography.Text>
+                                )}
+                              </Space>
+                            );
                           })()}
                         </Descriptions.Item>
                         <Descriptions.Item label={<span style={{ color: '#64748B' }}>同步状态</span>}>

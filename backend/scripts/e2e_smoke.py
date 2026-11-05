@@ -21,8 +21,7 @@ TestClient 进程内不会真正执行它们）：
     GET  /api/knowledge/templates               模板
     POST /api/knowledge/extract                 提交抽取（知识 + 图谱）
     GET  /api/knowledge/extract/jobs/{job_id}   轮询到终态
-    GET  /api/knowledge/generated               资产库（active + 待审核）
-    POST /api/knowledge/graph/approve           人工审核（pending -> active）
+    GET  /api/knowledge/generated               资产库（已入图 + 未挂接）
     POST /api/knowledge/sync-business/graph     同步业务库（默认 dry-run）
 """
 
@@ -148,26 +147,15 @@ def main() -> None:
     active_nodes = generated.get("kg_nodes") or []
     pending_nodes = generated.get("kg_pending_nodes") or []
     print(
-        f"[8/9] 资产库: active节点={len(active_nodes)} 待审核节点={len(pending_nodes)} "
+        f"[8/9] 资产库: 已入图节点={len(active_nodes)} 未挂接节点={len(pending_nodes)} "
         f"active关系={len(generated.get('kg_relationships') or [])} "
-        f"待审核关系={len(generated.get('kg_pending_relationships') or [])} "
+        f"pending关系={len(generated.get('kg_pending_relationships') or [])} "
         f"知识条目={len(generated.get('knowledge_items') or [])}"
     )
 
-    if pending_nodes:
-        by_doc: dict[str, list[str]] = {}
-        for node in pending_nodes[:50]:
-            by_doc.setdefault(str(node.get("doc_id") or ""), []).append(str(node["id"]))
-        approved = 0
-        for pending_doc, ids in by_doc.items():
-            res = client.post("/api/knowledge/graph/approve", json={"doc_id": pending_doc, "node_ids": ids})
-            res.raise_for_status()
-            approved += int(res.json().get("approved_nodes") or 0)
-        print(f"[9/9] 审核通过 {approved} 个待审核节点")
-        after = client.get("/api/knowledge/generated", params={"page_size": 200}).json()
-        assert len(after.get("kg_nodes") or []) >= len(active_nodes) + approved, "审核后 active 节点数未增加"
-    else:
-        print("[9/9] 无待审核节点，跳过审核步骤")
+    # 入图资格由结构规则自动结算（主干有出边/叶子挂主干），无人工审批步骤。
+    # 未挂接节点保留在库里，补一条关系后会自行入图。
+    print(f"[9/9] 未挂接节点 {len(pending_nodes)} 个（保留数据，补关系后自动入图）")
 
     sync_nodes = (client.get("/api/knowledge/generated", params={"page_size": 5}).json().get("kg_nodes") or [])[:5]
     if sync_nodes:
@@ -180,7 +168,7 @@ def main() -> None:
         else:
             print(f"[sync] 跳过（业务库不可达）: HTTP {res.status_code} {res.text[:160]}")
     else:
-        print("[sync] 无可同步节点（仍在待审核），先审核再同步")
+        print("[sync] 无可同步节点（全部未挂接），补关系让其入图后再同步")
 
     print(f"E2E_OK_KNOWLEDGE_PRODUCTION total={time.perf_counter() - started:.0f}s")
 

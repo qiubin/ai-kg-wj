@@ -182,12 +182,11 @@ class Settings(BaseSettings):
     llm_graph_batch_size: int = 4
 
     # --- Graph quality gates (graph-only; knowledge gates stay on llm_*) ---
-    # Minimum node quality score to land as 'active'. Scores between
-    # graph_reject_node_quality and this value land as 'pending' (review).
-    # 0.55 fits the disease scoring shape (2 relations + ~1/6 props = 0.75;
-    # 1 relation + full props = 0.80) without letting empty junk through.
+    # 节点质量分只表示“抽得可不可信”（身份/内容/证据），不决定入图状态。
+    # 低于 graph_min_node_quality 打 low_quality 标；低于
+    # graph_reject_node_quality 打 weak_quality 标——两个标记只影响审核排序
+    # 与前端提示。active/pending 由结构挂靠规则单独结算。
     graph_min_node_quality: float = 0.55
-    # Nodes scoring below this are rejected outright.
     graph_reject_node_quality: float = 0.3
     # Minimum relation quality score to be persisted; below it the relation
     # is recorded as 'rejected' instead of 'active'.
@@ -201,13 +200,9 @@ class Settings(BaseSettings):
     # Per-section candidate cap during identification (cost fuse, replaces
     # the old global head-truncation on llm_graph_max_entities).
     graph_section_candidate_limit: int = 40
-    # Allow relation-less (orphan) nodes to land as 'pending' for review;
-    # when disabled they are rejected.
-    graph_allow_orphan_nodes: bool = True
     # Physical purge: after each graph persist pass, delete the doc's
-    # `rejected` rows. `pending` is the human review queue and is NEVER
-    # purged — the asset library lists it, the review endpoints approve it
-    # (pending -> active), and business sync only pushes `active`.
+    # `rejected` rows only. `pending` 是“未挂接”态，数据必须保留——补一条
+    # 关系就会自动入图；业务同步只推 `active`。
     graph_purge_low_score: bool = True
     # 类闭包排除名单（逗号分隔）：自动补类时跳过这些"元数据/规则"类，它们不是
     # 临床实体，抽出来只会把图谱灌满证据片段/术语别名节点。

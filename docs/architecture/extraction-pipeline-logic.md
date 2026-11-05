@@ -95,20 +95,22 @@ flowchart TD
 
 ```
 抽取 → kg_nodes / kg_relationships（active / pending / rejected）
-   ↓  资产库页面（图谱页 / 结构化页）展示 active + pending
-   ↓  人工审核：勾选 → 通过（pending → active）/ 驳回（物理删除）
-   ↓  勾选已审核(active) → 同步
+   ↓  入图资格自动结算：根类由模板关系推导，根有出边、叶子经 active 关系挂根 → active
+   ↓  资产库页面（图谱页 / 结构化页）展示 active + pending（未挂接）
+   ↓  人工补挂：未挂接节点加一条关系 → 自动重算状态入图
+   ↓  勾选已入图(active) → 同步
 ZYCDSS.NEO4J_NODE / NEO4J_RELATIONSHIP / K_KNOWLEDGE（业务库）
 ```
 
 | 动作 | 接口 | 行为 |
 |---|---|---|
-| 审核通过 | `POST /knowledge/graph/approve`、`POST /knowledge/items/approve` | pending → active（节点、关系、知识条目） |
-| 审核驳回 | `POST /knowledge/graph/reject`、`POST /knowledge/items/reject` | 删除 pending 行（含只与它们相连的关系） |
+| 未挂接保留 | — | 结构规则判定为 pending，数据保留，前端显示“未挂接” |
+| 补挂入图 | `POST /knowledge/kg/relationships`（status=active） | 人工加关系后按挂靠规则重算该文件节点状态 |
+| 知识条目审核 | `POST /knowledge/items/approve`、`POST /knowledge/items/reject` | 知识条目仍是 pending → active / 删除 |
 | 同步 | `POST /knowledge/sync-business/graph`、`.../knowledge` | **只取 `status='active'`**，支持 `dry_run` 预检 |
 
-> ⚠️ **`pending` 是人工审核队列**。`graph_purge_low_score` 只清除 `rejected`；曾因连 `pending` 一起删，
-> 导致审核队列永远是空的，只有"自己够分直接 active"的节点才能进业务库（等于绕过审核）。
+> ⚠️ **`pending` 是未挂接态**（已无人工“通过/驳回”图谱审核）。`graph_purge_low_score` 只清除 `rejected`；
+> 曾因连 `pending` 一起删，导致待补数据连同补挂入口一起消失。
 
 ### 2.9 图谱类型闭包（单类模板 → 多类抽取）
 
@@ -282,8 +284,8 @@ score = 已填属性 / 该类声明属性数          # 该类不在模板里 �
 | 模板 CRUD（knowledge / graph） | ✅ 含图谱**类型闭包校验**（仅 save/update 时生效） | `api/knowledge.py`、`_validate_graph_template_closure` |
 | 知识条目 → `zycdss.k_knowledge` | ✅ | `BusinessSyncService.sync_knowledge` |
 | 图谱节点/关系 → `neo4j_node` / `neo4j_relationship` | ✅ 支持 `dry_run` 预检 | `BusinessSyncService.sync_graph` |
-| **三态机 pending→active/rejected + 审核 API** | ✅ 后端完备；`pending` 现在会保留（此前被物理清除） | `approve/reject_pending_graph` |
-| **前端图谱审核（approve/reject）** | ✅ 本次补齐：状态筛选「待审核」+ 通过/驳回按钮（图谱页、结构化页） | `GraphData.tsx`、`KnowledgeData.tsx` |
+| **入图资格（已入图 / 未挂接）** | ✅ 结构规则自动结算：根类由模板关系推导（只当起点、从不被指向的类，不写死名单），根需 ≥1 条 active 出边，叶子经关系挂根；`pending` 保留为未挂接态（无人工通过/驳回） | `_graph_root_classes` / `_graph_attached_ids` / `_refresh_graph_attachment` |
+| **节点质量分（身份/内容/证据）** | ✅ 只评抽取可信度，边数与拓扑不参与；分项落 `score_detail_json` | `_graph_node_quality` |
 | 爬虫 | ✅ | `api/crawler.py` + `CrawlerService` |
 | 端到端自验证脚本 | ✅ 本次重写，覆盖 上传→解析→切片→检索→抽取→审核→同步(dry-run)；⚠️ 必须对着运行中的服务跑 | `scripts/e2e_smoke.py` |
 | 检索验证（生成数据可被检索） | ✅ 由 `/api/documents/search`（FTS5）承担；早期的向量库/RAG 已随轻量化移除 | `fts_search_service.py` |

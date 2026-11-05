@@ -63,11 +63,6 @@ class GeneratedDataResponse(BaseModel):
     sync_stats: dict[str, Any] = Field(default_factory=dict)
 
 
-class GraphReviewRequest(BaseModel):
-    doc_id: str
-    node_ids: list[str] | None = None  # If None, applies to all pending for the doc.
-
-
 class GraphMergeRequest(BaseModel):
     """人工合并同类型节点：source 并入 target（target 为主名称）。"""
 

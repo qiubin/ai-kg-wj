@@ -31,7 +31,6 @@ const TUNING_KEYS = [
   'graph_min_node_quality',
   'graph_reject_node_quality',
   'graph_min_relation_quality',
-  'graph_allow_orphan_nodes',
   'graph_purge_low_score',
   'graph_relation_candidates_enabled',
   'graph_relation_candidate_max',
@@ -408,8 +407,8 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
 
                     <Form.Item
                       name="graph_min_node_quality"
-                      label="节点 active 质量分下限 (0.0 ~ 1.0)"
-                      extra="质量分达标才直接生效，低于则进入待审核（推荐 0.6）"
+                      label="节点低质量标记线 (0.0 ~ 1.0)"
+                      extra="质量分（身份/内容/证据）低于此值打 low_quality 标，仅影响审核排序，不决定入图（推荐 0.6）"
                     >
                       <Input placeholder={ph('graph_min_node_quality', '默认: 0.6')} />
                     </Form.Item>
@@ -418,8 +417,8 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
                     <Form.Item
                       name="graph_reject_node_quality"
-                      label="节点拒绝质量分下限 (0.0 ~ 1.0)"
-                      extra="低于此值的节点直接拒绝入库（推荐 0.3）"
+                      label="节点弱质量标记线 (0.0 ~ 1.0)"
+                      extra="低于此值打 weak_quality 标，仅影响审核排序，不决定入图（推荐 0.3）"
                     >
                       <Input placeholder={ph('graph_reject_node_quality', '默认: 0.3')} />
                     </Form.Item>
@@ -433,32 +432,17 @@ export function ModelSettings({ showTitle = false }: { showTitle?: boolean }) {
                     </Form.Item>
                   </div>
 
-                  <Form.Item
-                    name="graph_allow_orphan_nodes"
-                    label="孤立节点策略"
-                    extra="无关系的节点允许以待审核状态保留，还是直接拒绝"
-                  >
-                    <Select
-                      placeholder={ph('graph_allow_orphan_nodes', '默认: true')}
-                      options={[
-                        { value: 'true', label: '允许进入待审核（推荐，保留人工复核机会）' },
-                        { value: 'false', label: '直接拒绝' },
-                      ]}
-                      allowClear
-                    />
-                  </Form.Item>
-
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
                     <Form.Item
                       name="graph_purge_low_score"
-                      label="低分数据物理清除"
-                      extra="落库后删除未达标（pending/rejected）行，库内只保留高分 active 数据（推荐开启）"
+                      label="被拒数据物理清除"
+                      extra="抽取后物理删除 rejected 行（未知类型/空壳/孤立别名）；未挂接 pending 永不删除"
                     >
                       <Select
                         placeholder={ph('graph_purge_low_score', '默认: true')}
                         options={[
-                          { value: 'true', label: '开启（只保留高分数据）' },
-                          { value: 'false', label: '关闭（保留待审核行）' },
+                          { value: 'true', label: '开启（只留 rejected 之外的数据）' },
+                          { value: 'false', label: '关闭（保留 rejected 行备查）' },
                         ]}
                         allowClear
                       />

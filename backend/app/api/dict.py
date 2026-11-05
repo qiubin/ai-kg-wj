@@ -16,6 +16,7 @@ etc., TableNameEnum). Endpoints:
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any
 
@@ -25,7 +26,10 @@ from pydantic import BaseModel, Field
 from app.db.database import Database, get_db
 from app.db.oracle import config_from_mapping, connect as oracle_connect
 from app.services.dict_matcher import DictMatcher
+from app.services.dict_synonyms import plan_updates
 from app.services.sys_config_service import SysConfigService
+
+logger = logging.getLogger("zoe-cdss")
 
 router = APIRouter(prefix="/dict", tags=["dict"])
 
@@ -37,6 +41,9 @@ ORACLE_DICT_SOURCES: dict[str, tuple[str, str, str, str]] = {
     "ICD10_DICT": ("K_ICD10_DICT", "CODE", "NAME", "disease"),
     "KNOWLEDGE_DRUG": ("K_DRUG_DICT", "CODE", "NAME", "drug"),
     "KNOWLEDGE_SYMPTOM": ("K_SYMPTOM_DICT", "CODE", "NAME", "symptom"),
+    # 检验字典（LabCheck 的码域）——前端「字典镜像管理」一直列着它，
+    # 但这里曾漏配，导致页面点「检验」返回 400、检验类同义词也同步不进来。
+    "KNOWLEDGE_LAB_ITEM": ("K_LAB_ITEM_DICT", "CODE", "NAME", "lab"),
     # 2026-11 图谱单源：检验子项字典——LabBasis 节点的码域
     # （LabBasis.code = K_LAB_SUBITEM_DICT.CODE，患者 LIS 归一同域）。
     "KNOWLEDGE_LAB_SUBITEM": ("K_LAB_SUBITEM_DICT", "CODE", "NAME", "lab_subitem"),
@@ -44,6 +51,72 @@ ORACLE_DICT_SOURCES: dict[str, tuple[str, str, str, str]] = {
     "KNOWLEDGE_TREATMENT": ("K_TREATMENT_DICT", "CODE", "NAME", "treatment"),
     "KNOWLEDGE_OPERATION": ("K_OPERATION_HANDLE_DICT", "CODE", "NAME", "procedure"),
 }
+
+# 业务侧同义词表：标准词 ↔ 同义词/旧称/缩写。导入字典时顺带合并进本地
+# synonyms_json，否则 AC 匹配只能用标准名一字不差地命中。
+MAPPING_WORDS_TABLE = "zycdss.k_dict_mapping_words"
+
+# 通用字典是跨类别的写法差异（阿司匹林↔阿斯匹林），每次导入都带进来，
+# 按标准词名匹配到本类别词条上。
+_COMMON_DICT_TYPE = "COMMON_DICT"
+
+
+def _fetch_mapping_rows(cur: Any, dict_code: str) -> list[dict[str, Any]]:
+    """拉取该字典类型 + 通用字典的同义词行（只读）。
+
+    业务表可能不存在（旧环境）或缺列，调用方负责降级为空列表。
+    """
+    cur.execute(
+        "SELECT WORD_KEY, WORD_VALUE, DICT_TYPE, DICT_CODE FROM "
+        f"{MAPPING_WORDS_TABLE} WHERE TYPE = 'SYNONYM_WORDS' AND VALID_FLAG = 1 "
+        "AND DICT_TYPE IN (:dict_code, :common)",
+        {"dict_code": dict_code, "common": _COMMON_DICT_TYPE},
+    )
+    return [
+        {
+            "word_key": row[0],
+            "word_value": row[1],
+            "dict_type": row[2],
+            "dict_code": row[3],
+        }
+        for row in cur.fetchall()
+    ]
+
+
+def _apply_mapping_synonyms(
+    db: Database, category: str, mapping_rows: list[dict[str, Any]], now: str
+) -> dict[str, int]:
+    """把业务同义词合并进本地镜像的 synonyms_json（只 UPDATE 别名有变化的行）。"""
+    if not mapping_rows:
+        return {"mapping_rows": 0, "updated": 0, "unmatched": 0, "synonyms_added": 0}
+    with db.connect() as conn:
+        local_rows = [
+            {
+                "id": row["id"],
+                "code": row["code"],
+                "term": row["term"],
+                "synonyms": json.loads(row["synonyms_json"] or "[]"),
+            }
+            for row in conn.execute(
+                "SELECT id, code, term, synonyms_json FROM nlp_lexicon_terms WHERE category = ?",
+                (category,),
+            ).fetchall()
+        ]
+        updates, stats = plan_updates(local_rows, mapping_rows)
+        if updates:
+            conn.executemany(
+                "UPDATE nlp_lexicon_terms SET synonyms_json = ?, updated_at = ? WHERE id = ?",
+                [
+                    (json.dumps(item["synonyms"], ensure_ascii=False), now, item["id"])
+                    for item in updates
+                ],
+            )
+    logger.info(
+        "dict synonyms merged category=%s rows=%d matched=%d added=%d updated=%d unmatched=%d",
+        category, stats["mapping_rows"], stats["matched"], stats["synonyms_added"],
+        stats["updated"], stats["unmatched"],
+    )
+    return stats
 
 
 def _get_matcher(db: Database) -> DictMatcher:
@@ -113,11 +186,15 @@ def dict_status(db: Database = Depends(get_db)) -> dict[str, Any]:
         rows = conn.execute(
             "SELECT category, COUNT(*) AS n FROM nlp_lexicon_terms GROUP BY category"
         ).fetchall()
+        synonym_rows = conn.execute(
+            "SELECT COUNT(*) FROM nlp_lexicon_terms WHERE synonyms_json NOT IN ('', '[]')"
+        ).fetchone()[0]
     return {
         "mirror_rows": {r["category"]: r["n"] for r in rows},
         "total": sum(r["n"] for r in rows),
         "matcher_terms": len(matcher._terms) if matcher._automaton is not None else 0,
         "matcher_built": matcher._automaton is not None,
+        "synonym_terms": synonym_rows,
         "oracle_sources": {code: table for code, (table, *_rest) in ORACLE_DICT_SOURCES.items()},
     }
 
@@ -146,7 +223,13 @@ def import_from_oracle(
     if limit:
         sql = f"SELECT * FROM ({sql}) WHERE ROWNUM <= {int(limit)}"
     try:
-        rows = conn_oracle.cursor().execute(sql).fetchall()
+        cur = conn_oracle.cursor()
+        rows = cur.execute(sql).fetchall()
+        try:
+            mapping_rows = _fetch_mapping_rows(cur, dict_code)
+        except Exception as exc:  # 旧环境没有同义词表/列：字典导入照常
+            logger.warning("dict mapping words unavailable (%s): %s", dict_code, str(exc)[:160])
+            mapping_rows = []
     except Exception as exc:
         raise HTTPException(502, f"字典查询失败: {exc}") from exc
     finally:
@@ -193,6 +276,8 @@ def import_from_oracle(
                 "icd_category, is_core, created_at, updated_at) VALUES (?, ?, ?, '[]', ?, '', 0, ?, ?)",
                 [(i, c, t, category, now, now) for i, c, t, category in batch],
             )
+            # 最后一批不足 5000 时也要计入新增数（此前只统计满批，页面少报）。
+            inserted += len(batch)
         # 差集清理：Oracle 侧已停用（VALID_FLAG!=1）或删除的词条从镜像
         # 移除——只删本类别的、且本次拉到了全量数据（limit=0）才清理，
         # 试跑模式（limit>0）删了会把没拉到的词误伤。
@@ -209,12 +294,18 @@ def import_from_oracle(
                     "DELETE FROM nlp_lexicon_terms WHERE id = ?",
                     [(sid,) for sid in chunk],
                 )
+    # 同义词合并：业务侧 K_DICT_MAPPING_WORDS → 本地 synonyms_json。
+    # 必须在 matcher._built_rows = -1 之前执行：别名变化不改变行数，
+    # 只按行数判断是否重建的自动机不会自己发现镜像变了。
+    mapping_stats = _apply_mapping_synonyms(db, category, mapping_rows, now)
+
     # 字典变更后强制下一次匹配时重建自动机。
     matcher = _get_matcher(db)
     matcher._built_rows = -1
     return {
         "dict_code": dict_code, "table": table, "pulled": len(rows),
         "inserted": inserted, "updated": updated,
+        "mapping_synonyms": mapping_stats,
         "note": "自动机将在下次匹配时自动重建",
     }
 

@@ -90,15 +90,6 @@ export async function backfillRuleSources(payload: {
   return data;
 }
 
-export async function approveGraph(docId: string, nodeIds?: string[]) {
-  const { data } = await api.post('/knowledge/graph/approve', { doc_id: docId, node_ids: nodeIds });
-  return data;
-}
-export async function rejectGraph(docId: string, nodeIds?: string[]) {
-  const { data } = await api.post('/knowledge/graph/reject', { doc_id: docId, node_ids: nodeIds });
-  return data;
-}
-
 export async function approveKnowledgeItems(docId: string, itemIds?: string[]) {
   const { data } = await api.post('/knowledge/items/approve', { doc_id: docId, item_ids: itemIds });
   return data as { approved_items: number };

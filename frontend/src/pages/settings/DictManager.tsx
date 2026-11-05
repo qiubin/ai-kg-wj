@@ -9,16 +9,30 @@ const DICT_SOURCES: { code: string; table: string; label: string }[] = [
   { code: 'KNOWLEDGE_DRUG', table: 'K_DRUG_DICT', label: '药品' },
   { code: 'KNOWLEDGE_SYMPTOM', table: 'K_SYMPTOM_DICT', label: '症状' },
   { code: 'KNOWLEDGE_LAB_ITEM', table: 'K_LAB_ITEM_DICT', label: '检验' },
+  { code: 'KNOWLEDGE_LAB_SUBITEM', table: 'K_LAB_SUBITEM_DICT', label: '检验项目指标' },
   { code: 'KNOWLEDGE_EXAM', table: 'K_EXAM_ITEM_DICT', label: '检查' },
   { code: 'KNOWLEDGE_TREATMENT', table: 'K_TREATMENT_DICT', label: '治疗' },
   { code: 'KNOWLEDGE_OPERATION', table: 'K_OPERATION_HANDLE_DICT', label: '手术/操作' },
 ];
+
+/** 字典枚举 → 镜像 category（与后端 ORACLE_DICT_SOURCES 一致） */
+const CODE_TO_CATEGORY: Record<string, string> = {
+  ICD10_DICT: 'disease',
+  KNOWLEDGE_DRUG: 'drug',
+  KNOWLEDGE_SYMPTOM: 'symptom',
+  KNOWLEDGE_LAB_ITEM: 'lab',
+  KNOWLEDGE_LAB_SUBITEM: 'lab_subitem',
+  KNOWLEDGE_EXAM: 'exam',
+  KNOWLEDGE_TREATMENT: 'treatment',
+  KNOWLEDGE_OPERATION: 'procedure',
+};
 
 interface DictStatus {
   mirror_rows: Record<string, number>;
   total: number;
   matcher_terms: number;
   matcher_built: boolean;
+  synonym_terms?: number;
 }
 
 interface ImportResult {
@@ -103,13 +117,7 @@ export function DictManager() {
       title: '镜像词条数',
       width: 120,
       render: (_: unknown, r: { code: string }) => {
-        const cat = r.code === 'ICD10_DICT' ? 'disease'
-          : r.code === 'KNOWLEDGE_DRUG' ? 'drug'
-          : r.code === 'KNOWLEDGE_SYMPTOM' ? 'symptom'
-          : r.code === 'KNOWLEDGE_LAB_ITEM' ? 'lab'
-          : r.code === 'KNOWLEDGE_EXAM' ? 'exam'
-          : r.code === 'KNOWLEDGE_TREATMENT' ? 'treatment'
-          : 'procedure';
+        const cat = CODE_TO_CATEGORY[r.code] || '';
         const n = status?.mirror_rows?.[cat];
         return n === undefined ? <Typography.Text type="secondary">—</Typography.Text> : <Badge count={n} overflowCount={99999} color="#0E7490" />;
       },
@@ -147,7 +155,8 @@ export function DictManager() {
         <Space direction="vertical" size={2}>
           <Typography.Text strong>字典镜像管理</Typography.Text>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            从业务库 Oracle 拉取标准字典到本地镜像（抽取时实体链接直接命中，不回查业务库）。导入自动过滤 VALID_FLAG≠1 的停用词条并清理镜像。
+            从业务库 Oracle 拉取标准字典到本地镜像（抽取时实体链接直接命中，不回查业务库）。导入自动过滤 VALID_FLAG≠1 的停用词条并清理镜像
+            {status ? `；当前带别名词条 ${status.synonym_terms ?? 0} 条（同义词来自 K_DICT_MAPPING_WORDS）` : ''}。
           </Typography.Text>
         </Space>
         <Space>

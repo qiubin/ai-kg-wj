@@ -108,7 +108,7 @@ export function Dashboard() {
               valueStyle={{ color: '#1f2937', fontWeight: 600 }}
             />
             <div style={{ marginTop: 12, fontSize: 12, color: '#6b7280' }}>
-              已审核 {graph.nodes_active} · 待审核 {graph.nodes_pending}
+              已入图 {graph.nodes_active} · 未挂接 {graph.nodes_pending}
             </div>
           </Card>
         </Col>

@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from app.clients.llm_client import (  # noqa: E501
@@ -677,7 +678,14 @@ class KnowledgeCenterService:
 
         return wrapper
 
-    def __init__(self, db: Database, settings: Settings, vector_service: Any = None):
+    def __init__(
+        self,
+        db: Database,
+        settings: Settings,
+        vector_service: Any = None,
+        *,
+        run_schema: bool = True,
+    ):
         self.db = db
         self.settings = settings
         self.vector_service = vector_service
@@ -694,7 +702,10 @@ class KnowledgeCenterService:
         self._llm_gate = AdaptiveGate(
             max(1, self._get_config("llm_extract_max_concurrency", 8))
         )
-        self.ensure_tables()
+        # 运维脚本只要读库时传 run_schema=False：建表/迁移/清理都会写库，
+        # 一个"只打印将要发生什么"的 dry-run 不应该顺带改数据。
+        if run_schema:
+            self.ensure_tables()
 
     def _get_config(self, key: str, default: Any = None) -> Any:
         """页面配置优先,其次 env。所有设置页暴露的键都必须经此读取。"""
@@ -898,6 +909,12 @@ class KnowledgeCenterService:
                 if "quality_flags" not in cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN quality_flags TEXT NOT NULL DEFAULT '[]'")
 
+            # 质量分分项：身份/内容/证据。总分只是这三项的可解释汇总，
+            # 前端 Tooltip 与重算脚本都读这里，不再猜公式。
+            node_cols = {row["name"] for row in conn.execute("PRAGMA table_info(kg_nodes)").fetchall()}
+            if "score_detail_json" not in node_cols:
+                conn.execute("ALTER TABLE kg_nodes ADD COLUMN score_detail_json TEXT NOT NULL DEFAULT '{}'")
+
             # Do NOT auto-activate legacy `pending` knowledge items here.
             # `pending` is the human review queue; the review API flips it to
             # active explicitly.  This used to run on every service
@@ -925,6 +942,7 @@ class KnowledgeCenterService:
             if "knowledge_type" not in job_cols:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN knowledge_type TEXT DEFAULT '9999'")
             self._seed_default_templates(conn)
+            self._migrate_graph_template_scoring(conn)
             # Hot lookup paths for document-scoped queries and the merge layer.
             conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_items_doc ON knowledge_items(doc_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_items_template ON knowledge_items(template_id, knowledge_type)")
@@ -932,6 +950,57 @@ class KnowledgeCenterService:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_nodes_doc_status ON kg_nodes(doc_id, status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_relationships_doc_status ON kg_relationships(doc_id, status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_extraction_jobs_status ON knowledge_extraction_jobs(status, updated_at)")
+            # 不随文档删除的残留：无主章节 + 过期抽取缓存（删除链路已就地清理，
+            # 这里兜住历史数据和异常中断留下的记录，幂等）。
+            self._purge_orphan_rows(conn)
+
+    # 抽取缓存保留天数：键是 `<kind>:<doc_id>:<模板>:<模型>:<内容哈希>`，
+    # 删文档后永不命中，只增不删会无限膨胀。
+    EXTRACTION_CACHE_TTL_DAYS = 30
+
+    def _purge_orphan_rows(self, conn: Any) -> dict[str, int]:
+        """清理无主章节、无主任务记录与过期抽取缓存（启动时跑一次，幂等）。
+
+        删除链路已经就地清理一遍，这里兜住历史版本留下的残留和异常中断。
+        """
+        orphan_sections = conn.execute(
+            "DELETE FROM knowledge_sections WHERE knowledge_id NOT IN "
+            "(SELECT id FROM knowledge_items)"
+        ).rowcount or 0
+
+        # 无主任务记录：它引用的文档全都已不存在。
+        job_cols = {r["name"] for r in conn.execute(
+            "PRAGMA table_info(knowledge_extraction_jobs)").fetchall()}
+        doc_ref = (
+            "NOT EXISTS (SELECT 1 FROM documents d "
+            "WHERE instr(COALESCE(j.doc_ids_json, ''), '\"' || d.id || '\"') > 0)"
+            if "doc_ids_json" in job_cols
+            else "1"
+        )
+        orphan_jobs = conn.execute(
+            "DELETE FROM knowledge_extraction_jobs WHERE id IN ("
+            "  SELECT j.id FROM knowledge_extraction_jobs j"
+            "  WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = j.doc_id)"
+            f"  AND {doc_ref}"
+            ")"
+        ).rowcount or 0
+
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=int(self.EXTRACTION_CACHE_TTL_DAYS))
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        expired_cache = conn.execute(
+            "DELETE FROM extraction_cache WHERE created_at < ?", (cutoff,)
+        ).rowcount or 0
+        if orphan_sections or orphan_jobs or expired_cache:
+            logger.info(
+                "purged orphan rows: sections=%d jobs=%d expired_cache=%d (cache cutoff %s)",
+                orphan_sections, orphan_jobs, expired_cache, cutoff,
+            )
+        return {
+            "orphan_sections": orphan_sections,
+            "orphan_jobs": orphan_jobs,
+            "expired_cache": expired_cache,
+        }
 
     def _seed_default_templates(self, conn: Any) -> None:
         count = conn.execute("SELECT COUNT(*) FROM knowledge_templates").fetchone()[0]
@@ -1123,6 +1192,79 @@ class KnowledgeCenterService:
                     "INSERT INTO kg_relation_templates(id, template_id, source_class_code, target_class_code, relation_code, relation_name, payload_json, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (f"rt_{uuid.uuid4().hex[:12]}", tpl_id, rt["sourceClassCode"], rt["targetClassCode"], rt["relationCode"], rt["relationName"], json.dumps(rt, ensure_ascii=False), now),
+                )
+
+    def _migrate_graph_template_scoring(self, conn: Any) -> None:
+        """历史图谱模板治理（幂等，只在内容变化时写库）。
+
+        1. 把真实指南里可选、抽取几乎不产出的属性标 `required=False`，
+           避免内容维度整类统一扣分；
+        2. 清掉 `ddd` 占位类及引用它的关系。根类现在按模板关系推导
+           （`_graph_root_classes`），历史 `Drug -> ddd` 这类脏关系会把
+           Drug 误推导成根类，所以脏关系必须先清掉。模板清空后直接删模板。
+        """
+        for row in conn.execute(
+            "SELECT id, payload_json FROM knowledge_templates WHERE template_type = 'graph'"
+        ).fetchall():
+            payload = json.loads(row["payload_json"] or "{}")
+            if not isinstance(payload, dict):
+                continue
+            node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
+            relation_templates = (
+                payload.get("relation_templates") or payload.get("relationTemplates") or []
+            )
+            changed = False
+
+            kept_classes = []
+            for nc in node_classes:
+                code = str(nc.get("classCode") or nc.get("code") or "")
+                if code == "ddd":
+                    changed = True
+                    continue
+                for prop in nc.get("properties") or []:
+                    pcode = str(prop.get("code") or prop.get("id") or "")
+                    if (
+                        pcode in self.GRAPH_OPTIONAL_PROP_CODES
+                        and prop.get("required") is not False
+                    ):
+                        prop["required"] = False
+                        changed = True
+                kept_classes.append(nc)
+
+            kept_relations = []
+            for rt in relation_templates:
+                source = str(rt.get("sourceClassCode") or rt.get("source_class_code") or "")
+                target = str(rt.get("targetClassCode") or rt.get("target_class_code") or "")
+                if "ddd" in (source, target):
+                    changed = True
+                    continue
+                kept_relations.append(rt)
+
+            if not kept_classes:
+                conn.execute("DELETE FROM knowledge_templates WHERE id = ?", (row["id"],))
+                conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (row["id"],))
+                conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (row["id"],))
+                continue
+
+            if changed:
+                payload["node_classes"] = kept_classes
+                payload["relation_templates"] = kept_relations
+                # 归一化后丢掉驼峰旧键，避免读取方看到两份不一致的定义
+                payload.pop("nodeClasses", None)
+                payload.pop("relationTemplates", None)
+                conn.execute(
+                    "UPDATE knowledge_templates SET payload_json = ?, updated_at = ? WHERE id = ?",
+                    (self.db.json_dumps(payload), utc_now(), row["id"]),
+                )
+                # 冗余模板表同步清理 ddd 行（只写不读，留着会误导排查）
+                conn.execute(
+                    "DELETE FROM kg_node_classes WHERE template_id = ? AND class_code = 'ddd'",
+                    (row["id"],),
+                )
+                conn.execute(
+                    "DELETE FROM kg_relation_templates WHERE template_id = ? "
+                    "AND (source_class_code = 'ddd' OR target_class_code = 'ddd')",
+                    (row["id"],),
                 )
 
     # ── template CRUD ──
@@ -2546,15 +2688,16 @@ class KnowledgeCenterService:
         "dictCode", "dictTermCode", "dictMatchExact", "standardTerm",
     }
 
-    # 审核工作台排序：可疑项排前面。信号全部来自已有字段，零额外 LLM 成本。
-    # unknown_type（模型吐了模板外的类）> 空属性 > 孤立节点 > 其余；
-    # 同级按质量分升序、时间倒序，便于人工先看最可能出错的那批。
+    # 列表排序：可疑项排前面。信号全部来自已有字段，零额外 LLM 成本。
+    # 未挂接标签 > 缺依据 > 缺标准码 > 其余；同级按质量分升序、时间倒序。
     NODE_RISK_ORDER = (
         "CASE "
         "WHEN COALESCE(quality_flags, '') LIKE '%unknown_type%' THEN 0 "
-        "WHEN COALESCE(quality_flags, '') LIKE '%props_empty%' THEN 1 "
-        "WHEN COALESCE(quality_flags, '') LIKE '%isolated_disease_node%' THEN 2 "
-        "ELSE 3 END ASC, COALESCE(quality_score, 1.0) ASC, created_at DESC"
+        "WHEN COALESCE(quality_flags, '') LIKE '%orphan_alias%' THEN 1 "
+        "WHEN COALESCE(quality_flags, '') LIKE '%props_empty%' THEN 2 "
+        "WHEN COALESCE(quality_flags, '') LIKE '%no_evidence%' THEN 3 "
+        "WHEN COALESCE(quality_flags, '') LIKE '%no_code%' THEN 4 "
+        "ELSE 5 END ASC, COALESCE(quality_score, 1.0) ASC, created_at DESC"
     )
     ITEM_RISK_ORDER = (
         "CASE "
@@ -2735,7 +2878,12 @@ class KnowledgeCenterService:
     def _class_expected_props(
         node_classes: list[dict[str, Any]],
     ) -> dict[str, list[str]]:
-        """label -> extractable property codes declared by the template."""
+        """label -> 必填属性 codes。
+
+        只统计模板声明为必填（required 不是 False）的属性；历史模板没有
+        required 字段，按必填处理。可选属性（年龄/性别限制、方案描述等）
+        在真实指南里几乎不产出，计入分母只会让整类节点统一扣分。
+        """
         expected: dict[str, list[str]] = {}
         for nc in node_classes or []:
             label = str(nc.get("classCode") or nc.get("code") or nc.get("label") or "")
@@ -2744,81 +2892,230 @@ class KnowledgeCenterService:
             codes: list[str] = []
             for p in nc.get("properties") or []:
                 code = str(p.get("code") or p.get("id") or "")
-                if code and code not in KnowledgeCenterService.GRAPH_NODE_SYSTEM_PROPS:
+                if (
+                    code
+                    and code not in KnowledgeCenterService.GRAPH_NODE_SYSTEM_PROPS
+                    and p.get("required") is not False
+                ):
                     codes.append(code)
             expected[label] = codes
         return expected
+
+    @staticmethod
+    def _graph_root_classes(
+        relation_templates: list[dict[str, Any]] | None,
+    ) -> set[str]:
+        """按模板数据推导"根类"：只当关系起点、从不被别的类指向的类。
+
+        单类模板经 `_expand_graph_template_closure` 补全后，根类自然就是
+        Disease / EXAM_PLAN / TREATMENT_PALN；以后新增三层模板
+        （检验方案 → 检验项目 → 检验细项）时，检验方案会自动成为根，不用
+        回来改代码。关系成环（A→B、B→A）时退化为"所有起点类"。
+        """
+        sources: set[str] = set()
+        targets: set[str] = set()
+        for rel in relation_templates or []:
+            src = str(rel.get("sourceClassCode") or rel.get("source_class_code") or "").strip()
+            tgt = str(rel.get("targetClassCode") or rel.get("target_class_code") or "").strip()
+            if src:
+                sources.add(src)
+            if tgt:
+                targets.add(tgt)
+        return (sources - targets) or sources
+
+    def _graph_root_classes_from_store(self, conn: Any) -> set[str]:
+        """库里全部图谱模板的根类并集（人工改/删后重算状态时用）。
+
+        逐模板推导再取并集：同一个类（如 EXAM_PLAN）在"检查方案"模板里是
+        根、在"疾病"模板里是别的关系的终点，并集后两种模板都能正确结算。
+        """
+        roots: set[str] = set()
+        for row in conn.execute(
+            "SELECT payload_json FROM knowledge_templates WHERE template_type = 'graph'"
+        ).fetchall():
+            payload = self.db.json_loads(row["payload_json"], {}) or {}
+            if not isinstance(payload, dict):
+                continue
+            roots |= self._graph_root_classes(
+                payload.get("relation_templates") or payload.get("relationTemplates") or []
+            )
+        return roots
+
+    # 历史模板没有 required 字段；下列属性属于“可选限制”，抽取几乎不产出
+    #（实测 Check 41/41、LabCheck 25/25、Operation 4/4 全空），迁移时标
+    # required=False，不再计入内容分母。
+    GRAPH_OPTIONAL_PROP_CODES = {
+        "sexLimit", "ageLimitH", "ageLimitL", "examPlanCode", "examPlanDesc",
+    }
 
     def _graph_node_quality(
         self,
         label: str,
         props: dict[str, Any],
         expected_map: dict[str, list[str]],
-        rel_count: int = 0,
-    ) -> tuple[float, list[str]]:
-        """Score one graph node.
-        - For 'Disease'/'疾病': Emphasizes topological relationships heavily (70% weight on relations, 30% on template props).
-        - For other entity types (symptom, drug, inspection, etc.): Evaluated by template properties fill rate directly.
+        *,
+        has_code: bool = False,
+        has_evidence: bool = False,
+        min_score: float = 0.6,
+        reject_score: float = 0.3,
+    ) -> tuple[float, list[str], dict[str, Any]]:
+        """节点质量 = 抽取可信度，不含拓扑/边数。
+
+        - 身份 25：名称 15 + 标准编码 10
+        - 内容 15：模板必填属性填充率；类没有必填属性时 N/A
+        - 证据 25：原文出处
+
+        边数是入库后才产生的结果，不能回头给节点打分；“有没有挂上”
+        由入图资格单独判断。总分只用于打标和排序。
         """
         flags: list[str] = []
-        is_disease = (label or "").strip().lower() in ("disease", "疾病")
+        identity = 0.25 if has_code else 0.15
+        if not has_code:
+            flags.append("no_code")
 
-        if is_disease:
-            # Relationship connection score (max 0.70). Real guidelines
-            # rarely give one disease 3+ extracted relations, so 2 relations
-            # already earns the full topology score.
-            if rel_count >= 2:
-                rel_score = 0.70
-            elif rel_count == 1:
-                rel_score = 0.50
-            else:
-                rel_score = 0.0
-                flags.append("isolated_disease_node")
+        evidence = 0.25 if has_evidence else 0.0
+        if not has_evidence:
+            flags.append("no_evidence")
 
-            # Template property score (max 0.30)
-            expected = expected_map.get(label)
-            if expected:
-                filled = sum(
-                    1 for code in expected if str((props or {}).get(code) or "").strip()
-                )
-                prop_score = (filled / len(expected)) * 0.30
-                if filled == 0 and rel_count == 0:
-                    flags.append("props_empty")
-            else:
-                prop_score = 0.30 if props else 0.15
-
-            score = round(rel_score + prop_score, 3)
-            return score, flags
+        expected = expected_map.get(label)
+        content_ratio: float | None
+        filled = 0
+        if expected is None:
+            # 类不在本次抽取模板内；状态层会直接拒绝，这里只保证分数可算。
+            content_ratio = None
+            flags.append("unknown_type")
+        elif not expected:
+            # 名称型类：模板只声明了 name/code，内容维度不适用。
+            content_ratio = None
+            flags.append("name_only_class")
         else:
-            # Non-disease: follow template properties directly
-            expected = expected_map.get(label)
-            if expected is None:
-                # 类不在模板 expected_map（如 VITAL_SIGNS）：无属性+无关系时
-                # 返回 0.5 并打 props_empty，否则前端出现"无属性却 100%"矛盾。
-                if props or rel_count > 0:
-                    return 1.0, flags
-                flags.append("props_empty")
-                return 0.5, flags
-            if not expected:
-                return 1.0, flags
             filled = sum(
                 1 for code in expected if str((props or {}).get(code) or "").strip()
             )
-            score = round(filled / len(expected), 3)
+            content_ratio = filled / len(expected)
             if filled == 0:
-                # 方案类（TREATMENT_PALN）模板只有 name/examPlanCode/examPlanDesc，
-                # LLM 几乎只回名字——属性恒空但拓扑关系（疾病->方案、方案->药品）
-                # 才是它的价值。有关系时关系分（0.55/条，封顶1.0）兜底，
-                # 打 props_empty 供审核，不再因此卡 pending（端点联动会连锁
-                # 拒掉它的全部出边，方案下钻整棵子图全灭）。
-                if rel_count > 0 and (
-                    (label or "").strip().upper() in ("TREATMENT_PALN", "TREATMENT_PLAN", "TREATMENTPLAN")
-                ):
-                    score = max(score, min(1.0, 0.55 * rel_count))
                 flags.append("props_empty")
-            elif score < 0.3:
+            elif content_ratio < 0.3:
                 flags.append("low_fill")
-            return score, flags
+
+        if content_ratio is None:
+            score = (identity + evidence) / 0.50
+            detail: dict[str, Any] = {
+                "identity": round(identity, 3),
+                "content": None,
+                "evidence": round(evidence, 3),
+                "content_expected": 0,
+                "content_filled": 0,
+            }
+        else:
+            score = (identity + content_ratio * 0.15 + evidence) / 0.65
+            detail = {
+                "identity": round(identity, 3),
+                "content": round(content_ratio, 3),
+                "evidence": round(evidence, 3),
+                "content_expected": len(expected),
+                "content_filled": filled,
+            }
+
+        score = round(min(1.0, score), 3)
+        if score < reject_score:
+            flags.append("weak_quality")
+        elif score < min_score:
+            flags.append("low_quality")
+
+        detail["score"] = score
+        detail["version"] = 2
+        return score, flags, detail
+
+    # ── 入图资格（status）──────────────────────────────────────────────
+    # 状态只回答“能不能进知识图谱”，与质量分解耦：分数说“抽得可不可信”，
+    # 状态说“挂没挂上”。根类由模板关系推导（`_graph_root_classes`），必须有
+    # ≥1 条 active 出边；叶子经 active 关系连到根（允许跨叶子中转）即入图。
+    # 孤立节点留在 pending（前端叫“未挂接”），等人工补一条关系。
+
+    def _graph_attached_ids(
+        self, conn, doc_id: str, roots: set[str] | None = None
+    ) -> set[str]:
+        """纯计算：该文档内已挂靠根类的节点 id 集合（不写库）。
+
+        `roots` 缺省时取库里全部图谱模板的根类并集（人工编辑/删除后重算）；
+        抽取落库时由调用方传入本次模板推导出的根类，保证"选哪个模板就按
+        哪个模板的树来挂"。
+        """
+        node_rows = conn.execute(
+            "SELECT id, label, name FROM kg_nodes WHERE doc_id = ? "
+            "AND status IN ('active', 'pending')",
+            (doc_id,),
+        ).fetchall()
+        if not node_rows:
+            return set()
+        ids = {row["id"] for row in node_rows}
+        name_to_id: dict[str, str] = {}
+        for row in node_rows:
+            name_to_id.setdefault(str(row["name"] or ""), row["id"])
+        edges: list[tuple[str, str]] = []
+        for rel in conn.execute(
+            "SELECT start_node_id, start_node_name, end_node_id, end_node_name "
+            "FROM kg_relationships WHERE doc_id = ? AND status = 'active'",
+            (doc_id,),
+        ).fetchall():
+            start = rel["start_node_id"] or name_to_id.get(str(rel["start_node_name"] or ""))
+            end = rel["end_node_id"] or name_to_id.get(str(rel["end_node_name"] or ""))
+            if start in ids and end in ids:
+                edges.append((start, end))
+
+        adjacency: dict[str, set[str]] = {}
+        out_degree: dict[str, int] = {}
+        for start, end in edges:
+            adjacency.setdefault(start, set()).add(end)
+            adjacency.setdefault(end, set()).add(start)
+            out_degree[start] = out_degree.get(start, 0) + 1
+
+        root_classes = (
+            roots if roots is not None else self._graph_root_classes_from_store(conn)
+        )
+        backbone = {
+            row["id"] for row in node_rows
+            if str(row["label"] or "").strip() in root_classes
+        }
+        seeds = {nid for nid in backbone if out_degree.get(nid, 0) > 0}
+        if not backbone:
+            # 整篇没有根类节点（例如只抽检验依据的模板）：退化为“有边即有
+            # 挂靠”，否则这类文档永远停在未挂接，知识进不了同步队列。
+            seeds = set(out_degree)
+        attached = set(seeds)
+        queue = list(seeds)
+        head = 0
+        while head < len(queue):
+            cur = queue[head]
+            head += 1
+            for nxt in adjacency.get(cur, ()):
+                if nxt not in attached:
+                    attached.add(nxt)
+                    queue.append(nxt)
+        return attached
+
+    def _refresh_graph_attachment(self, doc_id: str, conn=None) -> int:
+        """按挂靠规则重算节点 status，返回状态变化数（rejected 不动）。"""
+        if conn is None:
+            with self.db.connect() as own:
+                return self._refresh_graph_attachment(doc_id, own)
+        attached = self._graph_attached_ids(conn, doc_id)
+        rows = conn.execute(
+            "SELECT id, status FROM kg_nodes WHERE doc_id = ? AND status IN ('active', 'pending')",
+            (doc_id,),
+        ).fetchall()
+        changed = 0
+        now = utc_now()
+        for row in rows:
+            target = "active" if row["id"] in attached else "pending"
+            if row["status"] != target:
+                conn.execute(
+                    "UPDATE kg_nodes SET status = ?, updated_at = ? WHERE id = ?",
+                    (target, now, row["id"]),
+                )
+                changed += 1
+        return changed
 
     def _knowledge_quality(
         self,
@@ -3190,6 +3487,7 @@ class KnowledgeCenterService:
 
         total = len(entities)
         done = 0
+        failed_entities = 0
         batch_size = max(1, int(self._get_config("llm_graph_batch_size", 4)))
         # Token-budget packing (LightRAG-style): fixed-N batches put 4
         # long-evidence entities into one prompt and blow the output budget
@@ -3235,7 +3533,7 @@ class KnowledgeCenterService:
             (truncation-prone long evidence) and rescues the rest. Single
             entities that still fail are genuinely bad and stay skipped.
             """
-            nonlocal done
+            nonlocal done, failed_entities
             try:
                 result = await self._extract_graph_entities_batch(
                     retriever, payload, node_classes, relation_templates, batch, model
@@ -3269,6 +3567,7 @@ class KnowledgeCenterService:
                     names, exc,
                 )
                 result = None
+                failed_entities += len(batch)
             done += len(batch)
             if progress:
                 percent = 20 + int(50 * done / max(1, total))
@@ -3281,11 +3580,12 @@ class KnowledgeCenterService:
             self._get_config("llm_extract_max_concurrency", 8),
         )
         results = [result for result in results if result is not None]
-        skipped = len(entities) - len(results)
-        if skipped:
+        # 之前用 len(entities) - len(results) 统计，把"批次数"当成"实体数"，
+        # 2 实体/批时会误报成一半失败。这里按真正失败的实体数计。
+        if failed_entities:
             logger.warning(
-                "graph entity extraction skipped %d/%d entities (failed individually)",
-                skipped, len(entities),
+                "graph entity extraction skipped %d/%d entities (%d/%d batches failed)",
+                failed_entities, total, len(batches) - len(results), len(batches),
             )
         if not results:
             raise RuntimeError("图谱实体抽取全部失败（不降级）")
@@ -4172,35 +4472,40 @@ class KnowledgeCenterService:
         rel_codes: set[str],
         rel_pairs: dict[str, set[tuple[str, str]]],
     ) -> tuple[float, list[str]]:
-        """Score one relationship: endpoint existence (0.4) + type legality
-        (0.35) + direction per template (0.25). Relations previously landed
-        with the column default 1.0 without ever being scored."""
+        """Score one relationship: 结构合规 0.6（端点 0.25 / 类型 0.2 / 方向 0.15）
+        + 原文引句 0.4（由 pass 2 决定，这里只算结构分）。
+
+        改口径的原因：早前结构项给满 0.35/0.25/0.4、pass 2 又加 0.4 补偿，
+        结果所有合规关系一律 1.0，分数完全没有区分度。现在结构分封顶 0.6，
+        是否 1.0 只取决于这条关系有没有 LLM 给出的原文引句——关系的价值本来
+        就是"合规 + 有依据"两件事，不造假的连续分。
+        """
         flags: list[str] = []
         score = 0.0
         s_name = str(rel.get("start", "")).strip()
         e_name = str(rel.get("end", "")).strip()
         rel_type = str(rel.get("type", "")).strip()
         if start_id and end_id:
-            score += 0.4
+            score += 0.25
         else:
             flags.append("endpoint_missing")
         if rel_codes and rel_type:
             if rel_type in rel_codes:
-                score += 0.35
+                score += 0.20
                 s_label = name_label.get(s_name, "")
                 e_label = name_label.get(e_name, "")
                 pairs = rel_pairs.get(rel_type, set())
                 if s_label and e_label and (s_label, e_label) in pairs:
-                    score += 0.25
+                    score += 0.15
                 elif s_label and e_label:
                     flags.append("direction_mismatch")
                 else:
-                    score += 0.10
+                    score += 0.08
             else:
                 flags.append("unknown_relation_type")
         elif rel_type:
             # No template type system available: accept the relation type as-is.
-            score += 0.45
+            score += 0.30
         return round(score, 3), flags
 
     def _persist_graph(
@@ -4219,6 +4524,8 @@ class KnowledgeCenterService:
         now = utc_now()
         node_map: dict[str, str] = {}
         expected_map = self._class_expected_props(node_classes or [])
+        # 根类按本次模板的关系推导：选哪个模板，就按哪个模板的树来挂。
+        root_classes = self._graph_root_classes(relation_templates or [])
         entity_info = entity_info or {}
 
         # 字典实体链接：抽取节点 → 本地字典镜像（AC 自动机，零 LLM）。
@@ -4248,7 +4555,6 @@ class KnowledgeCenterService:
         min_node_q = float(self._get_config("graph_min_node_quality", 0.6))
         reject_node_q = float(self._get_config("graph_reject_node_quality", 0.3))
         min_rel_q = float(self._get_config("graph_min_relation_quality", 0.5))
-        allow_orphan = bool(self._get_config("graph_allow_orphan_nodes", True))
 
         rel_codes: set[str] = set()
         rel_pairs: dict[str, set[tuple[str, str]]] = {}
@@ -4391,6 +4697,60 @@ class KnowledgeCenterService:
                 return entry
             return {**entry, "start": s, "end": e, "quote": expanded[:200]}
 
+        # ── 同码归并 ────────────────────────────────────────────────
+        # 同一个字典码 = 业务字典认定了是同一个实体（AMI 与 急性心肌梗死 都
+        # 命中 I21.900）。识别按字面会各建一个节点，这里按码并成一个：保留
+        # 证据/属性更全、名称更规范的那个，其余名字记为别名，关系端点重定向。
+        # 明确不做：不同码的上下位（心肌梗死 I21.900x011 ≠ 急性心肌梗死
+        # I21.900）——码不同就不合并，亚型知识不会挂到泛称上。
+        code_members: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for node in parsed_nodes:
+            node_name = str(node.get("name", "")).strip()
+            if not node_name:
+                continue
+            match = dict_matches.get(f"{str(node.get('label', ''))}|{node_name}")
+            if match is None or not match.term_code:
+                continue
+            code_members.setdefault((match.dict_code, match.term_code), []).append(node)
+
+        _MERGE_LABEL_RANK = {
+            "Disease": 0, "StandardDiagnosis": 0, "Complication": 1, "Symptom": 2,
+            "Drug": 3, "Treatment": 4, "TREATMENT_PALN": 4, "Check": 5,
+            "LabCheck": 6, "Operation": 7, "VITAL_SIGNS": 8, "Alias": 9,
+        }
+
+        def _survivor_key(node: dict[str, Any]) -> tuple[int, int, int, int]:
+            name = str(node.get("name", ""))
+            props = node.get("properties") or {}
+            info = entity_info.get((str(node.get("label", "")), name)) or {}
+            return (
+                _MERGE_LABEL_RANK.get(str(node.get("label", "")), 9),
+                -sum(1 for v in props.values() if str(v or "").strip()),
+                -len(str(info.get("evidence") or "")),
+                -len(name),
+            )
+
+        name_redirect: dict[str, str] = {}
+        for members in code_members.values():
+            if len(members) < 2:
+                continue
+            survivor = sorted(members, key=_survivor_key)[0]
+            survivor_name = str(survivor.get("name", "")).strip()
+            for member in members:
+                member_name = str(member.get("name", "")).strip()
+                if member_name and member_name != survivor_name:
+                    name_redirect[member_name] = survivor_name
+        if name_redirect:
+            logger.info(
+                "graph same-code merge: %d node(s) folded -> %s",
+                len(name_redirect), name_redirect,
+            )
+            for rel in parsed.get("relationships") or []:
+                start = str(rel.get("start", "")).strip()
+                end = str(rel.get("end", "")).strip()
+                rel["start"] = name_redirect.get(start, rel.get("start"))
+                rel["end"] = name_redirect.get(end, rel.get("end"))
+
         with self.db.connect() as conn:
             node_status_map: dict[str, str] = {}
             for n in parsed_nodes:
@@ -4398,73 +4758,15 @@ class KnowledgeCenterService:
                 name = str(n.get("name", ""))
                 if not name:
                     continue
+                if name in name_redirect:
+                    # 已被同码归并到另一个节点：不建行，关系端点已重定向
+                    continue
                 props = n.get("properties", {}) or {}
                 info = entity_info.get((label, name)) or entity_info.get(
                     (label, re.sub(r"\s+", "", name)) or {}
                 ) or {}
                 node_rel_count = rel_counts.get(name, 0)
-                quality_score, quality_flags = self._graph_node_quality(
-                    label, props, expected_map, rel_count=node_rel_count
-                )
 
-                # Three-state gate: rejected < reject_node_q <= pending <
-                # min_node_q <= active, plus hard rules that demote to pending.
-                unknown_type = bool(expected_map) and label not in expected_map
-                if unknown_type:
-                    quality_flags = [*quality_flags, "unknown_type"]
-                status = "active"
-                if unknown_type:
-                    status = "rejected"
-                elif quality_score >= min_node_q:
-                    status = "active"
-                elif quality_score >= reject_node_q:
-                    status = "pending"
-                else:
-                    status = "rejected"
-                if status == "active":
-                    props_filled = any(str(v or "").strip() for v in props.values())
-                    if not props_filled and node_rel_count == 0:
-                        # 空属性 + 无关系：不得 active
-                        status = "pending" if allow_orphan else "rejected"
-                        if "props_empty" not in quality_flags:
-                            quality_flags.append("props_empty")
-                    elif label.strip().lower() in ("disease", "疾病") and node_rel_count == 0:
-                        # 孤立 Disease：至少进入待审核
-                        status = "pending"
-                elif (
-                    status == "rejected"
-                    and label.strip().lower() in ("disease", "疾病")
-                    and node_rel_count == 0
-                ):
-                    # 孤立 Disease：仅当模板属性已实质填充（fill >= 0.3，与
-                    # low_fill 同阈）才值得人工复核。0 关系 + 属性稀疏的疾病
-                    # 节点在 CDSS 图谱上无法参与任何推理链，直接拒绝；
-                    # resume 只跳过 pending/reviewed，后续更强的关系抽取
-                    # 重跑会自然重建它。
-                    expected_codes = expected_map.get(label) or []
-                    filled = sum(
-                        1 for code in expected_codes
-                        if str((props or {}).get(code) or "").strip()
-                    )
-                    if expected_codes and filled / len(expected_codes) >= 0.3:
-                        status = "pending"
-                elif status != "active" and node_rel_count > 0:
-                    # 被类型合规关系连接的端点保留：图谱结构完整性优先，
-                    # 否则关系会指向被清场删除的节点形成悬空边
-                    status = "active"
-                    if "connected_by_relation" not in quality_flags:
-                        quality_flags.append("connected_by_relation")
-                if (
-                    label.strip().lower() in ("alias", "别名")
-                    and node_rel_count == 0
-                    and status != "rejected"
-                ):
-                    # 别名的语义完全依赖挂靠（某疾病的别称）：零关系的 Alias
-                    # 一定是识别误标（实测：中医句式把症状当别名、括号缩写、
-                    # 检查项目都被标过 Alias），没有独立存在的价值。
-                    status = "rejected"
-                    if "orphan_alias" not in quality_flags:
-                        quality_flags.append("orphan_alias")
                 # 字典链接结果只落专用列（dict_code/dict_term_code）——
                 # properties_json 严格保持模板属性，系统元数据同步时由
                 # BusinessSyncService._node_properties 从列生成。
@@ -4474,8 +4776,8 @@ class KnowledgeCenterService:
                     dict_code = dm.dict_code
                     dict_term_code = dm.term_code
                     props = dict(props)
-                    # ICD10 命中回填模板的 icd10 属性（为空时）：
-                    # 标准编码归位到模板属性，不再让 icd10 空置。
+                    # ICD10 命中回填模板的 icd10 属性（为空时）：标准编码
+                    # 归位到模板属性，不再让 icd10 空置。
                     if (
                         dm.dict_code == "ICD10_DICT"
                         and "icd10" in (expected_map.get(label) or [])
@@ -4488,6 +4790,49 @@ class KnowledgeCenterService:
                     dict_code = ""
                     dict_term_code = ""
 
+                mention_quote = str(info.get("evidence") or "").strip()[:200]
+
+                # 质量分只回答“抽得可不可信”：身份/内容/证据。边数不参与
+                # 打分——它是入库后、过完关系门槛才产生的结果，用它倒推
+                # 节点分会让“有没有挂上”污染“抽得准不准”。
+                quality_score, quality_flags, score_detail = self._graph_node_quality(
+                    label, props, expected_map,
+                    has_code=bool(dict_term_code or str(props.get("code") or "").strip()),
+                    has_evidence=bool(mention_quote),
+                    min_score=min_node_q,
+                    reject_score=reject_node_q,
+                )
+
+                # 入图状态：未知类/空壳/孤立别名直接拒；其余先 pending，
+                # 关系落库后按“主干有出边、叶子挂主干”统一激活。
+                props_filled = any(str(v or "").strip() for v in props.values())
+                is_empty_shell = (
+                    not dict_term_code
+                    and not mention_quote
+                    and not props_filled
+                    and node_rel_count == 0
+                )
+                if bool(expected_map) and label not in expected_map:
+                    status = "rejected"
+                    if "unknown_type" not in quality_flags:
+                        quality_flags.append("unknown_type")
+                elif is_empty_shell:
+                    status = "rejected"
+                    if "empty_shell" not in quality_flags:
+                        quality_flags.append("empty_shell")
+                elif (
+                    label.strip().lower() in ("alias", "别名")
+                    and node_rel_count == 0
+                ):
+                    # 别名的语义完全依赖挂靠（某疾病的别称）：零关系的 Alias
+                    # 一定是识别误标（实测：中医句式把症状当别名、括号缩写、
+                    # 检查项目都被标过 Alias），没有独立存在的价值。
+                    status = "rejected"
+                    if "orphan_alias" not in quality_flags:
+                        quality_flags.append("orphan_alias")
+                else:
+                    status = "pending"
+
                 # ── 溯源对齐结果 ──
                 # 字典回填的属性（icd10 等标准编码）不参与原文对齐也不进
                 # 分母：编码来自标准字典而非原文，对不齐是必然且正确，
@@ -4498,7 +4843,6 @@ class KnowledgeCenterService:
                     # 同义归并的别名记录（抽取期自动归并 / 人工合并都会写这里），
                     # 审核页展示"已合并：xxx"用，同步侧不消费。
                     evidence_payload["aliases"] = merged_aliases
-                mention_quote = str(info.get("evidence") or "").strip()[:200]
                 if mention_quote:
                     evidence_payload["mention"] = {
                         "quote": mention_quote,
@@ -4541,25 +4885,29 @@ class KnowledgeCenterService:
                     nid = existing["id"]
                     conn.execute(
                         "UPDATE kg_nodes SET properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
-                        "evidence_json = ?, confidence = ?, source_section = ?, dict_code = ?, dict_term_code = ?, updated_at = ? WHERE id = ?",
+                        "score_detail_json = ?, evidence_json = ?, confidence = ?, source_section = ?, "
+                        "dict_code = ?, dict_term_code = ?, updated_at = ? WHERE id = ?",
                         (self.db.json_dumps(props), status, quality_score, self.db.json_dumps(quality_flags),
+                         self.db.json_dumps(score_detail),
                          evidence_json, confidence, source_section, dict_code, dict_term_code, now, nid),
                     )
                 else:
                     nid = f"kg_node_{uuid.uuid4().hex[:12]}"
                     conn.execute(
                         "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
-                        "quality_score, quality_flags, evidence_json, confidence, source_section, dict_code, dict_term_code, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "quality_score, quality_flags, score_detail_json, evidence_json, confidence, source_section, "
+                        "dict_code, dict_term_code, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (nid, doc_id, label, name, "", self.db.json_dumps(props), status,
-                         quality_score, self.db.json_dumps(quality_flags),
+                         quality_score, self.db.json_dumps(quality_flags), self.db.json_dumps(score_detail),
                          evidence_json, confidence, source_section, dict_code, dict_term_code, now, now),
                     )
                 node_map[name] = nid
                 node_status_map[name] = status
                 nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": dict_term_code,
                               "properties": props, "status": status,
-                              "quality_score": quality_score, "quality_flags": quality_flags})
+                              "quality_score": quality_score, "quality_flags": quality_flags,
+                              "score_detail": score_detail})
 
             # Pass 2: relations with real quality scoring (previously these
             # rows silently kept the column default quality_score=1.0).
@@ -4571,24 +4919,31 @@ class KnowledgeCenterService:
                 rel_cn_name = resolve_relation_cn_name(r.get("relation_name"), rel_type)
                 rel_q = item["rel_q"]
                 rel_flags = list(item["rel_flags"])
-                # 端点联动判定：两端都必须最终 active（低分端点会被清场删除，
-                # 指向它们的关系留下来就是悬空边）
-                endpoints_active = (
-                    start_id and end_id
-                    and node_status_map.get(start_name) == "active"
-                    and node_status_map.get(end_name) == "active"
+                # 端点门槛只要求“行存在且没被拒”：pending 端点靠这条边
+                # 获得挂靠（挂靠判定在关系全部落库后统一做），不能因为
+                # 它此刻还没激活就否掉关系。关系分不掺端点状态——那是
+                # 拓扑信息，拿它加分等于让“有没有挂上”倒灌证据分。
+                endpoints_ok = (
+                    bool(start_id) and bool(end_id)
+                    and node_status_map.get(start_name) != "rejected"
+                    and node_status_map.get(end_name) != "rejected"
                 )
-                if endpoints_active:
-                    rel_q = round(min(1.0, rel_q + 0.4), 3)
+                rel_evidence = str(r.get("evidence") or "").strip()
+                if endpoints_ok:
+                    # 结构分（≤0.6）在 pass 1 已算；这里只补"有没有原文引句"
+                    # 那 0.4。没有引句就停在 0.6 并打标，不靠补偿分凑满。
+                    if rel_evidence:
+                        rel_q = round(min(1.0, rel_q + 0.4), 3)
+                    elif "no_relation_evidence" not in rel_flags:
+                        rel_flags.append("no_relation_evidence")
                     if "endpoint_missing" in rel_flags:
                         rel_flags.remove("endpoint_missing")
                     rel_status = "active" if item["provisional_active"] else "rejected"
                 else:
-                    # 端点缺失或未达标：关系拒绝，重抽时重新生成评估
+                    # 端点缺失或已被拒：关系拒绝，重抽时重新生成评估
                     if "endpoint_missing" not in rel_flags:
                         rel_flags.append("endpoint_missing")
                     rel_status = "rejected"
-                rel_evidence = str(r.get("evidence") or "").strip()
                 rel_evidence_payload: dict[str, Any] = {}
                 if rel_evidence:
                     rel_evidence_payload["quote"] = rel_evidence[:200]
@@ -4632,12 +4987,30 @@ class KnowledgeCenterService:
                     "status": rel_status, "quality_score": rel_q, "quality_flags": rel_flags,
                 })
 
-        # Physical purge: drop only outright rejects. `pending` IS the human
-        # review queue — the asset library shows active+pending, the review
-        # endpoints flip pending->active, and business sync only ever pushes
-        # active rows. Deleting pending here silently emptied the queue, so
-        # nothing could be reviewed and only nodes that scored active by
-        # themselves (or were exempt) ever reached the business DB.
+            # Pass 3: 入图资格（status）在关系全部落库后统一结算：
+            # 根类有出边才算入图，叶子经 active 关系挂到根上才入图。
+            # pass 1 已把所有非拒节点写成 pending，这里只需把挂上的点亮。
+            attached = self._graph_attached_ids(conn, doc_id, root_classes)
+            activate_ids = [
+                n["id"] for n in nodes
+                if n["status"] != "rejected" and n["id"] in attached
+            ]
+            if activate_ids:
+                conn.execute(
+                    "UPDATE kg_nodes SET status = 'active', updated_at = ? WHERE id IN ({})".format(
+                        ",".join("?" * len(activate_ids))
+                    ),
+                    (now, *activate_ids),
+                )
+            for n in nodes:
+                if n["status"] != "rejected":
+                    n["status"] = "active" if n["id"] in attached else "pending"
+
+        # Physical purge: drop only outright rejects. `pending`（前端“未挂接”）
+        # 是数据保留态——资产库展示 active+pending，人工补一条关系或修改
+        # 结构后由 _refresh_graph_attachment 重新结算；业务同步只推送
+        # active 行。这里绝不能顺手删 pending，否则未挂接数据连同补挂入口
+        # 一起消失。
         if bool(self._get_config("graph_purge_low_score", True)):
             with self.db.connect() as conn:
                 conn.execute(
@@ -4889,84 +5262,6 @@ class KnowledgeCenterService:
 
         dict_api._matcher = None
 
-    async def approve_pending_graph(self, doc_id: str, node_ids: list[str] | None = None) -> dict[str, int]:
-        """Flip pending nodes/relationships for a doc to active and index them.
-
-        If `node_ids` is None, all pending rows for the doc are approved. If a
-        list is provided, only those nodes plus their relationships where
-        BOTH endpoints are approved-or-in-the-list are activated.
-        """
-        with self.db.connect() as conn:
-            if node_ids:
-                placeholders = ",".join("?" * len(node_ids))
-                pending_nodes = [dict(r) for r in conn.execute(
-                    f"SELECT * FROM kg_nodes WHERE doc_id = ? AND status = 'pending' AND id IN ({placeholders})",
-                    (doc_id, *node_ids),
-                ).fetchall()]
-            else:
-                pending_nodes = [dict(r) for r in conn.execute(
-                    "SELECT * FROM kg_nodes WHERE doc_id = ? AND status = 'pending'", (doc_id,),
-                ).fetchall()]
-            if not pending_nodes:
-                return {"approved_nodes": 0, "approved_relationships": 0}
-            approved_ids = {n["id"] for n in pending_nodes}
-            now = utc_now()
-            conn.execute(
-                "UPDATE kg_nodes SET status = 'active', updated_at = ? "
-                "WHERE doc_id = ? AND status = 'pending' AND id IN ({})".format(",".join("?" * len(approved_ids))),
-                (now, doc_id, *approved_ids),
-            )
-            # Activate relationships where both endpoints are now active.
-            active_names = {n["name"] for n in pending_nodes}
-            pending_rels = [dict(r) for r in conn.execute(
-                "SELECT * FROM kg_relationships WHERE doc_id = ? AND status = 'pending'", (doc_id,),
-            ).fetchall()]
-            activable_rels = [r for r in pending_rels
-                              if r["start_node_name"] in active_names and r["end_node_name"] in active_names]
-            if activable_rels:
-                rel_ids = [r["id"] for r in activable_rels]
-                conn.execute(
-                    "UPDATE kg_relationships SET status = 'active', updated_at = ? "
-                    "WHERE doc_id = ? AND status = 'pending' AND id IN ({})".format(",".join("?" * len(rel_ids))),
-                    (now, doc_id, *rel_ids),
-                )
-        return {"approved_nodes": len(pending_nodes), "approved_relationships": len(activable_rels)}
-
-    def reject_pending_graph(self, doc_id: str, node_ids: list[str] | None = None) -> dict[str, int]:
-        """Discard pending graph rows for a doc (or specific nodes).
-
-        If `node_ids` is None, all pending rows for the doc are removed. If a
-        list is provided, only those nodes are removed; relationships whose
-        endpoints are all removed also go away, others stay pending.
-        """
-        with self.db.connect() as conn:
-            if node_ids:
-                placeholders = ",".join("?" * len(node_ids))
-                deleted_nodes = conn.execute(
-                    f"DELETE FROM kg_nodes WHERE doc_id = ? AND status = 'pending' AND id IN ({placeholders})",
-                    (doc_id, *node_ids),
-                ).rowcount or 0
-                kept_node_names = {row["name"] for row in conn.execute(
-                    "SELECT name FROM kg_nodes WHERE doc_id = ? AND status = 'pending'", (doc_id,),
-                ).fetchall()}
-                pending_rels = [dict(r) for r in conn.execute(
-                    "SELECT * FROM kg_relationships WHERE doc_id = ? AND status = 'pending'", (doc_id,),
-                ).fetchall()]
-                orphans = [r["id"] for r in pending_rels
-                           if r["start_node_name"] not in kept_node_names
-                           or r["end_node_name"] not in kept_node_names]
-                deleted_rels = 0
-                if orphans:
-                    rel_ph = ",".join("?" * len(orphans))
-                    deleted_rels = conn.execute(
-                        f"DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'pending' AND id IN ({rel_ph})",
-                        (doc_id, *orphans),
-                    ).rowcount or 0
-                return {"deleted_nodes": int(deleted_nodes), "deleted_relationships": int(deleted_rels)}
-            n = conn.execute("DELETE FROM kg_nodes WHERE doc_id = ? AND status = 'pending'", (doc_id,)).rowcount or 0
-            r = conn.execute("DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'pending'", (doc_id,)).rowcount or 0
-        return {"deleted_nodes": int(n), "deleted_relationships": int(r)}
-
     # ── knowledge review workflow ──
 
     def approve_pending_knowledge(self, doc_id: str, item_ids: list[str] | None = None) -> dict[str, int]:
@@ -5057,6 +5352,44 @@ class KnowledgeCenterService:
             ).rowcount or 0
             d_rels = conn.execute("DELETE FROM kg_relationships WHERE doc_id = ?", (doc_id,)).rowcount or 0
             d_nodes = conn.execute("DELETE FROM kg_nodes WHERE doc_id = ?", (doc_id,)).rowcount or 0
+
+            # 任务记录：多文档任务要等它引用的文档全删完才清，否则会丢掉
+            # 其它文档的抽取历史。doc_ids_json 由 task_service 补充建列，
+            # 只起过 KnowledgeCenterService 的库里可能还没有。
+            surviving_docs = {r["id"] for r in conn.execute("SELECT id FROM documents").fetchall()}
+            job_cols = {r["name"] for r in conn.execute(
+                "PRAGMA table_info(knowledge_extraction_jobs)").fetchall()}
+            if "doc_ids_json" in job_cols:
+                job_rows = conn.execute(
+                    "SELECT id, doc_id, doc_ids_json FROM knowledge_extraction_jobs "
+                    "WHERE doc_id = ? OR instr(COALESCE(doc_ids_json, ''), ?) > 0",
+                    (doc_id, f'"{doc_id}"'),
+                ).fetchall()
+            else:
+                job_rows = conn.execute(
+                    "SELECT id, doc_id, '' AS doc_ids_json FROM knowledge_extraction_jobs WHERE doc_id = ?",
+                    (doc_id,),
+                ).fetchall()
+            job_ids: list[str] = []
+            for job in job_rows:
+                try:
+                    referenced = json.loads(job["doc_ids_json"] or "[]") or [job["doc_id"]]
+                except (TypeError, ValueError):
+                    referenced = [job["doc_id"]]
+                if [d for d in referenced if d != doc_id and d in surviving_docs]:
+                    continue
+                job_ids.append(job["id"])
+            d_jobs = 0
+            if job_ids:
+                ph = ",".join("?" * len(job_ids))
+                d_jobs = conn.execute(
+                    f"DELETE FROM knowledge_extraction_jobs WHERE id IN ({ph})", job_ids,
+                ).rowcount or 0
+            # 抽取缓存：键形如 `<kind>:<doc_id>:<模板>:<模型>:<哈希>`
+            d_cache = conn.execute(
+                "DELETE FROM extraction_cache WHERE instr(cache_key, ?) > 0",
+                (f":{doc_id}:",),
+            ).rowcount or 0
         vector_ids = section_ids + node_ids + rel_ids
         deleted_vectors = self.vector_service.delete_by_ids(vector_ids) if self.vector_service else 0
         return {
@@ -5064,6 +5397,8 @@ class KnowledgeCenterService:
             "deleted_knowledge_items": int(d_items),
             "deleted_kg_nodes": int(d_nodes),
             "deleted_kg_relationships": int(d_rels),
+            "deleted_extraction_jobs": int(d_jobs),
+            "deleted_cache_rows": int(d_cache),
             "deleted_vectors": int(deleted_vectors),
         }
 
@@ -5087,7 +5422,8 @@ class KnowledgeCenterService:
     def delete_kg_node(self, node_id: str) -> dict[str, int]:
         """Delete a single kg_node + its relationships (active + pending) + vector chunks."""
         with self.db.connect() as conn:
-            if not conn.execute("SELECT 1 FROM kg_nodes WHERE id = ?", (node_id,)).fetchone():
+            node = conn.execute("SELECT doc_id FROM kg_nodes WHERE id = ?", (node_id,)).fetchone()
+            if not node:
                 raise KeyError(f"KG node not found: {node_id}")
             rel_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?", (node_id, node_id),
@@ -5102,20 +5438,28 @@ class KnowledgeCenterService:
                 "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?", (node_id, node_id),
             ).rowcount or 0
             d_nodes = conn.execute("DELETE FROM kg_nodes WHERE id = ?", (node_id,)).rowcount or 0
+            # 删节点会带走它的边，可能让其邻居失去挂靠：重算该文件状态
+            if node["doc_id"]:
+                self._refresh_graph_attachment(node["doc_id"], conn)
         deleted_vectors = self.vector_service.delete_by_ids([node_id, *rel_ids]) if self.vector_service else 0
         return {"deleted_kg_nodes": int(d_nodes), "deleted_kg_relationships": int(d_rels), "deleted_vectors": int(deleted_vectors)}
 
     def delete_kg_relationship(self, rel_id: str) -> dict[str, int]:
         with self.db.connect() as conn:
-            if not conn.execute("SELECT 1 FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone():
+            rel = conn.execute("SELECT doc_id FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone()
+            if not rel:
                 raise KeyError(f"KG relationship not found: {rel_id}")
             try:
                 conn.execute("DELETE FROM business_sync_log WHERE local_id = ? AND entity_type = 'kg_relationship'", (rel_id,))
             except Exception:
                 pass
             d = conn.execute("DELETE FROM kg_relationships WHERE id = ?", (rel_id,)).rowcount or 0
+            # 关系删掉可能让节点失去唯一挂靠：重新结算该文件的状态，
+            # 断开的主干/叶子回到“未挂接”（数据保留，等人工补关系）。
+            demoted = self._refresh_graph_attachment(rel["doc_id"], conn) if rel["doc_id"] else 0
         deleted_vectors = self.vector_service.delete_by_ids([rel_id]) if self.vector_service else 0
-        return {"deleted_kg_relationships": int(d), "deleted_vectors": int(deleted_vectors)}
+        return {"deleted_kg_relationships": int(d), "deleted_vectors": int(deleted_vectors),
+                "attachment_changed": int(demoted)}
 
     def update_knowledge_item(self, item_id: str, title: str | None = None, content: dict[str, Any] | None = None) -> dict[str, Any]:
         with self.db.connect() as conn:
@@ -5204,20 +5548,29 @@ class KnowledgeCenterService:
                 if isinstance(nc, list):
                     all_classes.extend(nc)
             expected_map = self._class_expected_props(all_classes)
-            rel_row = conn.execute(
-                "SELECT COUNT(1) AS c FROM kg_relationships WHERE start_node_name = ? OR end_node_name = ? OR start_node_id = ? OR end_node_id = ?",
-                (new_name, new_name, node_id, node_id),
-            ).fetchone()
-            rel_count = rel_row["c"] if rel_row else 0
-            quality_score, quality_flags = self._graph_node_quality(
-                new_label, curr_props, expected_map, rel_count=rel_count
+            # 质量分只由身份/内容/证据决定，边数不参与（入图资格在 status）。
+            dict_term = new_code if code is not None else row["dict_term_code"]
+            has_code = bool(
+                str(dict_term or "").strip() or str(curr_props.get("code") or "").strip()
+            )
+            mention = evidence_doc.get("mention") if isinstance(evidence_doc, dict) else None
+            has_evidence = bool(str((mention or {}).get("quote") or "").strip())
+            quality_score, quality_flags, score_detail = self._graph_node_quality(
+                new_label, curr_props, expected_map,
+                has_code=has_code,
+                has_evidence=has_evidence,
+                min_score=float(self._get_config("graph_min_node_quality", 0.6)),
+                reject_score=float(self._get_config("graph_reject_node_quality", 0.3)),
             )
             # 手工编辑编码：code 列与字典编码列同步——列表/抽屉/业务同步
             # 都以 dict_term_code 为权威展示，只写 code 会让编号"改完又跳回"。
-            dict_term = new_code if code is not None else row["dict_term_code"]
             conn.execute(
-                "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, dict_term_code = ?, updated_at = ? WHERE id = ?",
-                (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status, quality_score, self.db.json_dumps(quality_flags), dict_term, now, node_id),
+                "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, "
+                "quality_score = ?, quality_flags = ?, score_detail_json = ?, dict_term_code = ?, "
+                "updated_at = ? WHERE id = ?",
+                (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status,
+                 quality_score, self.db.json_dumps(quality_flags), self.db.json_dumps(score_detail),
+                 dict_term, now, node_id),
             )
             if new_name != old_name:
                 conn.execute(
@@ -5228,6 +5581,10 @@ class KnowledgeCenterService:
                     "UPDATE kg_relationships SET end_node_name = ?, updated_at = ? WHERE end_node_id = ? OR end_node_name = ?",
                     (new_name, now, node_id, old_name),
                 )
+            # 改标签可能改变主干归属（叶子↔主干）：按挂靠规则重算本文件状态。
+            # 人工显式指定 status 时不覆盖。
+            if status is None:
+                self._refresh_graph_attachment(row["doc_id"], conn)
             updated_row = dict(conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (node_id,)).fetchone())
             updated_row["properties"] = self.db.json_loads(updated_row.pop("properties_json"), {})
             return updated_row
@@ -5255,6 +5612,9 @@ class KnowledgeCenterService:
                 "UPDATE kg_relationships SET relation_name = ?, relation_type = ?, properties_json = ?, status = ?, updated_at = ? WHERE id = ?",
                 (new_name, new_type, self.db.json_dumps(curr_props), new_status, now, rel_id),
             )
+            if new_status != row["status"] and row["doc_id"]:
+                # 关系启停会改变连通性：重算该文件节点的入图资格
+                self._refresh_graph_attachment(row["doc_id"], conn)
             updated_row = dict(conn.execute("SELECT * FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone())
             updated_row["properties"] = self.db.json_loads(updated_row.pop("properties_json"), {})
             return updated_row
@@ -5281,6 +5641,11 @@ class KnowledgeCenterService:
                     now,
                 ),
             )
+            # 手工加关系是人工断言：active 边落地后按挂靠规则重算该文件的
+            # 节点状态——原来孤立的叶子/主干可能因此获得入图资格。
+            doc_id = payload.get("doc_id")
+            if doc_id and (payload.get("status") or "pending") == "active":
+                self._refresh_graph_attachment(doc_id, conn)
             row = dict(conn.execute("SELECT * FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone())
             row["properties"] = self.db.json_loads(row.pop("properties_json"), {})
             return row
@@ -5330,6 +5695,8 @@ class KnowledgeCenterService:
             item["synced_at"] = sync_log_map.get((item["id"], "knowledge")) or sync_log_map.get((item["id"], "knowledge_item"))
         for node in (*active_nodes, *pending_nodes):
             node["properties"] = self.db.json_loads(node.pop("properties_json"), {})
+            # 分项明细：前端展示“身份/内容/证据”三段分，不再猜公式
+            node["score_detail"] = self.db.json_loads(node.pop("score_detail_json", "{}"), {}) or {}
             node["is_synced"] = (node["id"], "kg_node") in sync_log_map
             node["synced_at"] = sync_log_map.get((node["id"], "kg_node"))
         for rel in (*active_rels, *pending_rels):
