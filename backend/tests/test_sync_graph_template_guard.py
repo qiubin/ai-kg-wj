@@ -64,6 +64,47 @@ class RelationWipeGuardTest(unittest.TestCase):
         existing = {"tpl_biz_TREATMENT_PALN": "{not json"}
         self.assertIsNone(self.mod.relation_wipe_guard("tpl_biz_TREATMENT_PALN", payload_without_rels(), existing))
 
+    def test_build_maps_sort_remark_and_parent_into_node_class(self):
+        classes = {
+            "00": ("NODE", "图谱节点标签", 0, "", ""),
+            "1": ("Disease", "疾病", 1000, "模板 E01；疾病主类", "00"),
+            "2": ("EXAM_PLAN", "检查方案", 106, "", "1"),
+        }
+        built, dropped = self.mod.build(classes, {}, {})
+        self.assertEqual(dropped, {})
+        by_code = {
+            item[2]["node_classes"][0]["classCode"]: item[2]["node_classes"][0]
+            for item in built
+        }
+        disease = by_code["Disease"]
+        self.assertEqual(disease["order"], 1000)
+        self.assertEqual(disease["remark"], "模板 E01；疾病主类")
+        self.assertEqual(disease["parentClassCode"], "NODE")
+        self.assertEqual(disease["parentClassName"], "图谱节点标签")
+        # 属性只来自业务库（不再补 name）；业务库没给属性时就是空的
+        self.assertEqual(disease["properties"], [])
+        exam_plan = by_code["EXAM_PLAN"]
+        self.assertEqual(exam_plan["parentClassCode"], "Disease")
+        self.assertEqual(exam_plan["parentClassName"], "疾病")
+
+    def test_build_keeps_all_attrs_and_governance_last(self):
+        """属性集合与业务库一致；字典/治理字段排最后并标 required=False。"""
+        classes = {"1": ("Disease", "疾病", 1000, "", "00")}
+        attrs = {
+            "1": [
+                ("spell", "拼音码", 2),
+                ("name", "名称", 1),
+                ("auditStatus", "审核状态", 3),
+            ]
+        }
+        built, dropped = self.mod.build(classes, attrs, {})
+        self.assertEqual(dropped, {})
+        props = built[0][2]["node_classes"][0]["properties"]
+        self.assertEqual([p["id"] for p in props], ["name", "spell", "auditStatus"])
+        self.assertNotIn("required", props[0])
+        self.assertFalse(props[1]["required"])
+        self.assertFalse(props[2]["required"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -196,9 +196,9 @@ GRAPH_LABEL_ALIASES: dict[str, str] = {
     "ThresholdRule": "ThresholdRule",
 
     # ── 历史与辅助兼容 ──
-    "评估": "EVALUATION_FORM",
-    "评估表单": "EVALUATION_FORM",
-    "量表": "EVALUATION_FORM",
+    "评估": "AssessmentScale",
+    "评估表单": "AssessmentScale",
+    "量表": "AssessmentScale",
     "疗程管理": "TREATMENT_MANAGEMENT",
     "填报指标": "FILL_INDICATORS",
     "中药处方": "TcmPrescription",

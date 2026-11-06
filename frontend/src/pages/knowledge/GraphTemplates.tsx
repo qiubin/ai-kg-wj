@@ -20,6 +20,13 @@ interface PropertyItem {
 interface PageModel {
   code: string;
   name: string;
+  /** 图谱结构分类（实体模型）的显示排序，对应业务库 NEO4J_NODE_CLASS.SORT_NO。 */
+  order: number;
+  /** 分类备注，对应业务库 NEO4J_NODE_CLASS.REMARK。 */
+  remark: string;
+  /** 上级类别，对应业务库 NEO4J_NODE_CLASS.PID；当前页面按平铺展示，仅回显。 */
+  parentCode: string;
+  parentName: string;
   properties: PropertyItem[];
   relations: PropertyItem[];
 }
@@ -57,7 +64,48 @@ function withoutDisplay<T extends { display?: string }>(item: T): T {
   return next;
 }
 
+const EMPTY_MODEL: PageModel = {
+  code: '',
+  name: '',
+  order: 0,
+  remark: '',
+  parentCode: 'NODE',
+  parentName: '图谱节点标签',
+  properties: [],
+  relations: [],
+};
+
+/** 实体模型的排序 / 备注 / 上级类别，存在 node_classes[0] 上（兼容旧写法）。 */
+function nodeClassMeta(template: any): {
+  order: number;
+  remark: string;
+  parentCode: string;
+  parentName: string;
+} {
+  const nc = Array.isArray(template?.payload?.node_classes) ? template.payload.node_classes[0] : null;
+  const rawOrder = Number(nc?.order ?? nc?.sortNo ?? nc?.sort_no);
+  const order = Number.isFinite(rawOrder) && rawOrder > 0 ? Math.floor(rawOrder) : 0;
+  const remark = String(nc?.remark ?? nc?.description ?? nc?.comment ?? '').trim();
+  const parentCode = String(
+    nc?.parentClassCode ?? nc?.parent_class_code ?? nc?.parentCode ?? 'NODE',
+  ).trim() || 'NODE';
+  const parentName = String(
+    nc?.parentClassName ?? nc?.parent_class_name ?? nc?.parentName ?? '图谱节点标签',
+  ).trim() || '图谱节点标签';
+  return { order, remark, parentCode, parentName };
+}
+
+/** 按业务库 SORT_NO 升序；没配排序的排后，同序保持接口原顺序（创建时间倒序）。 */
+function sortTemplates(list: any[]): any[] {
+  return [...list].sort((a, b) => {
+    const av = nodeClassMeta(a).order || Number.MAX_SAFE_INTEGER;
+    const bv = nodeClassMeta(b).order || Number.MAX_SAFE_INTEGER;
+    return av - bv;
+  });
+}
+
 function toPageModel(payload: any): PageModel {
+  const { order, remark, parentCode, parentName } = nodeClassMeta({ payload });
   const nc = Array.isArray(payload?.node_classes) ? payload.node_classes[0] : null;
   if (nc) {
     const properties: PropertyItem[] = sortByOrder(
@@ -80,6 +128,10 @@ function toPageModel(payload: any): PageModel {
     return {
       code: nc.classCode || nc.class_code || '',
       name: nc.className || nc.class_name || '',
+      order,
+      remark,
+      parentCode,
+      parentName,
       properties,
       relations,
     };
@@ -97,6 +149,10 @@ function toPageModel(payload: any): PageModel {
   return {
     code: payload?.node_label || '',
     name: payload?.node_name || '',
+    order: 0,
+    remark: '',
+    parentCode: 'NODE',
+    parentName: '图谱节点标签',
     properties: legacy.filter(p => p.field_type !== 'relation'),
     relations: legacy.filter(p => p.field_type === 'relation'),
   };
@@ -130,6 +186,9 @@ function toPayload(payload: any, model: PageModel, allowEmpty = false): any {
       ...(nc || {}),
       classCode: model.code,
       className: model.name,
+      order: Number(model.order) > 0 ? Math.floor(Number(model.order)) : 0,
+      parentClassCode: model.parentCode || 'NODE',
+      parentClassName: model.parentName || '图谱节点标签',
       properties: modelProps.map((p: PropertyItem) => {
         const old = (nc?.properties || []).find((x: any) => (x.id || x.code) === p.code);
         return withoutDisplay({
@@ -142,6 +201,12 @@ function toPayload(payload: any, model: PageModel, allowEmpty = false): any {
       }),
     },
   ];
+  const remark = String(model.remark || '').trim();
+  if (remark) {
+    next.node_classes[0].remark = remark;
+  } else {
+    delete next.node_classes[0].remark;
+  }
   next.relation_templates = modelRels.map((r: PropertyItem) => {
     const old = (payload?.relation_templates || []).find((x: any) => (x.relationCode || x.relation_code) === r.code);
     return withoutDisplay({
@@ -235,9 +300,11 @@ export function GraphTemplates() {
       const data = await listKnowledgeTemplates('graph');
       setTemplates(data);
       if (data.length > 0) {
+        // 默认选中「排序」后的第一个分类，避免选中的模板落在列表可视区外。
+        const ordered = sortTemplates(data);
         const targetId = selectId || selectedTemplate?.id;
-        const target = targetId ? data.find(t => t.id === targetId) : data[0];
-        setSelectedTemplate(target || data[0]);
+        const target = targetId ? data.find(t => t.id === targetId) : ordered[0];
+        setSelectedTemplate(target || ordered[0]);
       } else {
         setSelectedTemplate(null);
       }
@@ -256,18 +323,28 @@ export function GraphTemplates() {
   }, []);
 
   // --- Basic Actions (Left Sidebar) ---
+  /** 新分类默认排序：接在现有最大值后面（业务库按 10/100 递增，这里沿用 +10）。 */
+  const nextTemplateOrder = () => {
+    const max = templates.reduce((value, template) => Math.max(value, nodeClassMeta(template).order), 0);
+    return max > 0 ? max + 10 : 1000;
+  };
+
   const openBasicAdd = () => {
     setBasicMode('add');
     basicForm.resetFields();
+    basicForm.setFieldsValue({ order: nextTemplateOrder(), remark: '' });
     setIsBasicModalOpen(true);
   };
 
   const openBasicEdit = () => {
     if (!selectedTemplate) return;
+    const meta = nodeClassMeta(selectedTemplate);
     setBasicMode('edit');
     basicForm.setFieldsValue({
       name: selectedTemplate.name,
-      code: pageModel?.code || ''
+      code: pageModel?.code || '',
+      order: meta.order || undefined,
+      remark: meta.remark,
     });
     setIsBasicModalOpen(true);
   };
@@ -275,11 +352,20 @@ export function GraphTemplates() {
   const handleBasicOk = async () => {
     try {
       const values = await basicForm.validateFields();
+      const order = normalizeOrder(
+        values.order,
+        basicMode === 'add' ? nextTemplateOrder() : (pageModel?.order || 0),
+      );
+      const remark = String(values.remark ?? '').trim();
       if (basicMode === 'add') {
         const payload = {
           node_classes: [{
             classCode: values.code,
             className: stripModelSuffix(values.name),
+            order,
+            ...(remark ? { remark } : {}),
+            parentClassCode: 'NODE',
+            parentClassName: '图谱节点标签',
             properties: [],
           }],
           relation_templates: [],
@@ -289,11 +375,13 @@ export function GraphTemplates() {
         setIsBasicModalOpen(false);
         fetchTemplates(created.id);
       } else {
-        const model = pageModel || { code: '', name: '', properties: [], relations: [] };
+        const model = pageModel || EMPTY_MODEL;
         const payload = toPayload(selectedTemplate.payload || {}, {
           ...model,
           code: values.code,
           name: stripModelSuffix(values.name),
+          order,
+          remark,
         });
         await updateKnowledgeTemplate(selectedTemplate.id, values.name, 'graph', payload);
         message.success('基本信息修改成功');
@@ -309,7 +397,7 @@ export function GraphTemplates() {
   const openFullNodeEditor = () => {
     if (!selectedTemplate) return;
     const payload = selectedTemplate.payload || {};
-    const model = pageModel || { code: '', name: '', properties: [], relations: [] };
+    const model = pageModel || EMPTY_MODEL;
     const promptConfig = payload.prompt_config || {};
     setEditingItem({ type: 'full_node' });
     // 预填"当前生效"的提示词（模板覆盖值，否则全局默认），让用户看着默认值改
@@ -327,7 +415,7 @@ export function GraphTemplates() {
 
   const openPropOrRelEditor = (idx: number, propType: 'property' | 'relation') => {
     if (!selectedTemplate) return;
-    const model = pageModel || { code: '', name: '', properties: [], relations: [] };
+    const model = pageModel || EMPTY_MODEL;
     const list = propType === 'relation' ? model.relations : model.properties;
     const prop = list[idx];
     setEditingItem({ type: propType, index: idx });
@@ -619,7 +707,7 @@ export function GraphTemplates() {
     
     chartInstance.current = echarts.init(chartRef.current);
     
-    const model = pageModel || { code: '', name: '', properties: [], relations: [] };
+    const model = pageModel || EMPTY_MODEL;
     const spokes = [
       ...model.properties.map((p, i) => ({ ...p, __kind: 'property', __index: i })),
       ...model.relations.map((r, i) => ({ ...r, __kind: 'relation', __index: i })),
@@ -723,9 +811,18 @@ export function GraphTemplates() {
     };
   }, [selectedTemplate, pageModel]);
 
-  // 构建 Tree 数据
+  // 构建 Tree 数据（按「排序」升序；备注只在编辑弹窗里维护，不在列表展示）
   const [queryName, setQueryName] = useState('');
-  const filteredTemplates = templates.filter(t => !queryName || t.name.includes(queryName));
+  const orderedTemplates = useMemo(() => sortTemplates(templates), [templates]);
+  const filteredTemplates = orderedTemplates.filter(t => !queryName || t.name.includes(queryName));
+
+  // 按「排序」后选中项可能落在可视区外，切换/搜索后滚动到可见位置。
+  useEffect(() => {
+    const node =
+      document.querySelector('.sidebar-tree .ant-tree-treenode-selected') ||
+      document.querySelector('.sidebar-tree .ant-tree-node-selected');
+    node?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [selectedTemplate, queryName]);
 
   const treeData = [
     {
@@ -739,6 +836,10 @@ export function GraphTemplates() {
       }))
     }
   ];
+
+  // 上级类别只回显（新增时挂到根「图谱节点标签」），当前页面平铺展示，暂不支持在此改层级。
+  const basicParentCode = basicMode === 'edit' ? (pageModel?.parentCode || 'NODE') : 'NODE';
+  const basicParentName = basicMode === 'edit' ? (pageModel?.parentName || '图谱节点标签') : '图谱节点标签';
 
   return (
     <Row gutter={0} style={{ height: 'calc(100vh - 120px)', margin: 0, background: '#f5f5f5', overflow: 'hidden' }}>
@@ -805,14 +906,61 @@ export function GraphTemplates() {
         open={isBasicModalOpen} 
         onOk={handleBasicOk} 
         onCancel={() => setIsBasicModalOpen(false)}
+        width={820}
+        okText="确定"
+        cancelText="取消"
         destroyOnClose
       >
-        <Form form={basicForm} layout="vertical">
-          <Form.Item name="name" label="实体名称 (如: 疾病)" rules={[{ required: true }]}>
-            <Input placeholder="输入中文名称，无需加「 图谱模型」" />
-          </Form.Item>
-          <Form.Item name="code" label="实体编号 (如: Disease)" rules={[{ required: true }]}>
-            <Input placeholder="输入英文编号" />
+        <Form
+          form={basicForm}
+          layout="horizontal"
+          labelCol={{ flex: '96px' }}
+          wrapperCol={{ flex: 1 }}
+          colon={false}
+        >
+          <Row gutter={24}>
+            <Col span={12}>
+              <Form.Item name="name" label="实体名称" rules={[{ required: true }]}>
+                <Input placeholder="如：疾病（无需加「 图谱模型」）" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="code" label="实体编号" rules={[{ required: true }]}>
+                <Input placeholder="如：Disease" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={24}>
+            <Col span={12}>
+              <Form.Item
+                label="上级类别"
+                tooltip="跟随业务库类层级（NEO4J_NODE_CLASS.PID）同步；当前页面仍按「图谱节点标签」平铺展示。"
+              >
+                <Select
+                  className="basic-parent-select"
+                  disabled
+                  value={basicParentCode}
+                  options={[{ value: basicParentCode, label: basicParentName }]}
+                />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item
+                name="order"
+                label="排序"
+                tooltip="数字越小越靠前；留空则排在最后。"
+              >
+                <InputNumber min={0} step={10} placeholder="如 1000" style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="remark" label="备注">
+            <Input.TextArea
+              rows={4}
+              maxLength={500}
+              showCount
+              placeholder="补充说明，如模板编号、用途、口径（可选）"
+            />
           </Form.Item>
         </Form>
       </Modal>

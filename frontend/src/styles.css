@@ -296,6 +296,22 @@ body,
   font-size: 14px; /* Standard text size */
 }
 
+/* 「上级类别」只读回显：保留正常观感，避免 disabled 的灰字看起来像空值 */
+.basic-parent-select.ant-select-disabled .ant-select-selector {
+  background: #fff !important;
+  cursor: default;
+}
+
+.basic-parent-select.ant-select-disabled .ant-select-selection-item,
+.basic-parent-select.ant-select-disabled .ant-select-content {
+  color: rgba(0, 0, 0, 0.88) !important;
+}
+
+.basic-parent-select.ant-select-disabled .ant-select-arrow,
+.basic-parent-select.ant-select-disabled .ant-select-suffix {
+  color: rgba(0, 0, 0, 0.45) !important;
+}
+
 /* Borderless Table for RAGFlow Aesthetic */
 .borderless-table .ant-table-thead > tr > th {
   background: transparent !important;
