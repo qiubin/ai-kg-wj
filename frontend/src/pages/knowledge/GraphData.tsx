@@ -1362,22 +1362,23 @@ export function GraphData() {
                           const isEditing = editingRelId === r.id;
                           // 关系证据：新格式 dict {quote,page_no,section_title}，
                           // 旧格式 list [quote]。显示在关系行下方。
-                          let relEvidence: { quote: string; page?: number; section?: string } | null = null;
+                          let relEvidence: { quote: string; page?: number } | null = null;
                           try {
                             const parsedRel: unknown = JSON.parse(r.evidence_json || '');
                             if (parsedRel && typeof parsedRel === 'object' && !Array.isArray(parsedRel)) {
-                              const doc = parsedRel as { quote?: unknown; page_no?: unknown; section_title?: unknown };
+                              const doc = parsedRel as { quote?: unknown; page_no?: unknown };
                               if (typeof doc.quote === 'string' && doc.quote.trim()) {
                                 relEvidence = {
                                   quote: doc.quote,
                                   page: typeof doc.page_no === 'number' ? doc.page_no : undefined,
-                                  section: typeof doc.section_title === 'string' ? doc.section_title : undefined,
                                 };
                               }
                             } else if (Array.isArray(parsedRel) && typeof parsedRel[0] === 'string' && parsedRel[0].trim()) {
                               relEvidence = { quote: parsedRel[0] };
                             }
                           } catch { relEvidence = null; }
+                          // 原文档名：接口按 doc_id 关联 documents 补的，证据 span 里只有章节
+                          const relDocTitle = typeof r.doc_title === 'string' && r.doc_title.trim() ? r.doc_title.trim() : '';
 
                           return (
                             <div
@@ -1475,8 +1476,8 @@ export function GraphData() {
                             <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed #E2E8F0' }}>
                               <Space size={6} wrap align="start">
                                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>依据：</Typography.Text>
+                                {relDocTitle ? <Tag bordered={false} color="geekblue" style={{ borderRadius: 99, fontSize: 11 }}>《{relDocTitle}》</Tag> : null}
                                 {relEvidence.page ? <Tag bordered={false} color="cyan" style={{ borderRadius: 99, fontSize: 11 }}>第 {relEvidence.page} 页</Tag> : null}
-                                {relEvidence.section ? <Tag bordered={false} style={{ borderRadius: 99, fontSize: 11 }}>{relEvidence.section}</Tag> : null}
                               </Space>
                               <Typography.Paragraph style={{ margin: '4px 0 0', fontSize: 12, color: '#475569' }} ellipsis={{ rows: 5, expandable: true, symbol: '展开' }}>
                                 {relEvidence.quote}
