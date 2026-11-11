@@ -3925,7 +3925,12 @@ class KnowledgeCenterService:
         return len(renamed)
 
     # 同名折叠时的类别优先级（值越小越"本体"）
+    # LabBasis/ExamBasis（0）高于项目类（Check/LabCheck）：同一名字同时被
+    # 识别成 LabCheck+LabBasis 时（实测"肌钙蛋白"常态双标），项目标签吃掉
+    # 依据标签会让依据边端点消失（endpoint_missing→purge）。依据是边属性
+    # 载体，必须存活；项目语义由 LabCheck 自己的节点承载，不受影响。
     _FOLD_LABEL_RANK = {
+        "LabBasis": 0, "ExamBasis": 0,
         "Disease": 0, "Complication": 1, "Symptom": 2, "Drug": 3,
         "Medication": 3, "Treatment": 4, "TreatmentItem": 4,
         "Check": 5, "ExamItem": 5, "LabCheck": 6, "LabItem": 6,
@@ -4142,6 +4147,47 @@ class KnowledgeCenterService:
             end = str(rel.get("end") or "").strip()
             if end in renamed:
                 rel["end"] = renamed[end]
+        return len(renamed)
+
+    def _canonicalize_exam_basis_names(self, data: dict[str, Any], doc_id: str = "") -> int:
+        """检查依据名 → 所见字典 canonical 名（受控抽取，2026-11）。
+
+        与 ``_canonicalize_basis_names``（7 条硬编码书写别名）互补：这里
+        按 ExamBasisDict（CSV 种子 + 人工新增，别名含全半角/长短写法）
+        把写法归到 canonical。归一发生在同名折叠之前，多个写法直接并
+        成一个节点，code（=canonical_code）天然唯一。
+
+        锚不上的名字不动：由码域闸（basis_no_dict_code）落 pending 等
+        人工，不在这里猜。
+        """
+        try:
+            from app.services.exam_basis_dict import ExamBasisDict
+        except Exception:
+            return 0
+        renamed: dict[str, str] = {}
+        for node in data.get("nodes") or []:
+            if str(node.get("label") or "") != "ExamBasis":
+                continue
+            name = str(node.get("name") or "").strip()
+            if not name:
+                continue
+            canonical = ExamBasisDict.lookup(self.db, name)
+            if canonical and canonical[1] != name:
+                node["name"] = canonical[1]
+                renamed[name] = canonical[1]
+        if not renamed:
+            return 0
+        # 已落库的旧名字行就地处理（复用 _reconcile_renamed_graph 的原地改名/
+        # 重复清理），避免重抽时"canonical 新行 + 旧写法旧行"并存。
+        try:
+            self._reconcile_renamed_graph(doc_id, renamed)
+        except Exception as exc:
+            logger.warning("exam basis rename reconcile failed (non-fatal): %s", exc)
+        for rel in data.get("relationships") or []:
+            for endpoint in ("start", "end"):
+                target = str(rel.get(endpoint) or "").strip()
+                if target in renamed:
+                    rel[endpoint] = renamed[target]
         return len(renamed)
 
     def _normalize_basis_labels(self, data: dict[str, Any]) -> int:
@@ -4444,7 +4490,51 @@ class KnowledgeCenterService:
                 disease = next(iter(candidates))
                 anchor = quote or f"{disease} 相关章节中出现「{name}」"
                 add_edge(disease, rel_type, name, anchor, 0.45, "section_context")
+                continue
+
+            # 判据 3（带码检验依据兜底）：LabBasis 锚上了 K_LAB_SUBITEM_DICT
+            # 标准码（如 肌钙蛋白=S100423）却仍无边——检验指标多出现在
+            # "监测/目标值"语境（窗口命中的是泛称或并发症），但**该指标
+            # 在诊断语境确实是主疾病的判据**（cTn 对 STEMI 是定义级依据）。
+            # 主疾病（出度最多的 Disease）在此文档语境下就是知识载体：
+            # 挂上并标 role 待定档，逐字闸仍会把引句对不上的拦成 pending，
+            # 不会带病发布。
+            if label == "LabBasis":
+                try:
+                    from app.services.dict_matcher import DictMatcher
+
+                    matcher = DictMatcher(self.db)
+                    dm = matcher.match_nodes(
+                        [{"id": name, "label": "LabBasis", "name": name}], ""
+                    ).get(name)
+                    if dm is not None and getattr(dm, "matched", False) and dm.term_code:
+                        main = self._main_disease_name(nodes, relationships)
+                        if main:
+                            anchor = quote or f"{main} 文档中出现指标「{name}」"
+                            add_edge(main, rel_type, name, anchor, 0.4, "coded_lab_fallback")
+                except Exception as exc:
+                    logger.warning("coded lab basis fallback failed: %s", exc)
         return added_ref[0]
+
+    @staticmethod
+    def _main_disease_name(
+        nodes: list[dict[str, Any]], relationships: list[dict[str, Any]]
+    ) -> str:
+        """主疾病 = 作为关系起点次数最多的 Disease（并列取名字更长者）。"""
+        label_of = {
+            str(n.get("name") or "").strip(): str(n.get("label") or "")
+            for n in nodes
+            if str(n.get("name") or "").strip()
+        }
+        out_degree: dict[str, int] = {}
+        for rel in relationships:
+            start = str(rel.get("start") or "").strip()
+            if label_of.get(start) == "Disease":
+                out_degree[start] = out_degree.get(start, 0) + 1
+        diseases = [n for n, lab in label_of.items() if lab == "Disease"]
+        if not diseases:
+            return ""
+        return max(diseases, key=lambda d: (out_degree.get(d, 0), len(d)))
 
     def _existing_graph_entities(self, doc_id: str) -> set[tuple[str, str]]:
         """(label, name) pairs already persisted as 'active' for this doc.
@@ -5087,6 +5177,27 @@ class KnowledgeCenterService:
                 rel_type = str(item.get("type") or cand["type"]).strip()
                 if allowed and rel_type not in allowed:
                     rel_type = cand["type"]
+                
+                # 2026-11-10: 提取边属性（检验检查依据关系）
+                properties = item.get("properties")
+                if properties and isinstance(properties, dict):
+                    # 验证并清理边属性
+                    clean_props = {}
+                    if "direction" in properties:  # LAB
+                        clean_props["direction"] = str(properties["direction"]).upper()
+                    if "polarity" in properties:  # EXAM
+                        clean_props["polarity"] = str(properties["polarity"]).upper()
+                    if "role" in properties:
+                        clean_props["role"] = str(properties["role"]).upper()
+                    if "strength" in properties:
+                        try:
+                            clean_props["strength"] = float(properties["strength"])
+                        except (TypeError, ValueError):
+                            clean_props["strength"] = 0.5  # 默认中等强度
+                    if "evidence_text" in properties:
+                        clean_props["evidence_text"] = str(properties["evidence_text"])
+                    properties = clean_props if clean_props else None
+                
                 confirmed.append({
                     "start": cand["start"], "type": rel_type, "end": cand["end"],
                     # 模型逐字摘录的原文优先；没给就退回候选生成的共现片段。
@@ -5094,6 +5205,7 @@ class KnowledgeCenterService:
                     "evidence": str(item.get("evidence") or cand.get("evidence") or ""),
                     "confidence": 0.9,
                     "verified_candidate": True,
+                    "properties": properties,  # 边属性（可能为None）
                 })
             return confirmed
 
@@ -5366,6 +5478,9 @@ class KnowledgeCenterService:
             canonicalized = self._canonicalize_basis_names(parsed)
             if canonicalized:
                 logger.info("basis name canonicalized: %d node(s)", canonicalized)
+            exam_canonicalized = self._canonicalize_exam_basis_names(parsed, doc_id)
+            if exam_canonicalized:
+                logger.info("exam basis names -> canonical: %d node(s)", exam_canonicalized)
             relabeled = self._normalize_basis_labels(parsed)
             if relabeled:
                 logger.info("basis label guard: relabeled %d node(s)", relabeled)
@@ -5656,6 +5771,8 @@ class KnowledgeCenterService:
             # 落边时复制到边属性，供同步侧输出 CDSS recommendBasis 读取的平铺键。
             node_props_by_name: dict[str, dict[str, Any]] = {}
             node_section_by_name: dict[str, str] = {}
+            # name -> dict_term_code（依据边码域闸用：终点无码 → 边 pending）
+            node_code_map: dict[str, str] = {}
             for n in parsed_nodes:
                 label = str(n.get("label", ""))
                 name = str(n.get("name", ""))
@@ -5692,6 +5809,21 @@ class KnowledgeCenterService:
                 else:
                     dict_code = ""
                     dict_term_code = ""
+
+                # 检查依据（2026-11 受控抽取）：canonical 码域来自本地所见
+                # 字典（exam_basis_dict，CSV 种子 + 人工新增）。锚得上 →
+                # dict_term_code=canonical_code；锚不上 → 不再兜底"归一
+                # 所见名"（那种 code 只有本节点自己认识，NLP 词表和患者
+                # 报告永远写不出，等于死数据），改由下方闸门降 pending。
+                if str(label).strip() == "ExamBasis":
+                    try:
+                        from app.services.exam_basis_dict import ExamBasisDict
+
+                        canonical = ExamBasisDict.lookup(self.db, name)
+                        if canonical and not dict_term_code:
+                            dict_term_code = canonical[0]
+                    except Exception as exc:
+                        logger.warning("exam basis dict lookup failed (pass-through): %s", exc)
 
                 mention_quote = str(info.get("evidence") or "").strip()[:200]
 
@@ -5743,6 +5875,24 @@ class KnowledgeCenterService:
                     status = "rejected"
                     if "orphan_alias" not in quality_flags:
                         quality_flags.append("orphan_alias")
+                elif label in ("LabBasis", "ExamBasis") and not dict_term_code:
+                    # 依据节点码域闸（2026-11 受控抽取）：LabBasis 必须锚上
+                    # K_LAB_SUBITEM_DICT，ExamBasis 必须在所见字典 canonical
+                    # 名单内。无码依据节点同步出去，recommendBasis 按
+                    # b.code = f.code 永远查不到——死数据。落 pending 等
+                    # 人工补字典/补 canonical，而不是 active 带病发布。
+                    # 例外：所见字典为空（未播种/载入失败）时不打标，避免
+                    # 闸门把整类依据标红——但仍落 pending 等字典。
+                    exam_gate_ready = True
+                    if label == "ExamBasis":
+                        try:
+                            from app.services.exam_basis_dict import ExamBasisDict
+
+                            exam_gate_ready = bool(ExamBasisDict.all_codes(self.db))
+                        except Exception:
+                            exam_gate_ready = False
+                    if exam_gate_ready and "basis_no_dict_code" not in quality_flags:
+                        quality_flags.append("basis_no_dict_code")
                 else:
                     status = "pending"
 
@@ -5819,6 +5969,7 @@ class KnowledgeCenterService:
                 node_status_map[name] = status
                 node_props_by_name[name] = dict(props)
                 node_section_by_name[name] = source_section
+                node_code_map[name] = str(dict_term_code or "").strip()
                 nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": dict_term_code,
                               "properties": props, "status": status,
                               "quality_score": quality_score, "quality_flags": quality_flags,
@@ -5884,6 +6035,13 @@ class KnowledgeCenterService:
                     # 而不是 active 直接进业务库。
                     if rel_status == "active" and str(rel_type) in basis_edge_prop:
                         gate_flags: list[str] = []
+                        # 码域闸（终点）：依据节点无字典码（LabBasis 未锚
+                        # K_LAB_SUBITEM_DICT / ExamBasis 不在 canonical 名单）
+                        # 时，这条边同步出去 recommendBasis 按 b.code 永远
+                        # join 不上——与节点级 basis_no_dict_code 同源，
+                        # 边上显式打标，pending 面板可见。
+                        if not node_code_map.get(end_name):
+                            gate_flags.append("basis_endpoint_no_code")
                         if not str(rel_props.get(basis_edge_prop[str(rel_type)]) or "").strip():
                             gate_flags.append("basis_no_direction")
                         quote_for_check = str(rel_props.get("evidence_text") or rel_evidence or "").strip()
@@ -6204,6 +6362,11 @@ class KnowledgeCenterService:
 
             now = utc_now()
             tgt_name = str(tgt["name"] or "")
+            # 合并前记下源节点上的边：合并后要把它们在业务库/Neo4j 里也取消同步，
+            # 否则图谱里会同时存在 source 与 target 两份数据。
+            affected_rel_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?",
+                (source_id, source_id)).fetchall()]
             # 1) 关系端点改写 + 自环清理
             migrated_start = conn.execute(
                 "UPDATE kg_relationships SET start_node_id = ?, start_node_name = ? WHERE start_node_id = ?",
@@ -6261,6 +6424,9 @@ class KnowledgeCenterService:
                 "UPDATE kg_nodes SET merged_into = ?, status = 'merged', updated_at = ? WHERE id = ?",
                 (target_id, now, source_id),
             )
+
+        # 3.1) 取消同步：源节点与其旧边在业务库置失效、Neo4j 删边/删孤立节点
+        self._invalidate_business_rows([source_id, *affected_rel_ids])
 
         # 4) 可选：把源名称沉淀为字典同义词（有标准码才挂，防脏字典）
         dict_synonym_added = False
@@ -6369,6 +6535,38 @@ class KnowledgeCenterService:
 
     # ── cascade & per-row delete ──
 
+    def _invalidate_business_rows(self, local_ids: list[str], doc_title: str | None = None) -> dict:
+        """删除知识图谱实体前通知业务库：置 ``VALID_FLAG=0, SYNC_STATUS=0``。
+
+        只处理 business_sync_log 里有映射的实体，且**不删映射**——消费端靠它
+        重试、对账脚本靠它定位业务行。Oracle 不可用/映射缺失时静默跳过，
+        不阻断本地删除，由 scripts/reconcile_graph_sync.py 兜底。
+        """
+        ids = [str(x) for x in local_ids if str(x or "").strip()]
+        if not ids:
+            return {}
+        try:
+            with self.db.connect() as conn:
+                hit = conn.execute(
+                    "SELECT 1 FROM business_sync_log "
+                    "WHERE entity_type IN ('kg_node','kg_relationship') "
+                    f"AND local_id IN ({','.join('?' * len(ids))}) LIMIT 1",
+                    ids,
+                ).fetchone()
+            if not hit and not doc_title:
+                return {}
+        except Exception:
+            return {}
+        try:
+            if getattr(self, "_biz_sync_service", None) is None:
+                from .business_sync_service import BusinessSyncService
+
+                self._biz_sync_service = BusinessSyncService(self.db, self.settings)
+            return self._biz_sync_service.invalidate_local_entities(ids, doc_title=doc_title) or {}
+        except Exception as exc:  # 删除主流程不能被业务库可用性阻塞
+            logger.warning("business invalidation failed (%d ids): %s", len(ids), exc)
+            return {}
+
     def delete_document_cascade(self, doc_id: str) -> dict[str, int]:
         """Hard-delete every knowledge / graph artefact tied to a document.
 
@@ -6377,7 +6575,10 @@ class KnowledgeCenterService:
         because their `source_id` no longer points anywhere in SQLite, so
         search results won't surface them.
         """
+        graph_stats: dict = {}
         with self.db.connect() as conn:
+            doc_row = conn.execute("SELECT title FROM documents WHERE id = ?", (doc_id,)).fetchone()
+            doc_title = str(doc_row["title"] or "") if doc_row else ""
             section_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM knowledge_sections WHERE knowledge_id IN "
                 "(SELECT id FROM knowledge_items WHERE doc_id = ?)", (doc_id,),
@@ -6391,11 +6592,15 @@ class KnowledgeCenterService:
             item_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM knowledge_items WHERE doc_id = ?", (doc_id,),
             ).fetchall()]
-            all_deleted_local_ids = item_ids + node_ids + rel_ids
-            if all_deleted_local_ids:
-                ph = ",".join("?" * len(all_deleted_local_ids))
+            # 图谱实体先通知业务库置失效；business_sync_log 映射保留，供消费端
+            # 重试与对账脚本定位（knowledge 条目暂不做删除传播，映射照旧清理）。
+            # 带文档标题：重抽/重传留下的旧批次没有映射，只能按标题兜底扫出来，
+            # 否则 Oracle 侧"看起来删了"、Neo4j 侧还留着（用户报的问题）。
+            graph_stats = self._invalidate_business_rows(node_ids + rel_ids, doc_title=doc_title)
+            if item_ids:
+                ph = ",".join("?" * len(item_ids))
                 try:
-                    conn.execute(f"DELETE FROM business_sync_log WHERE local_id IN ({ph})", all_deleted_local_ids)
+                    conn.execute(f"DELETE FROM business_sync_log WHERE local_id IN ({ph})", item_ids)
                 except Exception:
                     pass
 
@@ -6406,8 +6611,20 @@ class KnowledgeCenterService:
             d_items = conn.execute(
                 "DELETE FROM knowledge_items WHERE doc_id = ?", (doc_id,),
             ).rowcount or 0
-            d_rels = conn.execute("DELETE FROM kg_relationships WHERE doc_id = ?", (doc_id,)).rowcount or 0
             d_nodes = conn.execute("DELETE FROM kg_nodes WHERE doc_id = ?", (doc_id,)).rowcount or 0
+            # 关系按两端也清一遍：doc_id 为空/不一致的悬挂关系（历史数据、人工
+            # 合并产物）不会随节点删除消失，留着下次同步就把已删实体写回业务库。
+            if node_ids:
+                ph = ",".join("?" * len(node_ids))
+                d_rels = conn.execute(
+                    f"DELETE FROM kg_relationships WHERE doc_id = ? "
+                    f"OR start_node_id IN ({ph}) OR end_node_id IN ({ph})",
+                    (doc_id, *node_ids, *node_ids),
+                ).rowcount or 0
+            else:
+                d_rels = conn.execute(
+                    "DELETE FROM kg_relationships WHERE doc_id = ?", (doc_id,),
+                ).rowcount or 0
 
             # 任务记录：多文档任务要等它引用的文档全删完才清，否则会丢掉
             # 其它文档的抽取历史。doc_ids_json 由 task_service 补充建列，
@@ -6448,7 +6665,7 @@ class KnowledgeCenterService:
             ).rowcount or 0
         vector_ids = section_ids + node_ids + rel_ids
         deleted_vectors = self.vector_service.delete_by_ids(vector_ids) if self.vector_service else 0
-        return {
+        stats = {
             "deleted_sections": int(d_sections),
             "deleted_knowledge_items": int(d_items),
             "deleted_kg_nodes": int(d_nodes),
@@ -6457,6 +6674,12 @@ class KnowledgeCenterService:
             "deleted_cache_rows": int(d_cache),
             "deleted_vectors": int(deleted_vectors),
         }
+        # 业务库 / Neo4j 侧的删除传播结果（Oracle 不可用不影响本地删除）。
+        for key in ("invalidated_nodes", "invalidated_relationships", "failed",
+                    "neo_deleted_nodes", "neo_deleted_relationships", "neo_skipped",
+                    "neo_left_nodes", "neo_left_relationships"):
+            stats[f"graph_{key}"] = int(graph_stats.get(key) or 0) if graph_stats else 0
+        return stats
 
     def delete_knowledge_item(self, item_id: str) -> dict[str, int]:
         """Delete a single knowledge_item + its sections + section vector chunks."""
@@ -6484,12 +6707,7 @@ class KnowledgeCenterService:
             rel_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?", (node_id, node_id),
             ).fetchall()]
-            try:
-                all_ids = [node_id] + rel_ids
-                ph = ",".join("?" * len(all_ids))
-                conn.execute(f"DELETE FROM business_sync_log WHERE local_id IN ({ph})", all_ids)
-            except Exception:
-                pass
+            self._invalidate_business_rows([node_id] + rel_ids)
             d_rels = conn.execute(
                 "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?", (node_id, node_id),
             ).rowcount or 0
@@ -6505,10 +6723,7 @@ class KnowledgeCenterService:
             rel = conn.execute("SELECT doc_id FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone()
             if not rel:
                 raise KeyError(f"KG relationship not found: {rel_id}")
-            try:
-                conn.execute("DELETE FROM business_sync_log WHERE local_id = ? AND entity_type = 'kg_relationship'", (rel_id,))
-            except Exception:
-                pass
+            self._invalidate_business_rows([rel_id])
             d = conn.execute("DELETE FROM kg_relationships WHERE id = ?", (rel_id,)).rowcount or 0
             # 关系删掉可能让节点失去唯一挂靠：重新结算该文件的状态，
             # 断开的主干/叶子回到“未挂接”（数据保留，等人工补关系）。
@@ -6516,6 +6731,63 @@ class KnowledgeCenterService:
         deleted_vectors = self.vector_service.delete_by_ids([rel_id]) if self.vector_service else 0
         return {"deleted_kg_relationships": int(d), "deleted_vectors": int(deleted_vectors),
                 "attachment_changed": int(demoted)}
+
+    def purge_orphan_graph(self, apply: bool = False) -> dict[str, int]:
+        """清理无主图谱节点 + 悬空关系（可 dry-run）。
+
+        无主 = ``doc_id`` 为空、或指向已不存在的文档——典型来源是绕过服务
+        直接写库的种子脚本（如 scripts/import_exam_basis_seeds.py）和历史
+        数据的 doc_id 丢失。它们不属于任何文档，按文档级联删除永远碰不到，
+        于是"文档删完了，图谱节点实例里还剩 N 条"。
+
+        只删**没有被任何存活关系引用**的无主节点：仍挂在有效边上的节点是
+        别的文档在用的概念节点，删了会连带毁掉那些图。悬空关系（任一端节点
+        已不存在）先删——它们还会把已删实体重新同步回业务库。
+
+        删除前先走业务库传播（Oracle 置失效 + Neo4j 删边/孤立节点）。
+        ``apply=False`` 只统计不落库。
+        """
+        with self.db.connect() as conn:
+            doc_ids = {r["id"] for r in conn.execute("SELECT id FROM documents").fetchall()}
+            node_rows = conn.execute("SELECT id, doc_id FROM kg_nodes").fetchall()
+            rel_rows = conn.execute(
+                "SELECT id, start_node_id, end_node_id FROM kg_relationships").fetchall()
+        node_ids = {r["id"] for r in node_rows}
+        orphan_nodes = {r["id"] for r in node_rows
+                        if not r["doc_id"] or str(r["doc_id"]) not in doc_ids}
+        dangling = {r["id"] for r in rel_rows
+                    if r["start_node_id"] not in node_ids or r["end_node_id"] not in node_ids}
+        live_rels = [r for r in rel_rows if r["id"] not in dangling]
+        referenced = {r["start_node_id"] for r in live_rels} | {r["end_node_id"] for r in live_rels}
+        drop_nodes = sorted(orphan_nodes - referenced)
+        stats = {
+            "orphan_nodes": len(drop_nodes),
+            "orphan_nodes_kept": len(orphan_nodes) - len(drop_nodes),
+            "dangling_relationships": len(dangling),
+            "deleted_nodes": 0, "deleted_relationships": 0, "deleted_vectors": 0,
+        }
+        if not apply or (not drop_nodes and not dangling):
+            return stats
+        try:
+            self._invalidate_business_rows(drop_nodes + sorted(dangling))
+        except Exception as exc:  # 清理不能被业务库可用性阻塞
+            logger.warning("orphan graph invalidation failed: %s", exc)
+        with self.db.connect() as conn:
+            if dangling:
+                ph = ",".join("?" * len(dangling))
+                stats["deleted_relationships"] = conn.execute(
+                    f"DELETE FROM kg_relationships WHERE id IN ({ph})", tuple(dangling),
+                ).rowcount or 0
+            if drop_nodes:
+                ph = ",".join("?" * len(drop_nodes))
+                stats["deleted_nodes"] = conn.execute(
+                    f"DELETE FROM kg_nodes WHERE id IN ({ph})", tuple(drop_nodes),
+                ).rowcount or 0
+        ids = drop_nodes + sorted(dangling)
+        if self.vector_service and ids:
+            stats["deleted_vectors"] = int(self.vector_service.delete_by_ids(ids) or 0)
+        logger.info("orphan graph purged: %s", stats)
+        return stats
 
     def update_knowledge_item(self, item_id: str, title: str | None = None, content: dict[str, Any] | None = None) -> dict[str, Any]:
         with self.db.connect() as conn:
@@ -6761,8 +7033,21 @@ class KnowledgeCenterService:
             node["score_detail"] = self.db.json_loads(node.pop("score_detail_json", "{}"), {}) or {}
             node["is_synced"] = (node["id"], "kg_node") in sync_log_map
             node["synced_at"] = sync_log_map.get((node["id"], "kg_node"))
+        # 依据出处要能落到原文档：证据 span 只带页码/章节，文档名从 documents 补，
+        # 否则审核页只看到章节标题（如「1 STEMI 早期快速诊断」），像一篇独立文档。
+        doc_title_map: dict[str, str] = {}
+        try:
+            # conn 在 with 块结束时已关闭；这里必须开新连接，否则查询抛
+            # ProgrammingError 被兜底吞掉，doc_title 恒为空——审核页只剩页码。
+            with self.db.connect() as doc_conn:
+                for row in doc_conn.execute("SELECT id, title, filename FROM documents").fetchall():
+                    fname = str(row["filename"] or "")
+                    doc_title_map[row["id"]] = str(row["title"] or "").strip() or fname.rsplit(".", 1)[0]
+        except Exception:
+            doc_title_map = {}
         for rel in active_rels:
             rel["properties"] = self.db.json_loads(rel.pop("properties_json"), {})
+            rel["doc_title"] = doc_title_map.get(str(rel.get("doc_id") or "")) or ""
             rel["is_synced"] = (rel["id"], "kg_relationship") in sync_log_map
             rel["synced_at"] = sync_log_map.get((rel["id"], "kg_relationship"))
 

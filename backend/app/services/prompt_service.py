@@ -390,6 +390,10 @@ class PromptService:
         The LLM only confirms/denies (and may pick the correct relation code
         among the template-declared ones) — it never invents new endpoints,
         which is what eliminates direction/type mismatches at the source.
+        
+        2026-11-10: Enhanced to extract edge properties for LAB/EXAM basis relations:
+        - LAB: direction (HIGH/LOW), role (DIAGNOSTIC/SUPPORT/MONITOR), strength (0-1)
+        - EXAM: polarity (POS/NEG), role, strength
         """
         system = (
             "你是一个中文医学知识图谱关系验证助手。对给定的实体对关系候选逐条判断是否成立。\n"
@@ -397,23 +401,56 @@ class PromptService:
             "1. 只有证据片段明确支持该关系时才确认，模糊提及一律否认\n"
             "2. type 只能从关系类型定义中选择；若候选类型不合适但存在更合适的类型，可改为该类型，否则维持候选类型\n"
             "3. 禁止修改 start/end 实体名称，禁止新增候选之外的关系\n"
-            "4. 只返回 JSON 对象，不要 markdown 代码块"
+            "4. 对于检验检查依据关系（DISEASE_HAS_LAB_BASIS / DISEASE_HAS_EXAM_BASIS），必须提取边属性\n"
+            "5. 只返回 JSON 对象，不要 markdown 代码块"
         )
         cand_lines = []
         for i, cand in enumerate(candidates, 1):
             cand_lines.append(
                 f"{i}. {cand['start']} -> {cand['end']}【候选关系：{cand['type']}】证据：{cand.get('evidence') or '无'}"
             )
+        
+        # 边属性说明
+        properties_guide = """
+边属性说明（仅依据关系需要）：
+- DISEASE_HAS_LAB_BASIS（检验依据）：
+  * direction: HIGH（升高/增高/超过正常值上限）或 LOW（降低/低于正常值下限）
+  * role: DIAGNOSTIC（确诊依据）、SUPPORT（支持诊断）、MONITOR（监测指标）
+  * strength: 0-1浮点数，表示依据强度（金标准=1.0，辅助指标=0.5-0.8，非特异=0.3-0.5）
+  * evidence_text: 逐字摘录原文中描述该依据的完整句子
+  
+- DISEASE_HAS_EXAM_BASIS（检查依据）：
+  * polarity: POS（阳性/存在该征象）或 NEG（阴性/未见/排除）
+  * role: DIAGNOSTIC、SUPPORT、MONITOR（同上）
+  * strength: 0-1浮点数（同上）
+  * evidence_text: 逐字摘录原文（同上）
+
+示例：
+原文："心肌肌钙蛋白I(cTnI)>0.04ng/mL，是急性心肌梗死的确诊依据"
+→ direction="HIGH", role="DIAGNOSTIC", strength=1.0, evidence_text="心肌肌钙蛋白I(cTnI)>0.04ng/mL，是急性心肌梗死的确诊依据"
+
+原文："ST段抬高是最重要的心电图特征"
+→ polarity="POS", role="DIAGNOSTIC", strength=0.9, evidence_text="ST段抬高是最重要的心电图特征"
+"""
+        
         prompt = (
             "判断下列关系候选是否成立。\n\n"
             f"关系类型定义：\n{relation_desc or '（无）'}\n\n"
+            f"{properties_guide}\n\n"
             "关系候选：\n" + "\n".join(cand_lines) + "\n\n"
-            '返回格式（示例）：{"items": [{"index": 1, "confirmed": true, "type": "has_medication", '
-            '"evidence": "<逐字摘录的原文原句>"}, '
-            '{"index": 2, "confirmed": false}]}\n'
-            "（每条候选一项；confirmed=false 时可省略 type/evidence；"
-            "confirmed=true 必须给 evidence：逐字摘录原文中同时支撑两端关系的原句，"
-            "给不出原句时 confirmed 必须为 false）"
+            '返回格式（示例）：\n'
+            '{"items": [\n'
+            '  {"index": 1, "confirmed": true, "type": "DISEASE_HAS_LAB_BASIS", '
+            '"evidence": "...", "properties": {"direction": "HIGH", "role": "DIAGNOSTIC", '
+            '"strength": 0.95, "evidence_text": "..."}},\n'
+            '  {"index": 2, "confirmed": false}\n'
+            ']}\n\n'
+            "要求：\n"
+            "- confirmed=false 时可省略 type/evidence/properties\n"
+            "- confirmed=true 必须给 evidence（逐字摘录原文）\n"
+            "- 依据关系（LAB_BASIS/EXAM_BASIS）必须给 properties（包含完整的direction/polarity、role、strength、evidence_text）\n"
+            "- 非依据关系（如 has_symptom、has_treatment）properties 可选或省略\n"
+            "- 无法给出原句或属性时，confirmed 必须为 false"
         )
         return system, prompt
 

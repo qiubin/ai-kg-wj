@@ -103,6 +103,7 @@ class DictMatcher:
             "lab": "LabCheck",
             "lab_subitem": "LabBasis",
             "exam": "Check",
+            "exam_basis": "ExamBasis",
             "treatment": "Treatment",
         }
         import json as _json
@@ -208,6 +209,8 @@ class DictMatcher:
         "LabItem": "lab",
         "LabBasis": "lab_subitem",
         "LabSubitem": "lab_subitem",
+        "ExamBasis": "exam_basis",
+        "ExamObservation": "exam_basis",
         "Check": "exam",
         "ExamItem": "exam",
         "Treatment": "treatment",

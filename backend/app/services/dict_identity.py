@@ -32,7 +32,9 @@ DICT_IDENTITIES: dict[str, DictIdentity] = {
     "Drug": DictIdentity("KNOWLEDGE_DRUG", "K_DRUG_DICT", "药品通用字典", "3"),
     # 2026-11 图谱单源：检验依据节点锚定 K_LAB_SUBITEM_DICT
     # （TableNameEnum.KNOWLEDGE_LAB_SUBITEM，业务侧 seq=14）。
-    # ExamBasis 无外部字典（code=归一所见名，节点自写），不参与锚定。
+    # ExamBasis 用本地所见字典（nlp_lexicon_terms category=exam_basis，
+    # 见 app/services/exam_basis_dict.py）：无业务库物理表，同步时
+    # DICT_ID 列不写（code 即 canonical 名，见 _DICT_ID_TABLES 注释）。
     "LabBasis": DictIdentity("KNOWLEDGE_LAB_SUBITEM", "K_LAB_SUBITEM_DICT", "检验项目指标", "14"),
     "LabCheck": DictIdentity("KNOWLEDGE_LAB_ITEM", "K_LAB_ITEM_DICT", "检验字典", "4"),
     "Check": DictIdentity("KNOWLEDGE_EXAM", "K_EXAM_ITEM_DICT", "检查字典", "5"),
