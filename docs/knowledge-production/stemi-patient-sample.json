@@ -1,0 +1,16 @@
+{
+  "patientId": "TEST_STEMI_001",
+  "visitId": "V001",
+  "gender": "M",
+  "age": 55,
+  "chiefComplaint": "胸痛3小时",
+  "presentIllness": "患者3小时前无明显诱因出现胸骨后疼痛，呈压榨性，伴大汗、恶心。",
+  "examReports": [
+    {
+      "reportType": "心电图",
+      "reportTime": "2026-11-10 08:30:00",
+      "result": "窦性心律，V1-V4导联ST段抬高0.3-0.5mV",
+      "conclusion": "考虑急性前壁心肌梗死"
+    }
+  ]
+}
