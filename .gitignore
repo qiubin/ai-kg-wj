@@ -14,3 +14,5 @@ __pycache__
 # Docling 离线模型缓存（163MB，本地下载后随部署包上传，不提交 git）
 hf_cache/
 .tmp/
+# 运行/调试日志（后台服务 stdout/stderr、回归脚本落盘日志）
+*.log
