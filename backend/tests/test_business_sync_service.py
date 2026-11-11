@@ -21,6 +21,7 @@ class FakeCursor:
     def __init__(self, conn):
         self.conn = conn
         self.executed = []
+        self.rowcount = 1
 
     def execute(self, sql, params=None):
         if params is not None and isinstance(params, (list, tuple)):
@@ -36,12 +37,16 @@ class FakeCursor:
     def fetchone(self):
         return self.conn.next_single()
 
+    def fetchall(self):
+        return self.conn.next_many()
+
 
 class FakeOracleConn:
-    """Queued fetchone() results; extra fetches return None (not found)."""
+    """Queued fetch results; extra fetches return None / [] (not found)."""
 
-    def __init__(self, fetchone_results=()):
+    def __init__(self, fetchone_results=(), fetchall_results=()):
         self._fetchone_results = list(fetchone_results)
+        self._fetchall_results = list(fetchall_results)
         self.cursor_obj = FakeCursor(self)
         self.commits = 0
 
@@ -49,6 +54,11 @@ class FakeOracleConn:
         if self._fetchone_results:
             return self._fetchone_results.pop(0)
         return None
+
+    def next_many(self):
+        if self._fetchall_results:
+            return self._fetchall_results.pop(0)
+        return []
 
     def cursor(self):
         return self.cursor_obj
@@ -60,6 +70,16 @@ class FakeOracleConn:
         pass
 
 
+class FakeCountResult:
+    """Neo4j 回查结果（.single()）。"""
+
+    def __init__(self, count):
+        self._count = count
+
+    def single(self):
+        return {"c": self._count}
+
+
 class BusinessSyncServiceTest(unittest.TestCase):
     def make_service(self, tmp: str, seed: bool = True):
         settings = Settings(
@@ -67,6 +87,10 @@ class BusinessSyncServiceTest(unittest.TestCase):
             upload_dir=Path(tmp) / "uploads",
             parsed_dir=Path(tmp) / "parsed",
             sqlite_path=Path(tmp) / "sqlite" / "test.db",
+            # 单测禁止连真 Neo4j：显式清空（.env 里的 NEO4J_* 也不会生效）
+            neo4j_uri="",
+            neo4j_user="",
+            neo4j_password="",
         )
         settings.ensure_dirs()
         db = Database(settings.sqlite_path)
@@ -447,6 +471,213 @@ class BusinessSyncServiceTest(unittest.TestCase):
 
             empty = service.sync_knowledge(doc_id="doc-not-exists")
             self.assertEqual(empty["total"], 0)
+
+    # ── 删除传播：知识侧删除 → 业务库置失效 ──
+
+    def _seed_sync_log(self, db: Database, rows) -> None:
+        with db.connect() as conn:
+            for local_id, entity_type, table, bid in rows:
+                conn.execute(
+                    "INSERT INTO business_sync_log(local_id, entity_type, business_table, business_id, "
+                    "batch_id, synced_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (local_id, entity_type, table, bid, "batch-test", NOW),
+                )
+
+    def test_invalidate_local_entities_marks_rows_invalid_and_requeues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp, seed=False)
+            self._seed_sync_log(db, [
+                ("r-1", "kg_relationship", "zycdss.neo4j_relationship", "2119608393931436032"),
+                ("n-1", "kg_node", "zycdss.neo4j_node", "2119608383756054528"),
+                ("k-1", "knowledge", "zycdss.knowledge", "1900000000000000001"),
+            ])
+            fake = FakeOracleConn()
+            with patch.object(service, "_connect", return_value=fake):
+                out = service.invalidate_local_entities(["r-1", "n-1", "ghost"])
+            self.assertEqual(out["invalidated_relationships"], 1)
+            self.assertEqual(out["invalidated_nodes"], 1)
+            self.assertEqual(out["failed"], 0)
+            self.assertEqual(fake.commits, 1)
+            sqls = [sql for sql, _ in fake.cursor_obj.executed]
+            self.assertTrue(any(
+                "zycdss.neo4j_relationship" in s and "VALID_FLAG = 0" in s
+                for s in sqls))
+            self.assertTrue(any(
+                "zycdss.neo4j_node" in s and "VALID_FLAG = 0" in s
+                for s in sqls))
+            # knowledge 条目（非图谱实体）不参与删除传播
+            self.assertFalse(any("zycdss.knowledge" in s for s in sqls))
+
+    def test_invalidate_local_entities_without_mapping_skips_oracle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp, seed=False)
+            with patch.object(service, "_connect", side_effect=AssertionError("should not connect")):
+                out = service.invalidate_local_entities(["never-synced"])
+            self.assertEqual(out["invalidated_nodes"], 0)
+            self.assertEqual(out["invalidated_relationships"], 0)
+            self.assertEqual(out["failed"], 0)
+            self.assertEqual(out["neo_deleted_relationships"], 0)
+
+    def test_invalidate_local_entities_oracle_down_is_soft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp, seed=False)
+            self._seed_sync_log(db, [
+                ("r-1", "kg_relationship", "zycdss.neo4j_relationship", "2119608393931436032"),
+            ])
+            with patch.object(service, "_connect", side_effect=RuntimeError("Oracle down")):
+                out = service.invalidate_local_entities(["r-1"])
+            self.assertEqual(out["failed"], 1)
+            self.assertEqual(out["invalidated_relationships"], 0)
+
+    def test_invalidate_local_entities_deletes_neo4j_when_configured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp, seed=False)
+            self._seed_sync_log(db, [
+                ("r-1", "kg_relationship", "zycdss.neo4j_relationship", "2119608393931436032"),
+                ("n-1", "kg_node", "zycdss.neo4j_node", "2119608383756054528"),
+            ])
+            fake = FakeOracleConn()
+            calls = []
+
+            class FakeCounters:
+                relationships_deleted = 1
+                nodes_deleted = 1
+
+            class FakeResult:
+                counters = FakeCounters()
+
+                def consume(self):
+                    return self
+
+            class FakeSession:
+                def run(self, query, **kwargs):
+                    calls.append(query)
+                    if "RETURN count" in query:
+                        return FakeCountResult(0)
+                    return FakeResult()
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            class FakeDriver:
+                def session(self):
+                    return FakeSession()
+
+                def close(self):
+                    pass
+
+            with patch.dict("os.environ", {"NEO4J_URI": "bolt://fake:7687", "NEO4J_PASSWORD": "x"}), \
+                    patch("neo4j.GraphDatabase.driver", return_value=FakeDriver()), \
+                    patch.object(service, "_connect", return_value=fake):
+                out = service.invalidate_local_entities(["r-1", "n-1"])
+            self.assertEqual(out["neo_deleted_relationships"], 1)
+            self.assertEqual(out["neo_deleted_nodes"], 1)
+            self.assertEqual(out["neo_skipped"], 0)
+            self.assertEqual(out["neo_left_nodes"], 0)
+            # 边先删、节点后删，最后回查残留
+            self.assertLess(
+                next(i for i, q in enumerate(calls) if "DELETE r" in q),
+                next(i for i, q in enumerate(calls) if "DELETE n" in q),
+            )
+
+    def test_invalidate_local_entities_reports_neo4j_leftovers(self):
+        """节点仍被别的边挂着时必须把残留数报出来（不能静默成功）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp, seed=False)
+            self._seed_sync_log(db, [
+                ("n-1", "kg_node", "zycdss.neo4j_node", "2119608383756054528"),
+            ])
+            fake = FakeOracleConn()
+
+            class FakeCounters:
+                relationships_deleted = 0
+                nodes_deleted = 0
+
+            class FakeResult:
+                counters = FakeCounters()
+
+                def consume(self):
+                    return self
+
+            class FakeSession:
+                def run(self, query, **kwargs):
+                    if "RETURN count" in query and "MATCH (n)" in query:
+                        return FakeCountResult(1)
+                    if "RETURN count" in query:
+                        return FakeCountResult(0)
+                    return FakeResult()
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            class FakeDriver:
+                def session(self):
+                    return FakeSession()
+
+                def close(self):
+                    pass
+
+            with patch.dict("os.environ", {"NEO4J_URI": "bolt://fake:7687", "NEO4J_PASSWORD": "x"}), \
+                    patch("neo4j.GraphDatabase.driver", return_value=FakeDriver()), \
+                    patch.object(service, "_connect", return_value=fake):
+                out = service.invalidate_local_entities(["n-1"])
+            self.assertEqual(out["neo_left_nodes"], 1)
+
+    def test_invalidate_local_entities_doc_scope_catches_old_batches(self):
+        """映射只指向最后一批时，文档标题兜底要把旧批次一起失效。
+
+        回归：重抽/重传再同步会在业务库留下多批行，旧批次没有映射、
+        删除时按映射清不到，Oracle 仍是 VALID_FLAG=1，Neo4j 因此一直留着。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp, seed=False)
+            collect = FakeOracleConn(fetchall_results=[[(101,), (102,)], [(201,)]])
+            update = FakeOracleConn()
+            with patch.dict("os.environ", {"NEO4J_URI": "", "NEO4J_PASSWORD": ""}), \
+                    patch.object(service, "_connect", side_effect=[collect, update]):
+                out = service.invalidate_local_entities(["n-gone"], doc_title="共识A")
+            sqls = [sql for sql, _ in update.cursor_obj.executed]
+            self.assertTrue(any("zycdss.neo4j_node" in s and "VALID_FLAG = 0" in s for s in sqls))
+            self.assertTrue(any("zycdss.neo4j_relationship" in s and "VALID_FLAG = 0" in s for s in sqls))
+            node_binds = [params for sql, params in update.cursor_obj.executed
+                          if "zycdss.neo4j_node" in sql]
+            self.assertEqual([101, 102], [node_binds[0][f"id{j}"] for j in range(2)])
+            rel_binds = [params for sql, params in update.cursor_obj.executed
+                         if "zycdss.neo4j_relationship" in sql]
+            self.assertEqual(201, rel_binds[0]["id0"])
+            self.assertEqual(out["failed"], 0)
+
+    def test_invalidate_local_entities_skips_shared_business_row(self):
+        """同一业务行还被别的存活实体引用（共享疾病节点）时不能失效。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp, seed=True)  # 有 n-1 / n-2 / r-1
+            self._seed_sync_log(db, [
+                ("n-1", "kg_node", "zycdss.neo4j_node", "777"),
+                ("n-2", "kg_node", "zycdss.neo4j_node", "777"),
+            ])
+            with patch.object(service, "_connect", side_effect=AssertionError("should not connect")):
+                out = service.invalidate_local_entities(["n-1"])
+            self.assertEqual(out["invalidated_nodes"], 0)
+            self.assertEqual(out["neo_skipped"], 0)
+            self.assertEqual(out["failed"], 0)
+
+    def test_purge_graph_by_doc_title_dry_run_does_not_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp, seed=False)
+            collect = FakeOracleConn(fetchall_results=[[(101,)], [(201,)]])
+            with patch.object(service, "_connect", side_effect=[collect]), \
+                    patch.object(service, "_delete_neo4j_entities") as neo:
+                out = service.purge_graph_by_doc_title("共识A", apply=False)
+            self.assertEqual(out["node_rows"], 1)
+            self.assertEqual(out["relationship_rows"], 1)
+            self.assertEqual(out["invalidated_nodes"], 0)
+            neo.assert_not_called()
 
 
 if __name__ == "__main__":

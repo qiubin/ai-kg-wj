@@ -121,6 +121,47 @@ class DeleteDocumentCascadeTest(unittest.TestCase):
             self.assertEqual(count(db, "SELECT COUNT(*) FROM knowledge_extraction_jobs WHERE id='job_ab'"), 0)
 
 
+    def test_cascade_reports_graph_propagation_stats(self):
+        """删除结果要带回 Oracle / Neo4j 传播统计（前端据此提示残留）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = make_service(tmp)
+            seed_document(db, "doc_a")
+            stats = service.delete_document_cascade("doc_a")
+            for key in ("graph_invalidated_nodes", "graph_invalidated_relationships",
+                        "graph_neo_deleted_nodes", "graph_neo_deleted_relationships",
+                        "graph_neo_left_nodes", "graph_neo_left_relationships",
+                        "graph_neo_skipped", "graph_failed"):
+                self.assertIn(key, stats)
+                self.assertEqual(stats[key], 0)
+
+    def test_cascade_removes_dangling_relationship_without_doc_id(self):
+        """doc_id 为空的悬挂关系不随节点删除消失，必须按端点一起清掉。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = make_service(tmp)
+            seed_document(db, "doc_a")
+            now = utc_now()
+            with db.connect() as conn:
+                for node_id, label, name in (("n1", "Disease", "糖尿病"), ("n2", "Symptom", "多饮")):
+                    conn.execute(
+                        "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
+                        "created_at, updated_at) VALUES (?, 'doc_a', ?, ?, '', '{}', 'active', ?, ?)",
+                        (node_id, label, name, now, now),
+                    )
+                conn.execute(
+                    "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, "
+                    "end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
+                    "VALUES ('r_dangling', NULL, 'n1', '糖尿病', 'n2', '多饮', 'HAS_SYMPTOM', '症状', '{}', "
+                    "'active', ?, ?)",
+                    (now, now),
+                )
+
+            stats = service.delete_document_cascade("doc_a")
+
+            self.assertEqual(stats["deleted_kg_nodes"], 2)
+            self.assertEqual(stats["deleted_kg_relationships"], 1)
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM kg_relationships WHERE id='r_dangling'"), 0)
+
+
 class PurgeOrphanRowsTest(unittest.TestCase):
     def test_removes_orphan_sections_and_expired_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -183,6 +224,65 @@ class PurgeOrphanRowsTest(unittest.TestCase):
 
             self.assertEqual(stats["orphan_sections"], 0)
             self.assertEqual(count(db, "SELECT COUNT(*) FROM knowledge_sections WHERE id='sec_live'"), 1)
+
+
+class OrphanGraphPurgeTest(unittest.TestCase):
+    def _seed_graph(self, db: Database) -> None:
+        now = utc_now()
+        seed_document(db, "doc_a")
+        with db.connect() as conn:
+            for node_id, doc_id, label, name in (
+                ("n1", "doc_a", "Disease", "糖尿病"),
+                ("n2", "doc_a", "Symptom", "多饮"),
+                # 种子脚本写的无主节点：doc_id 为空，没有任何关系
+                ("n_orphan", None, "ExamBasis", "ST段抬高"),
+                # 无主但被有效关系引用：别的文档在用，必须保留
+                ("n_shared", None, "ExamBasis", "ST段压低"),
+            ):
+                conn.execute(
+                    "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, '', '{}', 'active', ?, ?)",
+                    (node_id, doc_id, label, name, now, now),
+                )
+            conn.execute(
+                "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, "
+                "end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
+                "VALUES ('r_live', 'doc_a', 'n1', '糖尿病', 'n_shared', 'ST段压低', 'HAS_SIGN', '体征', "
+                "'{}', 'active', ?, ?)",
+                (now, now),
+            )
+            # 悬空关系：start 节点已随文档删除
+            conn.execute(
+                "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, "
+                "end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
+                "VALUES ('r_dangling', NULL, 'n_gone', '已删疾病', 'n_orphan', 'ST段抬高', 'HAS_SIGN', '体征', "
+                "'{}', 'active', ?, ?)",
+                (now, now),
+            )
+
+    def test_dry_run_reports_without_deleting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = make_service(tmp)
+            self._seed_graph(db)
+            stats = service.purge_orphan_graph(apply=False)
+            self.assertEqual(stats["orphan_nodes"], 1)       # n_orphan
+            self.assertEqual(stats["orphan_nodes_kept"], 1)  # n_shared
+            self.assertEqual(stats["dangling_relationships"], 1)
+            self.assertEqual(stats["deleted_nodes"], 0)
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM kg_nodes"), 4)
+
+    def test_apply_deletes_only_unreferenced_orphans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = make_service(tmp)
+            self._seed_graph(db)
+            stats = service.purge_orphan_graph(apply=True)
+            self.assertEqual(stats["deleted_nodes"], 1)
+            self.assertEqual(stats["deleted_relationships"], 1)
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM kg_nodes WHERE id='n_orphan'"), 0)
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM kg_relationships WHERE id='r_dangling'"), 0)
+            # 文档节点、被有效边引用的共享节点、那条有效边都还在
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM kg_nodes WHERE id IN ('n1','n_shared')"), 2)
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM kg_relationships WHERE id='r_live'"), 1)
 
 
 if __name__ == "__main__":

@@ -248,6 +248,11 @@ class Settings(BaseSettings):
     oracle_user: str | None = None
     oracle_password: str | None = None
 
+    # --- Neo4j（删除实体时"取消同步"删图谱 + 对账脚本用）---
+    neo4j_uri: str = ""
+    neo4j_user: str = "neo4j"
+    neo4j_password: str = ""
+
     # --- File serving ---
     # 对外可访问的文件服务基础地址（如 http://192.168.8.94:5185），
     # 配置后规则溯源 sourceUrl 存为 {file_base_url}/files/<文件名> 全路径。

@@ -256,6 +256,23 @@ export function Documents() {
         const c = res?.data?.cascade;
         const detail = c ? `（清理 ${c.deleted_knowledge_items} 知识 / ${c.deleted_kg_nodes} 节点 / ${c.deleted_kg_relationships} 关系 / ${c.deleted_vectors} 向量）` : '';
         message.success(`删除成功 ${detail}`.trim());
+        if (c) {
+          // 删除传播：Oracle 置失效 + Neo4j 取消同步。任何一步没做完都必须让用户
+          // 看见——否则就是"Oracle 里没了、Neo4j 图谱还在"的静默分叉。
+          const leftNodes = Number(c.graph_neo_left_nodes || 0);
+          const leftRels = Number(c.graph_neo_left_relationships || 0);
+          const failed = Number(c.graph_failed || 0);
+          const skipped = Number(c.graph_neo_skipped || 0);
+          const applied = Number(c.graph_invalidated_nodes || 0) + Number(c.graph_invalidated_relationships || 0);
+          if (leftNodes || leftRels || failed || skipped) {
+            message.warning({
+              content: `图谱同步清理未完全生效：Oracle 置失效 ${applied} 行，Neo4j 残留 ${leftNodes} 节点 / ${leftRels} 关系`
+                + `${skipped ? `，跳过 ${skipped}` : ''}${failed ? `，失败 ${failed}` : ''}。`
+                + '共享节点或被其它批次占用时会保留，可用 backend/scripts/reconcile_graph_sync.py 复核。',
+              duration: 8,
+            });
+          }
+        }
         await refresh();
       }
     });

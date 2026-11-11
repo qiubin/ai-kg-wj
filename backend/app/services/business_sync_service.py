@@ -14,7 +14,8 @@ Conventions (verified against the live business DB):
   KNOWLEDGE_TYPE 恒为 '15'；VERSION 'V1.0'；VALID_FLAG 1；IS_START 0；SORT_NO 90。
 - neo4j_node.ID / neo4j_relationship.ID 为雪花 ID（业务侧应用生成，非序列），
   本服务用独立 worker id 生成，避免与业务侧冲突；
-  VERSION 'MANUAL'；SYNC_STATUS 1；AUDIT_FLAG 0；VALID_FLAG 1；CLASS_CODE 'MANUAL'；
+  VERSION 'MANUAL'；SYNC_STATUS 0（待 CDSS 推进 Neo4j 后才由 CDSS 置 1）；
+  AUDIT_FLAG 0；VALID_FLAG 1；CLASS_CODE 'MANUAL'；
   每次同步共用一个 BATCH_ID（UUID）。
 - 幂等：优先查本地 business_sync_log 取已同步业务 ID（转 UPDATE）；
   无记录时按业务键查库（k_knowledge: NAME+TYPE+CHILD_TYPE；node: LABEL+NAME；
@@ -26,6 +27,7 @@ and shared with RuleSourceService via app.db.oracle.
 
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -40,6 +42,17 @@ from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
+
+# 知识属性中文标签 → 业务模板英文键（同步写 PROPERTIES 前归一）。
+# CDSS 的 Neo4j MERGE 把属性名原样拼进 Cypher，非标识符键会让同步语法报错。
+_PROP_KEY_MAP = {
+    "诊断依据": "diagnosticCriteria",
+    "别名/同义词": "aliasSynonym",
+    "常见症状关联": "commonSymptoms",
+    "拼音缩写": "spellShort",
+    "ICD10诊断编码": "icd10",
+}
+_PROP_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # 关系类型英中文映射字典 (neo4j_relationship NAME 中文支持)
 RELATION_TYPE_CN_MAP: dict[str, str] = {
@@ -286,6 +299,306 @@ class BusinessSyncService:
                 "batch_id=excluded.batch_id, synced_at=excluded.synced_at",
                 [(lid, entity_type, table, bid, batch_id, now) for lid, table, bid in entries],
             )
+
+    NODE_TABLE = "zycdss.neo4j_node"
+    REL_TABLE = "zycdss.neo4j_relationship"
+    # 文档级兜底扫描的规模上限：单文档正常几十~几百行，超限说明标题被复用
+    # 或匹配条件写错，宁可跳过并告警，也不做超出预期的大范围失效。
+    DOC_SCOPE_MAX_ROWS = 20000
+
+    def _neo4j_credentials(self) -> tuple[str, str, str]:
+        uri = (os.getenv("NEO4J_URI") or os.getenv("ZOE_NEO4J_URI")
+               or str(getattr(self.settings, "neo4j_uri", "") or ""))
+        user = (os.getenv("NEO4J_USER") or os.getenv("ZOE_NEO4J_USER")
+                or str(getattr(self.settings, "neo4j_user", "") or "neo4j"))
+        pwd = (os.getenv("NEO4J_PASSWORD") or os.getenv("ZOE_NEO4J_PASSWORD")
+               or str(getattr(self.settings, "neo4j_password", "") or ""))
+        return uri, user, pwd
+
+    def _delete_neo4j_entities(self, rel_ids: list[int], node_ids: list[int]) -> dict[str, int]:
+        """删除实体时同步清理 Neo4j（取消同步）。
+
+        配置走环境变量 ``NEO4J_URI`` / ``NEO4J_USER`` / ``NEO4J_PASSWORD``
+        （与 scripts/reconcile_graph_sync.py 一致）。未配置或驱动缺失时跳过并
+        告警，Neo4j 侧改由对账脚本兜底。
+
+        先删边再删节点：节点只在没有任何剩余边时删除——共享概念节点可能还被
+        其他文档的边引用。删完回查一次，把"请求删但仍在"的 id 数报给调用方
+        （``neo_left_*``）：CDSS 侧没有任何删除传播，这些残留只能靠对账脚本清，
+        静默留在库里就是 Oracle 失效 / Neo4j 仍在的分叉。
+        """
+        out = {"neo_deleted_relationships": 0, "neo_deleted_nodes": 0, "neo_skipped": 0,
+               "neo_left_relationships": 0, "neo_left_nodes": 0}
+        if not rel_ids and not node_ids:
+            return out
+        uri, user, pwd = self._neo4j_credentials()
+        if not (uri and pwd):
+            logger.warning("NEO4J_* 未配置，跳过 Neo4j 删除（可用 scripts/reconcile_graph_sync.py 兜底）")
+            out["neo_skipped"] = len(rel_ids) + len(node_ids)
+            return out
+        try:
+            from neo4j import GraphDatabase
+        except ImportError:
+            logger.warning("未安装 neo4j 驱动，跳过 Neo4j 删除")
+            out["neo_skipped"] = len(rel_ids) + len(node_ids)
+            return out
+        try:
+            drv = GraphDatabase.driver(uri, auth=(user, pwd), connection_timeout=5)
+            try:
+                with drv.session() as session:
+                    for i in range(0, len(rel_ids), 500):
+                        res = session.run(
+                            "MATCH ()-[r]->() WHERE r.id IN $ids DELETE r",
+                            ids=rel_ids[i:i + 500]).consume()
+                        out["neo_deleted_relationships"] += res.counters.relationships_deleted
+                    for i in range(0, len(node_ids), 500):
+                        res = session.run(
+                            "MATCH (n) WHERE n.id IN $ids AND NOT (n)-[]-() DELETE n",
+                            ids=node_ids[i:i + 500]).consume()
+                        out["neo_deleted_nodes"] += res.counters.nodes_deleted
+                    # 回查残留：边没删掉（id 不在 Neo4j / 另有 id 口径）或节点仍被
+                    # 别的边挂着（共享节点、别的批次），都必须让上层看见。
+                    for i in range(0, len(rel_ids), 500):
+                        out["neo_left_relationships"] += int(session.run(
+                            "MATCH ()-[r]->() WHERE r.id IN $ids RETURN count(r) AS c",
+                            ids=rel_ids[i:i + 500]).single()["c"] or 0)
+                    for i in range(0, len(node_ids), 500):
+                        out["neo_left_nodes"] += int(session.run(
+                            "MATCH (n) WHERE n.id IN $ids RETURN count(n) AS c",
+                            ids=node_ids[i:i + 500]).single()["c"] or 0)
+            finally:
+                drv.close()
+        except Exception as exc:
+            logger.warning("Neo4j 删除失败（可由对账脚本重试）：%s", exc)
+            out["neo_skipped"] = len(rel_ids) + len(node_ids)
+            out["neo_left_relationships"] = len(rel_ids)
+            out["neo_left_nodes"] = len(node_ids)
+            return out
+        if out["neo_left_relationships"] or out["neo_left_nodes"]:
+            logger.warning(
+                "Neo4j 残留：边 %d/%d、节点 %d/%d 未删除（共享节点或被别的批次占用；"
+                "用 scripts/reconcile_graph_sync.py 复核）",
+                out["neo_left_relationships"], len(rel_ids),
+                out["neo_left_nodes"], len(node_ids),
+            )
+        return out
+
+    @staticmethod
+    def _dedupe_ints(values: Any) -> list[int]:
+        seen: set[int] = set()
+        for value in values or []:
+            try:
+                seen.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        return sorted(seen)
+
+    def _live_local_ids(self, excluding: set[str]) -> set[str]:
+        """business_sync_log 里本地实体仍然存在的 local_id（不含本次要删的）。
+
+        这些实体对应的业务行可能被别的文档共用（同步按 LABEL+NAME / 字典码
+        去重，同一 疾病 节点只有一行），删除其中一个文档不能把它置失效。
+
+        关系要求两端节点都还在才算存活：文档删除后可能留下"doc_id 为空、
+        端点已删"的悬挂关系，拿它当保护依据会把该删的业务边一直留在库里。
+        """
+        with self.db.connect() as conn:
+            live = {r["id"] for r in conn.execute("SELECT id FROM kg_nodes")}
+            live |= {r["id"] for r in conn.execute(
+                "SELECT r.id FROM kg_relationships r "
+                "JOIN kg_nodes s ON s.id = r.start_node_id "
+                "JOIN kg_nodes e ON e.id = r.end_node_id"
+            )}
+            rows = conn.execute(
+                "SELECT local_id FROM business_sync_log "
+                "WHERE entity_type IN ('kg_node','kg_relationship')"
+            ).fetchall()
+        return {r["local_id"] for r in rows if r["local_id"] in live} - excluding
+
+    def _protected_business_ids(self, excluding: set[str]) -> set[tuple[str, str]]:
+        """仍被存活实体引用的 (business_table, business_id)：不得失效/从 Neo4j 删。"""
+        live = self._live_local_ids(excluding)
+        if not live:
+            return set()
+        placeholders = ",".join("?" * len(live))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT business_table, business_id FROM business_sync_log "
+                "WHERE entity_type IN ('kg_node','kg_relationship') "
+                f"AND local_id IN ({placeholders})",
+                tuple(live),
+            ).fetchall()
+        out: set[tuple[str, str]] = set()
+        for row in rows:
+            out.add((str(row["business_table"] or "").strip().lower(), str(row["business_id"]).strip()))
+        return out
+
+    def _collect_doc_scoped_ids(
+        self, doc_title: str, protected: set[tuple[str, str]]
+    ) -> tuple[list[int], list[int]]:
+        """按"文档标题"在业务库定位该文档产出的全部图谱行。
+
+        为什么需要它：``business_sync_log`` 只保留每个本地实体的**最后一次**
+        同步 id。同一文档重抽/重传后再同步，旧批次的行不再有映射，删除时按
+        映射只能清掉最后一批，旧批次继续 VALID_FLAG=1 留在 Oracle，CDSS 也
+        就继续把它们推在 Neo4j 里——表现为"Oracle 删了、Neo4j 还在"。
+
+        同步时把文档标题写进了属性（节点 ``source`` / 依据边 ``source_name``
+        / 普通边 ``source.doc``），用它做文档级兜底定位。已是 ``VALID_FLAG=0``
+        的行也一并返回：Oracle 失效不代表 Neo4j 已经删掉，上一轮删除失败 /
+        被跳过留下的边只有按同一口径再删一次才能收敛。仍被存活实体引用的
+        业务行（共享节点）跳过。
+        """
+        title = str(doc_title or "").strip()
+        if not title:
+            return [], []
+        conn = self._connect()
+        node_ids: list[int] = []
+        rel_ids: list[int] = []
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT ID FROM {self.NODE_TABLE} WHERE "
+                "PROPERTIES IS JSON "
+                "AND (JSON_VALUE(PROPERTIES, '$.source') = :1 "
+                "     OR JSON_VALUE(PROPERTIES, '$.source.doc') = :2)",
+                (title, title),
+            )
+            node_ids = [int(r[0]) for r in cur.fetchall() if r and r[0] is not None]
+            cur.execute(
+                f"SELECT ID FROM {self.REL_TABLE} WHERE "
+                "PROPERTIES IS JSON "
+                "AND (JSON_VALUE(PROPERTIES, '$.source_name') = :1 "
+                "     OR JSON_VALUE(PROPERTIES, '$.source.doc') = :2)",
+                (title, title),
+            )
+            rel_ids = [int(r[0]) for r in cur.fetchall() if r and r[0] is not None]
+        finally:
+            conn.close()
+        if len(node_ids) + len(rel_ids) > self.DOC_SCOPE_MAX_ROWS:
+            logger.warning(
+                "文档级图谱失效跳过：标题 %r 命中 %d 行，超过上限 %d"
+                "（标题可能被多份文档复用）",
+                title, len(node_ids) + len(rel_ids), self.DOC_SCOPE_MAX_ROWS,
+            )
+            return [], []
+        node_ids = [i for i in self._dedupe_ints(node_ids)
+                    if (self.NODE_TABLE, str(i)) not in protected]
+        rel_ids = [i for i in self._dedupe_ints(rel_ids)
+                   if (self.REL_TABLE, str(i)) not in protected]
+        return node_ids, rel_ids
+
+    def invalidate_local_entities(
+        self, local_ids: list[str], doc_title: str | None = None
+    ) -> dict[str, int]:
+        """知识实体被删除后：先取消同步（删 Neo4j），再把业务库行置失效。
+
+        失效范围 = 这些实体的同步映射 ∪（给了文档标题时的）该文档在业务库
+        的全部图谱行。只把 ``VALID_FLAG`` 置 0；``SYNC_STATUS`` 保持原值——
+        0 在 CDSS 语义里是"待同步"，删除后的行不应再被当成待推送（避免手动
+        同步把失效数据复活）。**不删** ``business_sync_log`` 映射——映射是
+        消费端重试和对账脚本定位业务行的唯一线索。
+
+        Oracle/Neo4j 不可用时只记警告，不阻断本地删除，由
+        ``scripts/reconcile_graph_sync.py`` 对账兜底。幂等。
+        """
+        ids = [str(x) for x in local_ids if str(x or "").strip()]
+        result = {"invalidated_nodes": 0, "invalidated_relationships": 0, "failed": 0,
+                  "neo_deleted_relationships": 0, "neo_deleted_nodes": 0, "neo_skipped": 0,
+                  "neo_left_relationships": 0, "neo_left_nodes": 0}
+        if not ids:
+            return result
+        protected = self._protected_business_ids(set(ids))
+        with self.db.connect() as conn:
+            mappings = conn.execute(
+                "SELECT entity_type, business_table, business_id FROM business_sync_log "
+                f"WHERE entity_type IN ('kg_node','kg_relationship') "
+                f"AND local_id IN ({','.join('?' * len(ids))})",
+                ids,
+            ).fetchall()
+        by_table: dict[str, list[int]] = {}
+        for row in mappings:
+            table = str(row["business_table"] or "").strip().lower()
+            if table not in (self.NODE_TABLE, self.REL_TABLE):
+                continue
+            if (table, str(row["business_id"]).strip()) in protected:
+                continue
+            try:
+                by_table.setdefault(table, []).append(int(row["business_id"]))
+            except (TypeError, ValueError):
+                continue
+        # 文档级兜底：把重抽/重传留下的旧批次一并纳入（否则它们永远有效）。
+        if doc_title:
+            try:
+                scope_nodes, scope_rels = self._collect_doc_scoped_ids(doc_title, protected)
+                by_table.setdefault(self.NODE_TABLE, []).extend(scope_nodes)
+                by_table.setdefault(self.REL_TABLE, []).extend(scope_rels)
+            except Exception as exc:
+                logger.warning("文档级图谱失效扫描失败（先按映射清理）：%s", exc)
+        node_ids = self._dedupe_ints(by_table.get(self.NODE_TABLE))
+        rel_ids = self._dedupe_ints(by_table.get(self.REL_TABLE))
+        if not node_ids and not rel_ids:
+            return result
+        return self._propagate_graph_delete(node_ids, rel_ids, result)
+
+    def purge_graph_by_doc_title(self, doc_title: str, apply: bool = False) -> dict[str, int]:
+        """按文档标题清掉该文档在业务库 / Neo4j 的图谱残留（可 dry-run）。
+
+        给``scripts/purge_doc_graph.py``与对账用：文档已经从本地删掉（本地实体
+        和映射都没了）时，按标题把旧批次的行捞出来，先删 Neo4j 再置失效 Oracle。
+        默认只统计不落库。
+        """
+        result = {"node_rows": 0, "relationship_rows": 0,
+                  "invalidated_nodes": 0, "invalidated_relationships": 0, "failed": 0,
+                  "neo_deleted_relationships": 0, "neo_deleted_nodes": 0, "neo_skipped": 0,
+                  "neo_left_relationships": 0, "neo_left_nodes": 0}
+        title = str(doc_title or "").strip()
+        if not title:
+            return result
+        protected = self._protected_business_ids(set())
+        node_ids, rel_ids = self._collect_doc_scoped_ids(title, protected)
+        result["node_rows"] = len(node_ids)
+        result["relationship_rows"] = len(rel_ids)
+        if not apply or (not node_ids and not rel_ids):
+            return result
+        return self._propagate_graph_delete(node_ids, rel_ids, result)
+
+    def _propagate_graph_delete(
+        self, node_ids: list[int], rel_ids: list[int], result: dict[str, int]
+    ) -> dict[str, int]:
+        """先 Neo4j 取消同步，再置失效 Oracle（用户要求的顺序）。"""
+        result.update(self._delete_neo4j_entities(rel_ids, node_ids))
+        try:
+            conn = self._connect()
+        except Exception as exc:
+            logger.warning("graph invalidate skipped (Oracle 不可用): %s", exc)
+            result["failed"] = len(rel_ids) + len(node_ids)
+            return result
+        key_map = {self.NODE_TABLE: "invalidated_nodes",
+                   self.REL_TABLE: "invalidated_relationships"}
+        try:
+            cur = conn.cursor()
+            for table, ids_key in ((self.NODE_TABLE, node_ids), (self.REL_TABLE, rel_ids)):
+                for i in range(0, len(ids_key), 500):
+                    chunk = ids_key[i:i + 500]
+                    binds = {f"id{j}": v for j, v in enumerate(chunk)}
+                    cur.execute(
+                        f"UPDATE {table} SET VALID_FLAG = 0, MODIFY_TIME = SYSDATE "
+                        f"WHERE ID IN ({','.join(':' + k for k in binds)}) AND VALID_FLAG = 1",
+                        binds,
+                    )
+                    result[key_map[table]] += cur.rowcount or 0
+            conn.commit()
+        except Exception as exc:
+            logger.warning("graph invalidate failed: %s", exc)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            result["failed"] = len(rel_ids) + len(node_ids)
+        finally:
+            conn.close()
+        return result
 
     def _get_template_info(self, template_id: str) -> dict[str, Any]:
         if not template_id:
@@ -730,6 +1043,18 @@ class BusinessSyncService:
                     logger.exception("sync kg_relationship %s failed", rel.get("id"))
                     failed.append({"id": rel["id"], "name": rel.get("relation_name"), "reason": str(exc)})
             conn.commit()
+            # EXAM_BASIS 别名回写（幂等）：图谱侧 canonical/别名是 NLP 词表
+            # 的单源——同步成功后把 ExamBasis 的 code→aliases upsert 进
+            # K_DICT_MAPPING_WORDS(TYPE=SYNONYM_WORDS, DICT_TYPE=EXAM_BASIS)，
+            # TermCenterRuntimeService.loadFindingConcepts 刷新快照即生效。
+            # 只增不减：业务侧人工维护的别名不覆盖。
+            try:
+                alias_stats = self._sync_exam_basis_aliases(cur, nodes)
+                if alias_stats["written"]:
+                    conn.commit()
+                    logger.info("EXAM_BASIS alias writeback: %s", alias_stats)
+            except Exception as exc:
+                logger.warning("EXAM_BASIS alias writeback failed (non-fatal): %s", exc)
         finally:
             conn.close()
         self._record_sync_log("kg_node", node_log_entries, batch_id)
@@ -739,6 +1064,90 @@ class BusinessSyncService:
             total_rels=len(rels), inserted_rels=inserted_rels, updated_rels=updated_rels,
             failed=failed, batch_id=batch_id,
         )
+
+    def _sync_exam_basis_aliases(self, cur: Any, nodes: list[dict[str, Any]]) -> dict[str, int]:
+        """ExamBasis code→aliases → K_DICT_MAPPING_WORDS(DICT_TYPE='EXAM_BASIS')。
+
+        WORD_KEY=canonical code，WORD_VALUE=逗号分隔别名（含 canonical 名，
+        NLP 侧按 code 分组取别名，标准名本身也进词面）。已存在的行合并
+        别名后 UPDATE；没有的 INSERT。失败不阻断同步（调用方 catch）。
+        """
+        code_aliases: dict[str, set[str]] = {}
+        for node in nodes:
+            if str(node.get("label") or "").strip() != "ExamBasis":
+                continue
+            code = str(node.get("dict_term_code") or node.get("code") or "").strip()
+            name = str(node.get("name") or "").strip()
+            if not code or not name:
+                continue
+            entry = code_aliases.setdefault(code, set())
+            entry.add(name)
+            try:
+                evidence = json.loads(node.get("evidence_json") or "")
+            except (json.JSONDecodeError, TypeError):
+                evidence = None
+            if isinstance(evidence, dict):
+                for alias in evidence.get("aliases") or []:
+                    if str(alias or "").strip():
+                        entry.add(str(alias).strip())
+        # 本地所见字典的权威别名（CSV 种子+人工新增）一并带上
+        try:
+            with self.db.connect() as conn:
+                rows = conn.execute(
+                    "SELECT code, term, synonyms_json FROM nlp_lexicon_terms "
+                    "WHERE category = 'exam_basis' AND code != ''"
+                ).fetchall()
+            for code, term, synonyms_json in rows:
+                entry = code_aliases.setdefault(str(code), set())
+                if str(term or "").strip():
+                    entry.add(str(term).strip())
+                try:
+                    for alias in json.loads(synonyms_json or "[]"):
+                        if str(alias or "").strip():
+                            entry.add(str(alias).strip())
+                except (json.JSONDecodeError, TypeError):
+                    pass
+        except Exception as exc:
+            logger.warning("exam basis alias source load failed: %s", exc)
+
+        inserted = updated = 0
+        for code, aliases in sorted(code_aliases.items()):
+            if not aliases:
+                continue
+            value = ",".join(sorted(aliases))
+            cur.execute(
+                "SELECT WORD_VALUE FROM zycdss.K_DICT_MAPPING_WORDS "
+                "WHERE TYPE = 'SYNONYM_WORDS' AND DICT_TYPE = 'EXAM_BASIS' "
+                "AND WORD_KEY = :1 AND VALID_FLAG = 1 AND ROWNUM = 1",
+                (code,),
+            )
+            row = cur.fetchone()
+            if row:
+                existing = {
+                    part.strip()
+                    for part in str(row[0] or "").replace("，", ",").split(",")
+                    if part.strip()
+                }
+                merged = existing | aliases
+                if merged == existing:
+                    continue
+                cur.execute(
+                    "UPDATE zycdss.K_DICT_MAPPING_WORDS SET WORD_VALUE = :1 "
+                    "WHERE TYPE = 'SYNONYM_WORDS' AND DICT_TYPE = 'EXAM_BASIS' "
+                    "AND WORD_KEY = :2 AND VALID_FLAG = 1",
+                    (",".join(sorted(merged)), code),
+                )
+                updated += 1
+            else:
+                cur.execute(
+                    "INSERT INTO zycdss.K_DICT_MAPPING_WORDS "
+                    "(ID, TYPE, DICT_TYPE, WORD_KEY, WORD_VALUE, VALID_FLAG, CREATE_TIME) "
+                    "VALUES (:1, 'SYNONYM_WORDS', 'EXAM_BASIS', :2, :3, 1, SYSDATE)",
+                    (str(_snowflake.next_id()), code, value),
+                )
+                inserted += 1
+        return {"codes": len(code_aliases), "inserted": inserted, "updated": updated,
+                "written": inserted + updated}
 
     def _plan_node(self, node: dict[str, Any], known: str | None) -> tuple[str, str]:
         if known:
@@ -995,6 +1404,18 @@ class BusinessSyncService:
         props = self.db.json_loads(node.get("properties_json"), {}) or {}
         if not isinstance(props, dict):
             props = {}
+        # 属性键必须是合法 Cypher 标识符：CDSS 的 MERGE 把 key 直接内联进语句
+        # （Neo4jMapper insertNode），键里带“/”、括号或纯中文会直接语法报错。
+        # 中文标签先映射到业务模板的英文键，其余非法键丢弃（模板外字段不写）。
+        clean_props: dict[str, Any] = {}
+        for raw_key, value in props.items():
+            key = _PROP_KEY_MAP.get(str(raw_key).strip(), str(raw_key).strip())
+            if not _PROP_KEY_RE.match(key):
+                continue
+            if key in clean_props and str(clean_props.get(key) or "").strip():
+                continue
+            clean_props[key] = value
+        props = clean_props
         props.setdefault("name", node.get("name") or "")
         if not props.get("spellShort"):
             short = spell_code(node.get("name") or "")
@@ -1061,9 +1482,16 @@ class BusinessSyncService:
         return (str(found[0]), str(found[1] or ""))
 
     def _find_neo_node(self, cur: Any, node: dict[str, Any]) -> int | None:
+        """按 LABEL+NAME 查重（含已失效行）。
+
+        失效行也参与匹配并复用：删除文档会把行置 VALID_FLAG=0，重传同一份
+        文档再同步时若只认有效行，就会再插一行新 ID，同一疾病在 Oracle /
+        Neo4j 里越积越多（旧行没人能关联、也就永远删不掉）。
+        """
         cur.execute(
-            "SELECT ID FROM zycdss.neo4j_node WHERE LABEL = :1 AND NAME = :2 AND VALID_FLAG = 1 "
-            "AND ROWNUM = 1",
+            "SELECT ID FROM (SELECT ID FROM zycdss.neo4j_node "
+            "WHERE LABEL = :1 AND NAME = :2 "
+            "ORDER BY VALID_FLAG DESC, CREATE_TIME DESC) WHERE ROWNUM = 1",
             (node["label"], node["name"]),
         )
         found = cur.fetchone()
@@ -1075,13 +1503,13 @@ class BusinessSyncService:
         业务节点的标准编码写在模板字段 ``code``（9.5 万节点无一携带
         dictTermCode），字典身份查重必须查 ``$.code``；``$.dictTermCode``
         仅作为旧同步产物的兜底——同码名称变体（CKD/慢性肾脏病）归并到
-        同一业务节点。
+        同一业务节点。同样包含已失效行（见 ``_find_neo_node``）。
         """
         cur.execute(
-            "SELECT ID FROM zycdss.neo4j_node WHERE LABEL = :1 "
+            "SELECT ID FROM (SELECT ID FROM zycdss.neo4j_node WHERE LABEL = :1 "
             "AND (JSON_VALUE(PROPERTIES, '$.code') = :2 "
             "     OR JSON_VALUE(PROPERTIES, '$.dictTermCode') = :3) "
-            "AND VALID_FLAG = 1 AND ROWNUM = 1",
+            "ORDER BY VALID_FLAG DESC, CREATE_TIME DESC) WHERE ROWNUM = 1",
             (node["label"], dict_term_code, dict_term_code),
         )
         found = cur.fetchone()
@@ -1099,7 +1527,7 @@ class BusinessSyncService:
             "INSERT INTO zycdss.neo4j_node "
             "(ID, LABEL, NAME, PROPERTIES, DICT_ID, DICT_NAME, AUDIT_FLAG, AUDIT_OPERATOR, VERSION, "
             " SYNC_STATUS, VALID_FLAG, CREATE_TIME, CREATE_OPERATOR, BATCH_ID, CLASS_CODE) "
-            "VALUES (:1, :2, :3, :4, :5, :6, 0, :7, 'MANUAL', 1, 1, SYSDATE, :8, :9, 'MANUAL')",
+            "VALUES (:1, :2, :3, :4, :5, :6, 0, :7, 'MANUAL', 0, 1, SYSDATE, :8, :9, 'MANUAL')",
             (bid, node["label"], node["name"], self._node_properties(node, doc_titles),
              dict_id, dict_name, operator, operator, batch_id),
         )
@@ -1116,7 +1544,7 @@ class BusinessSyncService:
             # 无字典身份的 label：不动 DICT_ID 列（存量 9.5 万节点维持原值）
             cur.execute(
                 "UPDATE zycdss.neo4j_node SET LABEL = :1, NAME = :2, PROPERTIES = :3, "
-                "SYNC_STATUS = 1, VALID_FLAG = 1, BATCH_ID = :4, MODIFY_TIME = SYSDATE, "
+                "SYNC_STATUS = 0, VALID_FLAG = 1, BATCH_ID = :4, MODIFY_TIME = SYSDATE, "
                 "MODIFY_OPERATOR = :5 WHERE ID = :6",
                 (node["label"], node["name"], self._node_properties(node, doc_titles), batch_id, operator, bid),
             )
@@ -1124,7 +1552,7 @@ class BusinessSyncService:
             cur.execute(
                 "UPDATE zycdss.neo4j_node SET LABEL = :1, NAME = :2, PROPERTIES = :3, "
                 "DICT_ID = :4, DICT_NAME = :5, "
-                "SYNC_STATUS = 1, VALID_FLAG = 1, BATCH_ID = :6, MODIFY_TIME = SYSDATE, "
+                "SYNC_STATUS = 0, VALID_FLAG = 1, BATCH_ID = :6, MODIFY_TIME = SYSDATE, "
                 "MODIFY_OPERATOR = :7 WHERE ID = :8",
                 (node["label"], node["name"], self._node_properties(node, doc_titles),
                  dict_id, dict_name, batch_id, operator, bid),
@@ -1140,8 +1568,10 @@ class BusinessSyncService:
         依据边（DISEASE_HAS_*_BASIS，2026-11 图谱单源）：输出 CDSS
         recommendBasis Cypher 消费的**平铺键**——direction|polarity/
         evidence_text/source_name/role/strength。缺省：role=SUPPORT、
-        strength=1.0、EXAM polarity=POS；evidence_text 回落本地证据引句、
-        source_name 回落文档标题。不输出嵌套对象，也不用 ``source`` 键
+        strength=1.0、EXAM polarity=POS。evidence_text 优先取本地逐字引句
+        （完整原文；模型改写的 evidence_text 常只抄半句，如溶栓筛查表只留
+        数值子句）；source_name 取文档标题（缺文档名才回落章节）。
+        不输出嵌套对象，也不用 ``source`` 键
         （CDSS 同步器对 source 键做字符串拼接，嵌套会写坏 Neo4j 边）。
 
         普通边：维持原脱水口径（source/evidence 对象），不动存量语义。
@@ -1170,8 +1600,8 @@ class BusinessSyncService:
                     flat["direction"] = direction
             else:
                 flat["polarity"] = str(props.get("polarity") or "POS").strip().upper() or "POS"
-            flat["evidence_text"] = str(props.get("evidence_text") or quote)[:200]
-            flat["source_name"] = str(props.get("source_name") or doc_title)
+            flat["evidence_text"] = (quote or str(props.get("evidence_text") or ""))[:500]
+            flat["source_name"] = doc_title or str(props.get("source_name") or "")
             flat["role"] = str(props.get("role") or "SUPPORT").strip().upper() or "SUPPORT"
             try:
                 flat["strength"] = float(props.get("strength") or 1.0)
@@ -1204,7 +1634,8 @@ class BusinessSyncService:
 
         同一 Disease 与同一 LabBasis 概念节点间可以有 HIGH/LOW 两条依据边
         （同一检验项不同方向各自成依据），只按端点查重会把第二条当更新
-        吞掉——方向键入查重条件，两条边各归各行。
+        吞掉——方向键入查重条件，两条边各归各行。已失效行同样参与匹配，
+        避免重传后同一条边在新批次里再插一次（见 ``_find_neo_node``）。
         """
         rel_type = str(rel.get("relation_type") or "")
         if rel_type in self.BASIS_REL_TYPES:
@@ -1212,17 +1643,17 @@ class BusinessSyncService:
             key = "direction" if rel_type == "DISEASE_HAS_LAB_BASIS" else "polarity"
             value = str((props or {}).get(key) or ("POS" if key == "polarity" else "")).strip().upper()
             cur.execute(
-                "SELECT ID FROM zycdss.neo4j_relationship "
-                "WHERE LABEL = :1 AND START_ID = :2 AND END_ID = :3 AND VALID_FLAG = 1 "
+                "SELECT ID FROM (SELECT ID FROM zycdss.neo4j_relationship "
+                "WHERE LABEL = :1 AND START_ID = :2 AND END_ID = :3 "
                 "AND JSON_VALUE(PROPERTIES, '$." + key + "') = :4 "
-                "AND ROWNUM = 1",
+                "ORDER BY VALID_FLAG DESC, CREATE_TIME DESC) WHERE ROWNUM = 1",
                 (rel_type, start_bid, end_bid, value or None),
             )
         else:
             cur.execute(
-                "SELECT ID FROM zycdss.neo4j_relationship "
-                "WHERE LABEL = :1 AND START_ID = :2 AND END_ID = :3 AND VALID_FLAG = 1 "
-                "AND ROWNUM = 1",
+                "SELECT ID FROM (SELECT ID FROM zycdss.neo4j_relationship "
+                "WHERE LABEL = :1 AND START_ID = :2 AND END_ID = :3 "
+                "ORDER BY VALID_FLAG DESC, CREATE_TIME DESC) WHERE ROWNUM = 1",
                 (rel_type, start_bid, end_bid),
             )
         found = cur.fetchone()
@@ -1240,7 +1671,7 @@ class BusinessSyncService:
             "(ID, LABEL, NAME, PROPERTIES, START_ID, START_LABEL, START_NAME, "
             " END_ID, END_LABEL, END_NAME, VERSION, SYNC_STATUS, VALID_FLAG, "
             " CREATE_TIME, CREATE_OPERATOR, BATCH_ID) "
-            "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, 'MANUAL', 1, 1, "
+            "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, 'MANUAL', 0, 1, "
             " SYSDATE, :11, :12)",
             (
                 rid, rel["relation_type"], rel_cn_name,
@@ -1259,7 +1690,7 @@ class BusinessSyncService:
         cur.execute(
             "UPDATE zycdss.neo4j_relationship SET LABEL = :1, NAME = :2, PROPERTIES = :3, "
             "START_ID = :4, START_LABEL = :5, START_NAME = :6, END_ID = :7, END_LABEL = :8, "
-            "END_NAME = :9, SYNC_STATUS = 1, VALID_FLAG = 1, BATCH_ID = :10, "
+            "END_NAME = :9, SYNC_STATUS = 0, VALID_FLAG = 1, BATCH_ID = :10, "
             "MODIFY_TIME = SYSDATE, MODIFY_OPERATOR = :11 WHERE ID = :12",
             (
                 rel["relation_type"], rel_cn_name,
