@@ -71,6 +71,24 @@ def _warmup_docling() -> None:
 
     threading.Thread(target=_load, name="docling-warmup", daemon=True).start()
 
+
+@app.on_event("startup")
+def _wire_rule_pipeline() -> None:
+    """启动即装配规则管线服务。
+
+    抽取钩子（组合规则/依据标准起草）依赖 TaskService 上的两个服务实例；
+    若等 API 首次访问才注入，新进程里第一次抽取会静默跳过起草。
+    这里启动时主动装配（幂等：provider 内部单例）。
+    """
+    try:
+        from app.api.deps import get_basis_standard_service, get_rule_generation_service
+
+        get_basis_standard_service()
+        get_rule_generation_service()
+        logger.info("rule pipeline services wired at startup")
+    except Exception as exc:  # noqa: BLE001 - 装配失败不阻断启动（钩子会跳过）
+        logger.warning("rule pipeline wiring skipped: %s", exc)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()],

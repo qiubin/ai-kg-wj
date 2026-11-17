@@ -40,6 +40,9 @@ def get_document_service() -> DocumentService:
     return DocumentService(get_db(), get_settings())
 
 
+_task_service_instance: TaskService | None = None
+
+
 def get_task_service() -> TaskService:
     """Process-wide singleton.
 
