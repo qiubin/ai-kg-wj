@@ -25,6 +25,7 @@ from app.db.database import Database, utc_now
 from app.clients.llm_client import LLMClient
 from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
+from app.services.rule_generation_service import RuleGenerationService
 from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
@@ -73,6 +74,9 @@ class TaskService:
         self._extract_gate = asyncio.Semaphore(
             max(1, self.settings.llm_extract_max_concurrent_jobs)
         )
+        # 组合规则草稿生成器：懒加载（需要 LLMClient，由 API 层注入）
+        self._rule_generation: RuleGenerationService | None = None
+        self._basis_standards = None  # BasisStandardService，API 层注入
         self._ensure_table()
         if not TaskService._rescue_done:
             self._rescue_stale_jobs()
@@ -295,6 +299,26 @@ class TaskService:
                 )
             else:
                 success_message = "完成"
+            # 组合规则草稿 + 依据标准自动起草：抽取成功后跑一次；失败只记
+            # 日志，不影响抽取任务的成功状态（两者均可手动补生成）。
+            if not failures:
+                # 顺序固定：先起草依据标准（判定权威源），再起草组合规则。
+                # 规则只吃「标准已 active」的边——首次抽取后标准均为 pending，
+                # 故规则要等标准审批后手动/再次生成，这是刻意的门禁顺序。
+                if self._basis_standards is not None:
+                    try:
+                        stats = self._basis_standards.generate_from_edges()
+                        if stats.get("created") or stats.get("staled"):
+                            logger.info("basis standards drafted after extraction: %s", stats)
+                    except Exception as exc:
+                        logger.warning("basis standard drafting skipped: %s", exc)
+                if self._rule_generation is not None:
+                    try:
+                        stats = await self._rule_generation.generate_all()
+                        if stats.get("created") or stats.get("staled"):
+                            logger.info("rule drafts generated after extraction: %s", stats)
+                    except Exception as exc:
+                        logger.warning("rule draft generation skipped: %s", exc)
             self._set_status(job_id, JOB_SUCCESS, success_message, 100)
         except asyncio.CancelledError:
             raise

@@ -682,3 +682,120 @@ class BusinessSyncServiceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RulesStandardsSyncTest(unittest.TestCase):
+    """规则/标准同步：建表容错、upsert、叶子展开、失效传播。"""
+
+    def make_service(self, tmp: str):
+        settings = Settings(
+            data_dir=Path(tmp),
+            upload_dir=Path(tmp) / "uploads",
+            parsed_dir=Path(tmp) / "parsed",
+            sqlite_path=Path(tmp) / "sqlite" / "test.db",
+            neo4j_uri="",
+            neo4j_user="",
+            neo4j_password="",
+        )
+        settings.ensure_dirs()
+        db = Database(settings.sqlite_path)
+        service = BusinessSyncService(db, settings)
+        return db, service
+
+    def seed_rule_and_standard(self, db: Database):
+        from app.services.basis_standard_service import BasisStandardService
+        from app.services.knowledge_center_service import KnowledgeCenterService
+        from tests.test_rule_generation import _seed_basis_edge
+
+        KnowledgeCenterService(db, Settings(sqlite_path=db.path, data_dir=Path(db.path).parent,
+                                            upload_dir=Path(db.path).parent, parsed_dir=Path(db.path).parent))
+        BasisStandardService(db)
+        from app.services.rule_generation_service import RuleGenerationService
+
+        RuleGenerationService(db)  # 建 generated_rules 表
+        _seed_basis_edge(db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白",
+                         evidence="肌钙蛋白高于参考值上限的99百分位")
+        now = utc_now()
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO generated_rules(id, doc_id, disease_code, disease_name, rule_type, "
+                "condition_json, min_hit, dedup_key, source_edge_ids, evidence_texts, llm_reason, "
+                "test_case_json, status, content_hash, created_at, updated_at) "
+                "VALUES ('kgrule_1', 'doc1', 'I21.0', '急性心肌梗死', 'combination', ?, 2, "
+                "'dk1', '[]', '[]', '标志物+心电图', 'null', 'active', 'h1', ?, ?)",
+                (json.dumps({"type": "and", "min_hit": 2, "leaves": [
+                    {"lab_code": "CTN", "lab_name": "肌钙蛋白", "edge_id": "r1",
+                     "standard_id": "bstd_r1",
+                     "judgment": {"kind": "percentile", "percentile": 99}},
+                    {"lab_code": "ST", "lab_name": "ST段抬高", "edge_id": "r2",
+                     "standard_id": "bstd_r2",
+                     "judgment": {"kind": "direction", "direction": "POS"}},
+                ]}, ensure_ascii=False), now, now),
+            )
+            # 标准置 active（种子里默认 active）——确保同步取到
+            conn.execute("UPDATE basis_standards SET status = 'active' WHERE edge_id = 'r1'")
+
+    def test_ensure_rule_tables_tolerates_existing(self):
+        """建表幂等：ORA-00955 忽略，其他错误上抛。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+
+            class Cursor:
+                def __init__(self):
+                    self.calls = 0
+                def execute(self, sql, params=None):
+                    self.calls += 1
+                    if "KG_STANDARDS" in sql:
+                        raise RuntimeError("ORA-00955: name is already used by an existing object")
+                    if "KG_RULES " in sql:
+                        raise RuntimeError("ORA-01031: insufficient privileges")
+
+            with self.assertRaises(RuntimeError):
+                service._ensure_rule_tables(Cursor())
+
+    def test_sync_standards_inserts_and_invalidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+            self.seed_rule_and_standard(db)
+
+            fake = FakeOracleConn(
+                fetchone_results=[None],                 # 标准不存在 → INSERT
+                fetchall_results=[[{"ID": "bstd_old"}]],  # 失效扫描：旧行不在 active 集
+            )
+            with patch.object(service, "_connect", return_value=fake):
+                result = service.sync_standards()
+            self.assertEqual(result["inserted"], 1)
+            self.assertEqual(result["invalidated"], 1)
+            sqls = [s for s, _ in fake.cursor_obj.executed]
+            self.assertTrue(any("INSERT INTO ZYCDSS.KG_STANDARDS" in s for s in sqls))
+            self.assertTrue(any("UPDATE ZYCDSS.KG_STANDARDS SET VALID_FLAG = 0" in s for s in sqls))
+
+    def test_sync_rules_expands_leaves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+            self.seed_rule_and_standard(db)
+
+            fake = FakeOracleConn(
+                fetchone_results=[None],       # 规则不存在 → INSERT
+                fetchall_results=[[]],         # 失效扫描：无旧行
+            )
+            with patch.object(service, "_connect", return_value=fake):
+                result = service.sync_rules()
+            self.assertEqual(result["inserted"], 1)
+            self.assertEqual(result["leaves"], 2)
+            sqls = [(s, p) for s, p in fake.cursor_obj.executed]
+            leaf_inserts = [p for s, p in sqls if "INSERT INTO ZYCDSS.KG_RULE_LEAVES" in s]
+            self.assertEqual(len(leaf_inserts), 2)
+            # 叶子判定参数已展开：第一条叶子三参含 percentile=99；第二条含 POS 方向
+            joined = [str(p) for p in leaf_inserts]
+            self.assertTrue(any("99" in s or ", 99," in s for s in joined))
+            self.assertTrue(any("POS" in s for s in joined))
+
+    def test_sync_rules_dry_run_previews(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+            self.seed_rule_and_standard(db)
+            result = service.sync_rules(dry_run=True)
+            self.assertEqual(result["status"], "preview")
+            self.assertEqual(result["preview"][0]["min_hit"], 2)
+            self.assertEqual(len(result["preview"][0]["leaves"]), 2)

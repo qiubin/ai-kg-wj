@@ -4,8 +4,11 @@ import {
   SettingOutlined,
   DatabaseOutlined,
   NodeIndexOutlined,
+  ThunderboltOutlined,
   CloudUploadOutlined,
-  ShareAltOutlined
+  ShareAltOutlined,
+  FileTextOutlined,
+  TagOutlined
 } from '@ant-design/icons';
 import { Layout, Menu } from 'antd';
 import { Link, Outlet, useLocation } from 'react-router-dom';
@@ -78,12 +81,22 @@ export function AppLayout() {
               ]
             },
 
-            { 
-              key: 'knowledge-data', 
-              icon: <DatabaseOutlined />, 
+            {
+              key: 'knowledge-data',
+              icon: <DatabaseOutlined />,
               label: '知识资产库',
               children: [
                 { key: 'knowledge-data/graph', icon: <NodeIndexOutlined />, label: <Link to="/knowledge-data/graph">图谱节点实例</Link> }
+              ]
+            },
+
+            {
+              key: 'rules',
+              icon: <ThunderboltOutlined />,
+              label: '规则中心',
+              children: [
+                { key: 'rules/drafts', icon: <FileTextOutlined />, label: <Link to="/rules/drafts">组合规则草稿</Link> },
+                { key: 'rules/standards', icon: <TagOutlined />, label: <Link to="/rules/standards">依据标准</Link> }
               ]
             },
             { 

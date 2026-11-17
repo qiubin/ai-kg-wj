@@ -214,3 +214,166 @@ export async function syncGraphToBusiness(payload: {
   const { data } = await api.post('/knowledge/sync-business/graph', payload);
   return data as GraphSyncResult;
 }
+
+// ── 组合规则草稿（generated_rules）─────────────────────────────────
+
+export interface GeneratedRuleLeaf {
+  lab_code: string;
+  lab_name: string;
+  edge_id?: string;
+  standard_id?: string;
+  judgment?: StandardJudgment;
+  judgment_text?: string;
+}
+
+export interface GeneratedRule {
+  id: string;
+  doc_id?: string | null;
+  disease_code: string;
+  disease_name: string;
+  rule_type: string;
+  condition: { type: string; leaves: GeneratedRuleLeaf[]; min_hit: number };
+  min_hit: number;
+  condition_text: string;
+  source_edge_ids: string[];
+  evidence_texts: string[];
+  llm_reason?: string | null;
+  test_case?: Record<string, unknown> | null;
+  status: 'pending' | 'active' | 'rejected' | 'stale';
+  reject_reason?: string | null;
+  updated_at: string;
+}
+
+export interface GeneratedRulePage {
+  total: number;
+  page: number;
+  page_size: number;
+  items: GeneratedRule[];
+}
+
+export async function generateRuleDrafts(docId?: string) {
+  const { data } = await api.post('/knowledge/generated-rules/generate', docId ? { doc_id: docId } : {});
+  return data as Record<string, number>;
+}
+
+export async function listGeneratedRules(params: { doc_id?: string; status?: string; page?: number; page_size?: number }) {
+  const { data } = await api.get('/knowledge/generated-rules', { params });
+  return data as GeneratedRulePage;
+}
+
+export async function approveGeneratedRule(ruleId: string, body?: { min_hit?: number; drop_leaf_index?: number }) {
+  const { data } = await api.post(`/knowledge/generated-rules/${ruleId}/approve`, body || {});
+  return data as { ok: boolean };
+}
+
+export async function rejectGeneratedRule(ruleId: string, reason: string) {
+  const { data } = await api.post(`/knowledge/generated-rules/${ruleId}/reject`, { reason });
+  return data as { ok: boolean };
+}
+
+// ── 概念配置（判定口径，rule_concepts）────────────────────────────
+
+export interface RuleConcept {
+  code: string;
+  label: string;
+  kind: 'direction' | 'uln_multiplier';
+  multiplier?: number | null;
+  is_start: number;
+  remark?: string | null;
+  updated_at: string;
+}
+
+export async function listRuleConcepts(includeStopped = true) {
+  const { data } = await api.get('/knowledge/generated-rules/concepts', { params: { include_stopped: includeStopped } });
+  return data as { items: RuleConcept[] };
+}
+
+export async function saveRuleConcept(payload: { code: string; label: string; kind: string; multiplier?: number; remark?: string; is_start?: boolean }) {
+  const { data } = await api.post('/knowledge/generated-rules/concepts', payload);
+  return data as { ok: boolean };
+}
+
+export async function deleteRuleConcept(code: string) {
+  const { data } = await api.delete(`/knowledge/generated-rules/concepts/${code}`);
+  return data as { ok: boolean };
+}
+
+// ── 检验检查依据标准（basis_standards）────────────────────────────
+
+export type JudgmentKind = 'direction' | 'percentile' | 'uln_multiplier' | 'absolute';
+
+export interface StandardJudgment {
+  kind: JudgmentKind;
+  direction?: string;
+  percentile?: number;
+  multiplier?: number;
+  operator?: string;
+  value?: number;
+  unit?: string;
+}
+
+export interface BasisStandard {
+  id: string;
+  edge_id: string;
+  doc_id?: string | null;
+  disease_code: string;
+  disease_name: string;
+  item_kind: 'lab' | 'exam';
+  item_code: string;
+  item_name: string;
+  judgment: StandardJudgment;
+  judgment_text: string;
+  evidence_text?: string | null;
+  source_name?: string | null;
+  status: 'pending' | 'active' | 'rejected' | 'stale';
+  updated_at: string;
+}
+
+export async function generateBasisStandards(docId?: string) {
+  const { data } = await api.post('/knowledge/basis-standards/generate', docId ? { doc_id: docId } : {});
+  return data as Record<string, number>;
+}
+
+export async function listBasisStandards(params: { status?: string; disease_code?: string; page?: number; page_size?: number }) {
+  const { data } = await api.get('/knowledge/basis-standards', { params });
+  return data as { total: number; items: BasisStandard[] };
+}
+
+export async function updateStandardJudgment(id: string, judgment: StandardJudgment) {
+  const { data } = await api.put(`/knowledge/basis-standards/${id}/judgment`, judgment);
+  return data as { ok: boolean };
+}
+
+export async function approveBasisStandard(id: string) {
+  const { data } = await api.post(`/knowledge/basis-standards/${id}/approve`);
+  return data as { ok: boolean };
+}
+
+export async function rejectBasisStandard(id: string, reason: string) {
+  const { data } = await api.post(`/knowledge/basis-standards/${id}/reject`, { reason });
+  return data as { ok: boolean };
+}
+
+// ── 规则/标准同步业务库 ───────────────────────────────────────────
+
+export interface RuleSyncResult {
+  target: string;
+  total: number;
+  inserted?: number;
+  updated?: number;
+  leaves?: number;
+  invalidated?: number;
+  failed?: { id?: string; reason?: string }[];
+  status: string;
+  batch_id?: string;
+}
+
+export async function syncRulesToBusiness(payload: { rule_ids?: string[]; doc_id?: string; dry_run?: boolean }) {
+  const { data } = await api.post('/knowledge/sync-business/rules', payload);
+  return data as RuleSyncResult;
+}
+
+export async function syncStandardsToBusiness(payload: { standard_ids?: string[]; dry_run?: boolean }) {
+  const { data } = await api.post('/knowledge/sync-business/standards', payload);
+  return data as RuleSyncResult;
+}

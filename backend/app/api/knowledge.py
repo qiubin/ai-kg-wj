@@ -1,7 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from app.api.deps import get_document_service, get_task_service
+from app.api.deps import (
+    get_document_service,
+    get_rule_generation_service,
+    get_task_service,
+)
 from app.core.config import get_settings
 from app.db.database import get_db
 from app.schemas.knowledge import (
@@ -24,6 +28,7 @@ from app.schemas.knowledge import (
     TemplateCreate,
     TemplateOut,
 )
+from app.services.basis_standard_service import BasisStandardService
 from app.services.business_sync_service import BusinessSyncService
 from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
@@ -43,6 +48,15 @@ def get_rule_source_service() -> RuleSourceService:
 
 def get_business_sync_service() -> BusinessSyncService:
     return BusinessSyncService(get_db(), get_settings())
+
+_basis_standard_instance: BasisStandardService | None = None
+
+
+def get_basis_standard_service() -> BasisStandardService:
+    global _basis_standard_instance
+    if _basis_standard_instance is None:
+        _basis_standard_instance = BasisStandardService(get_db())
+    return _basis_standard_instance
 
 
 @router.post("/templates", response_model=TemplateOut)
@@ -191,6 +205,49 @@ def sync_knowledge_to_business(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+class RuleSyncRequest(BaseModel):
+    rule_ids: list[str] | None = None
+    doc_id: str | None = None
+    dry_run: bool = False
+
+
+class StandardSyncRequest(BaseModel):
+    standard_ids: list[str] | None = None
+    dry_run: bool = False
+
+
+@router.post("/sync-business/rules")
+def sync_rules_to_business(
+    payload: RuleSyncRequest,
+    service: BusinessSyncService = Depends(get_business_sync_service),
+):
+    """组合规则 → zycdss.kg_rules / kg_rule_leaves（叶子已展开判定参数）。"""
+    try:
+        return service.sync_rules(
+            rule_ids=payload.rule_ids, doc_id=payload.doc_id, dry_run=payload.dry_run
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/sync-business/standards")
+def sync_standards_to_business(
+    payload: StandardSyncRequest,
+    service: BusinessSyncService = Depends(get_business_sync_service),
+):
+    """依据标准 → zycdss.kg_standards（权威判定口径 + 指南引句）。"""
+    try:
+        return service.sync_standards(
+            standard_ids=payload.standard_ids, dry_run=payload.dry_run
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @router.post("/sync-business/graph", response_model=GraphSyncResponse)
 def sync_graph_to_business(
     payload: GraphSyncRequest,
@@ -295,3 +352,136 @@ def delete_kg_relationship(rel_id: str, service: KnowledgeCenterService = Depend
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+
+# ── 组合规则草稿（generated_rules）───────────────────────────────────
+
+class RuleGenerateRequest(BaseModel):
+    doc_id: str | None = None  # None = 全量重新生成
+
+
+class RuleApproveRequest(BaseModel):
+    min_hit: int | None = None          # 可选：调整门槛
+    drop_leaf_index: int | None = None  # 可选：删减第 i 个叶子（0 起）
+
+
+class RuleRejectRequest(BaseModel):
+    reason: str = ""
+
+
+@router.post("/generated-rules/generate")
+async def generate_rule_drafts(
+    payload: RuleGenerateRequest,
+    service=Depends(get_rule_generation_service),
+):
+    """从已审依据边生成组合规则草稿（幂等；LLM 起草+硬闸，落 pending）。"""
+    try:
+        if payload.doc_id:
+            return await service.generate_for_doc(payload.doc_id)
+        return await service.generate_all()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"规则草稿生成失败: {exc}") from exc
+
+
+@router.get("/generated-rules")
+def list_rule_drafts(
+    doc_id: str | None = None,
+    status: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    service=Depends(get_rule_generation_service),
+):
+    return service.list_rules(doc_id=doc_id, status=status, page=page, page_size=page_size)
+
+
+@router.post("/generated-rules/{rule_id}/approve")
+def approve_rule_draft(
+    rule_id: str,
+    payload: RuleApproveRequest | None = None,
+    service=Depends(get_rule_generation_service),
+):
+    body = payload or RuleApproveRequest()
+    result = service.approve_rule(
+        rule_id, min_hit=body.min_hit, drop_leaf_index=body.drop_leaf_index
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "审批失败")
+    return result
+
+
+@router.post("/generated-rules/{rule_id}/reject")
+def reject_rule_draft(
+    rule_id: str,
+    payload: RuleRejectRequest | None = None,
+    service=Depends(get_rule_generation_service),
+):
+    body = payload or RuleRejectRequest()
+    result = service.reject_rule(rule_id, reason=body.reason)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail="仅 pending/stale 状态可拒绝")
+    return result
+
+
+# ── 检验检查依据标准（basis_standards）───────────────────────────────
+
+class JudgmentModel(BaseModel):
+    kind: str                                   # direction | percentile | uln_multiplier | absolute
+    direction: str | None = None
+    percentile: int | None = None
+    multiplier: int | None = None
+    operator: str | None = None
+    value: float | None = None
+    unit: str | None = None
+
+
+@router.post("/basis-standards/generate")
+def generate_basis_standards(
+    payload: RuleGenerateRequest | None = None,
+    service=Depends(get_basis_standard_service),
+):
+    """为已审依据边起草/刷新判定标准（幂等；引句口径识别 + 人审）。"""
+    doc_id = payload.doc_id if payload else None
+    return service.generate_from_edges(doc_id)
+
+
+@router.get("/basis-standards")
+def list_basis_standards(
+    status: str | None = None,
+    disease_code: str | None = None,
+    page: int = 1,
+    page_size: int = 200,
+    service=Depends(get_basis_standard_service),
+):
+    return service.list_standards(status=status, disease_code=disease_code, page=page, page_size=page_size)
+
+
+@router.put("/basis-standards/{standard_id}/judgment")
+def update_basis_standard_judgment(
+    standard_id: str,
+    payload: JudgmentModel,
+    service=Depends(get_basis_standard_service),
+):
+    result = service.update_judgment(standard_id, payload.model_dump(exclude_none=True))
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "更新失败")
+    return result
+
+
+@router.post("/basis-standards/{standard_id}/approve")
+def approve_basis_standard(standard_id: str, service=Depends(get_basis_standard_service)):
+    result = service.approve(standard_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail="仅 pending/stale 状态可审批")
+    return result
+
+
+@router.post("/basis-standards/{standard_id}/reject")
+def reject_basis_standard(
+    standard_id: str,
+    payload: RuleRejectRequest | None = None,
+    service=Depends(get_basis_standard_service),
+):
+    body = payload or RuleRejectRequest()
+    result = service.reject(standard_id, reason=body.reason)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail="仅 pending/stale 状态可拒绝")
+    return result

@@ -1708,3 +1708,374 @@ class BusinessSyncService:
             label_map.get(rel["start_node_id"], ""), rel["start_node_name"],
             label_map.get(rel["end_node_id"], ""), rel["end_node_name"],
         )
+
+    # ── 依据标准 + 组合规则同步（KG_STANDARDS / KG_RULES / KG_RULE_LEAVES）──
+    # 执行侧约定：KG_RULE_LEAVES 已按依据标准展开判定参数（方向/倍数/百分位/
+    # 绝对值），Java 执行器单表即可判定；KG_STANDARDS 保留权威口径+指南引句，
+    # 供展示与审计。VALID_FLAG=0 表示平台侧已失效（拒绝/stale），执行端忽略。
+
+    _RULE_TABLE_DDL: tuple[str, ...] = (
+        """
+        CREATE TABLE ZYCDSS.KG_STANDARDS (
+            ID VARCHAR2(64) PRIMARY KEY,
+            DISEASE_CODE VARCHAR2(64) NOT NULL,
+            DISEASE_NAME VARCHAR2(200),
+            ITEM_KIND VARCHAR2(16),
+            ITEM_CODE VARCHAR2(128) NOT NULL,
+            ITEM_NAME VARCHAR2(200),
+            JUDGMENT_KIND VARCHAR2(32) NOT NULL,
+            DIRECTION VARCHAR2(16),
+            MULTIPLIER NUMBER(4),
+            PERCENTILE NUMBER(4),
+            OPERATOR VARCHAR2(4),
+            THRESHOLD NUMBER(12,4),
+            UNIT VARCHAR2(32),
+            EVIDENCE_TEXT VARCHAR2(2000),
+            SOURCE_NAME VARCHAR2(500),
+            EDGE_ID VARCHAR2(64),
+            VERSION NUMBER(10) DEFAULT 1,
+            VALID_FLAG NUMBER(1) DEFAULT 1,
+            SYNC_SOURCE VARCHAR2(16) DEFAULT 'PLATFORM',
+            BATCH_ID VARCHAR2(64),
+            CREATE_TIME DATE,
+            MODIFY_TIME DATE
+        )
+        """,
+        """
+        CREATE TABLE ZYCDSS.KG_RULES (
+            ID VARCHAR2(64) PRIMARY KEY,
+            DISEASE_CODE VARCHAR2(64) NOT NULL,
+            DISEASE_NAME VARCHAR2(200),
+            CONDITION_TEXT VARCHAR2(1000),
+            MIN_HIT NUMBER(4) NOT NULL,
+            LEAF_COUNT NUMBER(4),
+            SOURCE_EDGE_IDS VARCHAR2(2000),
+            LLM_REASON VARCHAR2(1000),
+            VERSION NUMBER(10) DEFAULT 1,
+            VALID_FLAG NUMBER(1) DEFAULT 1,
+            SYNC_SOURCE VARCHAR2(16) DEFAULT 'PLATFORM',
+            BATCH_ID VARCHAR2(64),
+            CREATE_TIME DATE,
+            MODIFY_TIME DATE
+        )
+        """,
+        """
+        CREATE TABLE ZYCDSS.KG_RULE_LEAVES (
+            ID VARCHAR2(64) PRIMARY KEY,
+            RULE_ID VARCHAR2(64) NOT NULL,
+            SEQ NUMBER(4) NOT NULL,
+            ITEM_KIND VARCHAR2(16),
+            ITEM_CODE VARCHAR2(128) NOT NULL,
+            ITEM_NAME VARCHAR2(200),
+            STANDARD_ID VARCHAR2(64),
+            JUDGMENT_KIND VARCHAR2(32),
+            DIRECTION VARCHAR2(16),
+            MULTIPLIER NUMBER(4),
+            PERCENTILE NUMBER(4),
+            OPERATOR VARCHAR2(4),
+            THRESHOLD NUMBER(12,4),
+            UNIT VARCHAR2(32),
+            EDGE_ID VARCHAR2(64),
+            VALID_FLAG NUMBER(1) DEFAULT 1,
+            CREATE_TIME DATE
+        )
+        """,
+    )
+
+    def _ensure_rule_tables(self, cur: Any) -> None:
+        """建表（幂等）：ORA-00955 = 已存在，忽略。"""
+        for ddl in self._RULE_TABLE_DDL:
+            try:
+                cur.execute(ddl)
+            except Exception as exc:  # noqa: BLE001 - 逐条容错，非"已存在"才抛
+                message = str(exc)
+                if "ORA-00955" in message or "already exists" in message.lower():
+                    continue
+                raise
+
+    @staticmethod
+    def _judgment_columns(judgment: dict[str, Any]) -> tuple[Any, ...]:
+        """判定口径 → Oracle 列值（供 KG_STANDARDS 与 KG_RULE_LEAVES 复用）。"""
+        kind = str(judgment.get("kind") or "")
+        direction = str(judgment.get("direction") or "") or None
+        multiplier = judgment.get("multiplier")
+        percentile = judgment.get("percentile")
+        operator = str(judgment.get("operator") or "") or None
+        threshold = judgment.get("value")
+        unit = str(judgment.get("unit") or "") or None
+        if kind == "direction":
+            multiplier = percentile = threshold = None
+            operator = unit = None
+        return (kind, direction, multiplier, percentile, operator, threshold, unit)
+
+    def _load_active_standards(self, standard_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            sql = "SELECT * FROM basis_standards WHERE status = 'active'"
+            params: list[Any] = []
+            if standard_ids:
+                sql += f" AND id IN ({','.join('?' * len(standard_ids))})"
+                params.extend(standard_ids)
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def _load_active_rules(
+        self, rule_ids: list[str] | None = None, doc_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        from app.services.judgment import judgment_text
+
+        with self.db.connect() as conn:
+            sql = "SELECT * FROM generated_rules WHERE status = 'active'"
+            params: list[Any] = []
+            if rule_ids:
+                sql += f" AND id IN ({','.join('?' * len(rule_ids))})"
+                params.extend(rule_ids)
+            if doc_id:
+                sql += " AND doc_id = ?"
+                params.append(doc_id)
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+            std_ids = set()
+            for row in rows:
+                row["condition"] = json.loads(row.get("condition_json") or "{}")
+                for leaf in row["condition"].get("leaves", []):
+                    if leaf.get("standard_id"):
+                        std_ids.add(leaf["standard_id"])
+            std_rows: dict[str, dict[str, Any]] = {}
+            if std_ids:
+                placeholders = ",".join("?" * len(std_ids))
+                for r in conn.execute(
+                    f"SELECT * FROM basis_standards WHERE id IN ({placeholders})", list(std_ids)
+                ).fetchall():
+                    std_rows[r["id"]] = dict(r)
+        for row in rows:
+            leaves = row["condition"].get("leaves", [])
+            row["condition_text"] = " 且 ".join(
+                f"{leaf.get('lab_name') or leaf.get('lab_code')} "
+                f"{judgment_text(leaf.get('judgment') or {})}"
+                for leaf in leaves
+            )
+            for leaf in leaves:
+                std = std_rows.get(leaf.get("standard_id") or "", {})
+                leaf["item_kind"] = std.get("item_kind") or "lab"
+        return rows
+
+    def _invalidate_missing(
+        self, cur: Any, table: str, active_ids: set[str]
+    ) -> int:
+        """Oracle 中平台同步过、但本地已不 active 的行置 VALID_FLAG=0。"""
+        cur.execute(
+            f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM'"
+        )
+        rows = cur.fetchall() or []
+        invalidated = 0
+        for row in rows:
+            row_id = row["ID"] if isinstance(row, dict) else row[0]
+            if str(row_id) in active_ids:
+                continue
+            cur.execute(
+                f"UPDATE ZYCDSS.{table} SET VALID_FLAG = 0, MODIFY_TIME = SYSDATE WHERE ID = :1",
+                (row_id,),
+            )
+            invalidated += 1
+        return invalidated
+
+    def sync_standards(
+        self, standard_ids: list[str] | None = None, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """依据标准 → ZYCDSS.KG_STANDARDS（幂等 upsert + 失效传播）。"""
+        standards = self._load_active_standards(standard_ids)
+        if dry_run:
+            return {
+                "target": "zycdss.kg_standards",
+                "total": len(standards),
+                "status": "preview",
+                "preview": [
+                    {
+                        "id": s["id"],
+                        "disease": s["disease_name"],
+                        "item": s["item_name"],
+                        "judgment": json.loads(s["judgment_json"] or "{}"),
+                        "status": s["status"],
+                    }
+                    for s in standards[:20]
+                ],
+            }
+        batch_id = str(uuid.uuid4())
+        inserted = updated = 0
+        failed: list[dict[str, str]] = []
+        log_entries: list[tuple[str, str, str]] = []
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            self._ensure_rule_tables(cur)
+            for s in standards:
+                judgment = json.loads(s.get("judgment_json") or "{}")
+                kind, direction, multiplier, percentile, operator, threshold, unit = (
+                    self._judgment_columns(judgment)
+                )
+                try:
+                    cur.execute("SELECT ID FROM ZYCDSS.KG_STANDARDS WHERE ID = :1", (s["id"],))
+                    exists = cur.fetchone()
+                    if exists:
+                        cur.execute(
+                            "UPDATE ZYCDSS.KG_STANDARDS SET DISEASE_CODE = :1, DISEASE_NAME = :2, "
+                            "ITEM_KIND = :3, ITEM_CODE = :4, ITEM_NAME = :5, JUDGMENT_KIND = :6, "
+                            "DIRECTION = :7, MULTIPLIER = :8, PERCENTILE = :9, OPERATOR = :10, "
+                            "THRESHOLD = :11, UNIT = :12, EVIDENCE_TEXT = :13, SOURCE_NAME = :14, "
+                            "EDGE_ID = :15, VALID_FLAG = 1, VERSION = NVL(VERSION, 1) + 1, "
+                            "BATCH_ID = :16, MODIFY_TIME = SYSDATE WHERE ID = :17",
+                            (
+                                s["disease_code"], s["disease_name"], s["item_kind"], s["item_code"],
+                                s["item_name"], kind, direction, multiplier, percentile, operator,
+                                threshold, unit, s.get("evidence_text"), s.get("source_name"),
+                                s.get("edge_id"), batch_id, s["id"],
+                            ),
+                        )
+                        updated += 1
+                    else:
+                        cur.execute(
+                            "INSERT INTO ZYCDSS.KG_STANDARDS "
+                            "(ID, DISEASE_CODE, DISEASE_NAME, ITEM_KIND, ITEM_CODE, ITEM_NAME, "
+                            " JUDGMENT_KIND, DIRECTION, MULTIPLIER, PERCENTILE, OPERATOR, THRESHOLD, "
+                            " UNIT, EVIDENCE_TEXT, SOURCE_NAME, EDGE_ID, VERSION, VALID_FLAG, "
+                            " SYNC_SOURCE, BATCH_ID, CREATE_TIME) "
+                            "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13, :14, "
+                            " :15, :16, 1, 1, 'PLATFORM', :17, SYSDATE)",
+                            (
+                                s["id"], s["disease_code"], s["disease_name"], s["item_kind"],
+                                s["item_code"], s["item_name"], kind, direction, multiplier,
+                                percentile, operator, threshold, unit, s.get("evidence_text"),
+                                s.get("source_name"), s.get("edge_id"), batch_id,
+                            ),
+                        )
+                        inserted += 1
+                    log_entries.append((s["id"], "zycdss.kg_standards", s["id"]))
+                except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+                    logger.exception("sync standard %s failed", s.get("id"))
+                    failed.append({"id": s["id"], "item": s.get("item_name"), "reason": str(exc)})
+            invalidated = self._invalidate_missing(cur, "KG_STANDARDS", {s["id"] for s in standards})
+            conn.commit()
+        finally:
+            conn.close()
+        if log_entries:
+            self._record_sync_log("kg_standard", log_entries, batch_id)
+        return {
+            "target": "zycdss.kg_standards",
+            "total": len(standards),
+            "inserted": inserted,
+            "updated": updated,
+            "invalidated": invalidated,
+            "failed": failed,
+            "batch_id": batch_id,
+            "status": "success" if not failed else "partial",
+        }
+
+    def sync_rules(
+        self,
+        rule_ids: list[str] | None = None,
+        doc_id: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """组合规则 + 叶子（判定参数已展开）→ ZYCDSS.KG_RULES / KG_RULE_LEAVES。"""
+        rules = self._load_active_rules(rule_ids, doc_id)
+        if dry_run:
+            return {
+                "target": "zycdss.kg_rules / zycdss.kg_rule_leaves",
+                "total": len(rules),
+                "status": "preview",
+                "preview": [
+                    {
+                        "id": r["id"],
+                        "disease": r["disease_name"],
+                        "condition_text": r.get("condition_text"),
+                        "min_hit": r["min_hit"],
+                        "leaves": [
+                            {"code": l["lab_code"], "judgment": l.get("judgment")}
+                            for l in r["condition"].get("leaves", [])
+                        ],
+                    }
+                    for r in rules[:20]
+                ],
+            }
+        batch_id = str(uuid.uuid4())
+        inserted = updated = 0
+        leaf_count = 0
+        failed: list[dict[str, str]] = []
+        log_entries: list[tuple[str, str, str]] = []
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            self._ensure_rule_tables(cur)
+            for rule in rules:
+                leaves = rule["condition"].get("leaves", [])
+                try:
+                    cur.execute("SELECT ID FROM ZYCDSS.KG_RULES WHERE ID = :1", (rule["id"],))
+                    exists = cur.fetchone()
+                    values = (
+                        rule["disease_code"], rule["disease_name"], rule.get("condition_text"),
+                        int(rule["min_hit"]), len(leaves),
+                        str(rule.get("source_edge_ids") or "[]"),
+                        rule.get("llm_reason"), batch_id,
+                    )
+                    if exists:
+                        cur.execute(
+                            "UPDATE ZYCDSS.KG_RULES SET DISEASE_CODE = :1, DISEASE_NAME = :2, "
+                            "CONDITION_TEXT = :3, MIN_HIT = :4, LEAF_COUNT = :5, "
+                            "SOURCE_EDGE_IDS = :6, LLM_REASON = :7, VALID_FLAG = 1, "
+                            "VERSION = NVL(VERSION, 1) + 1, BATCH_ID = :8, "
+                            "MODIFY_TIME = SYSDATE WHERE ID = :9",
+                            (*values, rule["id"]),
+                        )
+                        updated += 1
+                    else:
+                        cur.execute(
+                            "INSERT INTO ZYCDSS.KG_RULES "
+                            "(ID, DISEASE_CODE, DISEASE_NAME, CONDITION_TEXT, MIN_HIT, LEAF_COUNT, "
+                            " SOURCE_EDGE_IDS, LLM_REASON, VERSION, VALID_FLAG, SYNC_SOURCE, "
+                            " BATCH_ID, CREATE_TIME) "
+                            "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, 1, 1, 'PLATFORM', :9, SYSDATE)",
+                            (rule["id"], *values[:7], batch_id),
+                        )
+                        inserted += 1
+                    # 叶子整体替换：单条规则内判定/顺序变更不残留旧行
+                    cur.execute("DELETE FROM ZYCDSS.KG_RULE_LEAVES WHERE RULE_ID = :1", (rule["id"],))
+                    for seq, leaf in enumerate(leaves):
+                        judgment = leaf.get("judgment") or {}
+                        kind, direction, multiplier, percentile, operator, threshold, unit = (
+                            self._judgment_columns(judgment)
+                        )
+                        cur.execute(
+                            "INSERT INTO ZYCDSS.KG_RULE_LEAVES "
+                            "(ID, RULE_ID, SEQ, ITEM_KIND, ITEM_CODE, ITEM_NAME, STANDARD_ID, "
+                            " JUDGMENT_KIND, DIRECTION, MULTIPLIER, PERCENTILE, OPERATOR, "
+                            " THRESHOLD, UNIT, EDGE_ID, VALID_FLAG, CREATE_TIME) "
+                            "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13, "
+                            " :14, :15, 1, SYSDATE)",
+                            (
+                                f"{rule['id']}_{seq}", rule["id"], seq,
+                                leaf.get("item_kind") or "lab", leaf["lab_code"],
+                                leaf.get("lab_name"), leaf.get("standard_id"), kind, direction,
+                                multiplier, percentile, operator, threshold, unit,
+                                leaf.get("edge_id"),
+                            ),
+                        )
+                        leaf_count += 1
+                    log_entries.append((rule["id"], "zycdss.kg_rules", rule["id"]))
+                except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+                    logger.exception("sync rule %s failed", rule.get("id"))
+                    failed.append({"id": rule["id"], "disease": rule.get("disease_name"), "reason": str(exc)})
+            invalidated = self._invalidate_missing(cur, "KG_RULES", {r["id"] for r in rules})
+            conn.commit()
+        finally:
+            conn.close()
+        if log_entries:
+            self._record_sync_log("kg_rule", log_entries, batch_id)
+        return {
+            "target": "zycdss.kg_rules / zycdss.kg_rule_leaves",
+            "total": len(rules),
+            "inserted": inserted,
+            "updated": updated,
+            "leaves": leaf_count,
+            "invalidated": invalidated,
+            "failed": failed,
+            "batch_id": batch_id,
+            "status": "success" if not failed else "partial",
+        }
