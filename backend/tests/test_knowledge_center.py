@@ -348,8 +348,8 @@ class KnowledgeCenterServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(data["knowledge_items"]), 1)
             item = data["knowledge_items"][0]
             self.assertEqual(item["content"]["content"]["symptom"], "多饮、多尿")
-            # 质量分合格直接生效为 active（免审核直通）
-            self.assertEqual(item["status"], "active")
+            # 质量分合格也必须先落 pending 等人审（审核闸修复后）
+            self.assertEqual(item["status"], "pending")
             self.assertTrue(any(node["name"] == "糖尿病" for node in data["kg_nodes"]))
             self.assertTrue(any(rel["relation_type"] == "RECOMMEND_DRUG" for rel in data["kg_relationships"]))
 

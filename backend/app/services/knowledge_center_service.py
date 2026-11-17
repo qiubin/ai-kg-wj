@@ -3326,7 +3326,7 @@ class KnowledgeCenterService:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (knowledge_id, doc_id, title, knowledge_type, template_id,
                  self.db.json_dumps(content_json),
-                 "active", quality_score, self.db.json_dumps(quality_flags),
+                 "pending", quality_score, self.db.json_dumps(quality_flags),
                  now, now),
             )
             for section in sections:
@@ -3412,7 +3412,7 @@ class KnowledgeCenterService:
                     # Re-extracted content must be re-reviewed before it can be
                     # synced to the business DB again.
                     conn.execute(
-                        "UPDATE knowledge_items SET title = ?, content_json = ?, status = 'active', "
+                        "UPDATE knowledge_items SET title = ?, content_json = ?, status = 'pending', "
                         "quality_score = ?, quality_flags = ?, updated_at = ? "
                         "WHERE id = ?",
                         (item_title, self.db.json_dumps(content_json),
@@ -3429,7 +3429,7 @@ class KnowledgeCenterService:
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (knowledge_id, doc_id, item_title, knowledge_type,
                          template_id, self.db.json_dumps(content_json),
-                         "active", quality_score, self.db.json_dumps(quality_flags), now, now),
+                         "pending", quality_score, self.db.json_dumps(quality_flags), now, now),
                     )
 
                 for i, sid in enumerate(section_ids):
