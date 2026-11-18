@@ -1,9 +1,10 @@
 import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
-import { Button, Col, Input, InputNumber, Row, Space, Typography, message, Modal, Form, Select, Tree, Collapse, Divider } from 'antd';
+import { Button, Col, Empty, Input, InputNumber, Row, Space, Typography, message, Modal, Form, Select, Tree, Collapse, Divider } from 'antd';
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { listKnowledgeTemplates, saveKnowledgeTemplate, updateKnowledgeTemplate, deleteKnowledgeTemplate } from '../../api/knowledge';
+import { listKnowledgeTemplates, saveKnowledgeTemplate, updateKnowledgeTemplate, deleteKnowledgeTemplate, listTemplateGroups, createTemplateGroup, renameTemplateGroup, type GraphTemplateGroup } from '../../api/knowledge';
 import { getPromptConfigs } from '../../api/prompts';
+import { defaultTemplateGroup, graphTemplateGroup, GRAPH_TEMPLATE_GROUPS } from '../../utils/graphTemplateGroups';
 
 interface PropertyItem {
   name: string;
@@ -24,7 +25,7 @@ interface PageModel {
   order: number;
   /** 分类备注，对应业务库 NEO4J_NODE_CLASS.REMARK。 */
   remark: string;
-  /** 上级类别，对应业务库 NEO4J_NODE_CLASS.PID；当前页面按平铺展示，仅回显。 */
+  /** 模型上级类别，对应业务库 NEO4J_NODE_CLASS.PID；独立于管理分组。 */
   parentCode: string;
   parentName: string;
   properties: PropertyItem[];
@@ -227,6 +228,16 @@ function toPayload(payload: any, model: PageModel, allowEmpty = false): any {
 export function GraphTemplates() {
   const [templates, setTemplates] = useState<any[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState<any>(null);
+  const [selectedGroup, setSelectedGroup] = useState('disease');
+  const [groups, setGroups] = useState<GraphTemplateGroup[]>(GRAPH_TEMPLATE_GROUPS);
+  const groupOptions = groups.map(group => ({ value: group.id, label: group.name }));
+  const templateGroup = (template: any) => graphTemplateGroup(template, groups);
+  const [groupModalMode, setGroupModalMode] = useState<'add' | 'edit' | null>(null);
+  const [groupSaving, setGroupSaving] = useState(false);
+  const [groupForm] = Form.useForm();
+  const [expandedKeys, setExpandedKeys] = useState<string[]>(
+    ['graph_templates'],
+  );
   const [loading, setLoading] = useState(false);
   
   // Basic Info Modal (for left sidebar Add / Edit)
@@ -297,14 +308,18 @@ export function GraphTemplates() {
   async function fetchTemplates(selectId?: string) {
     setLoading(true);
     try {
-      const data = await listKnowledgeTemplates('graph');
+      const [data, groupList] = await Promise.all([listKnowledgeTemplates('graph'), listTemplateGroups()]);
+      setGroups(groupList);
       setTemplates(data);
       if (data.length > 0) {
         // 默认选中「排序」后的第一个分类，避免选中的模板落在列表可视区外。
         const ordered = sortTemplates(data);
         const targetId = selectId || selectedTemplate?.id;
-        const target = targetId ? data.find(t => t.id === targetId) : ordered[0];
+        const target = targetId ? data.find(t => t.id === targetId)
+          : ordered.find(t => toPageModel(t.payload || {}).code === 'Disease') || ordered[0];
         setSelectedTemplate(target || ordered[0]);
+        const group = graphTemplateGroup(target || ordered[0], groupList);
+        setExpandedKeys(keys => [...new Set([...keys, 'graph_templates', group])]);
       } else {
         setSelectedTemplate(null);
       }
@@ -329,10 +344,44 @@ export function GraphTemplates() {
     return max > 0 ? max + 10 : 1000;
   };
 
+  const activeGroupId = selectedTemplate ? templateGroup(selectedTemplate) : selectedGroup;
+  const activeGroup = groups.find(group => group.id === activeGroupId);
+
+  const openGroupModal = (mode: 'add' | 'edit') => {
+    groupForm.setFieldsValue({ name: mode === 'edit' ? activeGroup?.name : '' });
+    setGroupModalMode(mode);
+  };
+
+  const handleGroupSave = async () => {
+    try {
+      const { name } = await groupForm.validateFields();
+      setGroupSaving(true);
+      const saved = groupModalMode === 'edit' && activeGroup
+        ? await renameTemplateGroup(activeGroup.id, name.trim())
+        : await createTemplateGroup(name.trim());
+      setGroups(previous => groupModalMode === 'edit'
+        ? previous.map(group => group.id === saved.id ? saved : group)
+        : [...previous, saved]);
+      setSelectedTemplate(null);
+      setSelectedGroup(saved.id);
+      setExpandedKeys(keys => [...new Set([...keys, 'graph_templates', saved.id])]);
+      setQueryName('');
+      setGroupModalMode(null);
+      message.success(groupModalMode === 'edit' ? '分类已修改' : '分类已新增');
+    } catch (error: any) {
+      if (!error?.errorFields) message.error(error?.response?.data?.detail || '分类保存失败，请重试');
+    } finally {
+      setGroupSaving(false);
+    }
+  };
+
   const openBasicAdd = () => {
     setBasicMode('add');
     basicForm.resetFields();
-    basicForm.setFieldsValue({ order: nextTemplateOrder(), remark: '' });
+    basicForm.setFieldsValue({
+      order: nextTemplateOrder(), remark: '',
+      management_group: selectedTemplate ? templateGroup(selectedTemplate) : defaultTemplateGroup(selectedGroup, groups),
+    });
     setIsBasicModalOpen(true);
   };
 
@@ -345,6 +394,7 @@ export function GraphTemplates() {
       code: pageModel?.code || '',
       order: meta.order || undefined,
       remark: meta.remark,
+      management_group: templateGroup(selectedTemplate),
     });
     setIsBasicModalOpen(true);
   };
@@ -359,6 +409,7 @@ export function GraphTemplates() {
       const remark = String(values.remark ?? '').trim();
       if (basicMode === 'add') {
         const payload = {
+          management_group: values.management_group,
           node_classes: [{
             classCode: values.code,
             className: stripModelSuffix(values.name),
@@ -383,13 +434,14 @@ export function GraphTemplates() {
           order,
           remark,
         });
+        payload.management_group = values.management_group;
         await updateKnowledgeTemplate(selectedTemplate.id, values.name, 'graph', payload);
         message.success('基本信息修改成功');
         setIsBasicModalOpen(false);
         fetchTemplates(selectedTemplate.id);
       }
-    } catch {
-      message.error('保存失败，请检查表单');
+    } catch (error: any) {
+      if (!error?.errorFields) message.error(error?.response?.data?.detail || '保存失败，请重试');
     }
   };
 
@@ -811,10 +863,23 @@ export function GraphTemplates() {
     };
   }, [selectedTemplate, pageModel]);
 
-  // 构建 Tree 数据（按「排序」升序；备注只在编辑弹窗里维护，不在列表展示）
+  // 分组仅用于管理展示，模型定义仍由全库共享，关联类型不复制。
   const [queryName, setQueryName] = useState('');
   const orderedTemplates = useMemo(() => sortTemplates(templates), [templates]);
-  const filteredTemplates = orderedTemplates.filter(t => !queryName || t.name.includes(queryName));
+  const search = queryName.trim().toLowerCase();
+  const categoryNodes = groups.map(group => {
+    const matched = orderedTemplates.filter(t => templateGroup(t) === group.id &&
+      (!search || `${group.name} ${t.name} ${toPageModel(t.payload || {}).code}`.toLowerCase().includes(search)));
+    return {
+      title: `${group.name}（${matched.length}）`, key: group.id,
+      children: matched.map(t => ({ title: stripModelSuffix(t.name), key: t.id, isLeaf: true })),
+    };
+  }).filter(group => !search || group.children.length > 0 ||
+    groups.find(definition => definition.id === group.key)?.name.includes(queryName.trim()));
+  const treeData = [{
+    title: <span style={{ fontWeight: 600 }}>图谱模板</span>, key: 'graph_templates',
+    children: categoryNodes,
+  }];
 
   // 按「排序」后选中项可能落在可视区外，切换/搜索后滚动到可见位置。
   useEffect(() => {
@@ -824,22 +889,11 @@ export function GraphTemplates() {
     node?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [selectedTemplate, queryName]);
 
-  const treeData = [
-    {
-      title: <span style={{ fontWeight: 600, color: '#0F172A' }}>图谱节点标签</span>,
-      key: 'root_category',
-      selectable: false, // Parent category should not be selectable
-      children: filteredTemplates.map(t => ({
-        title: t.name.replace(' 图谱模型', '').replace('图谱模型', ''), // 缩短显示名称
-        key: t.id,
-        isLeaf: true
-      }))
-    }
-  ];
-
-  // 上级类别只回显（新增时挂到根「图谱节点标签」），当前页面平铺展示，暂不支持在此改层级。
-  const basicParentCode = basicMode === 'edit' ? (pageModel?.parentCode || 'NODE') : 'NODE';
-  const basicParentName = basicMode === 'edit' ? (pageModel?.parentName || '图谱节点标签') : '图谱节点标签';
+  const rootSelected = !selectedTemplate && selectedGroup === 'graph_templates';
+  const selectedGroupName = rootSelected ? '图谱模板'
+    : groups.find(group => group.id === selectedGroup)?.name || '疾病';
+  const handleAdd = () => rootSelected ? openGroupModal('add') : openBasicAdd();
+  const handleEdit = () => selectedTemplate ? openBasicEdit() : openGroupModal('edit');
 
   return (
     <Row gutter={0} style={{ height: 'calc(100vh - 120px)', margin: 0, background: '#f5f5f5', overflow: 'hidden' }}>
@@ -855,17 +909,23 @@ export function GraphTemplates() {
           />
         </div>
         <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '12px 8px' }}>
-          {templates.length > 0 ? (
+          {!loading ? (
             <Tree
               className="sidebar-tree"
               blockNode
               treeData={treeData}
-              defaultExpandedKeys={['root_category']}
-              selectedKeys={selectedTemplate ? [selectedTemplate.id] : []}
+              expandedKeys={search ? ['graph_templates', ...groups.map(group => group.id)] : expandedKeys}
+              onExpand={keys => setExpandedKeys(keys.map(String))}
+              selectedKeys={selectedTemplate ? [selectedTemplate.id] : [selectedGroup]}
               onSelect={(selectedKeys) => {
                 if (selectedKeys.length > 0) {
                   const t = templates.find(x => x.id === selectedKeys[0]);
-                    if (t) setSelectedTemplate(t);
+                    if (t) {
+                      setSelectedTemplate(t);
+                    } else {
+                      setSelectedTemplate(null);
+                      setSelectedGroup(String(selectedKeys[0]));
+                    }
                   }
                 }}
                 style={{ fontSize: 14 }}
@@ -875,9 +935,9 @@ export function GraphTemplates() {
             )}
           </div>
         <div style={{ padding: '12px', borderTop: '1px solid #f0f0f0', display: 'flex', justifyContent: 'center', background: '#ffffff' }}>
-          <Space>
-            <Button type="primary" size="small" icon={<PlusOutlined />} onClick={openBasicAdd}>新增</Button>
-            <Button size="small" icon={<EditOutlined />} onClick={openBasicEdit} disabled={!selectedTemplate}>修改</Button>
+          <Space wrap>
+            <Button type="primary" size="small" icon={<PlusOutlined />} onClick={handleAdd}>新增</Button>
+            <Button size="small" icon={<EditOutlined />} onClick={handleEdit} disabled={!selectedTemplate && !activeGroup}>修改</Button>
             <Button danger size="small" type="text" icon={<DeleteOutlined />} onClick={handleDeleteTemplate} disabled={!selectedTemplate}>删除</Button>
           </Space>
         </div>
@@ -887,7 +947,9 @@ export function GraphTemplates() {
         <div style={{ background: '#fff', flex: 1, borderRadius: '8px', boxShadow: '0 2px 8px rgba(0,0,0,0.05)', position: 'relative' }}>
           {!selectedTemplate ? (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: '#999' }}>
-              请在左侧选择图谱模板
+              <Empty description={<><Typography.Text strong>{selectedGroupName}</Typography.Text><br />{rootSelected
+                ? '点击「新增」建立分类。'
+                : '点击「新增」添加模型，点击「修改」更改当前分类名称。'}</>} />
             </div>
           ) : (
             <>
@@ -899,6 +961,16 @@ export function GraphTemplates() {
           )}
         </div>
       </Col>
+
+      <Modal title={groupModalMode === 'edit' ? '修改分类' : '新增分类'} open={groupModalMode !== null}
+        onOk={handleGroupSave} onCancel={() => setGroupModalMode(null)} confirmLoading={groupSaving}
+        okText="保存" cancelText="取消">
+        <Form form={groupForm} layout="vertical">
+          <Form.Item name="name" label="分类名称" rules={[{ required: true, whitespace: true, message: '请输入分类名称' }, { max: 40, message: '最多 40 个字符' }]}>
+            <Input maxLength={40} placeholder="如：中医、疾病、康复" />
+          </Form.Item>
+        </Form>
+      </Modal>
 
       {/* Basic Edit Modal (Left Sidebar Add/Edit) */}
       <Modal 
@@ -918,6 +990,9 @@ export function GraphTemplates() {
           wrapperCol={{ flex: 1 }}
           colon={false}
         >
+          <Form.Item name="management_group" label="所属分类" rules={[{ required: true, message: '请选择所属分类' }]}>
+            <Select options={groupOptions} />
+          </Form.Item>
           <Row gutter={24}>
             <Col span={12}>
               <Form.Item name="name" label="实体名称" rules={[{ required: true }]}>
@@ -931,19 +1006,6 @@ export function GraphTemplates() {
             </Col>
           </Row>
           <Row gutter={24}>
-            <Col span={12}>
-              <Form.Item
-                label="上级类别"
-                tooltip="跟随业务库类层级（NEO4J_NODE_CLASS.PID）同步；当前页面仍按「图谱节点标签」平铺展示。"
-              >
-                <Select
-                  className="basic-parent-select"
-                  disabled
-                  value={basicParentCode}
-                  options={[{ value: basicParentCode, label: basicParentName }]}
-                />
-              </Form.Item>
-            </Col>
             <Col span={12}>
               <Form.Item
                 name="order"

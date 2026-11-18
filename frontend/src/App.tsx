@@ -6,8 +6,7 @@ import { Documents } from './pages/Documents';
 
 import { GraphData } from './pages/knowledge/GraphData';
 import { GraphTemplates } from './pages/knowledge/GraphTemplates';
-import GeneratedRules from './pages/knowledge/GeneratedRules';
-import BasisStandards from './pages/knowledge/BasisStandards';
+import RuleWorkbench from './pages/knowledge/RuleWorkbench';
 
 import { SystemSettings } from './pages/settings/SystemSettings';
 
@@ -35,11 +34,11 @@ export default function App() {
           <Route path="graph" element={<GraphData />} />
         </Route>
 
-        {/* 规则中心：依据边 → LLM 起草 → 人审 → 执行 */}
+        {/* 规则中心：单指标依据标准 + 多指标组合规则统一图形工作台 */}
         <Route path="rules">
-          <Route index element={<Navigate to="drafts" replace />} />
-          <Route path="drafts" element={<GeneratedRules />} />
-          <Route path="standards" element={<BasisStandards />} />
+          <Route index element={<RuleWorkbench />} />
+          <Route path="drafts" element={<Navigate to="/rules" replace />} />
+          <Route path="standards" element={<Navigate to="/rules" replace />} />
         </Route>
 
         {/* 系统设置 */}

@@ -1808,19 +1808,29 @@ class BusinessSyncService:
             operator = unit = None
         return (kind, direction, multiplier, percentile, operator, threshold, unit)
 
-    def _load_active_standards(self, standard_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    def _load_active_standards(
+        self,
+        standard_ids: list[str] | None = None,
+        disease_code: str | None = None,
+    ) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             sql = "SELECT * FROM basis_standards WHERE status = 'active'"
             params: list[Any] = []
             if standard_ids:
                 sql += f" AND id IN ({','.join('?' * len(standard_ids))})"
                 params.extend(standard_ids)
+            if disease_code:
+                sql += " AND disease_code = ?"
+                params.append(disease_code)
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def _load_active_rules(
-        self, rule_ids: list[str] | None = None, doc_id: str | None = None
+        self,
+        rule_ids: list[str] | None = None,
+        doc_id: str | None = None,
+        disease_code: str | None = None,
     ) -> list[dict[str, Any]]:
-        from app.services.judgment import judgment_text
+        from app.services.rule_generation_service import format_condition_text
 
         with self.db.connect() as conn:
             sql = "SELECT * FROM generated_rules WHERE status = 'active'"
@@ -1831,6 +1841,9 @@ class BusinessSyncService:
             if doc_id:
                 sql += " AND doc_id = ?"
                 params.append(doc_id)
+            if disease_code:
+                sql += " AND disease_code = ?"
+                params.append(disease_code)
             rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
             std_ids = set()
             for row in rows:
@@ -1845,25 +1858,42 @@ class BusinessSyncService:
                     f"SELECT * FROM basis_standards WHERE id IN ({placeholders})", list(std_ids)
                 ).fetchall():
                     std_rows[r["id"]] = dict(r)
+        valid_rows: list[dict[str, Any]] = []
         for row in rows:
             leaves = row["condition"].get("leaves", [])
-            row["condition_text"] = " 且 ".join(
-                f"{leaf.get('lab_name') or leaf.get('lab_code')} "
-                f"{judgment_text(leaf.get('judgment') or {})}"
-                for leaf in leaves
-            )
+            # 安全门禁：若叶子引用的本地标准存在但已非 active（如被改口径退回待审或被拒绝），拦截该规则外发
+            blocked = False
+            for leaf in leaves:
+                sid = leaf.get("standard_id")
+                if sid and sid in std_rows and std_rows[sid].get("status") != "active":
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            row["condition_text"] = format_condition_text(row["condition"])
             for leaf in leaves:
                 std = std_rows.get(leaf.get("standard_id") or "", {})
-                leaf["item_kind"] = std.get("item_kind") or "lab"
-        return rows
+                leaf["item_kind"] = leaf.get("item_kind") or std.get("item_kind") or ("symptom" if not leaf.get("standard_id") else "lab")
+            valid_rows.append(row)
+        return valid_rows
 
     def _invalidate_missing(
-        self, cur: Any, table: str, active_ids: set[str]
+        self,
+        cur: Any,
+        table: str,
+        active_ids: set[str],
+        disease_code: str | None = None,
     ) -> int:
-        """Oracle 中平台同步过、但本地已不 active 的行置 VALID_FLAG=0。"""
-        cur.execute(
-            f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM'"
-        )
+        """Oracle 中平台同步过、但本地已不 active 的行置 VALID_FLAG=0（支持按病种限定范围）。"""
+        if disease_code:
+            cur.execute(
+                f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM' AND DISEASE_CODE = :1",
+                (disease_code,),
+            )
+        else:
+            cur.execute(
+                f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM'"
+            )
         rows = cur.fetchall() or []
         invalidated = 0
         for row in rows:
@@ -1878,10 +1908,13 @@ class BusinessSyncService:
         return invalidated
 
     def sync_standards(
-        self, standard_ids: list[str] | None = None, dry_run: bool = False
+        self,
+        standard_ids: list[str] | None = None,
+        disease_code: str | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        """依据标准 → ZYCDSS.KG_STANDARDS（幂等 upsert + 失效传播）。"""
-        standards = self._load_active_standards(standard_ids)
+        """依据标准 → ZYCDSS.KG_STANDARDS（幂等 upsert + 按范围安全失效传播）。"""
+        standards = self._load_active_standards(standard_ids, disease_code=disease_code)
         if dry_run:
             return {
                 "target": "zycdss.kg_standards",
@@ -1948,10 +1981,14 @@ class BusinessSyncService:
                         )
                         inserted += 1
                     log_entries.append((s["id"], "zycdss.kg_standards", s["id"]))
-                except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+                except Exception as exc:  # noqa: BLE001
                     logger.exception("sync standard %s failed", s.get("id"))
                     failed.append({"id": s["id"], "item": s.get("item_name"), "reason": str(exc)})
-            invalidated = self._invalidate_missing(cur, "KG_STANDARDS", {s["id"] for s in standards})
+            invalidated = 0
+            if standard_ids is None:
+                invalidated = self._invalidate_missing(
+                    cur, "KG_STANDARDS", {s["id"] for s in standards}, disease_code=disease_code
+                )
             conn.commit()
         finally:
             conn.close()
@@ -1972,10 +2009,11 @@ class BusinessSyncService:
         self,
         rule_ids: list[str] | None = None,
         doc_id: str | None = None,
+        disease_code: str | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """组合规则 + 叶子（判定参数已展开）→ ZYCDSS.KG_RULES / KG_RULE_LEAVES。"""
-        rules = self._load_active_rules(rule_ids, doc_id)
+        rules = self._load_active_rules(rule_ids, doc_id, disease_code=disease_code)
         if dry_run:
             return {
                 "target": "zycdss.kg_rules / zycdss.kg_rule_leaves",
@@ -2035,7 +2073,6 @@ class BusinessSyncService:
                             (rule["id"], *values[:7], batch_id),
                         )
                         inserted += 1
-                    # 叶子整体替换：单条规则内判定/顺序变更不残留旧行
                     cur.execute("DELETE FROM ZYCDSS.KG_RULE_LEAVES WHERE RULE_ID = :1", (rule["id"],))
                     for seq, leaf in enumerate(leaves):
                         judgment = leaf.get("judgment") or {}
@@ -2059,10 +2096,14 @@ class BusinessSyncService:
                         )
                         leaf_count += 1
                     log_entries.append((rule["id"], "zycdss.kg_rules", rule["id"]))
-                except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+                except Exception as exc:  # noqa: BLE001
                     logger.exception("sync rule %s failed", rule.get("id"))
                     failed.append({"id": rule["id"], "disease": rule.get("disease_name"), "reason": str(exc)})
-            invalidated = self._invalidate_missing(cur, "KG_RULES", {r["id"] for r in rules})
+            invalidated = 0
+            if rule_ids is None and doc_id is None:
+                invalidated = self._invalidate_missing(
+                    cur, "KG_RULES", {r["id"] for r in rules}, disease_code=disease_code
+                )
             conn.commit()
         finally:
             conn.close()

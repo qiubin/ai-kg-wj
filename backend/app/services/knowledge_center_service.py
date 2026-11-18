@@ -6002,7 +6002,7 @@ class KnowledgeCenterService:
                 basis_key = basis_edge_prop.get(rel_type)
                 if basis_key:
                     target_props = node_props_by_name.get(end_name) or {}
-                    for key in (basis_key, "evidence_text", "source_name"):
+                    for key in (basis_key, "evidence_text", "source_name", "reference_range"):
                         value = str(target_props.get(key) or "").strip()
                         if value and not str(rel_props.get(key) or "").strip():
                             rel_props[key] = value

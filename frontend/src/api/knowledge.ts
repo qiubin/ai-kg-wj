@@ -9,6 +9,23 @@ export interface KnowledgeTemplate {
   updated_at: string;
 }
 
+export interface GraphTemplateGroup { id: string; name: string }
+
+export async function listTemplateGroups(): Promise<GraphTemplateGroup[]> {
+  const { data } = await api.get('/knowledge/template-groups');
+  return data;
+}
+
+export async function createTemplateGroup(name: string): Promise<GraphTemplateGroup> {
+  const { data } = await api.post('/knowledge/template-groups', { name });
+  return data;
+}
+
+export async function renameTemplateGroup(id: string, name: string): Promise<GraphTemplateGroup> {
+  const { data } = await api.put(`/knowledge/template-groups/${id}`, { name });
+  return data;
+}
+
 export interface GeneratedData {
   knowledge_items: any[];
   knowledge_sections: any[];
@@ -215,15 +232,21 @@ export async function syncGraphToBusiness(payload: {
   return data as GraphSyncResult;
 }
 
-// ── 组合规则草稿（generated_rules）─────────────────────────────────
+// ── 组合规则（generated_rules）─────────────────────────────────
 
 export interface GeneratedRuleLeaf {
+  item_kind?: 'lab' | 'exam' | 'symptom';
   lab_code: string;
   lab_name: string;
   edge_id?: string;
-  standard_id?: string;
+  standard_id?: string | null;
+  standard_status?: 'pending' | 'active' | 'rejected' | 'stale';
+  group_no?: number;
   judgment?: StandardJudgment;
   judgment_text?: string;
+  reference_range?: string;
+  evidence_text?: string;
+  source_name?: string;
 }
 
 export interface GeneratedRule {
@@ -232,7 +255,14 @@ export interface GeneratedRule {
   disease_code: string;
   disease_name: string;
   rule_type: string;
-  condition: { type: string; leaves: GeneratedRuleLeaf[]; min_hit: number };
+  condition: {
+    type: string;
+    logic_mode?: 'k_of_n' | 'all_groups';
+    tier?: 'confirm' | 'early';
+    boost_score?: number;
+    leaves: GeneratedRuleLeaf[];
+    min_hit: number;
+  };
   min_hit: number;
   condition_text: string;
   source_edge_ids: string[];
@@ -240,8 +270,34 @@ export interface GeneratedRule {
   llm_reason?: string | null;
   test_case?: Record<string, unknown> | null;
   status: 'pending' | 'active' | 'rejected' | 'stale';
+  human_locked?: number;
   reject_reason?: string | null;
   updated_at: string;
+}
+
+export interface DiseaseRuleCandidate {
+  edge_id: string;
+  standard_id?: string | null;
+  standard_status: string;
+  item_kind: 'lab' | 'exam' | 'symptom';
+  item_code: string;
+  item_name: string;
+  judgment: StandardJudgment;
+  judgment_text: string;
+  evidence_text: string;
+  source_name: string;
+}
+
+export interface RuleSavePayload {
+  disease_code: string;
+  disease_name?: string;
+  leaves: { edge_id: string; group_no?: number }[];
+  logic_mode?: 'k_of_n' | 'all_groups';
+  min_hit?: number;
+  tier?: 'confirm' | 'early';
+  boost_score?: number;
+  llm_reason?: string;
+  approve?: boolean;
 }
 
 export interface GeneratedRulePage {
@@ -251,19 +307,43 @@ export interface GeneratedRulePage {
   items: GeneratedRule[];
 }
 
-export async function generateRuleDrafts(docId?: string) {
-  const { data } = await api.post('/knowledge/generated-rules/generate', docId ? { doc_id: docId } : {});
+export async function generateRuleDrafts(opts?: string | { doc_id?: string; disease_code?: string }) {
+  const body = typeof opts === 'string' ? { doc_id: opts } : (opts || {});
+  const { data } = await api.post('/knowledge/generated-rules/generate', body);
   return data as Record<string, number>;
 }
 
-export async function listGeneratedRules(params: { doc_id?: string; status?: string; page?: number; page_size?: number }) {
+export async function listDiseaseRuleCandidates(diseaseCode: string) {
+  const { data } = await api.get('/knowledge/generated-rules/candidates', {
+    params: { disease_code: diseaseCode },
+  });
+  return (data?.items || []) as DiseaseRuleCandidate[];
+}
+
+export async function listGeneratedRules(params: {
+  doc_id?: string;
+  status?: string;
+  disease_code?: string;
+  page?: number;
+  page_size?: number;
+}) {
   const { data } = await api.get('/knowledge/generated-rules', { params });
   return data as GeneratedRulePage;
 }
 
+export async function createGeneratedRule(payload: RuleSavePayload) {
+  const { data } = await api.post('/knowledge/generated-rules', payload);
+  return data as { ok: boolean; id: string; activated_standards?: number };
+}
+
+export async function updateGeneratedRule(ruleId: string, payload: RuleSavePayload) {
+  const { data } = await api.put(`/knowledge/generated-rules/${ruleId}`, payload);
+  return data as { ok: boolean; id: string; activated_standards?: number };
+}
+
 export async function approveGeneratedRule(ruleId: string, body?: { min_hit?: number; drop_leaf_index?: number }) {
   const { data } = await api.post(`/knowledge/generated-rules/${ruleId}/approve`, body || {});
-  return data as { ok: boolean };
+  return data as { ok: boolean; activated_standards?: number };
 }
 
 export async function rejectGeneratedRule(ruleId: string, reason: string) {
@@ -323,9 +403,11 @@ export interface BasisStandard {
   item_name: string;
   judgment: StandardJudgment;
   judgment_text: string;
+  reference_range?: string;
   evidence_text?: string | null;
   source_name?: string | null;
   status: 'pending' | 'active' | 'rejected' | 'stale';
+  human_locked?: number;
   updated_at: string;
 }
 
@@ -339,14 +421,31 @@ export async function listBasisStandards(params: { status?: string; disease_code
   return data as { total: number; items: BasisStandard[] };
 }
 
-export async function updateStandardJudgment(id: string, judgment: StandardJudgment) {
-  const { data } = await api.put(`/knowledge/basis-standards/${id}/judgment`, judgment);
-  return data as { ok: boolean };
+export async function updateStandardJudgment(
+  id: string,
+  judgment: StandardJudgment,
+  approveImmediately = false,
+  referenceRange?: string,
+) {
+  const { data } = await api.put(`/knowledge/basis-standards/${id}/judgment`, {
+    ...judgment,
+    ...(referenceRange !== undefined ? { reference_range: referenceRange } : {}),
+    approve_immediately: approveImmediately,
+  });
+  return data as { ok: boolean; affected_rules?: number };
 }
 
 export async function approveBasisStandard(id: string) {
   const { data } = await api.post(`/knowledge/basis-standards/${id}/approve`);
   return data as { ok: boolean };
+}
+
+export async function batchApproveBasisStandards(payload: {
+  standard_ids?: string[];
+  disease_code?: string;
+}) {
+  const { data } = await api.post('/knowledge/basis-standards/batch-approve', payload);
+  return data as { ok: boolean; approved: number };
 }
 
 export async function rejectBasisStandard(id: string, reason: string) {
@@ -363,17 +462,26 @@ export interface RuleSyncResult {
   updated?: number;
   leaves?: number;
   invalidated?: number;
-  failed?: { id?: string; reason?: string }[];
+  failed?: { id?: string; item?: string; disease?: string; reason?: string }[];
   status: string;
   batch_id?: string;
 }
 
-export async function syncRulesToBusiness(payload: { rule_ids?: string[]; doc_id?: string; dry_run?: boolean }) {
+export async function syncRulesToBusiness(payload: {
+  rule_ids?: string[];
+  doc_id?: string;
+  disease_code?: string;
+  dry_run?: boolean;
+}) {
   const { data } = await api.post('/knowledge/sync-business/rules', payload);
   return data as RuleSyncResult;
 }
 
-export async function syncStandardsToBusiness(payload: { standard_ids?: string[]; dry_run?: boolean }) {
+export async function syncStandardsToBusiness(payload: {
+  standard_ids?: string[];
+  disease_code?: string;
+  dry_run?: boolean;
+}) {
   const { data } = await api.post('/knowledge/sync-business/standards', payload);
   return data as RuleSyncResult;
 }

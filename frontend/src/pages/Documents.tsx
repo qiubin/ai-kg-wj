@@ -25,6 +25,16 @@ const statusText: Record<string, string> = {
   failed: '失败'
 };
 
+function isDiseaseTemplate(template: KnowledgeTemplate): boolean {
+  const classes = template.payload.node_classes ?? template.payload.nodeClasses;
+  const root = Array.isArray(classes) ? classes[0] : undefined;
+  if (root && typeof root === 'object') {
+    const code = root.classCode ?? root.class_code ?? root.code ?? root.label;
+    return code === 'Disease';
+  }
+  return template.payload.node_label === 'Disease';
+}
+
 export function Documents() {
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -38,8 +48,15 @@ export function Documents() {
   // Graph Extraction Modal State
   const [extractModalOpen, setExtractModalOpen] = useState(false);
   const [extractDocs, setExtractDocs] = useState<DocumentItem[]>([]);
-  const [graphTemplates, setGraphTemplates] = useState<KnowledgeTemplate[]>([]);
+  const [diseaseTemplates, setDiseaseTemplates] = useState<KnowledgeTemplate[]>([]);
+  const [templatesLoading, setTemplatesLoading] = useState(true);
   const [form] = Form.useForm();
+
+  useEffect(() => {
+    if (extractModalOpen && diseaseTemplates.length === 1) {
+      form.setFieldValue('graph_template_id', diseaseTemplates[0].id);
+    }
+  }, [extractModalOpen, diseaseTemplates, form]);
 
   // Rule source backfill Modal State
   const [sourceModalOpen, setSourceModalOpen] = useState(false);
@@ -92,11 +109,15 @@ export function Documents() {
   }
 
   async function fetchTemplates() {
+    setTemplatesLoading(true);
     try {
       const gt = await listKnowledgeTemplates('graph');
-      setGraphTemplates(gt);
+      setDiseaseTemplates(gt.filter(isDiseaseTemplate));
     } catch (e) {
-      console.error('加载图谱模板失败', e);
+      console.error('加载疾病模板失败', e);
+      message.error('加载疾病模板失败，请刷新后重试');
+    } finally {
+      setTemplatesLoading(false);
     }
   }
 
@@ -300,8 +321,8 @@ export function Documents() {
     if (extractDocs.length === 0) return;
     try {
       const values = await form.validateFields();
-      if (!values.graph_template_id) {
-        message.error('请选择图谱模板');
+      if (!diseaseTemplates.some(template => template.id === values.graph_template_id)) {
+        message.error('请选择疾病模板');
         return;
       }
       setLoading(true);
@@ -483,16 +504,20 @@ export function Documents() {
       </Drawer>
 
       <Modal
-        title="✨ 图谱数据抽取"
+        title="✨ 疾病图谱抽取"
         open={extractModalOpen}
         onOk={handleExtractSubmit}
         onCancel={() => setExtractModalOpen(false)}
         confirmLoading={loading}
+        okButtonProps={{ disabled: templatesLoading || diseaseTemplates.length === 0 }}
         okText="开始图谱抽取"
       >
         <div style={{ marginBottom: 16 }}>
-          <Typography.Text type="secondary">当前仅支持图谱数据抽取（节点 + 关系），静态知识抽取已停用。</Typography.Text>
+          <Typography.Text type="secondary">以疾病为起点，按关联关系抽取症状、体征、检查检验、治疗方案及药品等节点。</Typography.Text>
         </div>
+        {!templatesLoading && diseaseTemplates.length === 0 && (
+          <Alert type="warning" showIcon message="暂无疾病模板，请先到模板管理配置疾病模型。" style={{ marginBottom: 16 }} />
+        )}
         <div style={{ marginBottom: 24 }}>
           <Typography.Text type="secondary">当前目标文档：</Typography.Text>
           <Typography.Text strong style={{ marginLeft: 8 }}>{extractDocs.length === 1 ? extractDocs[0].filename : `${extractDocs.length} 个文档`}</Typography.Text>
@@ -500,15 +525,16 @@ export function Documents() {
         <Form form={form} layout="vertical">
           <Form.Item
             name="graph_template_id"
-            label="请选择图谱模板"
-            rules={[{ required: true, message: '请选择图谱模板' }]}
+            label="抽取入口"
+            rules={[{ required: true, message: '请选择疾病模板' }]}
           >
             <Select
-              placeholder="请选择图谱点边关系模板"
-              allowClear
-              notFoundContent="暂无图谱模板，请先到模板管理创建"
+              placeholder="请选择疾病模板"
+              loading={templatesLoading}
+              disabled={templatesLoading || diseaseTemplates.length <= 1}
+              notFoundContent="暂无疾病模板"
             >
-              {graphTemplates.map(t => <Select.Option key={t.id} value={t.id}>{t.name}</Select.Option>)}
+              {diseaseTemplates.map(t => <Select.Option key={t.id} value={t.id}>{t.name}</Select.Option>)}
             </Select>
           </Form.Item>
         </Form>

@@ -1,0 +1,244 @@
+import type { GeneratedRule, GeneratedRuleLeaf, StandardJudgment } from '../api/knowledge';
+
+export interface SimLeafInput {
+  available: boolean;
+  dir: string;
+  value: number;
+  refUpper: number;
+  unit: string;
+  refText: string;
+}
+
+export interface LeafEvalResult {
+  matched: boolean | null; // null = 未回报/待查
+  detail: string;
+}
+
+export interface RuleEvalSummary {
+  triggered: boolean;
+  leafResults: LeafEvalResult[];
+  hitLeaves: number;
+  unknownLeaves: number;
+  groupHits: number;
+  totalGroups: number;
+  explanation: string;
+}
+
+const DIR_LABELS: Record<string, string> = {
+  HIGH: '偏高',
+  LOW: '偏低',
+  POS: '阳性',
+  NEG: '阴性',
+  NORMAL: '正常',
+};
+
+/** 从 "0-0.04 ng/mL" 或 "3.5-9.5 ×10^9/L" 解析出参考上限与单位 */
+export function parseReferenceRange(raw?: string): { lower: number; upper: number; unit: string } | null {
+  if (!raw) return null;
+  const m = raw.trim().match(/^([0-9]+(?:\.[0-9]+)?)\s*[-~～]\s*([0-9]+(?:\.[0-9]+)?)\s*(.*)$/);
+  if (m) {
+    const lower = Number(m[1]);
+    const upper = Number(m[2]);
+    if (upper > 0) {
+      return { lower, upper, unit: (m[3] || '').trim() };
+    }
+  }
+  const m2 = raw.trim().match(/^[<≤]\s*([0-9]+(?:\.[0-9]+)?)\s*(.*)$/);
+  if (m2) {
+    const upper = Number(m2[1]);
+    if (upper > 0) return { lower: 0, upper, unit: (m2[2] || '').trim() };
+  }
+  return null;
+}
+
+export function isQuantitativeJudgment(j?: StandardJudgment, leaf?: GeneratedRuleLeaf): boolean {
+  const kind = j?.kind;
+  if (kind === 'percentile' || kind === 'uln_multiplier' || kind === 'absolute') return true;
+  if (kind === 'direction' && leaf?.item_kind === 'lab' && parseReferenceRange(leaf.reference_range)) {
+    const d = String(j?.direction || '').toUpperCase();
+    return d === 'HIGH' || d === 'LOW';
+  }
+  return false;
+}
+
+export function buildPresetInputs(
+  leaves: GeneratedRuleLeaf[],
+  preset: 'positive' | 'missing_lab' | 'negative',
+): Record<string, SimLeafInput> {
+  const next: Record<string, SimLeafInput> = {};
+  let missingApplied = false;
+
+  leaves.forEach((leaf, idx) => {
+    const key = leafKey(leaf, idx);
+    const j = leaf.judgment || { kind: 'direction', direction: 'POS' };
+    const parsedRef = parseReferenceRange(leaf.reference_range);
+    const refUpper = parsedRef?.upper || 1.0;
+    const refLower = parsedRef?.lower || 0;
+    const unit = parsedRef?.unit || j.unit || '';
+    const refText = leaf.reference_range || '';
+
+    if (preset === 'missing_lab' && !missingApplied && (leaf.item_kind === 'lab' || idx === leaves.length - 1)) {
+      missingApplied = true;
+      next[key] = { available: false, dir: 'NORMAL', value: Number((refUpper * 0.5).toPrecision(2)), refUpper, unit, refText };
+      return;
+    }
+
+    if (j.kind === 'percentile') {
+      next[key] = {
+        available: true,
+        dir: preset === 'negative' ? 'NORMAL' : 'HIGH',
+        value: Number(((preset === 'negative' ? 0.65 : 2.1) * refUpper).toPrecision(2)),
+        refUpper,
+        unit,
+        refText,
+      };
+    } else if (j.kind === 'uln_multiplier') {
+      const mult = Number(j.multiplier || 2);
+      next[key] = {
+        available: true,
+        dir: 'HIGH',
+        value: Number(((preset === 'negative' ? mult * 0.75 : mult + 0.8) * refUpper).toPrecision(3)),
+        refUpper,
+        unit,
+        refText,
+      };
+    } else if (j.kind === 'absolute') {
+      const thr = Number(j.value || 10);
+      const op = j.operator || '>';
+      const isLess = op === '<' || op === '<=';
+      const hitVal = isLess ? Number(Math.max(0.1, thr * 0.7).toPrecision(3)) : Number((thr * 1.25).toPrecision(3));
+      const missVal = isLess ? Number((thr * 1.3).toPrecision(3)) : Number(Math.max(0.1, thr * 0.75).toPrecision(3));
+      next[key] = {
+        available: true,
+        dir: isLess ? 'LOW' : 'HIGH',
+        value: preset === 'negative' ? missVal : hitVal,
+        refUpper: thr,
+        unit: j.unit || unit,
+        refText,
+      };
+    } else if (parsedRef && leaf.item_kind === 'lab' && (j.direction === 'HIGH' || j.direction === 'LOW')) {
+      const isLow = j.direction === 'LOW';
+      const normalMid = Number(((refLower + refUpper) / 2 || refUpper * 0.5).toPrecision(2));
+      const hitVal = isLow
+        ? Number(Math.max(0.01, refLower * 0.7).toPrecision(2))
+        : Number((refUpper * 1.8).toPrecision(2));
+      next[key] = {
+        available: true,
+        dir: preset === 'negative' ? 'NORMAL' : String(j.direction),
+        value: preset === 'negative' ? normalMid : hitVal,
+        refUpper,
+        unit,
+        refText,
+      };
+    } else {
+      const targetDir = String(j.direction || 'POS').toUpperCase();
+      const opposite = targetDir === 'POS' ? 'NEG' : targetDir === 'NEG' ? 'POS' : 'NORMAL';
+      next[key] = {
+        available: true,
+        dir: preset === 'negative' && idx === 0 ? opposite : targetDir,
+        value: 1,
+        refUpper: 1,
+        unit,
+        refText,
+      };
+    }
+  });
+
+  return next;
+}
+
+export function leafKey(leaf: GeneratedRuleLeaf, idx: number): string {
+  return String(leaf.edge_id || `${leaf.lab_code}_${idx}`);
+}
+
+export function evaluateLeaf(
+  leaf: GeneratedRuleLeaf,
+  input: SimLeafInput | undefined,
+): LeafEvalResult {
+  if (!input || !input.available) {
+    return { matched: null, detail: '未查' };
+  }
+  const j = leaf.judgment || { kind: 'direction', direction: 'POS' };
+  const parsedRef = parseReferenceRange(leaf.reference_range);
+  const unitStr = input.unit ? ` ${input.unit}` : '';
+  const refNote = input.refText ? `（参考 ${input.refText}）` : '';
+
+  if (j.kind === 'direction') {
+    const target = String(j.direction || 'POS').toUpperCase();
+    if (parsedRef && leaf.item_kind === 'lab' && (target === 'HIGH' || target === 'LOW')) {
+      const val = Number(input.value);
+      const matched = target === 'HIGH' ? val > parsedRef.upper : val < parsedRef.lower;
+      return {
+        matched,
+        detail: `${val}${unitStr}${refNote}`,
+      };
+    }
+    const actual = String(input.dir || '').toUpperCase();
+    return {
+      matched: actual === target,
+      detail: `当前：${DIR_LABELS[actual] || actual || '未知'}`,
+    };
+  }
+  const val = Number(input.value);
+  if (j.kind === 'percentile') {
+    const refU = Number(input.refUpper || 1);
+    return {
+      matched: val > refU,
+      detail: `${val}${unitStr}${refNote || `（上限 ${refU}）`}`,
+    };
+  }
+  if (j.kind === 'uln_multiplier') {
+    const refU = Number(input.refUpper || 1);
+    const mult = Number(j.multiplier || 2);
+    const cutoff = Number((mult * refU).toPrecision(4));
+    return {
+      matched: val > cutoff,
+      detail: `${val}${unitStr}（需 >${cutoff}${unitStr}）`,
+    };
+  }
+  if (j.kind === 'absolute') {
+    const op = j.operator || '>';
+    const thr = Number(j.value || 0);
+    const u = j.unit ? ` ${j.unit}` : unitStr;
+    const ok = op === '>' ? val > thr
+      : op === '>=' ? val >= thr
+      : op === '<' ? val < thr
+      : val <= thr;
+    return {
+      matched: ok,
+      detail: `${val}${u}（标准 ${op} ${thr}${u}）`,
+    };
+  }
+  return { matched: false, detail: '未知标准' };
+}
+
+export function evaluateRule(
+  rule: GeneratedRule,
+  inputs: Record<string, SimLeafInput>,
+): RuleEvalSummary {
+  const leaves = rule.condition.leaves || [];
+  const leafResults = leaves.map((leaf, i) => evaluateLeaf(leaf, inputs[leafKey(leaf, i)]));
+  const hitLeaves = leafResults.filter((r) => r.matched === true).length;
+  const unknownLeaves = leafResults.filter((r) => r.matched === null).length;
+
+  const minHit = Math.max(2, Number(rule.min_hit || rule.condition.min_hit || 2));
+  const triggered = hitLeaves >= minHit;
+  const missingNames = leaves
+    .filter((_, i) => leafResults[i].matched === null)
+    .map((l) => l.lab_name);
+  const explanation = triggered
+    ? `已满足 ${hitLeaves}/${leaves.length} 项条件，触发「${rule.disease_name}」疑似推荐。`
+    : missingNames.length > 0
+    ? `当前满足 ${hitLeaves}/${minHit} 项；待查项：${missingNames.join('、')}。`
+    : `当前仅满足 ${hitLeaves} 项（需至少 ${minHit} 项），不触发推荐。`;
+
+  return {
+    triggered,
+    leafResults,
+    hitLeaves,
+    unknownLeaves,
+    groupHits: hitLeaves,
+    totalGroups: leaves.length,
+    explanation,
+  };
+}

@@ -13,7 +13,12 @@ import uuid
 from typing import Any
 
 from app.db.schema import ensure_once
-from app.services.judgment import judge_from_quote, judgment_text, validate_judgment
+from app.services.judgment import (
+    infer_lab_reference_range,
+    judge_from_quote,
+    judgment_text,
+    validate_judgment,
+)
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -34,6 +39,12 @@ def _judgment_hash(judgment: dict[str, Any], evidence_text: str = "") -> str:
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:32]
+
+
+def _source_hash(evidence_text: str = "", direction: str = "") -> str:
+    """上游依据边指纹 = 引句 + 方向（区分人工改口径与指南原文变更）。"""
+    raw = f"{str(evidence_text or '').strip()}|{str(direction or '').strip().upper()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 class BasisStandardService:
@@ -60,10 +71,13 @@ class BasisStandardService:
                     item_code TEXT NOT NULL,
                     item_name TEXT NOT NULL,
                     judgment_json TEXT NOT NULL,
+                    reference_range TEXT NOT NULL DEFAULT '',
                     evidence_text TEXT,
                     source_name TEXT,
                     status TEXT NOT NULL DEFAULT 'pending',
                     content_hash TEXT NOT NULL,
+                    source_hash TEXT NOT NULL DEFAULT '',
+                    human_locked INTEGER NOT NULL DEFAULT 0,
                     reject_reason TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -74,6 +88,13 @@ class BasisStandardService:
                     ON basis_standards(status);
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(basis_standards)").fetchall()}
+            if "reference_range" not in cols:
+                conn.execute("ALTER TABLE basis_standards ADD COLUMN reference_range TEXT NOT NULL DEFAULT ''")
+            if "source_hash" not in cols:
+                conn.execute("ALTER TABLE basis_standards ADD COLUMN source_hash TEXT NOT NULL DEFAULT ''")
+            if "human_locked" not in cols:
+                conn.execute("ALTER TABLE basis_standards ADD COLUMN human_locked INTEGER NOT NULL DEFAULT 0")
 
     # ── 口径识别（引句 → 判定口径）────────────────────────────────────
 
@@ -81,51 +102,110 @@ class BasisStandardService:
         """从引句识别判定口径（共享实现，禁止本地另写一套）。"""
         return judge_from_quote(edge.get("evidence_text") or "", edge.get("direction") or "")
 
+    @staticmethod
+    def _cascade_to_rules(
+        conn: Any, standard_id: str, new_judgment: dict[str, Any] | None, mark_stale: bool
+    ) -> int:
+        """同步更新引用该标准的组合规则叶子快照；上游回退待审/拒绝时置关联规则为 stale。"""
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='generated_rules'"
+        ).fetchone()
+        if not has_table:
+            return 0
+        now = _utc_now()
+        affected = 0
+        rows = conn.execute("SELECT id, status, condition_json FROM generated_rules").fetchall()
+        for r in rows:
+            cond = json.loads(r["condition_json"] or "{}")
+            leaves = cond.get("leaves") or []
+            touched = False
+            for leaf in leaves:
+                if leaf.get("standard_id") == standard_id:
+                    touched = True
+                    if new_judgment is not None:
+                        leaf["judgment"] = new_judgment
+            if not touched:
+                continue
+            next_status = r["status"]
+            if mark_stale and r["status"] == "active":
+                next_status = "stale"
+            conn.execute(
+                "UPDATE generated_rules SET condition_json = ?, status = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cond, ensure_ascii=False), next_status, now, r["id"]),
+            )
+            affected += 1
+        return affected
+
     # ── 起草（幂等，edge_id 唯一）──────────────────────────────────────
 
     def generate_from_edges(self, doc_id: str | None = None) -> dict[str, int]:
-        """为已审依据边起草/刷新标准。边语义变化 → 已批标准置 stale。"""
+        """为已审依据边起草/刷新标准。边语义变化 → 已批标准置 stale；人工锁定且原文未变则保留。"""
         edges = self._load_edges(doc_id)
         result = {"edges": len(edges), "created": 0, "staled": 0, "skipped": 0}
         now = _utc_now()
         with self.db.connect() as conn:
             for e in edges:
                 judgment = self._judge_from_quote(e)
-                content = _judgment_hash(judgment, e.get("evidence_text") or "")
+                quote = e.get("evidence_text") or ""
+                is_lab = e.get("relation_type", "").endswith("LAB_BASIS")
+                ref_range = str(e.get("reference_range") or "").strip()
+                if is_lab and not ref_range:
+                    ref_range = infer_lab_reference_range(e.get("lab_name") or "", quote)
+                content = _judgment_hash(judgment, quote)
+                src_hash = _source_hash(quote, e.get("direction") or "")
                 existing = conn.execute(
-                    "SELECT id, status, content_hash FROM basis_standards WHERE edge_id = ?",
+                    "SELECT id, status, content_hash, source_hash, human_locked, reference_range "
+                    "FROM basis_standards WHERE edge_id = ?",
                     (e["edge_id"],),
                 ).fetchone()
                 if existing:
+                    old_src = existing["source_hash"] or ""
+                    old_ref = existing["reference_range"] or ""
+                    if existing["human_locked"] and (not old_src or old_src == src_hash):
+                        if not old_src or (not old_ref and ref_range):
+                            conn.execute(
+                                "UPDATE basis_standards SET source_hash = ?, reference_range = ? WHERE id = ?",
+                                (src_hash, old_ref or ref_range, existing["id"]),
+                            )
+                        result["skipped"] += 1
+                        continue
                     if existing["content_hash"] == content and existing["status"] in ("pending", "active"):
+                        if not old_src or (not old_ref and ref_range):
+                            conn.execute(
+                                "UPDATE basis_standards SET source_hash = ?, reference_range = ? WHERE id = ?",
+                                (src_hash, old_ref or ref_range, existing["id"]),
+                            )
                         result["skipped"] += 1
                         continue
                     conn.execute(
-                        "UPDATE basis_standards SET judgment_json = ?, evidence_text = ?, "
-                        "source_name = ?, status = 'stale', content_hash = ?, updated_at = ? "
-                        "WHERE edge_id = ?",
+                        "UPDATE basis_standards SET judgment_json = ?, reference_range = ?, evidence_text = ?, "
+                        "source_name = ?, status = 'stale', content_hash = ?, source_hash = ?, "
+                        "human_locked = 0, updated_at = ? WHERE edge_id = ?",
                         (
                             json.dumps(judgment, ensure_ascii=False),
-                            e.get("evidence_text") or "",
+                            ref_range or old_ref,
+                            quote,
                             e.get("source_name") or "",
-                            content, now, e["edge_id"],
+                            content, src_hash, now, e["edge_id"],
                         ),
                     )
+                    self._cascade_to_rules(conn, existing["id"], judgment, mark_stale=True)
                     result["staled"] += 1
                     continue
                 conn.execute(
                     "INSERT INTO basis_standards(id, edge_id, doc_id, disease_code, disease_name, "
-                    "item_kind, item_code, item_name, judgment_json, evidence_text, source_name, "
-                    "status, content_hash, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                    "item_kind, item_code, item_name, judgment_json, reference_range, evidence_text, source_name, "
+                    "status, content_hash, source_hash, human_locked, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?)",
                     (
                         f"bstd_{uuid.uuid4().hex[:12]}", e["edge_id"], e.get("doc_id"),
                         e["disease_code"], e["disease_name"],
-                        "lab" if e.get("relation_type", "").endswith("LAB_BASIS") else "exam",
+                        "lab" if is_lab else "exam",
                         e["lab_code"], e["lab_name"],
                         json.dumps(judgment, ensure_ascii=False),
-                        e.get("evidence_text") or "", e.get("source_name") or "",
-                        content, now, now,
+                        ref_range,
+                        quote, e.get("source_name") or "",
+                        content, src_hash, now, now,
                     ),
                 )
                 result["created"] += 1
@@ -176,6 +256,7 @@ class BasisStandardService:
                         "lab_code": lab_code,
                         "lab_name": str(rel.get("lab_name") or lab_code),
                         "direction": direction,
+                        "reference_range": str(props.get("reference_range") or eprops.get("reference_range") or "").strip(),
                         "evidence_text": str(props.get("evidence_text") or "").strip(),
                         "source_name": str(props.get("source_name") or "").strip(),
                     }
@@ -215,34 +296,62 @@ class BasisStandardService:
             item = dict(r)
             item["judgment"] = json.loads(item.pop("judgment_json") or "{}")
             item["judgment_text"] = judgment_text(item["judgment"])
+            ref_r = str(item.get("reference_range") or "").strip()
+            if not ref_r and item.get("item_kind") == "lab":
+                ref_r = infer_lab_reference_range(item.get("item_name") or "", item.get("evidence_text") or "")
+            item["reference_range"] = ref_r
             items.append(item)
         return {"total": total, "items": items}
 
     # ── 编辑 / 审批 ───────────────────────────────────────────────────
 
-    def update_judgment(self, standard_id: str, judgment: dict[str, Any]) -> dict[str, Any]:
-        """人工编辑判定口径（"建立自己的标准"的核心入口）。
-
-        编辑后回到 pending 等审（人改的也要人确认——改与审可以是同一人，
-        但状态流转保持一致）。content_hash 以新口径计算。
-        """
+    def update_judgment(
+        self,
+        standard_id: str,
+        judgment: dict[str, Any],
+        approve_immediately: bool = False,
+        reference_range: str | None = None,
+    ) -> dict[str, Any]:
+        """人工编辑判定口径与参考区间。"""
         err = self._validate_judgment(judgment)
         if err:
             return {"ok": False, "error": err}
         now = _utc_now()
         with self.db.connect() as conn:
             row = conn.execute(
-                "SELECT evidence_text FROM basis_standards WHERE id = ?", (standard_id,)
+                "SELECT edge_id, evidence_text, source_hash, reference_range FROM basis_standards WHERE id = ?",
+                (standard_id,),
             ).fetchone()
             if not row:
                 return {"ok": False, "error": "标准条目未找到"}
+            src_hash = row["source_hash"] or ""
+            if not src_hash and row["edge_id"]:
+                rel = conn.execute(
+                    "SELECT relation_type, properties_json FROM kg_relationships WHERE id = ?",
+                    (row["edge_id"],),
+                ).fetchone()
+                if rel:
+                    rprops = json.loads(rel["properties_json"] or "{}")
+                    direction = str(
+                        rprops.get("direction" if str(rel["relation_type"]).endswith("LAB_BASIS") else "polarity") or ""
+                    )
+                    src_hash = _source_hash(row["evidence_text"] or "", direction)
+            next_ref = (
+                reference_range.strip()
+                if reference_range is not None
+                else str(row["reference_range"] or "")
+            )
             content = _judgment_hash(judgment, row["evidence_text"] or "")
+            next_status = "active" if approve_immediately else "pending"
             updated = conn.execute(
-                "UPDATE basis_standards SET judgment_json = ?, status = 'pending', "
-                "content_hash = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(judgment, ensure_ascii=False), content, now, standard_id),
+                "UPDATE basis_standards SET judgment_json = ?, reference_range = ?, status = ?, "
+                "content_hash = ?, source_hash = ?, human_locked = 1, updated_at = ? WHERE id = ?",
+                (json.dumps(judgment, ensure_ascii=False), next_ref, next_status, content, src_hash, now, standard_id),
             ).rowcount or 0
-        return {"ok": bool(updated)}
+            affected_rules = self._cascade_to_rules(
+                conn, standard_id, judgment, mark_stale=not approve_immediately
+            )
+        return {"ok": bool(updated), "affected_rules": affected_rules}
 
     @staticmethod
     def _validate_judgment(judgment: dict[str, Any]) -> str | None:
@@ -257,11 +366,35 @@ class BasisStandardService:
             ).rowcount or 0
         return {"ok": bool(updated)}
 
+    def batch_approve(
+        self, standard_ids: list[str] | None = None, disease_code: str | None = None
+    ) -> dict[str, Any]:
+        where = ["status IN ('pending', 'stale')"]
+        params: list[Any] = [_utc_now()]
+        if standard_ids:
+            where.append(f"id IN ({','.join('?' * len(standard_ids))})")
+            params.extend(standard_ids)
+        if disease_code:
+            where.append("disease_code = ?")
+            params.append(disease_code)
+        if not standard_ids and not disease_code:
+            return {"ok": False, "error": "请指定 disease_code 或 standard_ids"}
+        with self.db.connect() as conn:
+            count = conn.execute(
+                f"UPDATE basis_standards SET status = 'active', updated_at = ? WHERE {' AND '.join(where)}",
+                params,
+            ).rowcount or 0
+        return {"ok": True, "approved": count}
+
     def reject(self, standard_id: str, reason: str = "") -> dict[str, Any]:
+        now = _utc_now()
         with self.db.connect() as conn:
             updated = conn.execute(
-                "UPDATE basis_standards SET status = 'rejected', reject_reason = ?, updated_at = ? "
-                "WHERE id = ? AND status IN ('pending', 'stale')",
-                (str(reason)[:300], _utc_now(), standard_id),
+                "UPDATE basis_standards SET status = 'rejected', reject_reason = ?, "
+                "human_locked = 1, updated_at = ? "
+                "WHERE id = ? AND status IN ('pending', 'stale', 'active')",
+                (str(reason)[:300], now, standard_id),
             ).rowcount or 0
+            if updated:
+                self._cascade_to_rules(conn, standard_id, None, mark_stale=True)
         return {"ok": bool(updated)}

@@ -6,9 +6,7 @@ import {
   NodeIndexOutlined,
   ThunderboltOutlined,
   CloudUploadOutlined,
-  ShareAltOutlined,
-  FileTextOutlined,
-  TagOutlined
+  ShareAltOutlined
 } from '@ant-design/icons';
 import { Layout, Menu } from 'antd';
 import { Link, Outlet, useLocation } from 'react-router-dom';
@@ -90,15 +88,7 @@ export function AppLayout() {
               ]
             },
 
-            {
-              key: 'rules',
-              icon: <ThunderboltOutlined />,
-              label: '规则中心',
-              children: [
-                { key: 'rules/drafts', icon: <FileTextOutlined />, label: <Link to="/rules/drafts">组合规则草稿</Link> },
-                { key: 'rules/standards', icon: <TagOutlined />, label: <Link to="/rules/standards">依据标准</Link> }
-              ]
-            },
+            { key: 'rules', icon: <ThunderboltOutlined />, label: <Link to="/rules">规则中心</Link> },
             { 
               key: 'settings', 
               icon: <SettingOutlined />, 

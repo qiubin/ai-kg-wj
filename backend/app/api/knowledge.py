@@ -34,6 +34,7 @@ from app.services.document_service import DocumentService
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.rule_source_service import RuleSourceService
 from app.services.task_service import TaskService
+from app.services.graph_template_group_service import GraphTemplateGroupService
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
 
@@ -57,6 +58,37 @@ def get_basis_standard_service() -> BasisStandardService:
     if _basis_standard_instance is None:
         _basis_standard_instance = BasisStandardService(get_db())
     return _basis_standard_instance
+
+
+class TemplateGroupRequest(BaseModel):
+    name: str
+
+
+def get_template_group_service():
+    return GraphTemplateGroupService(get_db())
+
+
+@router.get('/template-groups')
+def list_template_groups(service=Depends(get_template_group_service)):
+    return service.list_groups()
+
+
+@router.post('/template-groups')
+def create_template_group(payload: TemplateGroupRequest, service=Depends(get_template_group_service)):
+    try:
+        return service.create_group(payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put('/template-groups/{group_id}')
+def rename_template_group(group_id: str, payload: TemplateGroupRequest, service=Depends(get_template_group_service)):
+    try:
+        return service.rename_group(group_id, payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail='分类不存在') from exc
 
 
 @router.post("/templates", response_model=TemplateOut)
@@ -208,11 +240,13 @@ def sync_knowledge_to_business(
 class RuleSyncRequest(BaseModel):
     rule_ids: list[str] | None = None
     doc_id: str | None = None
+    disease_code: str | None = None
     dry_run: bool = False
 
 
 class StandardSyncRequest(BaseModel):
     standard_ids: list[str] | None = None
+    disease_code: str | None = None
     dry_run: bool = False
 
 
@@ -224,7 +258,10 @@ def sync_rules_to_business(
     """组合规则 → zycdss.kg_rules / kg_rule_leaves（叶子已展开判定参数）。"""
     try:
         return service.sync_rules(
-            rule_ids=payload.rule_ids, doc_id=payload.doc_id, dry_run=payload.dry_run
+            rule_ids=payload.rule_ids,
+            doc_id=payload.doc_id,
+            disease_code=payload.disease_code,
+            dry_run=payload.dry_run,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -240,7 +277,9 @@ def sync_standards_to_business(
     """依据标准 → zycdss.kg_standards（权威判定口径 + 指南引句）。"""
     try:
         return service.sync_standards(
-            standard_ids=payload.standard_ids, dry_run=payload.dry_run
+            standard_ids=payload.standard_ids,
+            disease_code=payload.disease_code,
+            dry_run=payload.dry_run,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -353,10 +392,28 @@ def delete_kg_relationship(rel_id: str, service: KnowledgeCenterService = Depend
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-# ── 组合规则草稿（generated_rules）───────────────────────────────────
+# ── 组合规则（generated_rules）───────────────────────────────────
 
 class RuleGenerateRequest(BaseModel):
-    doc_id: str | None = None  # None = 全量重新生成
+    doc_id: str | None = None
+    disease_code: str | None = None
+
+
+class RuleLeafInput(BaseModel):
+    edge_id: str
+    group_no: int | None = None
+
+
+class RuleSaveRequest(BaseModel):
+    disease_code: str
+    disease_name: str | None = None
+    leaves: list[RuleLeafInput]
+    logic_mode: str = "k_of_n"
+    min_hit: int | None = None
+    tier: str = "confirm"
+    boost_score: int | None = None
+    llm_reason: str | None = None
+    approve: bool = False
 
 
 class RuleApproveRequest(BaseModel):
@@ -372,25 +429,63 @@ class RuleRejectRequest(BaseModel):
 async def generate_rule_drafts(
     payload: RuleGenerateRequest,
     service=Depends(get_rule_generation_service),
+    std_service=Depends(get_basis_standard_service),
 ):
-    """从已审依据边生成组合规则草稿（幂等；LLM 起草+硬闸，落 pending）。"""
+    """一步串联起草依据标准与组合规则（幂等；保留人工已锁定修改）。"""
     try:
+        std_stats = std_service.generate_from_edges(payload.doc_id)
         if payload.doc_id:
-            return await service.generate_for_doc(payload.doc_id)
-        return await service.generate_all()
+            rule_stats = await service.generate_for_doc(payload.doc_id)
+        else:
+            rule_stats = await service.generate_all(disease_code=payload.disease_code)
+        return {**rule_stats, "standards_created": std_stats.get("created", 0), "standards_staled": std_stats.get("staled", 0)}
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"规则草稿生成失败: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"规则起草失败: {exc}") from exc
+
+
+@router.get("/generated-rules/candidates")
+def list_disease_rule_candidates(
+    disease_code: str,
+    service=Depends(get_rule_generation_service),
+):
+    return {"items": service.list_disease_candidates(disease_code)}
 
 
 @router.get("/generated-rules")
 def list_rule_drafts(
     doc_id: str | None = None,
     status: str | None = None,
+    disease_code: str | None = None,
     page: int = 1,
     page_size: int = 20,
     service=Depends(get_rule_generation_service),
 ):
-    return service.list_rules(doc_id=doc_id, status=status, page=page, page_size=page_size)
+    return service.list_rules(
+        doc_id=doc_id, status=status, disease_code=disease_code, page=page, page_size=page_size
+    )
+
+
+@router.post("/generated-rules")
+def create_generated_rule(
+    payload: RuleSaveRequest,
+    service=Depends(get_rule_generation_service),
+):
+    result = service.save_rule(payload.model_dump())
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "新建规则失败")
+    return result
+
+
+@router.put("/generated-rules/{rule_id}")
+def update_generated_rule(
+    rule_id: str,
+    payload: RuleSaveRequest,
+    service=Depends(get_rule_generation_service),
+):
+    result = service.save_rule(payload.model_dump(), rule_id=rule_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "保存规则失败")
+    return result
 
 
 @router.post("/generated-rules/{rule_id}/approve")
@@ -417,7 +512,7 @@ def reject_rule_draft(
     body = payload or RuleRejectRequest()
     result = service.reject_rule(rule_id, reason=body.reason)
     if not result.get("ok"):
-        raise HTTPException(status_code=400, detail="仅 pending/stale 状态可拒绝")
+        raise HTTPException(status_code=400, detail="拒绝失败")
     return result
 
 
@@ -431,6 +526,13 @@ class JudgmentModel(BaseModel):
     operator: str | None = None
     value: float | None = None
     unit: str | None = None
+    reference_range: str | None = None
+    approve_immediately: bool = False
+
+
+class BatchApproveStandardsRequest(BaseModel):
+    standard_ids: list[str] | None = None
+    disease_code: str | None = None
 
 
 @router.post("/basis-standards/generate")
@@ -460,9 +562,25 @@ def update_basis_standard_judgment(
     payload: JudgmentModel,
     service=Depends(get_basis_standard_service),
 ):
-    result = service.update_judgment(standard_id, payload.model_dump(exclude_none=True))
+    data = payload.model_dump(exclude_none=True)
+    approve_now = bool(data.pop("approve_immediately", False))
+    ref_range = data.pop("reference_range", None)
+    result = service.update_judgment(
+        standard_id, data, approve_immediately=approve_now, reference_range=ref_range
+    )
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result.get("error") or "更新失败")
+    return result
+
+
+@router.post("/basis-standards/batch-approve")
+def batch_approve_basis_standards(
+    payload: BatchApproveStandardsRequest,
+    service=Depends(get_basis_standard_service),
+):
+    result = service.batch_approve(standard_ids=payload.standard_ids, disease_code=payload.disease_code)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "批量审批失败")
     return result
 
 
@@ -483,5 +601,5 @@ def reject_basis_standard(
     body = payload or RuleRejectRequest()
     result = service.reject(standard_id, reason=body.reason)
     if not result.get("ok"):
-        raise HTTPException(status_code=400, detail="仅 pending/stale 状态可拒绝")
+        raise HTTPException(status_code=400, detail="拒绝失败")
     return result

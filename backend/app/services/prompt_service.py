@@ -417,6 +417,7 @@ class PromptService:
   * direction: HIGH（升高/增高/超过正常值上限）或 LOW（降低/低于正常值下限）
   * role: DIAGNOSTIC（确诊依据）、SUPPORT（支持诊断）、MONITOR（监测指标）
   * strength: 0-1浮点数，表示依据强度（金标准=1.0，辅助指标=0.5-0.8，非特异=0.3-0.5）
+  * reference_range: 该检验项的常规成人正常参考区间（含单位，优先取原文提及值；原文未提及时给临床通用参考区间供展示参考，如 "0-0.04 ng/mL"、"3.5-9.5 ×10^9/L"）
   * evidence_text: 逐字摘录原文中描述该依据的完整句子
   
 - DISEASE_HAS_EXAM_BASIS（检查依据）：
@@ -442,7 +443,7 @@ class PromptService:
             '{"items": [\n'
             '  {"index": 1, "confirmed": true, "type": "DISEASE_HAS_LAB_BASIS", '
             '"evidence": "...", "properties": {"direction": "HIGH", "role": "DIAGNOSTIC", '
-            '"strength": 0.95, "evidence_text": "..."}},\n'
+            '"strength": 0.95, "reference_range": "0-0.04 ng/mL", "evidence_text": "..."}},\n'
             '  {"index": 2, "confirmed": false}\n'
             ']}\n\n'
             "要求：\n"
