@@ -211,13 +211,25 @@ class DictAnchoringTest(unittest.TestCase):
         self.assertEqual(_LABEL_ALIASES["LabSubitem"], "LabBasis")
         # ExamBasis 无字典身份（code 自写）
         self.assertIsNone(dict_identity_for("ExamBasis"))
-
     def test_dict_source_and_category(self):
+        import tempfile
+
         from app.api.dict import ORACLE_DICT_SOURCES
-        from app.services.dict_matcher import DictMatcher
-        self.assertEqual(ORACLE_DICT_SOURCES["KNOWLEDGE_LAB_SUBITEM"],
-                         ("K_LAB_SUBITEM_DICT", "CODE", "NAME", "lab_subitem"))
-        self.assertEqual(DictMatcher.LABEL_TO_CATEGORY["LabBasis"], "lab_subitem")
+        from app.db.database import Database
+        from app.services import dict_bindings
+
+        # 源注册迁至 dict_sources.py（DictTableSource dataclass）；断言字段而非元组。
+        source = ORACLE_DICT_SOURCES["KNOWLEDGE_LAB_SUBITEM"]
+        self.assertEqual(
+            (source.table, source.code_col, source.name_col, source.category),
+            ("K_LAB_SUBITEM_DICT", "CODE", "NAME", "lab_subitem"),
+        )
+        # 类 → 字典绑定已迁到 dict_bindings 表（不再有代码常量）。
+        db = Database(Path(tempfile.mkdtemp()) / "bindings.db")
+        binding = dict_bindings.binding_for(db, "LabBasis")
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding.category, "lab_subitem")
+        self.assertEqual(binding.dict_code, "KNOWLEDGE_LAB_SUBITEM")
 
 
 if __name__ == "__main__":

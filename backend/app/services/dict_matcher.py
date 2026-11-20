@@ -19,6 +19,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.services import dict_bindings
+
 # 查询键里视为噪声的字符：空白、连字符、下划线、间隔号、引号。
 # 字典词条写 "D-二聚体"，临床写 "D二聚体"；"β 受体阻滞剂" 也多带空格。
 _NOISE_RE = re.compile(r"[\s\-_·'\"“”‘’]")
@@ -88,25 +90,17 @@ class DictMatcher:
         self._terms: list[DictTerm] = []
         self._alias_to_idx: dict[str, list[int]] = {}
         self._name_to_idx: dict[str, int] = {}
-        self._built_key: tuple[int, str] = (-1, "")
+        self._built_key: tuple = (-1, "")
 
     # ----------------------------------------------------------- building
 
     def _load_terms(self) -> list[DictTerm]:
-        from app.services.dict_identity import dict_identity_for
-
-        category_to_label = {
-            "disease": "StandardDiagnosis",
-            "symptom": "Symptom",
-            "procedure": "Operation",
-            "drug": "Drug",
-            "lab": "LabCheck",
-            "lab_subitem": "LabBasis",
-            "exam": "Check",
-            "exam_basis": "ExamBasis",
-            "treatment": "Treatment",
-        }
         import json as _json
+
+        # category → dict_code 来自 dict_bindings 表（迁移前是
+        # category_to_label + dict_identity 两个代码常量）。空串 = 该
+        # category 不参与匹配：exam_basis 走本地所见字典，tcm 字典未接入。
+        category_codes = dict_bindings.category_dict_code(self._db)
 
         terms: list[DictTerm] = []
         alias_cache: dict[int, list[str]] = {}
@@ -115,17 +109,17 @@ class DictMatcher:
                 "SELECT code, term, synonyms_json, category FROM nlp_lexicon_terms"
             ).fetchall()
         for row in rows:
-            code, term, synonyms_json, category = row[0], row[1], row[2], row[3]
-            label = category_to_label.get((category or "").strip(), "")
-            identity = dict_identity_for(label) if label else None
-            if identity is None:
+            code, term, synonyms_json, raw_category = row[0], row[1], row[2], row[3]
+            category = str(raw_category or "").strip()
+            dict_code = category_codes.get(category, "")
+            if not dict_code:
                 continue  # 无字典身份的词条不参与（避免误挂）
             terms.append(
                 DictTerm(
                     code=code or "",
                     term=term,
-                    category=category or "",
-                    dict_code=identity.dict_code,
+                    category=category,
+                    dict_code=dict_code,
                 )
             )
             try:
@@ -156,7 +150,7 @@ class DictMatcher:
             count, latest = conn.execute(
                 "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM nlp_lexicon_terms"
             ).fetchone()
-        build_key = (int(count), str(latest or ""))
+        build_key = (int(count), str(latest or ""), dict_bindings.current_signature(self._db))
         if self._automaton is not None and build_key == self._built_key:
             return True
         with self._lock:
@@ -194,40 +188,30 @@ class DictMatcher:
 
     # ----------------------------------------------------------- matching
 
-    # 节点 label → 期望字典 category（镜像表的 category 值）。
-    # 类别硬约束：跨字典同名词条（"低血压"同时在 ICD10 和症状表）必须按
-    # 节点本体类别取码——症状节点挂 ICD10 码、检查节点挂疾病码都是错配，
-    # 宁可留空待人工补，不挂语义错误的编码。
-    LABEL_TO_CATEGORY: dict[str, str] = {
-        "Disease": "disease",
-        "Complication": "disease",
-        "StandardDiagnosis": "disease",
-        "Symptom": "symptom",
-        "Drug": "drug",
-        "Medication": "drug",
-        "LabCheck": "lab",
-        "LabItem": "lab",
-        "LabBasis": "lab_subitem",
-        "LabSubitem": "lab_subitem",
-        "ExamBasis": "exam_basis",
-        "ExamObservation": "exam_basis",
-        "Check": "exam",
-        "ExamItem": "exam",
-        "Treatment": "treatment",
-        "TreatmentItem": "treatment",
-        "Operation": "procedure",
-        "Procedure": "procedure",
-    }
+    def _categories(self) -> dict[str, str]:
+        """节点 label → 期望字典 category（``dict_bindings`` 表，非代码常量）。
+
+        类别硬约束：跨字典同名词条（"低血压"同时在 ICD10 和症状表）必须按
+        节点本体类别取码——症状节点挂 ICD10 码、检查节点挂疾病码都是错配，
+        宁可留空待人工补，不挂语义错误的编码。
+
+        绑定从代码搬到表后，加一个类只加一行数据；未配置的类不挂码。
+        """
+        return dict_bindings.category_map(self._db)
 
     def match_nodes(
-        self, nodes: list[dict[str, Any]], document_text: str
+        self, nodes: list[dict[str, Any]], document_text: str,
+        category_whitelist: set[str] | None = None,
     ) -> dict[str, DictMatch]:
         """Link node names to dictionary terms.
+
+        category_whitelist（知识整包的字典域）：节点期望 category 不在包内
+        时不挂码——中医文档抽出的 Drug 不挂西医药品码。None = 全部（旧口径）。
 
         Matching tiers, each constrained to the node's expected dictionary
         category when the label maps to one (unmapped labels such as
         VITAL_SIGNS / Alias get no code rather than a cross-dictionary one):
-        1. exact standard name / alias hit (unique) → high confidence
+        1. exact standard name or alias hit (unique) → high confidence
         2. name is substring of a document hit in the same category →
            linked, exact=False
         """
@@ -235,6 +219,7 @@ class DictMatcher:
         if not nodes:
             return results
         built = self._ensure_built()
+        categories = self._categories()
         # 文本命中频次（证据强度）：同一标准词在文中出现次数。
         # 自动机词条存的是去空白形态，文档文本同步归一后再扫（PDF 空格
         # 不归一则全称在正文中永远扫不到，tier2 与词频全部失效）。
@@ -245,7 +230,7 @@ class DictMatcher:
         for node in nodes:
             name = (node.get("name") or "").strip()
             label = (node.get("label") or "").strip()
-            want_category = self.LABEL_TO_CATEGORY.get(label)
+            want_category = categories.get(label)
             match = DictMatch(name=name)
             # 已知类别但没有字典身份（ExamBasis / Alias / 计划 / 影像…）：
             # 直接不挂码。旧行为会跨字典命中——实测 "ST段抬高"(依据) 命中
@@ -256,11 +241,13 @@ class DictMatcher:
 
                 def _accept(idx: int) -> bool:
                     """Category guard: entry must match the node's expected
-                    dictionary. Nodes without a mapped label (None / empty /
-                    unknown) keep the legacy cross-dictionary behaviour —
-                    tests and ad-hoc callers pass bare names."""
+                    dictionary (and the pack whitelist when present). Nodes
+                    without a mapped label keep the legacy cross-dictionary
+                    behaviour — tests and ad-hoc callers pass bare names."""
                     if want_category is None:
                         return True
+                    if category_whitelist is not None and want_category not in category_whitelist:
+                        return False
                     return self._terms[idx].category == want_category
 
                 # 1) 名称本身就是标准名或别名（两侧去空白比对）

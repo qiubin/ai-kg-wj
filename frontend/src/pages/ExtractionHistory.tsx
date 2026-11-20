@@ -1,0 +1,240 @@
+import { ReloadOutlined } from '@ant-design/icons';
+import { Alert, Button, Card, Descriptions, Drawer, Select, Space, Spin, Table, Tabs, Tag, Typography } from 'antd';
+import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { listDocuments } from '../api/documents';
+import { getExtractionResult, listExtractionHistory, listKnowledgeTemplates, listTemplateGroups } from '../api/knowledge';
+import type { ExtractJob, ExtractionResult } from '../api/knowledge';
+import { tableDetailColumn } from '../components/TableDetails';
+
+const jobStatuses = {
+  running: { label: '排队中', color: 'processing' },
+  parsing: { label: '解析中', color: 'processing' },
+  extracting: { label: '抽取中', color: 'processing' },
+  success: { label: '已完成', color: 'success' },
+  failed: { label: '失败', color: 'error' },
+};
+
+const itemStatuses: Record<string, { label: string; color: string }> = {
+  active: { label: '已通过', color: 'success' },
+  pending: { label: '待审核', color: 'gold' },
+  stale: { label: '待重新确认', color: 'orange' },
+  rejected: { label: '已驳回', color: 'default' },
+};
+
+function itemStatus(status: string) {
+  return <Tag color={itemStatuses[status]?.color}>{itemStatuses[status]?.label || status}</Tag>;
+}
+
+function evidenceText(evidence: ExtractionResult['nodes'][number]['evidence']) {
+  if (Array.isArray(evidence)) return evidence.join('；');
+  const excerpt = evidence?.mention || evidence;
+  if (!excerpt?.quote) return '—';
+  return excerpt.page_no ? `第 ${excerpt.page_no} 页 · ${excerpt.quote}` : excerpt.quote;
+}
+
+function errorMessage(error: unknown) {
+  const response = (error as { response?: { data?: { detail?: unknown } } } | null)?.response;
+  return typeof response?.data?.detail === 'string' ? response.data.detail : '请稍后刷新重试。';
+}
+
+function resultAttributes<Row extends { properties?: Record<string, unknown> }>(rowName: (row: Row) => string) {
+  return tableDetailColumn<Row>({
+    label: '属性',
+    title: row => `属性 · ${rowName(row)}`,
+    available: row => Object.keys(row.properties || {}).length > 0,
+    content: row => (
+      <Descriptions bordered column={1} size="small" items={Object.entries(row.properties || {}).map(([key, value]) => ({
+        key,
+        label: key,
+        children: typeof value === 'object' ? JSON.stringify(value) : String(value ?? ''),
+      }))} />
+    ),
+  });
+}
+
+function ResultTabs({ data }: { data: ExtractionResult }) {
+  return (
+    <Tabs items={[
+      {
+        key: 'nodes', label: `图谱节点 (${data.nodes.length})`,
+        children: <Table size="small" rowKey="id" dataSource={data.nodes} columns={[
+          { title: '实体', dataIndex: 'name' },
+          { title: '类型', dataIndex: 'label' },
+          { title: '状态', dataIndex: 'status', render: itemStatus },
+          { title: '原文依据', dataIndex: 'evidence', render: evidenceText },
+          resultAttributes<ExtractionResult['nodes'][number]>(row => row.name),
+        ]} />,
+      },
+      {
+        key: 'relations', label: `关系 (${data.relations.length})`,
+        children: <Table size="small" rowKey="id" dataSource={data.relations} columns={[
+          { title: '起点', dataIndex: 'start_node_name' },
+          { title: '关系', render: (_, row) => row.relation_name || row.relation_type },
+          { title: '终点', dataIndex: 'end_node_name' },
+          { title: '状态', dataIndex: 'status', render: itemStatus },
+          { title: '原文依据', dataIndex: 'evidence', render: evidenceText },
+          resultAttributes<ExtractionResult['relations'][number]>(row => row.relation_name || row.relation_type),
+        ]} />,
+      },
+      {
+        key: 'standards', label: `单项标准 (${data.standards.length})`,
+        children: <Table size="small" rowKey="id" dataSource={data.standards} columns={[
+          { title: '病种', dataIndex: 'disease_name' },
+          { title: '指标', dataIndex: 'item_name' },
+          { title: '判定标准', dataIndex: 'judgment_text' },
+          { title: '状态', dataIndex: 'status', render: itemStatus },
+          { title: '原文依据', dataIndex: 'evidence_text' },
+        ]} />,
+      },
+      {
+        key: 'rules', label: `组合规则 (${data.rules.length})`,
+        children: <Table size="small" rowKey="id" dataSource={data.rules} columns={[
+          { title: '病种', dataIndex: 'disease_name' },
+          { title: '组合条件', dataIndex: 'condition_text' },
+          { title: '状态', dataIndex: 'status', render: itemStatus },
+          { title: '原文依据', dataIndex: 'evidence_texts', render: (quotes: string[]) => quotes.join('；') || '—' },
+        ]} />,
+      },
+    ]} />
+  );
+}
+
+export function ExtractionHistory() {
+  const [docNames, setDocNames] = useState<Record<string, string>>({});
+  const [templateNames, setTemplateNames] = useState<Record<string, string>>({});
+  const [packNames, setPackNames] = useState<Record<string, string>>({});
+  const [jobs, setJobs] = useState<ExtractJob[]>([]);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [docFilter, setDocFilter] = useState<string>();
+  const [statusFilter, setStatusFilter] = useState<ExtractJob['status']>();
+  const [refresh, setRefresh] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedJob, setSelectedJob] = useState<ExtractJob>();
+  const [resultDocId, setResultDocId] = useState<string>();
+  const [result, setResult] = useState<ExtractionResult>();
+  const [resultError, setResultError] = useState<string | null>(null);
+  const pageSize = 20;
+
+  useEffect(() => {
+    void listDocuments().then(items => setDocNames(Object.fromEntries(items.map(doc => [doc.id, doc.filename])))).catch(() => {});
+    void listKnowledgeTemplates().then(items => setTemplateNames(Object.fromEntries(items.map(item => [item.id, item.name])))).catch(() => {});
+    void listTemplateGroups().then(items => setPackNames(Object.fromEntries(items.map(item => [item.id, item.name])))).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const request = new AbortController();
+    setLoading(true);
+    setError(null);
+    listExtractionHistory({ page, page_size: pageSize, doc_id: docFilter, status: statusFilter }, request.signal)
+      .then(data => {
+        if (request.signal.aborted) return;
+        setJobs(data.items);
+        setTotal(data.total);
+      })
+      .catch(err => { if (!request.signal.aborted) setError(errorMessage(err)); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
+    return () => request.abort();
+  }, [page, docFilter, statusFilter, refresh]);
+
+  const hasRunningJobs = jobs.some(job => !['success', 'failed'].includes(job.status));
+  useEffect(() => {
+    if (!hasRunningJobs || loading || error) return;
+    const timer = window.setTimeout(() => setRefresh(value => value + 1), 5000);
+    return () => window.clearTimeout(timer);
+  }, [hasRunningJobs, loading, error]);
+
+  const selectedJobId = selectedJob?.id;
+  useEffect(() => {
+    if (!selectedJobId || !resultDocId) return;
+    const request = new AbortController();
+    setResult(undefined);
+    setResultError(null);
+    getExtractionResult(selectedJobId, resultDocId, request.signal)
+      .then(data => { if (!request.signal.aborted) setResult(data); })
+      .catch(err => { if (!request.signal.aborted) setResultError(errorMessage(err)); });
+    return () => request.abort();
+  }, [selectedJobId, resultDocId]);
+
+  const docOptions = useMemo(() => Object.entries(docNames).map(([value, label]) => ({ value, label })), [docNames]);
+
+  function viewResult(job: ExtractJob) {
+    const ids = job.doc_ids?.length ? job.doc_ids : [job.doc_id];
+    setResult(undefined);
+    setResultError(null);
+    setSelectedJob(job);
+    setResultDocId(docFilter && ids.includes(docFilter) ? docFilter : ids[0]);
+  }
+
+  return (
+    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+      <Typography.Title level={4} style={{ margin: 0 }}>抽取记录</Typography.Title>
+      <Card>
+        <Space wrap style={{ marginBottom: 16 }}>
+          <Select
+            aria-label="来源文档" placeholder="全部文档" allowClear showSearch
+            optionFilterProp="label" options={docOptions} value={docFilter} style={{ width: 280 }}
+            onChange={value => { setDocFilter(value); setPage(1); }}
+          />
+          <Select
+            aria-label="抽取状态" placeholder="全部状态" allowClear value={statusFilter} style={{ width: 140 }}
+            options={Object.entries(jobStatuses).map(([value, item]) => ({ value, label: item.label }))}
+            onChange={value => { setStatusFilter(value); setPage(1); }}
+          />
+          <Button icon={<ReloadOutlined />} onClick={() => setRefresh(value => value + 1)}>刷新</Button>
+        </Space>
+        {error && <Alert showIcon type="error" title="无法加载抽取记录" description={error} />}
+        <Table
+          rowKey="id" loading={loading} dataSource={jobs} scroll={{ x: 820 }}
+          pagination={{ current: page, pageSize, total, showSizeChanger: false, onChange: setPage }}
+          locale={{ emptyText: '暂无抽取记录' }}
+          columns={[
+            { title: '文档', render: (_, job) => (job.doc_ids?.length ? job.doc_ids : [job.doc_id]).map(id => docNames[id] || id).join('、') },
+            { title: '抽取模板', render: (_, job) => {
+              const id = job.graph_template_id || job.knowledge_template_id;
+              return (id && (templateNames[id] || id)) || (job.pack_id && (packNames[job.pack_id] || job.pack_id)) || '—';
+            } },
+            { title: '开始时间', dataIndex: 'created_at', render: (value: string) => new Date(value).toLocaleString() },
+            { title: '状态', render: (_, job) => (
+              <Space size={4}>
+                <Tag color={jobStatuses[job.status]?.color}>{jobStatuses[job.status]?.label || job.status}</Tag>
+                {['parsing', 'extracting'].includes(job.status) && `${job.progress ?? 0}%`}
+              </Space>
+            ) },
+            { title: '任务信息', dataIndex: 'message', ellipsis: true },
+            { title: '操作', render: (_, job) => job.status === 'success' ? (
+              <Button type="link" onClick={() => viewResult(job)}>查看抽取结果</Button>
+            ) : '—' },
+          ]}
+        />
+      </Card>
+      <Drawer title="抽取结果" width="min(1040px, 100vw)" open={Boolean(selectedJob)} onClose={() => setSelectedJob(undefined)}>
+        {selectedJob && (
+          <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+            <Select
+              aria-label="抽取结果对应的文档" style={{ width: '100%' }} value={resultDocId}
+              options={(selectedJob.doc_ids?.length ? selectedJob.doc_ids : [selectedJob.doc_id]).map(id => ({
+                value: id, label: docNames[id] || id,
+              }))}
+              onChange={setResultDocId}
+            />
+            {resultError ? <Alert showIcon type="error" title="无法加载抽取结果" description={resultError} /> : result ? (
+              <>
+                <Alert showIcon type={result.kind === 'snapshot' ? 'info' : 'warning'} title={result.kind === 'snapshot'
+                  ? '以下是这次抽取结束时保存的结果。'
+                  : '这条历史记录没有保存当时的结果。以下展示该文档的当前数据。'} />
+                {resultDocId && <Link to={{
+                  pathname: '/knowledge-data/graph',
+                  search: new URLSearchParams({ view: 'pending', doc_id: resultDocId }).toString(),
+                }}>前往审核该文档的当前数据</Link>}
+                <ResultTabs key={resultDocId} data={result} />
+              </>
+            ) : <Spin />}
+          </Space>
+        )}
+      </Drawer>
+    </Space>
+  );
+}

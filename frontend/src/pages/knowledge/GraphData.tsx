@@ -28,6 +28,7 @@ import {
   Popconfirm,
   Row,
   Select,
+  Segmented,
   Space,
   Statistic,
   Table,
@@ -38,10 +39,12 @@ import {
   message,
 } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   createKgRelationship,
   deleteKgNode,
   deleteKgRelationship,
+  getDiseaseKnowledge,
   getGeneratedKnowledge,
   listKnowledgeTemplates,
   mergeGraphNodes,
@@ -50,7 +53,11 @@ import {
   updateKgRelationship,
   GraphSyncResult,
   KnowledgeTemplate,
+  type DiseaseKnowledge,
 } from '../../api/knowledge';
+import { DiseaseKnowledgePanel, type DiseaseKnowledgeSection } from './DiseaseKnowledgePanel';
+import { NodeAiReviewDialog, type NodeReviewScope, type ReviewableNode } from './NodeAiReview';
+import { PendingReviewPanel } from './PendingReviewPanel';
 import { getChunks, listDocuments } from '../../api/documents';
 import type { DocumentItem } from '../../types';
 import { readRelationProperties, type RelationPropertyDefinition } from '../../utils/graphRelationProperties';
@@ -104,8 +111,13 @@ function relationPropertyValues(
 interface MergeNodeRow {
   id: string;
   name: string;
+  doc_id?: string | null;
   label: string;
   status?: string;
+  /** 字典归属（kg_nodes.dict_code / dict_name / dict_term_code），审查抽屉要显示 */
+  dict_code?: string;
+  dict_name?: string;
+  dict_term_code?: string;
 }
 
 /** 从 axios/Error 里取出可读消息（外部输入，逐层取窄类型）。 */
@@ -209,7 +221,12 @@ function CatPill({ value, labelMap }: { value: string; labelMap?: Record<string,
   );
 }
 
+const DEFAULT_FILTERS = { keyword: '', nodeType: 'Disease' as string | undefined, status: 'all', docId: undefined as string | undefined };
+
 export function GraphData() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const linkedDocId = searchParams.get('doc_id') || undefined;
+  const viewMode = searchParams.get('view') === 'pending' ? 'pending' : 'assets';
   // Graph nodes & relationships
   const [nodes, setNodes] = useState<any[]>([]);
   const [relations, setRelations] = useState<any[]>([]);
@@ -222,6 +239,10 @@ export function GraphData() {
   // Edit / Review Drawer
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [selectedNode, setSelectedNode] = useState<any>(null);
+  const [drawerTab, setDrawerTab] = useState<'info' | 'relations' | DiseaseKnowledgeSection>('info');
+  const [aiReviewScope, setAiReviewScope] = useState<NodeReviewScope>();
+  const [diseaseKnowledge, setDiseaseKnowledge] = useState<DiseaseKnowledge | null>(null);
+  const [diseaseKnowledgeError, setDiseaseKnowledgeError] = useState<string | null>(null);
   const [savingDrawer, setSavingDrawer] = useState(false);
   const [editingRelId, setEditingRelId] = useState<string | null>(null);
   const [newRelPropertiesOpen, setNewRelPropertiesOpen] = useState(false);
@@ -285,9 +306,14 @@ export function GraphData() {
 
   // Filter conditions: 疾病类是图谱的主实体与审核入口，默认只看疾病，
   // 清空类型即回到全部类别。
-  const DEFAULT_FILTERS = { keyword: '', nodeType: 'Disease' as string | undefined, status: 'all', docId: undefined as string | undefined };
   const [inputValues, setInputValues] = useState(DEFAULT_FILTERS);
   const [queryFilters, setQueryFilters] = useState(DEFAULT_FILTERS);
+  useEffect(() => {
+    const filters = linkedDocId ? { ...DEFAULT_FILTERS, docId: linkedDocId, nodeType: undefined } : DEFAULT_FILTERS;
+    setInputValues(filters);
+    setQueryFilters(filters);
+    setSelectedRowKeys([]);
+  }, [linkedDocId]);
 
   // Sync state
   const [bizSyncing, setBizSyncing] = useState(false);
@@ -317,6 +343,24 @@ export function GraphData() {
   useEffect(() => { fetchData(); }, []);
 
   const docMap = useMemo(() => Object.fromEntries(docs.map(d => [d.id, d])), [docs]);
+  const diseaseNodeId = drawerOpen && String(selectedNode?.label || '').toLowerCase() === 'disease'
+    ? selectedNode.id as string
+    : undefined;
+
+  useEffect(() => {
+    setDiseaseKnowledge(null);
+    setDiseaseKnowledgeError(null);
+    if (!diseaseNodeId) return;
+    const request = new AbortController();
+    getDiseaseKnowledge(diseaseNodeId, request.signal)
+      .then(data => {
+        if (!request.signal.aborted) setDiseaseKnowledge(data);
+      })
+      .catch(error => {
+        if (!request.signal.aborted) setDiseaseKnowledgeError(errorText(error));
+      });
+    return () => request.abort();
+  }, [diseaseNodeId, relations]);
 
   // All node instances deduped by id.
   // 排序：疾病类置前（图谱以疾病为主实体，审核从疾病切入），类内保持
@@ -482,15 +526,31 @@ export function GraphData() {
     });
   }, [allNodes, queryFilters]);
 
+  const selectedGraphNodes = (allNodes as MergeNodeRow[]).filter(node => selectedRowKeys.includes(node.id));
+
+  const showAiScope = (nodesToReview: ReviewableNode[], title?: string) => {
+    if (nodesToReview.length) setAiReviewScope({
+      title,
+      nodes: nodesToReview.map(node => ({
+        ...node,
+        documentName: node.doc_id ? docMap[node.doc_id]?.filename : undefined,
+      })),
+    });
+  };
+
   // Open Drawer to review/edit any node
   const openNodeDrawer = (record: {
+    id: string;
     name?: string;
     label?: string;
     code?: string;
     dict_term_code?: string;
+    dict_code?: string;
+    dict_name?: string;
     properties?: Record<string, unknown>;
   }) => {
     setSelectedNode(record);
+    setDrawerTab('info');
     const propsList = Object.entries(record.properties || {}).map(([key, value]) => ({ key, value: String(value) }));
     drawerForm.setFieldsValue({
       name: record.name || '',
@@ -985,7 +1045,7 @@ export function GraphData() {
     },
     {
       title: '操作',
-      width: 190,
+      width: 250,
       fixed: 'right' as const,
       render: (_: unknown, record: unknown) => {
         // antd 从 dataSource 推断的行类型不含 id/name/label；运行时行具备
@@ -1000,7 +1060,14 @@ export function GraphData() {
           >
             审查
           </Button>
-
+          <Button
+            type="link"
+            size="small"
+            title="核对这条节点及其原文依据"
+            onClick={() => showAiScope([row])}
+          >
+            AI 审核
+          </Button>
           <Popconfirm
             title={`同步节点 [${row.name}] 到业务库？`}
             description="将同步该节点及其关联关系写入业务库（zycdss.neo4j_node / neo4j_relationship）"
@@ -1056,8 +1123,25 @@ export function GraphData() {
           <Typography.Title level={4} style={{ margin: 0 }}>图谱节点实例</Typography.Title>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>图谱节点与关联关系统一维护，支持节点属性与关系审查修改及同步至业务库</Typography.Text>
         </div>
+        <Segmented
+          value={viewMode}
+          onChange={view => {
+            const params = new URLSearchParams(searchParams);
+            if (view === 'pending') params.set('view', 'pending');
+            else params.delete('view');
+            setSearchParams(params, { replace: true });
+          }}
+          options={[
+            { value: 'assets', label: '图谱资产' },
+            { value: 'pending', label: '待审核' },
+          ]}
+        />
       </div>
 
+      {viewMode === 'pending' ? (
+        <PendingReviewPanel key={linkedDocId} docs={docs} initialDocId={linkedDocId} onChanged={fetchData} />
+      ) : (
+      <>
       {/* Stats (compact single-line cards so the table keeps the height) */}
       <Row gutter={10} style={{ marginBottom: 10 }}>
         {stats.map(s => (
@@ -1128,10 +1212,14 @@ export function GraphData() {
           >
             重置
           </Button>
-          {/* 同步 + 合并是同一组批量操作：包成一个不换行的整体，
-              窄屏换行时两个按钮始终同进同退，不会被拆到两行。 */}
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <Divider type="vertical" style={{ height: 24, margin: '0 4px 0 0' }} />
+            <Button
+              disabled={!selectedGraphNodes.length}
+              onClick={() => showAiScope(selectedGraphNodes, '勾选的图谱节点')}
+            >
+              批量 AI 审核{selectedGraphNodes.length > 0 ? ` (${selectedGraphNodes.length})` : ''}
+            </Button>
             <Tooltip title="勾选则只同步所选节点及其关联关系；未勾选按当前筛选同步，无筛选则全量同步到业务库">
               <Button
                 type="primary"
@@ -1195,7 +1283,9 @@ export function GraphData() {
         title={
           <Space size={8}>
             <NodeIndexOutlined style={{ color: '#0E7490' }} />
-            <Typography.Text strong style={{ fontSize: 16 }}>节点审查与修改</Typography.Text>
+            <Typography.Text strong style={{ fontSize: 16 }}>
+              {diseaseNodeId ? `${selectedNode.name} · 病种详情` : '节点审查与修改'}
+            </Typography.Text>
             {selectedNode?.is_synced ? (
               <Tag color="blue" bordered={false} style={{ borderRadius: 99 }}>已同步</Tag>
             ) : (
@@ -1203,11 +1293,11 @@ export function GraphData() {
             )}
           </Space>
         }
-        width={800}
+        width={diseaseNodeId ? 'min(980px, 100vw)' : 800}
         placement="right"
         onClose={() => setDrawerOpen(false)}
         open={drawerOpen}
-        extra={
+        extra={drawerTab === 'info' && (
           <Button
             type="primary"
             icon={<SaveOutlined />}
@@ -1217,11 +1307,12 @@ export function GraphData() {
           >
             保存
           </Button>
-        }
+        )}
       >
         {selectedNode && (
           <Tabs
-            defaultActiveKey="info"
+            activeKey={drawerTab}
+            onChange={key => setDrawerTab(key as typeof drawerTab)}
             items={[
               {
                 key: 'info',
@@ -1290,9 +1381,11 @@ export function GraphData() {
                             name="code"
                             label={<span style={{ fontWeight: 500 }}>编码 (Code)</span>}
                             extra={
-                              String(selectedNode.dict_term_code || '').trim()
-                                ? '已自动回填字典标准编码，清空后保存将移除编码'
-                                : undefined
+                              String(selectedNode.dict_name || selectedNode.dict_code || '').trim()
+                                ? `归属字典：${selectedNode.dict_name || selectedNode.dict_code}。改编码保存后，字典身份按「节点类别 → 字典」绑定重新判定；清空则一并移除。`
+                                : String(selectedNode.dict_term_code || '').trim()
+                                  ? '已自动回填字典标准编码，清空后保存将移除编码'
+                                  : '该节点类别没有绑定字典（见「模板管理 → 字典绑定」），编码手填、不挂业务码'
                             }
                           >
                             <Input placeholder="可选编码" style={{ borderRadius: 8 }} allowClear />
@@ -1678,10 +1771,38 @@ export function GraphData() {
                   </div>
                 ),
               },
+              ...(diseaseNodeId ? ([
+                ['related', '关联实例', diseaseKnowledge?.related.length],
+                ['standards', '单项标准', diseaseKnowledge?.standards.length],
+                ['rules', '组合规则', diseaseKnowledge?.rules.length],
+              ] as const).map(([section, label, count]) => ({
+                key: section,
+                label: count === undefined ? label : `${label} (${count})`,
+                children: (
+                  <DiseaseKnowledgePanel
+                    section={section}
+                    data={diseaseKnowledge}
+                    error={diseaseKnowledgeError}
+                    documentName={id => id ? docMap[id]?.filename : undefined}
+                    labelNames={labelToNameMap}
+                    openSource={openSourceView}
+                  />
+                ),
+              })) : []),
             ]}
           />
         )}
       </Drawer>
+
+      <NodeAiReviewDialog
+        scope={aiReviewScope}
+        onClose={() => setAiReviewScope(undefined)}
+        onOpenSource={(node, source) => {
+          if (!node.doc_id) return;
+          void openSourceView(node.doc_id, source.chunk_index, source.quote,
+            source.page_no ?? undefined, source.section_title ?? undefined);
+        }}
+      />
 
       <Modal
         title="关系属性"
@@ -1876,6 +1997,8 @@ export function GraphData() {
           </div>
         )}
       </Modal>
+      </>
+      )}
     </div>
   );
 }

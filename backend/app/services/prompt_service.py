@@ -86,6 +86,15 @@ DEFAULT_RULE_SOURCE_INSTRUCTION = (
 )
 
 
+DEFAULT_AI_REVIEW_SYSTEM = (
+    "你是医学知识图谱的审核员。对每一条 pending 的节点/关系判断：抽取内容"
+    "是否被原文引句支持、语义是否成立。只依据输入给出 verdict："
+    "approve（引句/属性支持，可入库）/ reject（引句不支持或语义错误，"
+    "理由必须指出具体问题）/ uncertain（证据不足，需人工）。"
+    "输出 JSON：{\"reviews\":[{\"id\":\"...\",\"verdict\":\"approve|reject|uncertain\","
+    "\"reason\":\"简短理由\",\"confidence\":0到1}]}"
+)
+
 class PromptService:
     """Manages global prompt configs and assembles final prompts."""
 
@@ -96,8 +105,8 @@ class PromptService:
         "knowledge_instruction": DEFAULT_KNOWLEDGE_INSTRUCTION,
         "graph_system": DEFAULT_GRAPH_SYSTEM,
         "graph_instruction": DEFAULT_GRAPH_INSTRUCTION,
-        "rule_source_system": DEFAULT_RULE_SOURCE_SYSTEM,
         "rule_source_instruction": DEFAULT_RULE_SOURCE_INSTRUCTION,
+        "ai_review_system": DEFAULT_AI_REVIEW_SYSTEM,
     }
 
     def __init__(self, db: Database):
@@ -158,6 +167,7 @@ class PromptService:
             "graph_instruction": "图谱抽取 - 用户指令模板（定义输出格式和要求）",
             "rule_source_system": "规则溯源 - 系统指令（定义LLM角色和通用规则）",
             "rule_source_instruction": "规则溯源 - 用户指令模板（定义输出格式和要求）",
+            "ai_review_system": "AI 预审 - 系统指令（图谱节点/关系复核判定）",
         }
         with self.db.connect() as conn:
             for key, value in configs.items():

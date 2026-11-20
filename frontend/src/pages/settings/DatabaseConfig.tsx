@@ -1,7 +1,6 @@
 import { Alert, Button, Card, Form, Input, Space, Typography, message } from 'antd';
 import { useEffect, useState } from 'react';
 import { getDatabaseConfig, saveDatabaseConfig, testDatabaseConnection } from '../../api/sysConfig';
-import { DictManager } from './DictManager';
 
 // 默认值对应 HIS_CDSS Oracle 数据库（默认账号 system/oracle）
 const DEFAULT_CONFIG: Record<string, string> = {
@@ -113,7 +112,6 @@ export function DatabaseConfig({ showTitle = false }: { showTitle?: boolean }) {
           ))}
         </Form>
       </Card>
-      <DictManager />
     </div>
   );
 }

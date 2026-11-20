@@ -3,9 +3,11 @@ import { AppLayout } from './components/AppLayout';
 import { Dashboard } from './pages/Dashboard';
 import { DatabaseExplorer } from './pages/DatabaseExplorer';
 import { Documents } from './pages/Documents';
+import { ExtractionHistory } from './pages/ExtractionHistory';
 
 import { GraphData } from './pages/knowledge/GraphData';
 import { GraphTemplates } from './pages/knowledge/GraphTemplates';
+import { DictBindings } from './pages/knowledge/DictBindings';
 import RuleWorkbench from './pages/knowledge/RuleWorkbench';
 
 import { SystemSettings } from './pages/settings/SystemSettings';
@@ -19,12 +21,15 @@ export default function App() {
         
         {/* 文档与解析 */}
         <Route path="documents" element={<Documents />} />
+        <Route path="extraction-history" element={<ExtractionHistory />} />
 
         {/* 模板管理：静态知识模板已隐藏，仅保留图谱模板 */}
         <Route path="templates">
           <Route index element={<Navigate to="graph" replace />} />
           <Route path="knowledge" element={<Navigate to="/templates/graph" replace />} />
           <Route path="graph" element={<GraphTemplates />} />
+          {/* 字典绑定：类 → 字典，表驱动（没绑定的类不挂码） */}
+          <Route path="dict-bindings" element={<DictBindings />} />
         </Route>
 
         {/* 图谱数据：结构化知识已隐藏 */}

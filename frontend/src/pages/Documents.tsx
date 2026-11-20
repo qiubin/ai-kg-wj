@@ -4,7 +4,7 @@ import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState, type Key } from 'react';
 import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocument } from '../api/documents';
-import { backfillRuleSources, extractGraph, listExtractJobs, listKnowledgeTemplates, KnowledgeTemplate } from '../api/knowledge';
+import { backfillRuleSources, extractGraph, listExtractJobs, listTemplateGroups, getTemplateGroupReadiness, type GraphTemplateGroup, type PackReadiness } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
 
 const statusColor: Record<string, string> = {
@@ -25,15 +25,9 @@ const statusText: Record<string, string> = {
   failed: '失败'
 };
 
-function isDiseaseTemplate(template: KnowledgeTemplate): boolean {
-  const classes = template.payload.node_classes ?? template.payload.nodeClasses;
-  const root = Array.isArray(classes) ? classes[0] : undefined;
-  if (root && typeof root === 'object') {
-    const code = root.classCode ?? root.class_code ?? root.code ?? root.label;
-    return code === 'Disease';
-  }
-  return template.payload.node_label === 'Disease';
-}
+// 抽取入口 = 知识整包（疾病/中医…）：包绑定默认模板与字典域，
+// 模板下拉为高级覆盖项。旧版「只放行 root=Disease 模板」的硬编码已删除——
+// 中医包模板现在同样可抽取。
 
 export function Documents() {
   const [docs, setDocs] = useState<DocumentItem[]>([]);
@@ -48,15 +42,22 @@ export function Documents() {
   // Graph Extraction Modal State
   const [extractModalOpen, setExtractModalOpen] = useState(false);
   const [extractDocs, setExtractDocs] = useState<DocumentItem[]>([]);
-  const [diseaseTemplates, setDiseaseTemplates] = useState<KnowledgeTemplate[]>([]);
+  const [packs, setPacks] = useState<GraphTemplateGroup[]>([]);
+
+  const [packReadiness, setPackReadiness] = useState<PackReadiness | null>(null);
   const [templatesLoading, setTemplatesLoading] = useState(true);
   const [form] = Form.useForm();
 
+  const selectedPackId = Form.useWatch('pack_id', form);
+  const selectedPack = packs.find((p) => p.id === selectedPackId);
+
+  // 选中包变化：刷新就绪度告警（抽取只按包，模板由包默认决定）。
   useEffect(() => {
-    if (extractModalOpen && diseaseTemplates.length === 1) {
-      form.setFieldValue('graph_template_id', diseaseTemplates[0].id);
-    }
-  }, [extractModalOpen, diseaseTemplates, form]);
+    if (!selectedPackId) { setPackReadiness(null); return; }
+    getTemplateGroupReadiness(selectedPackId)
+      .then(setPackReadiness)
+      .catch(() => setPackReadiness(null));
+  }, [selectedPackId]);
 
   // Rule source backfill Modal State
   const [sourceModalOpen, setSourceModalOpen] = useState(false);
@@ -111,11 +112,12 @@ export function Documents() {
   async function fetchTemplates() {
     setTemplatesLoading(true);
     try {
-      const gt = await listKnowledgeTemplates('graph');
-      setDiseaseTemplates(gt.filter(isDiseaseTemplate));
+      const groups = await listTemplateGroups();
+      // 纯编辑分组（公共）不进抽取入口；包下拉按种子顺序展示。
+      setPacks(groups.filter((g) => g.categories.length > 0 || g.dict_sources.length > 0));
     } catch (e) {
-      console.error('加载疾病模板失败', e);
-      message.error('加载疾病模板失败，请刷新后重试');
+      console.error('加载模板类型失败', e);
+      message.error('加载模板类型失败，请刷新后重试');
     } finally {
       setTemplatesLoading(false);
     }
@@ -321,8 +323,9 @@ export function Documents() {
     if (extractDocs.length === 0) return;
     try {
       const values = await form.validateFields();
-      if (!diseaseTemplates.some(template => template.id === values.graph_template_id)) {
-        message.error('请选择疾病模板');
+      const pack = packs.find((p) => p.id === values.pack_id);
+      if (!pack?.default_template_id) {
+        message.error(`类型「${pack?.name}」未配置默认抽取模板，请到「模板管理 → 模板配置」选择默认模板`);
         return;
       }
       setLoading(true);
@@ -338,15 +341,25 @@ export function Documents() {
       message.loading({ content: '正在提交图谱抽取任务...', key: 'extract_process' });
       await extractGraph({
         doc_ids: docIds,
-        graph_template_id: values.graph_template_id,
+        pack_id: values.pack_id,
       });
       message.success({ content: '图谱抽取任务已提交（后台执行），完成后自动提示', key: `extract_process_${docIds.join('_')}` });
       setExtractModalOpen(false);
       setSelectedRowKeys([]);
       await refresh();
-    } catch (error: any) {
+    } catch (error: unknown) {
       const failKey = `extract_process_${extractDocs.map((d) => d.id).join('_')}`;
-      message.error({ content: error?.response?.data?.detail || '图谱抽取失败', key: failKey });
+      let detail = '图谱抽取失败';
+      if (error && typeof error === 'object' && 'response' in error) {
+        const resp = error.response;
+        if (resp && typeof resp === 'object' && 'data' in resp) {
+          const data = resp.data;
+          if (data && typeof data === 'object' && 'detail' in data && typeof data.detail === 'string' && data.detail) {
+            detail = data.detail;
+          }
+        }
+      }
+      message.error({ content: detail, key: failKey });
     } finally {
       setLoading(false);
     }
@@ -504,19 +517,28 @@ export function Documents() {
       </Drawer>
 
       <Modal
-        title="✨ 疾病图谱抽取"
+        title="✨ 图谱抽取（按知识包）"
         open={extractModalOpen}
         onOk={handleExtractSubmit}
         onCancel={() => setExtractModalOpen(false)}
         confirmLoading={loading}
-        okButtonProps={{ disabled: templatesLoading || diseaseTemplates.length === 0 }}
+        okButtonProps={{ disabled: templatesLoading || packs.length === 0 || (!!selectedPackId && !selectedPack?.default_template_id) }}
         okText="开始图谱抽取"
       >
         <div style={{ marginBottom: 16 }}>
-          <Typography.Text type="secondary">以疾病为起点，按关联关系抽取症状、体征、检查检验、治疗方案及药品等节点。</Typography.Text>
+          <Typography.Text type="secondary">选择图谱知识模板类型（疾病 / 中医）：结构与字典知识数据都从该类型获取，抽取不再选具体模板。</Typography.Text>
         </div>
-        {!templatesLoading && diseaseTemplates.length === 0 && (
-          <Alert type="warning" showIcon message="暂无疾病模板，请先到模板管理配置疾病模型。" style={{ marginBottom: 16 }} />
+        {!templatesLoading && packs.length === 0 && (
+          <Alert type="warning" showIcon message="暂无模板类型，请先到模板管理配置（类型 + 默认模板）。" style={{ marginBottom: 16 }} />
+        )}
+        {packReadiness && packReadiness.sources.some((s) => !s.imported) && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message="部分字典源未导入"
+            description={<>抽取照常执行，但相关节点会因挂不上码整批 pending。<br />未导入：{packReadiness.sources.filter((s) => !s.imported).map((s) => s.label).join('、')}（模板页 → 类型 → 字典数据 可导入）</>}
+          />
         )}
         <div style={{ marginBottom: 24 }}>
           <Typography.Text type="secondary">当前目标文档：</Typography.Text>
@@ -524,19 +546,22 @@ export function Documents() {
         </div>
         <Form form={form} layout="vertical">
           <Form.Item
-            name="graph_template_id"
-            label="抽取入口"
-            rules={[{ required: true, message: '请选择疾病模板' }]}
+            name="pack_id"
+            label="知识模板"
+            rules={[{ required: true, message: '请选择模板类型' }]}
           >
-            <Select
-              placeholder="请选择疾病模板"
-              loading={templatesLoading}
-              disabled={templatesLoading || diseaseTemplates.length <= 1}
-              notFoundContent="暂无疾病模板"
-            >
-              {diseaseTemplates.map(t => <Select.Option key={t.id} value={t.id}>{t.name}</Select.Option>)}
+            <Select placeholder="请选择模板类型" loading={templatesLoading}>
+              {packs.map((p) => <Select.Option key={p.id} value={p.id}>{p.name}</Select.Option>)}
             </Select>
           </Form.Item>
+          {selectedPack && !selectedPack.default_template_id && (
+            <Alert
+              type="error"
+              showIcon
+              message="该类型未配置默认抽取模板"
+              description="抽取只按包进行：请到「模板管理 → 左侧选中该类型 → 模板配置」选择默认模板后再来抽取。"
+            />
+          )}
         </Form>
       </Modal>
 

@@ -1398,6 +1398,7 @@ class KnowledgeCenterService:
         graph_template_id: str | None,
         knowledge_type: str,
         job_id: str | None = None,
+        pack_categories: list[str] | None = None,
     ) -> dict[str, Any]:
         if not knowledge_template_id and not graph_template_id:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
@@ -1509,7 +1510,7 @@ class KnowledgeCenterService:
                 idx_graph = len(tasks)
                 tasks.append(self._extract_graph_with_llm(
                     doc_id, title, text, graph_template["payload"], graph_template_id, content_hash, model,
-                    progress=progress,
+                    progress=progress, pack_categories=pack_categories,
                 ))
 
             results = await self._gather_or_raise(tasks) if tasks else []
@@ -1659,6 +1660,7 @@ class KnowledgeCenterService:
         self, doc_id: str, title: str, text: str, payload: dict[str, Any],
         graph_template_id: str, content_hash: str, model: str,
         progress: Callable[..., None] | None = None,
+        pack_categories: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """LLM graph extraction with cache + optional long-doc map-reduce."""
         # 图类型闭包：单类模板的关系模板引用了大量未声明的类，端点不存在时
@@ -1705,6 +1707,7 @@ class KnowledgeCenterService:
             payload.get("node_classes", []),
             payload.get("relation_templates", []),
             entity_info=entity_info,
+            pack_categories=pack_categories,
         )
 
     # ── extraction internals (cache, chunking, json_schema) ──
@@ -2978,20 +2981,22 @@ class KnowledgeCenterService:
         "sexLimit", "ageLimitH", "ageLimitL", "examPlanCode", "examPlanDesc",
     }
 
-    @staticmethod
-    def _dict_codable_label(label: str) -> bool:
-        """该节点类别在字典里有没有身份（决定缺码算缺陷还是常态）。
+    def _dict_codable_label(self, label: str) -> bool:
+        """该节点类别有没有字典绑定（决定缺码算缺陷还是常态）。
 
-        DictMatcher.LABEL_TO_CATEGORY 是唯一权威口径：在表里的类（疾病/
-        症状/药品/检验/检查/治疗/手术…）应该有标准码；依据、别名、检查
-        方案、治疗方案、影像表现这些类没有对应字典，缺码是设计如此。
+        ``dict_bindings`` 表是唯一权威口径：表里的类（疾病/症状/药品/检验/
+        检查/治疗/手术…）应该有标准码；依据、别名、检查方案、治疗方案、
+        影像表现这些类没有对应字典，缺码是设计如此。
         """
+        code = str(label or "").strip()
         try:
-            from app.services.dict_matcher import DictMatcher
+            from app.services import dict_bindings
 
-            return str(label or "").strip() in DictMatcher.LABEL_TO_CATEGORY
-        except Exception:  # 缺依赖时退回旧行为，不误标
-            return True
+            return dict_bindings.binding_for(self.db, code) is not None
+        except Exception:  # 表不可用时退回内置默认，不误标
+            from app.services.dict_bindings import BUILTIN_CATEGORIES
+
+            return code in BUILTIN_CATEGORIES
 
     def _graph_node_quality(
         self,
@@ -5504,6 +5509,7 @@ class KnowledgeCenterService:
         node_classes: list[dict[str, Any]] | None = None,
         relation_templates: list[dict[str, Any]] | None = None,
         entity_info: dict[tuple[str, str], dict[str, Any]] | None = None,
+        pack_categories: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         # Final safety net: canonicalize labels/types for any path that did
         # not go through _llm_graph_segment (prioritizing current template definitions).
@@ -5572,7 +5578,10 @@ class KnowledgeCenterService:
             ]
             sections = parsed.get("_document_text") or ""
             dict_text = str(sections)[:400_000]
-            dict_matches = matcher.match_nodes(link_targets, dict_text)
+            dict_matches = matcher.match_nodes(
+                link_targets, dict_text,
+                category_whitelist=set(pack_categories) if pack_categories else None,
+            )
         except Exception as exc:  # 字典链接是增强，绝不让它失败抽取
             logger.warning("dict matching skipped: %s", exc)
         # ── graph quality gates (graph-only config; knowledge uses llm_*) ──
@@ -6942,6 +6951,18 @@ class KnowledgeCenterService:
             expected_map = self._class_expected_props(all_classes)
             # 质量分只由身份/内容/证据决定，边数不参与（入图资格在 status）。
             dict_term = new_code if code is not None else row["dict_term_code"]
+            # 人工改码/改类别时字典身份跟着换：否则节点会带着新码、旧字典归属，
+            # 同步出去 dictCode 与编码不是同一本字典的码。码被清空则身份也清空。
+            dict_code = row["dict_code"]
+            if code is not None or label is not None:
+                from app.services import dict_bindings
+
+                binding = (
+                    dict_bindings.binding_for(self.db, new_label)
+                    if str(dict_term or "").strip()
+                    else None
+                )
+                dict_code = (binding.dict_code if binding else "") or ""
             has_code = bool(
                 str(dict_term or "").strip() or str(curr_props.get("code") or "").strip()
             )
@@ -6960,10 +6981,10 @@ class KnowledgeCenterService:
             conn.execute(
                 "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, "
                 "quality_score = ?, quality_flags = ?, score_detail_json = ?, dict_term_code = ?, "
-                "updated_at = ? WHERE id = ?",
+                "dict_code = ?, updated_at = ? WHERE id = ?",
                 (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status,
                  quality_score, self.db.json_dumps(quality_flags), self.db.json_dumps(score_detail),
-                 dict_term, now, node_id),
+                 dict_term, dict_code, now, node_id),
             )
             if new_name != old_name:
                 conn.execute(
@@ -7085,6 +7106,73 @@ class KnowledgeCenterService:
 
 
     # ── listing / search ──
+
+    def get_disease_graph(self, node_id: str) -> dict[str, Any]:
+        def disease_code(node: dict[str, Any]) -> str:
+            props = self.db.json_loads(node["properties_json"], {})
+            if not isinstance(props, dict):
+                props = {}
+            return next(
+                (str(value).strip() for value in (
+                    node["dict_term_code"], node["code"], props.get("code"),
+                    props.get("dictTermCode"), props.get("icd10"),
+                ) if value is not None and str(value).strip()),
+                "",
+            )
+
+        with self.db.connect() as conn:
+            node = conn.execute(
+                "SELECT * FROM kg_nodes WHERE id = ? AND lower(label) = 'disease' AND status = 'active'",
+                (node_id,),
+            ).fetchone()
+            if node is None:
+                raise KeyError(node_id)
+            code = disease_code(dict(node))
+            disease_nodes = [{key: node[key] for key in ("id", "name", "doc_id")}]
+            if code:
+                candidates = conn.execute(
+                    "SELECT id, name, doc_id, dict_term_code, code, properties_json FROM kg_nodes "
+                    "WHERE lower(label) = 'disease' AND status = 'active' AND id <> ? ORDER BY doc_id, id",
+                    (node_id,),
+                )
+                disease_nodes.extend(
+                    {key: row[key] for key in ("id", "name", "doc_id")}
+                    for row in candidates if disease_code(dict(row)) == code
+                )
+            rows = conn.execute(
+                """
+                WITH disease_ids AS (SELECT value AS id FROM json_each(?)),
+                links AS (
+                    SELECT r.*, r.end_node_id AS related_id, r.start_node_name AS disease_name,
+                           'outbound' AS direction
+                    FROM kg_relationships r JOIN disease_ids d ON d.id = r.start_node_id
+                    WHERE r.status = 'active'
+                    UNION ALL
+                    SELECT r.*, r.start_node_id AS related_id, r.end_node_name AS disease_name,
+                           'inbound' AS direction
+                    FROM kg_relationships r JOIN disease_ids d ON d.id = r.end_node_id
+                    WHERE r.status = 'active' AND r.start_node_id NOT IN (SELECT id FROM disease_ids)
+                )
+                SELECT links.id, links.doc_id, links.disease_name, links.direction,
+                       links.relation_type, links.relation_name, links.evidence_json,
+                       related.id AS node_id, related.name AS node_name, related.label AS node_label,
+                       related.doc_id AS node_doc_id
+                FROM links JOIN kg_nodes related ON related.id = links.related_id
+                WHERE related.status = 'active'
+                ORDER BY links.doc_id, related.label, related.name, links.id
+                """,
+                (self.db.json_dumps([item["id"] for item in disease_nodes]),),
+            ).fetchall()
+
+        related = []
+        for row in rows:
+            item = dict(row)
+            evidence = self.db.json_loads(item.pop("evidence_json"), {}) or {}
+            if isinstance(evidence, list):
+                evidence = {"quote": str(evidence[0])} if evidence else {}
+            item["evidence"] = evidence if isinstance(evidence, dict) else {}
+            related.append(item)
+        return {"disease_code": code, "disease_nodes": disease_nodes, "related": related}
 
     def list_generated(self, page: int = 1, page_size: int = 50) -> dict[str, Any]:
         offset = (max(1, page) - 1) * page_size

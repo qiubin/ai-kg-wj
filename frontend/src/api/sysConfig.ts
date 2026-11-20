@@ -73,3 +73,22 @@ export async function testDatabaseConnection(configs: Record<string, string>): P
   const { data } = await api.post('/sys_configs/database/test', { configs });
   return data;
 }
+
+// 界面偏好：AI 助手悬浮球显隐（默认关闭，系统设置页开启后才出现）
+export interface UiConfigs {
+  ai_assistant_enabled: boolean;
+}
+
+export async function getUiConfigs(): Promise<UiConfigs> {
+  const { data } = await api.get('/sys_configs/ui');
+  return data;
+}
+
+export async function saveUiConfigs(enabled: boolean): Promise<{ success: boolean; ai_assistant_enabled: boolean }> {
+  const { data } = await api.put('/sys_configs/ui', { enabled });
+  return data;
+}
+
+/** 偏好变更后广播，让已挂载的悬浮球即时响应（无需刷新页面）。 */
+export const UI_CONFIG_CHANGED_EVENT = 'zoe-ui-config-changed';
+

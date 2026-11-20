@@ -24,7 +24,7 @@ import random
 import time
 import urllib.parse
 import uuid
-from typing import Any
+from typing import Any, AsyncGenerator
 
 import httpx
 from app.core.config import Settings
@@ -279,7 +279,81 @@ class LLMClient:
         return self._finalize_result(
             result, max_tokens, request_id, prompt_chars, provider_ms, model_name, allow_partial=allow_partial
         )
+    async def _chat_messages(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float = 0.3,
+        max_tokens: int = 2048,
+    ) -> str:
+        """Non-streaming multi-turn chat (assistant fallback path)."""
+        endpoint = self.endpoint()
+        model_name = self.model_for()
+        url, headers, payload = build_request(
+            endpoint, model_name, messages,
+            temperature=temperature, max_tokens=max_tokens,
+        )
+        client = await self._client()
+        request_id = uuid.uuid4().hex[:10]
+        retries = max(0, self.settings.llm_network_retries)
+        response, _provider_ms = await self._post_with_retries(
+            client, url, headers, payload, request_id, retries
+        )
+        if response.status_code >= 400:
+            raise LLMProviderError(
+                f"LLM API error {response.status_code}: {response.text[:500]}"
+            )
+        try:
+            data = response.json()
+        except json.JSONDecodeError as exc:
+            raise LLMOutputError(f"LLM response is not JSON: {exc}") from exc
+        return parse_response(endpoint.api_format, data).content
 
+    async def stream_chat(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float = 0.3,
+        max_tokens: int = 2048,
+    ) -> AsyncGenerator[str, None]:
+        """Yield assistant text deltas for the AI assistant chat.
+
+        openai / anthropic 协议走 SSE 流式；responses 协议（事件流结构
+        因供应商而异）降级为单次非流式，一次 yield 全文——前端无感。
+        抽取主路径（_chat）不受影响。
+        """
+        endpoint = self.endpoint()
+        if normalize_format(endpoint.api_format) == "responses":
+            yield await self._chat_messages(messages, temperature, max_tokens)
+            return
+        model_name = self.model_for()
+        url, headers, payload = build_request(
+            endpoint, model_name, messages,
+            temperature=temperature, max_tokens=max_tokens,
+        )
+        payload["stream"] = True
+        client = await self._client()
+        request_id = uuid.uuid4().hex[:10]
+        logger.info("llm stream chat start request_id=%s model=%s", request_id, model_name)
+        async with client.stream("POST", url, headers=headers, json=payload) as response:
+            if response.status_code >= 400:
+                body = (await response.aread()).decode("utf-8", "ignore")
+                raise LLMProviderError(
+                    f"LLM API error {response.status_code}: {body[:300]}"
+                )
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                delta = _stream_delta(endpoint.api_format, chunk)
+                if delta:
+                    yield delta
+
+    # ── transport ──
     async def _post_with_retries(
         self,
         client: httpx.AsyncClient,
@@ -397,7 +471,6 @@ class LLMClient:
                 % (result.model, result.finish)
             )
         return result.content
-
     # ── helpers ──
 
     async def _backoff(self, attempt: int) -> None:
@@ -454,3 +527,17 @@ class LLMClient:
                 candidate = candidate[1:-1]
             return candidate
         return text
+
+
+def _stream_delta(api_format: str, chunk: dict[str, Any]) -> str:
+    """Extract the text delta from one SSE chunk (openai / anthropic)."""
+    if normalize_format(api_format) == "anthropic":
+        if chunk.get("type") == "content_block_delta":
+            delta = chunk.get("delta") or {}
+            return str(delta.get("text") or "") if delta.get("type") == "text_delta" else ""
+        return ""
+    choices = chunk.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        delta = choices[0].get("delta") or {}
+        return str(delta.get("content") or "")
+    return ""

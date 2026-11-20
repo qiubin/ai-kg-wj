@@ -1,10 +1,25 @@
 import type { GraphTemplateGroup, KnowledgeTemplate } from '../api/knowledge';
 
-// Management groups organize the editor; they do not change graph class parents or relations.
-export const GRAPH_TEMPLATE_GROUPS = [
-  { id: 'disease', name: '疾病' },
-  { id: 'tcm', name: '中医' },
-  { id: 'shared', name: '公共' },
+// Fallback before the API responds; mirrors the backend seed packs
+// (graph_template_group_service). The authoritative config always comes
+// from GET /knowledge/template-groups.
+export const GRAPH_TEMPLATE_GROUPS: GraphTemplateGroup[] = [
+  {
+    id: 'disease', name: '疾病',
+    categories: ['disease', 'drug', 'symptom', 'lab', 'lab_subitem', 'exam', 'exam_basis', 'treatment', 'procedure'],
+    dict_sources: ['ICD10_DICT', 'KNOWLEDGE_DRUG', 'KNOWLEDGE_SYMPTOM', 'KNOWLEDGE_LAB_ITEM', 'KNOWLEDGE_LAB_SUBITEM', 'KNOWLEDGE_EXAM', 'KNOWLEDGE_TREATMENT', 'KNOWLEDGE_OPERATION'],
+    default_template_id: '', description: '疾病域整包：图谱模板 + 全套西医字典',
+  },
+  {
+    id: 'tcm', name: '中医',
+    categories: ['tcm'], dict_sources: ['TCM_KNOWLEDGE'],
+    default_template_id: '', description: '中医整包：字典源为业务库 K_KNOWLEDGE TYPE=24（方剂/中成药）',
+  },
+  {
+    id: 'shared', name: '公共',
+    categories: [], dict_sources: [],
+    default_template_id: '', description: '纯编辑分组，不参与抽取',
+  },
 ];
 
 export function defaultTemplateGroup(key: string, groups: GraphTemplateGroup[] = GRAPH_TEMPLATE_GROUPS): string {

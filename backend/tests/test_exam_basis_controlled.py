@@ -113,11 +113,19 @@ class ExamBasisDictTest(unittest.TestCase):
 
 class MatcherWiringTest(unittest.TestCase):
     def test_exam_basis_label_mapped(self):
-        from app.services.dict_matcher import DictMatcher
+        import tempfile
+
+        from app.db.database import Database
+        from app.services import dict_bindings
         from app.services.dict_identity import dict_identity_for
 
-        self.assertEqual(DictMatcher.LABEL_TO_CATEGORY["ExamBasis"], "exam_basis")
-        self.assertEqual(DictMatcher.LABEL_TO_CATEGORY["ExamObservation"], "exam_basis")
+        db = Database(Path(tempfile.mkdtemp()) / "bindings.db")
+        # 类 → category 绑定在 dict_bindings 表里（迁移前是代码常量）。
+        self.assertEqual(dict_bindings.binding_for(db, "ExamBasis").category, "exam_basis")
+        self.assertEqual(dict_bindings.binding_for(db, "ExamObservation").category, "exam_basis")
+        # 不挂业务库码：dict_code 为空 → 该 category 的词条不进自动机，
+        # 码由本地 ExamBasisDict 给。
+        self.assertEqual(dict_bindings.binding_for(db, "ExamBasis").dict_code, "")
         # ExamBasis 无业务库字典身份：dict_identity 维持 None（DICT_ID 不写）
         self.assertIsNone(dict_identity_for("ExamBasis"))
 

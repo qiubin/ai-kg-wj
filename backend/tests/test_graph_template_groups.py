@@ -25,9 +25,40 @@ def test_rename_keeps_identity_and_survives_reinitialization(service):
     renamed = service.rename_group('tcm', '中医病证')
     # A fresh table initializer must preserve renamed built-in categories.
     service._create_table()
-    assert renamed == {'id': 'tcm', 'name': '中医病证'}
+    assert renamed['id'] == 'tcm' and renamed['name'] == '中医病证'
+    # 重命名返回完整包配置；重新初始化后保持。
+    assert renamed == service.get_group('tcm')
     assert renamed in service.list_groups()
     assert len(service.list_groups()) == 3
+
+
+def test_pack_config_crud_and_readiness(service):
+    # 种子包自带字典域（疾病 8 源，中医 K_KNOWLEDGE TYPE=24）。
+    disease = service.get_group('disease')
+    assert 'ICD10_DICT' in disease['dict_sources'] and 'exam_basis' in disease['categories']
+    tcm = service.get_group('tcm')
+    assert tcm['dict_sources'] == ['TCM_KNOWLEDGE'] and tcm['categories'] == ['tcm']
+    # 公共组保持纯编辑分组。
+    assert service.get_group('shared')['categories'] == []
+
+    # 更新包配置：默认模板 + 描述；未传 name 不改名。
+    updated = service.update_group('disease', config={
+        'categories': disease['categories'], 'dict_sources': disease['dict_sources'],
+        'default_template_id': 'tpl_biz_Disease', 'description': '疾病域',
+    })
+    assert updated['name'] == '疾病'
+    assert updated['default_template_id'] == 'tpl_biz_Disease'
+
+    # readiness：包内 category 行数（空库 = 0 行 = 未就绪，不报错）。
+    readiness = service.pack_readiness('disease')
+    assert readiness['default_template_id'] == 'tpl_biz_Disease'
+    assert {item['category'] for item in readiness['categories']} == set(disease['categories'])
+    assert all(item['rows'] == 0 and not item['ready'] for item in readiness['categories'])
+    assert all(item['imported'] is False for item in readiness['sources'])
+
+    # 内置包清空字典域被拒（包退化为空壳）。
+    with pytest.raises(ValueError, match='字典'):
+        service.update_group('tcm', config={'categories': [], 'dict_sources': []})
 
 
 def test_duplicates_are_rejected_without_changing_original(service):
@@ -35,7 +66,8 @@ def test_duplicates_are_rejected_without_changing_original(service):
         service.create_group('疾病')
     with pytest.raises(ValueError, match='已存在'):
         service.rename_group('tcm', '疾病')
-    assert {'id': 'tcm', 'name': '中医'} in service.list_groups()
+    kept = next(g for g in service.list_groups() if g['id'] == 'tcm')
+    assert kept['name'] == '中医'
 
 
 @pytest.mark.parametrize('name', ['', '   ', '中' * 41])

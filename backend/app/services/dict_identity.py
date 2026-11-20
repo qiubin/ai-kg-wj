@@ -1,5 +1,14 @@
 """Dictionary identity mapping — local label → business TableNameEnum.
 
+.. deprecated:: 2026-11-20
+   **生产路径已不再引用本模块。** 类 → 字典的绑定统一在
+   :mod:`app.services.dict_bindings`（``dict_bindings`` 表）：抽取期码域和
+   ``kg_nodes.dict_code`` 戳记都从表里取，加类只加一行数据。
+   本模块的 ``DICT_IDENTITIES`` 与表内取值对 ``Disease`` 不一致
+   （这里登记 ``K_DISEASE_DICT``，实际生效的是 ``K_ICD10_DICT``），
+   保留仅为兼容测试与历史引用；同步侧 ``DICT_ID`` 查表仍由
+   ``business_sync_service._DICT_ID_TABLES`` 决定。合并清理时一并处理。
+
 Mirrors com.zoe.cdss.dict.enums.TableNameEnum (zoe-cdss-dict): every graph
 node class maps to the business dictionary that owns it, so synced nodes
 carry dictCode/dictName/dictNo in neo4j_node.PROPERTIES and downstream

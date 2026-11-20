@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from pathlib import Path
 
 from app.api.sys_config import _LLM_KEYS
@@ -84,3 +85,33 @@ def test_resolve_config_prefers_page_over_env() -> None:
 
     # 无 sys_config 时等价于直接读 settings
     assert resolve_config(_Settings(), None, "llm_extract_max_tokens") == 4096
+
+
+def test_ai_assistant_ui_toggle_http_roundtrip() -> None:
+    """AI 助手开关：默认关闭，保存后 GET 立刻反映，且只动白名单键。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.sys_config import get_sys_config_service, router
+    from app.db.database import Database
+    from app.services.sys_config_service import SysConfigService
+
+    with tempfile.TemporaryDirectory() as directory:
+        db = Database(Path(directory) / "ui.db")
+        service = SysConfigService(db)
+        app = FastAPI()
+        app.include_router(router, prefix="/api")
+        app.dependency_overrides[get_sys_config_service] = lambda: service
+        with TestClient(app) as client:
+            before = client.get("/api/sys_configs/ui")
+            assert before.status_code == 200
+            assert before.json()["ai_assistant_enabled"] is False
+
+            saved = client.put("/api/sys_configs/ui", json={"enabled": True})
+            assert saved.status_code == 200
+            assert saved.json() == {"success": True, "ai_assistant_enabled": True}
+            assert client.get("/api/sys_configs/ui").json()["ai_assistant_enabled"] is True
+
+            client.put("/api/sys_configs/ui", json={"enabled": False})
+            assert client.get("/api/sys_configs/ui").json()["ai_assistant_enabled"] is False
+

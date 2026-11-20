@@ -1,6 +1,7 @@
 import {
   AppstoreOutlined,
   DashboardOutlined,
+  HistoryOutlined,
   SettingOutlined,
   DatabaseOutlined,
   NodeIndexOutlined,
@@ -10,7 +11,7 @@ import {
 } from '@ant-design/icons';
 import { Layout, Menu } from 'antd';
 import { Link, Outlet, useLocation } from 'react-router-dom';
-
+import { AiAssistant } from './AiAssistant';
 const { Sider, Content } = Layout;
 
 // 自定义「知识生产」图标（打开的书本 + 生产齿轮），对应 ts_caid_知识生产 设计
@@ -69,13 +70,13 @@ export function AppLayout() {
             { key: 'dashboard', icon: <DashboardOutlined />, label: <Link to="/dashboard">仪表盘</Link> },
             
             { key: 'documents', icon: <CloudUploadOutlined />, label: <Link to="/documents">文档管理</Link> },
-
-            { 
+            {
               key: 'templates', 
               icon: <AppstoreOutlined />, 
               label: '模板管理',
               children: [
-                { key: 'templates/graph', icon: <ShareAltOutlined />, label: <Link to="/templates/graph">图谱模板</Link> }
+                { key: 'templates/graph', icon: <ShareAltOutlined />, label: <Link to="/templates/graph">图谱模板</Link> },
+                { key: 'templates/dict-bindings', icon: <DatabaseOutlined />, label: <Link to="/templates/dict-bindings">字典绑定</Link> }
               ]
             },
 
@@ -87,9 +88,9 @@ export function AppLayout() {
                 { key: 'knowledge-data/graph', icon: <NodeIndexOutlined />, label: <Link to="/knowledge-data/graph">图谱节点实例</Link> }
               ]
             },
-
-            { key: 'rules', icon: <ThunderboltOutlined />, label: <Link to="/rules">规则中心</Link> },
-            { 
+            { key: 'extraction-history', icon: <HistoryOutlined />, label: <Link to="/extraction-history">抽取记录</Link> },
+            /*{ key: 'rules', icon: <ThunderboltOutlined />, label: <Link to="/rules">规则中心</Link> },*/
+            {
               key: 'settings', 
               icon: <SettingOutlined />, 
               label: '系统设置',
@@ -108,6 +109,7 @@ export function AppLayout() {
           <Outlet />
         </Content>
       </Layout>
+      <AiAssistant />
     </Layout>
   );
 }

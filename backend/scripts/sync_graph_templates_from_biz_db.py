@@ -89,7 +89,18 @@ def fetch(host: str, port: str, sid: str, user: str, password: str):
     conn.close()
     return classes, attrs, rels
 
+# management_group 回填口径与前端 graphTemplateGroups.ts 对齐：
+# 同步后模板归属不再漂移（前端推断只作为无该字段时的兜底）。
+_SHARED_CLASSES = {"Alias", "CLINICAL_GUIDELINES", "PopulationStratum", "FILL_INDICATORS"}
+_TCM_CLASSES = {"TcmPrescription"}
 
+
+def _management_group(class_code: str) -> str:
+    if class_code in _SHARED_CLASSES:
+        return "shared"
+    if class_code in _TCM_CLASSES:
+        return "tcm"
+    return "disease"
 def build(classes, attrs, rels) -> tuple[list[tuple[str, str, dict]], dict[str, list[str]]]:
     by_code = {code: cid for cid, (code, *_rest) in classes.items()}
     by_id = {cid: (code, name) for cid, (code, name, *_rest) in classes.items()}
@@ -140,6 +151,7 @@ def build(classes, attrs, rels) -> tuple[list[tuple[str, str, dict]], dict[str, 
                     "properties": properties,
                 }],
                 "relation_templates": relations,
+                "management_group": _management_group(code),
             },
         ))
     return built, dropped

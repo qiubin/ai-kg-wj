@@ -23,7 +23,7 @@ class ExtractRequest(BaseModel):
     doc_ids: list[str] = Field(default_factory=list)
     knowledge_template_id: str | None = None
     graph_template_id: str | None = None
-    knowledge_type: str = "9999"
+    pack_id: str | None = None
 
 
 class ExtractResponse(BaseModel):
@@ -44,7 +44,7 @@ class JobOut(BaseModel):
     doc_ids: list[str] = Field(default_factory=list)
     knowledge_template_id: str | None = None
     graph_template_id: str | None = None
-    knowledge_type: str = "9999"
+    pack_id: str | None = None
     status: str
     message: str | None = None
     progress: int = 0
@@ -167,3 +167,18 @@ class KgRelationshipCreate(BaseModel):
     properties: dict[str, Any] = Field(default_factory=dict)
     status: str = "pending"
 
+
+class AiReviewRequest(BaseModel):
+    doc_id: str
+    node_limit: int = 50
+    rel_limit: int = 50
+
+
+class KgReviewBatchRequest(BaseModel):
+    """批量审核：人审（ids/doc_id）或采纳 AI 建议（only_ai_verdict）。"""
+
+    action: str  # approve | reject
+    doc_id: str | None = None
+    node_ids: list[str] | None = None
+    rel_ids: list[str] | None = None
+    only_ai_verdict: str | None = None  # approve | reject | uncertain

@@ -1,4 +1,5 @@
 import time
+from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends
@@ -23,6 +24,10 @@ def get_sys_config_service() -> SysConfigService:
 
 class SysConfigSave(BaseModel):
     configs: dict[str, str]
+
+class UiConfigSave(BaseModel):
+    """界面偏好开关（布尔值统一存 'true'/'false' 到 sys_configs）。"""
+    enabled: bool
 
 class LLMConnection(BaseModel):
     """页面上的单份通用 LLM 连接配置（可未保存直接用于探测/测试）。"""
@@ -160,6 +165,32 @@ def test_llm_connection(payload: LLMTestRequest):
         "latency_ms": int((time.perf_counter() - started) * 1000),
         "reply": (result.content or "")[:200],
     }
+
+
+# 界面偏好开关：系统设置页控制悬浮球等全局 UI 的显隐。
+# 默认关闭（开关打开才出现）；值以 'true'/'false' 落 sys_configs。
+_UI_BOOL_KEYS = {"ai_assistant_enabled": False}
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    return str(value).strip().lower() in ("true", "1", "yes", "on") if value not in (None, "") else default
+
+
+@router.get("/ui")
+def get_ui_configs(service: SysConfigService = Depends(get_sys_config_service)):
+    """Get UI preference toggles (e.g. AI assistant floating ball)."""
+    all_configs = service.get_all_configs()
+    return {
+        key: _as_bool(all_configs.get(key), default)
+        for key, default in _UI_BOOL_KEYS.items()
+    }
+
+
+@router.put("/ui")
+def save_ui_configs(payload: UiConfigSave, service: SysConfigService = Depends(get_sys_config_service)):
+    """Save the AI assistant visibility toggle. Restricted to the UI whitelist."""
+    service.save_configs_batch({"ai_assistant_enabled": "true" if payload.enabled else "false"})
+    return {"success": True, "ai_assistant_enabled": payload.enabled}
 
 
 @router.get("/database")

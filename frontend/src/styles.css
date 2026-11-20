@@ -334,3 +334,28 @@ body,
 .borderless-table .ant-table-tbody > tr:hover > td {
   background: #f1f5f9 !important;
 }
+
+.table-details-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #0e7490;
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.table-details-trigger:hover {
+  background: #ecfeff;
+}
+
+.table-details-trigger:focus-visible {
+  outline: 2px solid #0e7490;
+  outline-offset: 1px;
+}

@@ -9,22 +9,53 @@ export interface KnowledgeTemplate {
   updated_at: string;
 }
 
-export interface GraphTemplateGroup { id: string; name: string }
+export interface GraphTemplateGroup {
+  id: string;
+  name: string;
+  /** 包生效的字典 category（含本地 exam_basis）；空 = 纯编辑分组 */
+  categories: string[];
+  /** 可从业务库一键导入的字典源枚举名（dict_sources.py 口径） */
+  dict_sources: string[];
+  /** 抽取入口选包时的默认图谱模板；空则要求显式选模板 */
+  default_template_id: string;
+  description: string;
+}
+
+export interface PackReadiness {
+  group_id: string;
+  name: string;
+  categories: { category: string; rows: number; ready: boolean }[];
+  sources: { code: string; label: string; category: string; imported: boolean }[];
+  default_template_id: string;
+}
 
 export async function listTemplateGroups(): Promise<GraphTemplateGroup[]> {
   const { data } = await api.get('/knowledge/template-groups');
   return data;
 }
 
-export async function createTemplateGroup(name: string): Promise<GraphTemplateGroup> {
-  const { data } = await api.post('/knowledge/template-groups', { name });
+export async function createTemplateGroup(
+  name: string,
+  config?: Partial<Pick<GraphTemplateGroup, 'categories' | 'dict_sources' | 'default_template_id' | 'description'>>,
+): Promise<GraphTemplateGroup> {
+  const { data } = await api.post('/knowledge/template-groups', { name, ...config });
   return data;
 }
 
-export async function renameTemplateGroup(id: string, name: string): Promise<GraphTemplateGroup> {
-  const { data } = await api.put(`/knowledge/template-groups/${id}`, { name });
+export async function updateTemplateGroup(
+  id: string,
+  payload: { name?: string } & Partial<Pick<GraphTemplateGroup, 'categories' | 'dict_sources' | 'default_template_id' | 'description'>>,
+): Promise<GraphTemplateGroup> {
+  const { data } = await api.put(`/knowledge/template-groups/${id}`, payload);
   return data;
 }
+
+export async function getTemplateGroupReadiness(groupId: string): Promise<PackReadiness> {
+  const { data } = await api.get(`/knowledge/template-groups/${groupId}/readiness`);
+  return data;
+}
+
+
 
 export interface GeneratedData {
   knowledge_items: any[];
@@ -62,7 +93,9 @@ export async function listKnowledgeTemplates(templateType?: 'knowledge' | 'graph
 export async function extractGraph(payload: {
   doc_id?: string;
   doc_ids?: string[];
-  graph_template_id: string;
+  graph_template_id?: string;
+  /** 知识整包：后端按包默认模板抽取；显式传模板时以模板为准 */
+  pack_id?: string;
 }) {
   const { data } = await api.post('/knowledge/extract', {
     knowledge_type: '9999',
@@ -77,7 +110,7 @@ export interface ExtractJob {
   doc_ids?: string[];
   knowledge_template_id?: string | null;
   graph_template_id?: string | null;
-  knowledge_type?: string;
+  pack_id?: string | null;
   status: 'running' | 'parsing' | 'extracting' | 'success' | 'failed';
   message?: string | null;
   progress?: number;
@@ -88,6 +121,37 @@ export interface ExtractJob {
 export async function listExtractJobs(limit = 20) {
   const { data } = await api.get('/knowledge/extract/jobs', { params: { limit } });
   return data as ExtractJob[];
+}
+
+export async function listExtractionHistory(params: {
+  page: number; page_size: number; doc_id?: string; status?: ExtractJob['status'];
+}, signal?: AbortSignal) {
+  const { data } = await api.get('/knowledge/extract/history', { params, signal });
+  return data as { items: ExtractJob[]; total: number };
+}
+
+interface ExtractionResultItem {
+  id: string;
+  status: string;
+  evidence?: { quote?: string; page_no?: number; mention?: { quote?: string; page_no?: number } } | string[];
+  properties?: Record<string, unknown>;
+}
+
+export interface ExtractionResult {
+  kind: 'snapshot' | 'current';
+  nodes: (ExtractionResultItem & { name: string; label: string })[];
+  relations: (ExtractionResultItem & {
+    start_node_name: string; end_node_name: string; relation_name: string; relation_type: string;
+  })[];
+  standards: (ExtractionResultItem & { disease_name: string; item_name: string; judgment_text: string; evidence_text?: string; source_name?: string })[];
+  rules: (ExtractionResultItem & { disease_name: string; condition_text: string; evidence_texts: string[] })[];
+}
+
+export async function getExtractionResult(jobId: string, docId: string, signal?: AbortSignal) {
+  const { data } = await api.get(`/knowledge/extract/jobs/${encodeURIComponent(jobId)}/results`, {
+    params: { doc_id: docId }, signal,
+  });
+  return data as ExtractionResult;
 }
 
 export async function getGeneratedKnowledge(pageSize = 2000) {
@@ -411,6 +475,31 @@ export interface BasisStandard {
   updated_at: string;
 }
 
+export interface DiseaseKnowledge {
+  disease_code: string;
+  disease_nodes: { id: string; name: string; doc_id: string | null }[];
+  related: {
+    id: string;
+    doc_id: string | null;
+    disease_name: string;
+    direction: 'outbound' | 'inbound';
+    relation_type: string;
+    relation_name: string;
+    node_id: string;
+    node_name: string;
+    node_doc_id: string | null;
+    node_label: string;
+    evidence: { quote?: string; page_no?: number; chunk_index?: number; section_title?: string };
+  }[];
+  standards: BasisStandard[];
+  rules: GeneratedRule[];
+}
+
+export async function getDiseaseKnowledge(nodeId: string, signal?: AbortSignal) {
+  const { data } = await api.get('/knowledge/kg/nodes/' + encodeURIComponent(nodeId) + '/disease-knowledge', { signal });
+  return data as DiseaseKnowledge;
+}
+
 export async function generateBasisStandards(docId?: string) {
   const { data } = await api.post('/knowledge/basis-standards/generate', docId ? { doc_id: docId } : {});
   return data as Record<string, number>;
@@ -484,4 +573,171 @@ export async function syncStandardsToBusiness(payload: {
 }) {
   const { data } = await api.post('/knowledge/sync-business/standards', payload);
   return data as RuleSyncResult;
+}
+
+// ── AI 预审与批量审核 ──
+
+export interface NodeReviewSource {
+  field: string;
+  quote: string;
+  chunk_index: number;
+  page_no?: number | null;
+  section_title?: string | null;
+}
+
+export interface NodeReviewReport {
+  assessment: 'needs_revision' | 'insufficient_evidence' | 'no_obvious_issue';
+  summary: string;
+  findings: { area: string; problem: string; evidence: string; suggestion: string }[];
+  missing_information: string[];
+  sources: NodeReviewSource[];
+  lookup?: {
+    scope: 'disease' | 'node';
+    terms: string[];
+    candidates: (NodeReviewSource & {
+      source_id: string;
+      matched_term: string;
+      supported_fields: string[];
+      supporting_quote: string;
+      note: string;
+      status: 'supported' | 'insufficient' | 'unassessed';
+    })[];
+  };
+}
+
+export async function aiReviewNode(nodeId: string, signal?: AbortSignal): Promise<NodeReviewReport> {
+  const { data } = await api.post(`/knowledge/kg/nodes/${encodeURIComponent(nodeId)}/ai-review`, null, { signal });
+  return data;
+}
+
+export interface AiVerdictRow {
+  id: string;
+  doc_id?: string;
+  label?: string;
+  name?: string;
+  relation_type?: string;
+  start_node_name?: string;
+  end_node_name?: string;
+  properties_json?: string;
+  status: string;
+  dict_term_code?: string | null;
+  ai_verdict?: string | null;
+  ai_reason?: string | null;
+  ai_confidence?: number | null;
+  ai_reviewed_at?: string | null;
+}
+
+export async function listKgPending(docId?: string): Promise<{ nodes: AiVerdictRow[]; relationships: AiVerdictRow[] }> {
+  const { data } = await api.get('/knowledge/kg/pending', { params: docId ? { doc_id: docId } : {} });
+  return data;
+}
+
+export async function aiReviewPending(docId: string): Promise<{
+  pending_nodes: number;
+  pending_relationships: number;
+  reviewed_nodes: number;
+  reviewed_relationships: number;
+}> {
+  const { data } = await api.post('/knowledge/ai-review', { doc_id: docId });
+  return data;
+}
+
+export async function kgReviewBatch(payload: {
+  action: 'approve' | 'reject';
+  doc_id?: string;
+  node_ids?: string[];
+  rel_ids?: string[];
+  only_ai_verdict?: 'approve' | 'reject' | 'uncertain';
+}): Promise<{ nodes: number; relationships: number }> {
+  const { data } = await api.post('/knowledge/kg/review-batch', payload);
+  return data;
+}
+
+export interface PackStats {
+  group_id: string;
+  templates: number;
+  nodes: number;
+  relationships: number;
+  dict_terms: number;
+}
+
+export async function getTemplateGroupStats(groupId: string): Promise<PackStats> {
+  const { data } = await api.get(`/knowledge/template-groups/${groupId}/stats`);
+  return data;
+}
+
+export async function deleteTemplateGroup(groupId: string): Promise<{ deleted: string }> {
+  const { data } = await api.delete(`/knowledge/template-groups/${groupId}`);
+  return data;
+}
+
+// ── 字典绑定（类 → 字典）──────────────────────────────────────────────
+// 表驱动配置：加一个类只加一行数据。没绑定的类 = 不挂码（设计如此）。
+
+export interface DictIdentity {
+  dict_code: string;
+  dict_table: string;
+  dict_name: string;
+  dict_seq: string;
+}
+
+export interface DictBindingRow {
+  class_code: string;
+  class_name: string;
+  category: string;
+  dict_code: string;
+  dict_table: string;
+  dict_name: string;
+  dict_seq: string;
+  source: 'builtin' | 'user';
+  enabled: boolean;
+  /** dict_code 非空 = 该类词条参与 AC 匹配 */
+  matchable: boolean;
+  terms: number;
+  /** 图谱元模型里有没有这个类（false = 历史别名） */
+  in_graph: boolean;
+}
+
+export interface DictBindingCategory {
+  category: string;
+  dict_code: string;
+  dict_name: string;
+  dict_table: string;
+  dict_seq: string;
+  terms: number;
+  classes: string[];
+  matchable: boolean;
+}
+
+export interface DictBindingsPayload {
+  bindings: DictBindingRow[];
+  categories: DictBindingCategory[];
+  unbound: { class_code: string; class_name: string }[];
+  options: { categories: string[]; identities: DictIdentity[] };
+  stats: {
+    graph_classes: number;
+    bound_classes: number;
+    alias_rows: number;
+    matchable_classes: number;
+    unbound_classes: number;
+    terms: number;
+  };
+}
+
+export async function listDictBindings(): Promise<DictBindingsPayload> {
+  const { data } = await api.get('/knowledge/dict-bindings');
+  return data;
+}
+
+export async function saveDictBinding(
+  classCode: string,
+  payload: { category: string } & Partial<DictIdentity> & { enabled?: boolean },
+): Promise<DictBindingRow & { affected_siblings: number }> {
+  const { data } = await api.put(`/knowledge/dict-bindings/${encodeURIComponent(classCode)}`, payload);
+  return data;
+}
+
+export async function deleteDictBinding(classCode: string): Promise<{ deleted: string }> {
+  const { data } = await api.delete(`/knowledge/dict-bindings/${encodeURIComponent(classCode)}`);
+  return data;
 }

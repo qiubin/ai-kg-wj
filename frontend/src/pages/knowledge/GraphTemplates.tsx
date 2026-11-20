@@ -1,11 +1,15 @@
-import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
-import { Button, Col, Empty, Input, InputNumber, Row, Space, Typography, message, Modal, Form, Select, Tree, Collapse, Divider } from 'antd';
+import { PlusOutlined, EditOutlined, DeleteOutlined, EyeOutlined, ArrowLeftOutlined } from '@ant-design/icons';
+import { Button, Col, Empty, Input, InputNumber, Row, Space, Typography, message, Modal, Form, Select, Collapse, Divider, Table, Tag } from 'antd';
 import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { listKnowledgeTemplates, saveKnowledgeTemplate, updateKnowledgeTemplate, deleteKnowledgeTemplate, listTemplateGroups, createTemplateGroup, renameTemplateGroup, type GraphTemplateGroup } from '../../api/knowledge';
+import { listKnowledgeTemplates, saveKnowledgeTemplate, updateKnowledgeTemplate, deleteKnowledgeTemplate, listTemplateGroups, createTemplateGroup, updateTemplateGroup, type GraphTemplateGroup } from '../../api/knowledge';
+import { ModelList } from './ModelList';
+import { PackList } from './PackList';
+import { DICT_SOURCES } from '../settings/DictManager';
 import { getPromptConfigs } from '../../api/prompts';
 import { defaultTemplateGroup, graphTemplateGroup, GRAPH_TEMPLATE_GROUPS } from '../../utils/graphTemplateGroups';
 import { readRelationProperties, type RelationPropertyDefinition } from '../../utils/graphRelationProperties';
+import { tableDetailColumn } from '../../components/TableDetails';
 
 interface PropertyItem {
   name: string;
@@ -296,6 +300,8 @@ function RelationPropertyEditor() {
 export function GraphTemplates() {
   const [templates, setTemplates] = useState<any[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState<any>(null);
+  // 模板结构默认列表维护，echarts 降为可选预览（复杂模板力导向图不可读）。
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [selectedGroup, setSelectedGroup] = useState('disease');
   const [groups, setGroups] = useState<GraphTemplateGroup[]>(GRAPH_TEMPLATE_GROUPS);
   const groupOptions = groups.map(group => ({ value: group.id, label: group.name }));
@@ -380,15 +386,9 @@ export function GraphTemplates() {
       const [data, groupList] = await Promise.all([listKnowledgeTemplates('graph'), listTemplateGroups()]);
       setGroups(groupList);
       setTemplates(data);
-      if (data.length > 0) {
-        // 默认选中「排序」后的第一个分类，避免选中的模板落在列表可视区外。
-        const ordered = sortTemplates(data);
-        const targetId = selectId || selectedTemplate?.id;
-        const target = targetId ? data.find(t => t.id === targetId)
-          : ordered.find(t => toPageModel(t.payload || {}).code === 'Disease') || ordered[0];
-        setSelectedTemplate(target || ordered[0]);
-        const group = graphTemplateGroup(target || ordered[0], groupList);
-        setExpandedKeys(keys => [...new Set([...keys, 'graph_templates', group])]);
+      if (selectId) {
+        // 编辑保存后回选该模型；初始加载停在列表态（模型扁平列表为主页）。
+        setSelectedTemplate(data.find(t => t.id === selectId) || null);
       } else {
         setSelectedTemplate(null);
       }
@@ -416,34 +416,57 @@ export function GraphTemplates() {
   const activeGroupId = selectedTemplate ? templateGroup(selectedTemplate) : selectedGroup;
   const activeGroup = groups.find(group => group.id === activeGroupId);
 
-  const openGroupModal = (mode: 'add' | 'edit') => {
-    groupForm.setFieldsValue({ name: mode === 'edit' ? activeGroup?.name : '' });
+  // 编辑对象显式传入（外层列表行操作），不再依赖 activeGroup。
+  const [editingGroupId, setEditingGroupId] = useState('');
+  const openGroupModal = (mode: 'add' | 'edit', groupId?: string) => {
+    const target = groups.find(g => g.id === groupId);
+    setEditingGroupId(groupId || '');
+    groupForm.setFieldsValue({
+      name: mode === 'edit' ? target?.name : '',
+      description: mode === 'edit' ? target?.description : '',
+      dict_sources: mode === 'edit' ? target?.dict_sources : [],
+    });
     setGroupModalMode(mode);
+  };
+
+  /** 选中源 → category 并集；编辑时保留源外本地域（exam_basis）。 */
+  const deriveCategories = (sources: string[], previous: string[]): string[] => {
+    const fromSources = new Set(DICT_SOURCES.filter(d => sources.includes(d.code)).map(d => d.category));
+    const preserved = previous.filter(c => !DICT_SOURCES.some(d => d.category === c));
+    return [...new Set([...fromSources, ...preserved])];
   };
 
   const handleGroupSave = async () => {
     try {
-      const { name } = await groupForm.validateFields();
+      const values = await groupForm.validateFields();
       setGroupSaving(true);
-      const saved = groupModalMode === 'edit' && activeGroup
-        ? await renameTemplateGroup(activeGroup.id, name.trim())
-        : await createTemplateGroup(name.trim());
-      setGroups(previous => groupModalMode === 'edit'
-        ? previous.map(group => group.id === saved.id ? saved : group)
-        : [...previous, saved]);
-      setSelectedTemplate(null);
-      setSelectedGroup(saved.id);
-      setExpandedKeys(keys => [...new Set([...keys, 'graph_templates', saved.id])]);
-      setQueryName('');
+      if (groupModalMode === 'edit' && editingGroupId) {
+        const current = groups.find(g => g.id === editingGroupId);
+        const saved = await updateTemplateGroup(editingGroupId, {
+          name: String(values.name).trim(),
+          categories: deriveCategories(values.dict_sources || [], current?.categories || []),
+          dict_sources: values.dict_sources || [],
+          default_template_id: current?.default_template_id || '',
+          description: String(values.description || '').trim(),
+        });
+        setGroups(previous => previous.map(g => (g.id === saved.id ? saved : g)));
+        message.success('知识模板已修改');
+      } else {
+        const saved = await createTemplateGroup(String(values.name).trim(), {
+          dict_sources: values.dict_sources || [],
+          categories: deriveCategories(values.dict_sources || [], []),
+          description: String(values.description || '').trim(),
+        });
+        setGroups(previous => [...previous, saved]);
+        message.success('知识模板已新增，请进入「图谱模型」新建或调整模型');
+      }
       setGroupModalMode(null);
-      message.success(groupModalMode === 'edit' ? '分类已修改' : '分类已新增');
     } catch (error: any) {
-      if (!error?.errorFields) message.error(error?.response?.data?.detail || '分类保存失败，请重试');
+      if (!error?.errorFields) message.error(error?.response?.data?.detail || '保存失败，请重试');
     } finally {
       setGroupSaving(false);
     }
   };
-
   const openBasicAdd = () => {
     setBasicMode('add');
     basicForm.resetFields();
@@ -989,119 +1012,61 @@ export function GraphTemplates() {
       observer.disconnect();
       chart?.dispose();
     };
-  }, [selectedTemplate, pageModel]);
+  }, [selectedTemplate, pageModel, previewOpen]);
 
-  // 分组仅用于管理展示，模型定义仍由全库共享，关联类型不复制。
-  const [queryName, setQueryName] = useState('');
-  const orderedTemplates = useMemo(() => sortTemplates(templates), [templates]);
-  const search = queryName.trim().toLowerCase();
-  const categoryNodes = groups.map(group => {
-    const matched = orderedTemplates.filter(t => templateGroup(t) === group.id &&
-      (!search || `${group.name} ${t.name} ${toPageModel(t.payload || {}).code}`.toLowerCase().includes(search)));
-    return {
-      title: `${group.name}（${matched.length}）`, key: group.id,
-      children: matched.map(t => ({ title: stripModelSuffix(t.name), key: t.id, isLeaf: true })),
-    };
-  }).filter(group => !search || group.children.length > 0 ||
-    groups.find(definition => definition.id === group.key)?.name.includes(queryName.trim()));
-  const treeData = [{
-    title: <span style={{ fontWeight: 600 }}>图谱模板</span>, key: 'graph_templates',
-    children: categoryNodes,
-  }];
+  // ── 三态视图：知识模板列表 → 该模板的图谱模型列表 → 模型结构详情 ──
+  const [activeTypeId, setActiveTypeId] = useState('');
+  const [savingDefault, setSavingDefault] = useState(false);
 
-  // 按「排序」后选中项可能落在可视区外，切换/搜索后滚动到可见位置。
-  useEffect(() => {
-    const node =
-      document.querySelector('.sidebar-tree .ant-tree-treenode-selected') ||
-      document.querySelector('.sidebar-tree .ant-tree-node-selected');
-    node?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [selectedTemplate, queryName]);
+  const handleSetDefault = async (template: any) => {
+    const typeId = templateGroup(template);
+    const group = groups.find(g => g.id === typeId);
+    if (!group) { message.error('模型类型未知，无法设置默认'); return; }
+    setSavingDefault(true);
+    try {
+      const saved = await updateTemplateGroup(typeId, {
+        categories: group.categories,
+        dict_sources: group.dict_sources,
+        default_template_id: template.id,
+        description: group.description,
+      });
+      setGroups(prev => prev.map(g => (g.id === saved.id ? saved : g)));
+      message.success(`「${stripModelSuffix(template.name)}」已设为该类型的默认抽取模型`);
+    } catch {
+      message.error('设置默认失败');
+    } finally {
+      setSavingDefault(false);
+    }
+  };
 
-  const rootSelected = !selectedTemplate && selectedGroup === 'graph_templates';
-  const selectedGroupName = rootSelected ? '图谱模板'
-    : groups.find(group => group.id === selectedGroup)?.name || '疾病';
-  const handleAdd = () => rootSelected ? openGroupModal('add') : openBasicAdd();
-  const handleEdit = () => selectedTemplate ? openBasicEdit() : openGroupModal('edit');
 
-  return (
-    <Row gutter={0} style={{ height: 'calc(100vh - 120px)', margin: 0, background: '#f5f5f5', overflow: 'hidden' }}>
-      <Col span={5} style={{ height: '100%', background: '#fff', borderRight: '1px solid #e8e8e8', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-        <div style={{ padding: '16px', borderBottom: '1px solid #f0f0f0', background: '#ffffff' }}>
-          <Input 
-            prefix={<PlusOutlined style={{ display: 'none' }} />} // Just a placeholder trick to use prefix later if needed
-            value={queryName} 
-            onChange={e => setQueryName(e.target.value)} 
-            placeholder="搜索图谱模板..." 
-            allowClear
-            style={{ borderRadius: 6 }}
-          />
-        </div>
-        <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '12px 8px' }}>
-          {!loading ? (
-            <Tree
-              className="sidebar-tree"
-              blockNode
-              treeData={treeData}
-              expandedKeys={search ? ['graph_templates', ...groups.map(group => group.id)] : expandedKeys}
-              onExpand={keys => setExpandedKeys(keys.map(String))}
-              selectedKeys={selectedTemplate ? [selectedTemplate.id] : [selectedGroup]}
-              onSelect={(selectedKeys) => {
-                if (selectedKeys.length > 0) {
-                  const t = templates.find(x => x.id === selectedKeys[0]);
-                    if (t) {
-                      setSelectedTemplate(t);
-                    } else {
-                      setSelectedTemplate(null);
-                      setSelectedGroup(String(selectedKeys[0]));
-                    }
-                  }
-                }}
-                style={{ fontSize: 14 }}
-              />
-            ) : (
-              <div style={{ textAlign: 'center', color: '#999', marginTop: 50 }}>加载中...</div>
-            )}
-          </div>
-        <div style={{ padding: '12px', borderTop: '1px solid #f0f0f0', display: 'flex', justifyContent: 'center', background: '#ffffff' }}>
-          <Space wrap>
-            <Button type="primary" size="small" icon={<PlusOutlined />} onClick={handleAdd}>新增</Button>
-            <Button size="small" icon={<EditOutlined />} onClick={handleEdit} disabled={!selectedTemplate && !activeGroup}>修改</Button>
-            <Button danger size="small" type="text" icon={<DeleteOutlined />} onClick={handleDeleteTemplate} disabled={!selectedTemplate}>删除</Button>
-          </Space>
-        </div>
-      </Col>
-      
-      <Col span={19} style={{ height: '100%', display: 'flex', flexDirection: 'column', padding: '16px' }}>
-        <div style={{ background: '#fff', flex: 1, borderRadius: '8px', boxShadow: '0 2px 8px rgba(0,0,0,0.05)', position: 'relative' }}>
-          {!selectedTemplate ? (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: '#999' }}>
-              <Empty description={<><Typography.Text strong>{selectedGroupName}</Typography.Text><br />{rootSelected
-                ? '点击「新增」建立分类。'
-                : '点击「新增」添加模型，点击「修改」更改当前分类名称。'}</>} />
-            </div>
-          ) : (
-            <>
-              <div style={{ position: 'absolute', top: 16, left: 16, zIndex: 10 }}>
-                <Button icon={<EditOutlined />} onClick={openFullNodeEditor}>编辑节点与关系</Button>
-              </div>
-              <div ref={chartRef} style={{ position: 'absolute', inset: 0 }}></div>
-            </>
-          )}
-        </div>
-      </Col>
-
-      <Modal title={groupModalMode === 'edit' ? '修改分类' : '新增分类'} open={groupModalMode !== null}
+  // 编辑弹窗集合：列表态与详情态共用（提前 return 前定义为变量）。
+  const modals = (
+    <>
+      <Modal title={groupModalMode === 'edit' ? '修改知识模板' : '新增知识模板'} open={groupModalMode !== null}
         onOk={handleGroupSave} onCancel={() => setGroupModalMode(null)} confirmLoading={groupSaving}
         okText="保存" cancelText="取消">
         <Form form={groupForm} layout="vertical">
-          <Form.Item name="name" label="分类名称" rules={[{ required: true, whitespace: true, message: '请输入分类名称' }, { max: 40, message: '最多 40 个字符' }]}>
-            <Input maxLength={40} placeholder="如：中医、疾病、康复" />
+          <Form.Item name="name" label="名称" rules={[{ required: true, whitespace: true, message: '请输入名称' }, { max: 40, message: '最多 40 个字符' }]}>
+            <Input maxLength={40} placeholder="如：疾病、中医、康复" />
+          </Form.Item>
+          <Form.Item name="dict_sources" label="字典知识数据源（决定抽取挂码的字典域）">
+            <Select
+              mode="multiple"
+              options={DICT_SOURCES.map(d => ({ value: d.code, label: d.label }))}
+              placeholder="选择该知识模板绑定的业务库字典源"
+              allowClear
+              optionFilterProp="label"
+            />
+          </Form.Item>
+          <Form.Item name="description" label="说明">
+            <Input maxLength={200} placeholder="可选" />
           </Form.Item>
         </Form>
       </Modal>
 
-      {/* Basic Edit Modal (Left Sidebar Add/Edit) */}
-      <Modal 
+      {/* Basic Edit Modal */}
+      <Modal
         title={basicMode === 'add' ? "新增实体模型基本信息" : "修改实体模型基本信息"} 
         open={isBasicModalOpen} 
         onOk={handleBasicOk} 
@@ -1479,6 +1444,127 @@ export function GraphTemplates() {
           allowClear
         />
       </Modal>
-    </Row>
+    </>
+  );
+
+  if (!selectedTemplate && !activeTypeId) {
+    return (
+      <div style={{ background: '#fff', margin: -16, padding: 16, minHeight: '100vh' }}>
+        <PackList
+          groups={groups}
+          templates={templates}
+          loading={loading}
+          onChanged={fetchTemplates}
+          onManage={(typeId) => setActiveTypeId(typeId)}
+          onAdd={() => openGroupModal('add')}
+          onEdit={(typeId) => openGroupModal('edit', typeId)}
+        />
+        {modals}
+      </div>
+    );
+  }
+
+  if (!selectedTemplate) {
+    const packType = groups.find(g => g.id === activeTypeId);
+    const packTemplates = templates.filter(t => templateGroup(t) === activeTypeId || t.payload.management_group === activeTypeId);
+    return (
+      <div style={{ background: '#fff', margin: -16, padding: 16, minHeight: '100vh' }}>
+        <ModelList
+          packName={packType?.name || ''}
+          onBack={() => setActiveTypeId('')}
+          templates={templates}
+          groups={groups}
+          savingDefault={savingDefault}
+          onOpen={(t) => setSelectedTemplate(t)}
+          onAdd={openBasicAdd}
+          onEdit={(t) => { setSelectedTemplate(t); openBasicEdit(); }}
+          onDelete={(t) => { setSelectedTemplate(t); handleDeleteTemplate(); }}
+          onSetDefault={handleSetDefault}
+        />
+        {modals}
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ background: '#fff', margin: -16, padding: 16, minHeight: '100vh' }}>
+      <div style={{ background: '#fff', borderRadius: 8, boxShadow: '0 2px 8px rgba(0,0,0,0.05)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <div style={{ padding: '12px 16px', borderBottom: '1px solid #f0f0f0' }}>
+          <Space>
+            <Button size="small" icon={<ArrowLeftOutlined />} onClick={() => setSelectedTemplate(null)}>返回模型列表</Button>
+            <Typography.Text type="secondary">
+              图谱知识模板 / {templateGroup(selectedTemplate) === 'tcm' ? '中医' : templateGroup(selectedTemplate) === 'shared' ? '公共' : '疾病'}
+            </Typography.Text>
+          </Space>
+        </div>
+        <div>
+          <div style={{ padding: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <Space>
+                <Typography.Title level={5} style={{ margin: 0 }}>{stripModelSuffix(selectedTemplate.name)}</Typography.Title>
+                <Tag bordered={false} color="blue">{pageModel?.code}</Tag>
+                <Typography.Text type="secondary">{pageModel?.parentName || '根类'}</Typography.Text>
+              </Space>
+              <Space>
+                <Button icon={<EyeOutlined />} onClick={() => setPreviewOpen(v => !v)}>
+                  {previewOpen ? '收起图形' : '图形预览'}
+                </Button>
+                <Button icon={<EditOutlined />} onClick={openFullNodeEditor}>编辑模型与关系</Button>
+              </Space>
+            </div>
+              {previewOpen && (
+                <div ref={chartRef} style={{ height: 380, background: '#fafafa', borderRadius: 8, marginBottom: 16 }} />
+              )}
+              <Typography.Text strong>节点类</Typography.Text>
+              <Table
+                size="small" rowKey="code" style={{ margin: '8px 0 16px' }} pagination={false}
+                columns={[
+                  { title: '类编码', dataIndex: 'code', width: 160 },
+                  { title: '类名', dataIndex: 'name' },
+                  { title: '属性数', width: 80, render: (_: unknown, r: PageModel) => r.properties.length },
+                  { title: '上级类', dataIndex: 'parentName', width: 140, render: (v: string) => v || '—' },
+                  tableDetailColumn<PageModel>({
+                    label: '属性',
+                    title: row => '节点类属性 · ' + row.name,
+                    available: row => row.properties.length > 0,
+                    content: row => (
+                      <Space wrap size={[8, 4]}>
+                        {row.properties.map(p => (
+                          <Tag key={p.code} bordered={false}>{p.name}（{p.code}）</Tag>
+                        ))}
+                      </Space>
+                    ),
+                  }),
+                ]}
+                dataSource={pageModel ? [pageModel] : []}
+              />
+              <Typography.Text strong>关系（起点均为本类）</Typography.Text>
+              <Table
+                size="small" rowKey="code" style={{ marginTop: 8 }} pagination={{ pageSize: 10, showSizeChanger: false }}
+                columns={[
+                  { title: '关系名', dataIndex: 'name' },
+                  { title: '编码', dataIndex: 'code', width: 200 },
+                  { title: '目标类', dataIndex: 'targetClassCode', width: 160 },
+                  { title: '关系属性', width: 90, render: (_: unknown, r: PropertyItem) => r.rel_properties?.length || '—' },
+                  tableDetailColumn<PropertyItem>({
+                    label: '属性',
+                    title: row => '关系属性 · ' + row.name,
+                    available: row => Boolean(row.rel_properties?.length),
+                    content: row => (
+                      <Space wrap size={[8, 4]}>
+                        {row.rel_properties?.map((p, i) => (
+                          <Tag key={i} bordered={false}>{p.name}（{p.code}）</Tag>
+                        ))}
+                      </Space>
+                    ),
+                  }),
+                ]}
+                dataSource={(pageModel?.relations || []).map(r => ({ ...r, key: r.code }))}
+              />
+            </div>
+          </div>
+        </div>
+        {modals}
+      </div>
   );
 }

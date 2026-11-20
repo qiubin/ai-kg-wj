@@ -20,16 +20,12 @@ import unicodedata
 from collections import defaultdict
 from typing import Any, Iterable
 
-# 业务 DICT_TYPE → 本地镜像 category（与 app/api/dict.py 的 ORACLE_DICT_SOURCES 一致）
+# 业务 DICT_TYPE → 本地镜像 category：单一权威在 app/services/dict_sources.py
+from app.services.dict_sources import DICT_TABLE_SOURCES, KNOWLEDGE_TABLE_SOURCES
+
 DICT_TYPE_TO_CATEGORY: dict[str, str] = {
-    "ICD10_DICT": "disease",
-    "KNOWLEDGE_SYMPTOM": "symptom",
-    "KNOWLEDGE_DRUG": "drug",
-    "KNOWLEDGE_EXAM": "exam",
-    "KNOWLEDGE_LAB_ITEM": "lab",
-    "KNOWLEDGE_LAB_SUBITEM": "lab_subitem",
-    "KNOWLEDGE_OPERATION": "procedure",
-    "KNOWLEDGE_TREATMENT": "treatment",
+    code: source.category
+    for code, source in {**DICT_TABLE_SOURCES, **KNOWLEDGE_TABLE_SOURCES}.items()
 }
 
 # 同义词分隔：业务侧中英文逗号、顿号、分号、竖线、换行都在用。

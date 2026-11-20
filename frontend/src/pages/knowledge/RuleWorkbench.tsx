@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   ApartmentOutlined,
   CheckCircleFilled,
@@ -148,6 +149,10 @@ interface WireItem {
 }
 
 export default function RuleWorkbench() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const linkedCode = searchParams.get('disease_code');
+  const linkedDisease = searchParams.get('disease');
+  const linkedTab = searchParams.get('tab');
   const [loading, setLoading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -191,18 +196,20 @@ export default function RuleWorkbench() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [rulePage, stdPage] = await Promise.all([
+      const [rulePage, stdPage, linkedRules, linkedStandards] = await Promise.all([
         listGeneratedRules({ page: 1, page_size: 500 }),
         listBasisStandards({ page: 1, page_size: 1000 }),
+        linkedCode ? listGeneratedRules({ disease_code: linkedCode, page_size: 500 }) : null,
+        linkedCode ? listBasisStandards({ disease_code: linkedCode, page_size: 1000 }) : null,
       ]);
-      setRules(rulePage.items || []);
-      setStandards(stdPage.items || []);
+      setRules([...new Map([...rulePage.items, ...(linkedRules?.items || [])].map(item => [item.id, item])).values()]);
+      setStandards([...new Map([...stdPage.items, ...(linkedStandards?.items || [])].map(item => [item.id, item])).values()]);
     } catch (e) {
       message.error('加载数据失败：' + errDetail(e));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [linkedCode]);
 
   useEffect(() => {
     void loadAll();
@@ -257,15 +264,23 @@ export default function RuleWorkbench() {
     setActiveTab(bucket.rules.length > 0 ? 'rules' : 'standards');
   }, []);
 
+  const linkedBucket = linkedCode || linkedDisease
+    ? diseaseBuckets.find(b => linkedCode
+      ? b.diseaseCode === linkedCode
+      : b.diseaseCode === linkedDisease || b.diseaseName === linkedDisease)
+    : undefined;
   useEffect(() => {
-    if (diseaseBuckets.length === 0) {
+    if (linkedCode || linkedDisease) {
+      setSelectedDiseaseCode(linkedBucket?.diseaseCode || '');
+      setActiveTab(linkedTab === 'standards' || linkedTab === 'rules'
+        ? linkedTab
+        : linkedBucket?.rules.length ? 'rules' : 'standards');
+    } else if (diseaseBuckets.length === 0) {
       setSelectedDiseaseCode('');
-      return;
-    }
-    if (!selectedDiseaseCode || !diseaseBuckets.some((b) => b.diseaseCode === selectedDiseaseCode)) {
+    } else if (!diseaseBuckets.some(b => b.diseaseCode === selectedDiseaseCode)) {
       selectDisease(diseaseBuckets[0]);
     }
-  }, [diseaseBuckets, selectedDiseaseCode, selectDisease]);
+  }, [diseaseBuckets, linkedBucket, linkedCode, linkedDisease, linkedTab, selectedDiseaseCode, selectDisease]);
 
   const currentDisease = useMemo(
     () => diseaseBuckets.find((b) => b.diseaseCode === selectedDiseaseCode) || null,
@@ -784,7 +799,16 @@ export default function RuleWorkbench() {
                   return (
                     <div
                       key={b.diseaseCode}
-                      onClick={() => selectDisease(b)}
+                      onClick={() => {
+                        if (linkedCode || linkedDisease) {
+                          const params = new URLSearchParams(searchParams);
+                          params.delete('disease_code');
+                          params.delete('disease');
+                          params.delete('tab');
+                          setSearchParams(params, { replace: true });
+                        }
+                        selectDisease(b);
+                      }}
                       style={{
                         padding: '10px 12px',
                         borderRadius: 6,
@@ -847,10 +871,14 @@ export default function RuleWorkbench() {
       >
         {!currentDisease ? (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <Empty description="文档在「文档管理」完成图谱抽取后，会自动生成疾病诊断规则供您审核">
-              <Button type="primary" loading={generating} onClick={() => void handleRegenerate()}>
-                根据已抽取图谱生成规则
-              </Button>
+            <Empty description={linkedCode || linkedDisease
+              ? loading ? '正在加载该病种的规则和标准' : '该病种暂无规则或标准'
+              : '文档在「文档管理」完成图谱抽取后，会自动生成疾病诊断规则供您审核'}>
+              {!linkedCode && !linkedDisease && (
+                <Button type="primary" loading={generating} onClick={() => void handleRegenerate()}>
+                  根据已抽取图谱生成规则
+                </Button>
+              )}
             </Empty>
           </div>
         ) : (

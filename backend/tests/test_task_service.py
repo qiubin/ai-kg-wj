@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+import pytest
 
 from app.core.config import Settings
 from app.db.database import Database, utc_now
@@ -15,6 +16,7 @@ from app.services.task_service import (
     TaskService,
     classify_error,
 )
+from app.services.knowledge_center_service import KnowledgeCenterService
 
 
 def make_settings(root: Path) -> Settings:
@@ -76,6 +78,48 @@ class FakeKnowledgeCenter:
             return self.result
         finally:
             self.active_calls -= 1
+
+
+def test_extraction_history_filters_batch_documents_and_preserves_saved_results(tmp_path):
+    settings = make_settings(tmp_path)
+    db = Database(settings.sqlite_path)
+    knowledge = KnowledgeCenterService(db, settings)
+    service = TaskService(db, settings, FakeDocumentService(), knowledge)
+    with db.connect() as conn:
+        conn.executemany(
+            "INSERT INTO documents(id, filename, title, status, file_path, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'parsed', '', '2026-01-01', '2026-01-01')",
+            [("doc-a", "a.pdf", "A"), ("doc-b", "b.pdf", "B")],
+        )
+        conn.executemany(
+            "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("old", "doc-b", "[]", "success", "2026-01-01", "2026-01-01"),
+                ("batch", "doc-a", '["doc-a","doc-b"]', "extracting", "2026-01-02", "2026-01-02"),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO kg_nodes(id, doc_id, name, label, properties_json, created_at, updated_at) "
+            "VALUES ('node-b', 'doc-b', 'Original', 'Disease', '{}', '2026-01-01', '2026-01-01')"
+        )
+
+    service._set_status("batch", "success", "完成", 100, result_docs=["doc-b"])
+    with db.connect() as conn:
+        conn.execute("UPDATE kg_nodes SET name = 'Edited' WHERE id = 'node-b'")
+    history = service.list_history(1, 1, "doc-b", "success")
+    assert history["total"] == 2
+    assert [job["id"] for job in history["items"]] == ["batch"]
+    assert service.list_history(2, 1, "doc-b", "success")["items"][0]["doc_ids"] == ["doc-b"]
+
+    snapshot = service.get_document_result("batch", "doc-b")
+    assert snapshot["kind"] == "snapshot"
+    assert snapshot["nodes"][0]["name"] == "Original"
+    current = service.get_document_result("old", "doc-b")
+    assert current["kind"] == "current"
+    assert current["nodes"][0]["name"] == "Edited"
+    with pytest.raises(KeyError):
+        service.get_document_result("batch", "doc-a")
 
 
 class TaskServiceTest(unittest.IsolatedAsyncioTestCase):

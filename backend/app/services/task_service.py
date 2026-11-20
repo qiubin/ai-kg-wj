@@ -24,6 +24,7 @@ from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.clients.llm_client import LLMClient
 from app.services.document_service import DocumentService
+from app.services.extraction_results import document_extraction_results
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.rule_generation_service import RuleGenerationService
 from app.services.sys_config_service import SysConfigService
@@ -108,7 +109,20 @@ class TaskService:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN doc_ids_json TEXT NOT NULL DEFAULT '[]'")
             if "progress" not in job_cols:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
+            if "pack_id" not in job_cols:
+                conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN pack_id TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_extraction_jobs_status ON knowledge_extraction_jobs(status, updated_at)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS knowledge_extraction_results (
+                    job_id TEXT NOT NULL REFERENCES knowledge_extraction_jobs(id) ON DELETE CASCADE,
+                    doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (job_id, doc_id)
+                )
+                """
+            )
+
     def _rescue_stale_jobs(self) -> None:
         """Jobs left in a running state by a previous process are dead."""
         with self.db.connect() as conn:
@@ -125,11 +139,23 @@ class TaskService:
         graph_template_id: str | None,
         knowledge_type: str,
         doc_ids: list[str] | None = None,
+        pack_id: str | None = None,
     ) -> dict[str, Any]:
         """Submit (or reuse) an extraction job and return immediately."""
         doc_ids = list(dict.fromkeys(doc_ids or ([doc_id] if doc_id else [])))
         if not doc_ids:
             raise ValueError("at least one document is required")
+        # 选包抽取：包给默认图谱模板；显式传了模板则以显式为准（高级覆盖）。
+        if pack_id and not graph_template_id:
+            from app.services.graph_template_group_service import GraphTemplateGroupService
+
+            try:
+                pack = GraphTemplateGroupService(self.db).get_group(pack_id)
+            except KeyError as exc:
+                raise ValueError(f"知识包不存在: {pack_id}") from exc
+            graph_template_id = pack.get('default_template_id') or None
+            if not graph_template_id:
+                raise ValueError(f"知识包「{pack['name']}」未配置默认抽取模板，请先在模板页包设置中选择")
         if not knowledge_template_id and not graph_template_id:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
         # 生效的 LLM 配置来自 sys_configs（页面），env 只是回退。
@@ -157,9 +183,9 @@ class TaskService:
         now = utc_now()
         with self.db.connect() as conn:
             conn.execute(
-                "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, knowledge_type, status, message, progress, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (job_id, doc_ids[0], self.db.json_dumps(doc_ids), knowledge_template_id, graph_template_id, knowledge_type, JOB_RUNNING, "", 0, now, now),
+                "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, pack_id, knowledge_type, status, message, progress, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, doc_ids[0], self.db.json_dumps(doc_ids), knowledge_template_id, graph_template_id, pack_id, knowledge_type, JOB_RUNNING, "", 0, now, now),
             )
 
         from app.core.notifier import notifier
@@ -233,6 +259,16 @@ class TaskService:
 
             async def extract_one(doc_ref: str) -> dict[str, Any]:
                 sub_job_id = job_id if len(doc_ids) == 1 else f"{job_id}:{doc_ref}"
+                # 选包抽取：包字典域作为 AC 匹配白名单（中医文档不挂西医码）。
+                pack_categories: list[str] | None = None
+                if job.get("pack_id"):
+                    from app.services.graph_template_group_service import GraphTemplateGroupService
+
+                    try:
+                        pack = GraphTemplateGroupService(self.db).get_group(str(job["pack_id"]))
+                        pack_categories = pack.get("categories") or None
+                    except KeyError:
+                        pack_categories = None
                 async with self._extract_gate:
                     return await self.knowledge_center.extract_document(
                         doc_id=doc_ref,
@@ -240,9 +276,11 @@ class TaskService:
                         graph_template_id=job["graph_template_id"],
                         knowledge_type=job.get("knowledge_type") or "9999",
                         job_id=sub_job_id,
+                        pack_categories=pack_categories,
                     )
 
             failures: list[str] = []
+            successful_docs: list[str] = []
             outcomes: list[dict[str, Any]] = []
             pending = {asyncio.ensure_future(extract_one(doc_ref)): doc_ref for doc_ref in doc_ids}
             completed = 0
@@ -252,6 +290,7 @@ class TaskService:
                     doc_ref = pending.pop(task)
                     try:
                         outcome = await task
+                        successful_docs.append(doc_ref)
                         if isinstance(outcome, dict):
                             outcomes.append(outcome)
                     except asyncio.CancelledError:
@@ -299,6 +338,8 @@ class TaskService:
                 )
             else:
                 success_message = "完成"
+            if failures:
+                success_message += f"（{len(failures)} 份文档失败：{'；'.join(failures)}）"
             # 依据标准 + 组合规则自动一步串联起草：抽取成功后按本次文档范围执行；
             # 组合规则直接串联待审标准一并起草，审核人打开工作台即可一处修改、一键通过。
             if not failures:
@@ -318,7 +359,7 @@ class TaskService:
                                 logger.info("rule drafts generated for %s: %s", did, stats)
                     except Exception as exc:
                         logger.warning("rule draft generation skipped: %s", exc)
-            self._set_status(job_id, JOB_SUCCESS, success_message, 100)
+            self._set_status(job_id, JOB_SUCCESS, success_message, 100, result_docs=successful_docs)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -370,6 +411,54 @@ class TaskService:
             jobs.append(job)
         return jobs
 
+    def list_history(self, page: int, page_size: int, doc_id: str | None, status: str | None) -> dict[str, Any]:
+        filters, params = [], []
+        if doc_id:
+            filters.append(
+                "(j.doc_id = ? OR EXISTS (SELECT 1 FROM json_each("
+                "CASE WHEN json_valid(j.doc_ids_json) THEN j.doc_ids_json ELSE '[]' END"
+                ") WHERE value = ?))"
+            )
+            params.extend((doc_id, doc_id))
+        if status:
+            filters.append("j.status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(filters)}" if filters else ""
+        with self.db.connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM knowledge_extraction_jobs j {where}", params,
+            ).fetchone()[0]
+            rows = conn.execute(
+                f"SELECT j.* FROM knowledge_extraction_jobs j {where} "
+                "ORDER BY j.created_at DESC, j.id DESC LIMIT ? OFFSET ?",
+                (*params, page_size, (page - 1) * page_size),
+            ).fetchall()
+        items = []
+        for row in rows:
+            job = dict(row)
+            job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json"), []) or [job["doc_id"]]
+            items.append(job)
+        return {"items": items, "total": total}
+
+    def get_document_result(self, job_id: str, doc_id: str) -> dict[str, Any]:
+        job = self.get_job(job_id)
+        if not job or doc_id not in (job["doc_ids"] or [job["doc_id"]]):
+            raise KeyError("找不到该抽取记录对应的文档")
+        if job["status"] != JOB_SUCCESS:
+            raise ValueError("抽取成功后可以查看抽取结果")
+        with self.db.connect() as conn:
+            result = conn.execute(
+                "SELECT payload_json FROM knowledge_extraction_results WHERE job_id = ? AND doc_id = ?",
+                (job_id, doc_id),
+            ).fetchone()
+            if result is not None:
+                return {"kind": "snapshot", **self.db.json_loads(result["payload_json"], {})}
+            if not conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone():
+                raise KeyError("该文档已删除")
+            if conn.execute("SELECT 1 FROM knowledge_extraction_results WHERE job_id = ?", (job_id,)).fetchone():
+                raise KeyError("该文档在这次批量抽取中没有成功产出")
+            return {"kind": "current", **document_extraction_results(self.db, conn, doc_id)}
+
     def _find_running_job(
         self, doc_ids: list[str], knowledge_template_id: str | None, graph_template_id: str | None
     ) -> str | None:
@@ -389,8 +478,19 @@ class TaskService:
         status: str,
         message: str,
         progress: int | None = None,
+        *,
+        result_docs: list[str] | None = None,
     ) -> None:
         with self.db.connect() as conn:
+            if result_docs is not None:
+                conn.execute("DELETE FROM knowledge_extraction_results WHERE job_id = ?", (job_id,))
+                for doc_id in result_docs:
+                    if conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone():
+                        payload = document_extraction_results(self.db, conn, doc_id)
+                        conn.execute(
+                            "INSERT INTO knowledge_extraction_results(job_id, doc_id, payload_json) VALUES (?, ?, ?)",
+                            (job_id, doc_id, self.db.json_dumps(payload)),
+                        )
             conn.execute(
                 "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, progress = ?, updated_at = ? WHERE id = ?",
                 (status, message, progress if progress is not None else 0, utc_now(), job_id),
