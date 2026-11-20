@@ -12,6 +12,7 @@ from typing import Any
 
 from app.db.database import Database, utc_now
 from app.db.schema import ensure_once
+from app.templating.graph_relation_properties import relation_property_schema
 
 # ── Built-in defaults (used when nothing is configured) ──
 
@@ -57,7 +58,7 @@ DEFAULT_GRAPH_INSTRUCTION = (
     "- **每条关系都必须带 evidence：从原文逐字摘录、能同时支撑起点和终点关系的原句**"
     "（不要改写、不要概括、不要拼接）；找不到这样的原句就不要输出该关系\n"
     "- 不要提取文档中未明确提及的实体或关系\n"
-    "- properties 只使用实体类型定义中列出的属性编码，只填原文中明确出现的信息，找不到的一律留空字符串，禁止编造\n"
+    "- nodes[].properties 只使用实体类型定义中列出的属性编码，只填原文中明确出现的信息，找不到的留空字符串\n"
 )
 
 DEFAULT_RULE_SOURCE_SYSTEM = (
@@ -275,6 +276,11 @@ class PromptService:
 
         if relation_desc:
             parts.append(relation_desc)
+            if any(relation.get("rel_properties") for relation in relation_templates):
+                parts.append(
+                    '关系实例可返回 "properties": {"属性编码": 属性值}。'
+                    "按该关系类型的定义填写，只提取原文明确支持的值，缺失字段省略。"
+                )
 
         if few_shot_text:
             parts.append(few_shot_text)
@@ -450,8 +456,8 @@ class PromptService:
             "- confirmed=false 时可省略 type/evidence/properties\n"
             "- confirmed=true 必须给 evidence（逐字摘录原文）\n"
             "- 依据关系（LAB_BASIS/EXAM_BASIS）必须给 properties（包含完整的direction/polarity、role、strength、evidence_text）\n"
-            "- 非依据关系（如 has_symptom、has_treatment）properties 可选或省略\n"
-            "- 无法给出原句或属性时，confirmed 必须为 false"
+            "- 普通关系的 properties 按关系类型定义填写，原文未提及的属性省略\n"
+            "- 无法给出支持关系的原句时，confirmed 必须为 false"
         )
         return system, prompt
 
@@ -778,6 +784,15 @@ class PromptService:
                 line += f"：起始类型 {source}"
             elif target:
                 line += f"：目标类型 {target}"
+            fields = relation_property_schema(rt)
+            if fields:
+                definitions = "; ".join(
+                    f"{field_code}（{field['description']}，{field['type']}"
+                    + (f"，可选值 {' / '.join(field['enum'])}" if "enum" in field else "")
+                    + "）"
+                    for field_code, field in fields.items()
+                )
+                line += f"；关系属性：{definitions}"
             lines.append(line)
 
         return "\n".join(lines)

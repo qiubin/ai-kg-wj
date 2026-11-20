@@ -42,6 +42,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import oracledb  # noqa: E402
 
 from app.db.database import get_db, utc_now  # noqa: E402
+from app.templating.graph_relation_properties import (  # noqa: E402
+    add_default_relation_properties,
+    relation_template_key,
+)
 
 PER_CLASS_PREFIX = "tpl_biz_"
 
@@ -140,6 +144,23 @@ def build(classes, attrs, rels) -> tuple[list[tuple[str, str, dict]], dict[str, 
         ))
     return built, dropped
 
+def preserve_relation_properties(payload: dict, prior_payload: str | None) -> None:
+    try:
+        old = json.loads(prior_payload) if prior_payload else {}
+    except (json.JSONDecodeError, TypeError):
+        old = {}
+    prior_fields = {
+        relation_template_key(relation): relation["rel_properties"]
+        for relation in (old.get("relation_templates") or old.get("relationTemplates") or [])
+        if "rel_properties" in relation
+    }
+    for relation in payload["relation_templates"]:
+        key = relation_template_key(relation)
+        if key in prior_fields:
+            relation["rel_properties"] = prior_fields[key]
+        add_default_relation_properties(relation)
+
+
 def relation_wipe_guard(
     tpl_id: str,
     new_payload: dict,
@@ -224,9 +245,8 @@ def main() -> None:
 
     guarded: dict[str, list[str]] = {}
     for tpl_id, _name, payload in built:
-        if args.force_empty_relations:
-            break
-        wiped = relation_wipe_guard(tpl_id, payload, existing_payloads)
+        preserve_relation_properties(payload, existing_payloads.get(tpl_id))
+        wiped = None if args.force_empty_relations else relation_wipe_guard(tpl_id, payload, existing_payloads)
         if wiped:
             guarded[tpl_id] = wiped
     if guarded:

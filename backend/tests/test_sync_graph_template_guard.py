@@ -64,6 +64,18 @@ class RelationWipeGuardTest(unittest.TestCase):
         existing = {"tpl_biz_TREATMENT_PALN": "{not json"}
         self.assertIsNone(self.mod.relation_wipe_guard("tpl_biz_TREATMENT_PALN", payload_without_rels(), existing))
 
+    def test_refresh_preserves_local_relationship_properties_including_explicit_removal(self):
+        code = "TREATMENT_PALN_HAS_DRUG"
+        payload = payload_with_rels([code])
+        self.mod.preserve_relation_properties(payload, None)
+        self.assertEqual(payload["relation_templates"][0]["rel_properties"][0]["code"], "usage_note")
+
+        for fields in ([{"code": "custom_note", "type": "string"}], []):
+            payload["relation_templates"][0]["rel_properties"] = fields
+            refreshed = payload_with_rels([code])
+            self.mod.preserve_relation_properties(refreshed, json.dumps(payload))
+            self.assertEqual(refreshed["relation_templates"][0]["rel_properties"], fields)
+
     def test_build_maps_sort_remark_and_parent_into_node_class(self):
         classes = {
             "00": ("NODE", "图谱节点标签", 0, "", ""),

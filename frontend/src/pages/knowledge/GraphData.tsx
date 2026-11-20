@@ -23,6 +23,7 @@ import {
   Empty,
   Form,
   Input,
+  InputNumber,
   Modal,
   Popconfirm,
   Row,
@@ -52,6 +53,51 @@ import {
 } from '../../api/knowledge';
 import { getChunks, listDocuments } from '../../api/documents';
 import type { DocumentItem } from '../../types';
+import { readRelationProperties, type RelationPropertyDefinition } from '../../utils/graphRelationProperties';
+
+interface GraphRelationDefinition {
+  code: string;
+  name: string;
+  source: string;
+  target: string;
+  properties: RelationPropertyDefinition[];
+}
+
+const CUSTOM_RELATION = '__custom_relation__';
+
+function RelationPropertyFields({ fields }: { fields: RelationPropertyDefinition[] }) {
+  return fields.map(field => (
+    <Form.Item key={field.code} label={field.name} name={['properties', field.code]}>
+      {field.type === 'number' || field.type === 'integer' ? (
+        <InputNumber precision={field.type === 'integer' ? 0 : undefined} style={{ width: '100%' }} />
+      ) : field.type === 'boolean' ? (
+        <Select allowClear options={[{ value: true, label: '是' }, { value: false, label: '否' }]} />
+      ) : field.type === 'select' && field.options?.length ? (
+        <Select allowClear options={field.options.map(value => ({ value, label: value }))} />
+      ) : field.type === 'textarea' ? (
+        <Input.TextArea autoSize={{ minRows: 2, maxRows: 6 }} />
+      ) : (
+        <Input />
+      )}
+    </Form.Item>
+  ));
+}
+
+function relationPropertyValues(
+  fields: RelationPropertyDefinition[], values: Record<string, unknown> = {},
+  previous: Record<string, unknown> = {},
+) {
+  const properties = { ...previous };
+  for (const { code } of fields) {
+    const value = values[code];
+    if (value == null || (typeof value === 'string' && !value.trim())) {
+      delete properties[code];
+    } else {
+      properties[code] = typeof value === 'string' ? value.trim() : value;
+    }
+  }
+  return properties;
+}
 
 
 /** 合并交互消费的节点行最小形状（表格行来自宽松列表，按此断言）。 */
@@ -178,7 +224,8 @@ export function GraphData() {
   const [selectedNode, setSelectedNode] = useState<any>(null);
   const [savingDrawer, setSavingDrawer] = useState(false);
   const [editingRelId, setEditingRelId] = useState<string | null>(null);
-  const [editingRelName, setEditingRelName] = useState<string>('');
+  const [newRelPropertiesOpen, setNewRelPropertiesOpen] = useState(false);
+  const [savingRelationship, setSavingRelationship] = useState(false);
   const [mergeCandidates, setMergeCandidates] = useState<MergeNodeRow[]>([]);
   const [mergeTargetId, setMergeTargetId] = useState<string>('');
   const [mergeAlsoSynonym, setMergeAlsoSynonym] = useState(true);
@@ -227,6 +274,11 @@ export function GraphData() {
   };
   const [drawerForm] = Form.useForm();
   const [newRelForm] = Form.useForm();
+  const [newRelPropertiesForm] = Form.useForm();
+  const [editRelForm] = Form.useForm();
+  const newRelDirection = Form.useWatch('direction', newRelForm) || 'outbound';
+  const newRelTargetId = Form.useWatch('target_node_id', newRelForm);
+  const newRelType = Form.useWatch('relation_type', newRelForm);
 
   // Selection
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
@@ -281,6 +333,38 @@ export function GraphData() {
       return String(b.created_at || '').localeCompare(String(a.created_at || ''));
     });
   }, [nodes]);
+
+  const relationDefinitions = useMemo<GraphRelationDefinition[]>(() => {
+    const orderedTemplates = [...templates].sort((a, b) =>
+      Number(b.id.startsWith('tpl_biz_')) - Number(a.id.startsWith('tpl_biz_')) || a.id.localeCompare(b.id));
+    return orderedTemplates.flatMap(({ payload }) => {
+      const relations = payload.relation_templates || payload.relationTemplates;
+      return (Array.isArray(relations) ? relations : []).map(relation => ({
+        code: relation.relationCode || relation.relation_code || relation.code || '',
+        name: relation.relationName || relation.relation_name || relation.name || '',
+        source: relation.sourceClassCode || relation.source_class_code || '',
+        target: relation.targetClassCode || relation.target_class_code || '',
+        properties: readRelationProperties(relation.rel_properties),
+      }));
+    });
+  }, [templates]);
+
+  const relationOptionsFor = (source: string, target: string) => {
+    const matches = relationDefinitions.filter(relation =>
+      relation.code && (!relation.source || relation.source === source) && (!relation.target || relation.target === target));
+    const specificity = (relation: GraphRelationDefinition) => 2 * Number(Boolean(relation.source)) + Number(Boolean(relation.target));
+    matches.sort((a, b) => specificity(b) - specificity(a));
+    return matches.filter((relation, index) => matches.findIndex(match => match.code === relation.code) === index);
+  };
+
+  const newRelTarget = allNodes.find(node => node.id === newRelTargetId);
+  const newRelOptions = newRelTarget && selectedNode
+    ? relationOptionsFor(
+      newRelDirection === 'outbound' ? selectedNode.label : newRelTarget.label,
+      newRelDirection === 'outbound' ? newRelTarget.label : selectedNode.label,
+    )
+    : [];
+  const newRelDefinition = newRelOptions.find(relation => relation.code === newRelType);
 
   // Translation map for category labels (template classes + default dictionary)
   const labelToNameMap = useMemo(() => {
@@ -452,7 +536,7 @@ export function GraphData() {
 
   // Add relationship from drawer
   const handleAddRelationship = async () => {
-    if (!selectedNode) return;
+    if (!selectedNode || savingRelationship) return;
     try {
       const vals = await newRelForm.validateFields();
       const targetNode = allNodes.find(n => n.id === vals.target_node_id);
@@ -461,37 +545,52 @@ export function GraphData() {
         return;
       }
       const isOutbound = vals.direction === 'outbound';
+      const definition = newRelOptions.find(relation => relation.code === vals.relation_type);
+      const customName = String(vals.relation_name || '').trim();
+      if (!definition && (vals.relation_type !== CUSTOM_RELATION || !customName)) {
+        message.warning('请选择关系类型或填写自定义关系名称');
+        return;
+      }
+      setSavingRelationship(true);
       await createKgRelationship({
         doc_id: selectedNode.doc_id,
         start_node_id: isOutbound ? selectedNode.id : targetNode.id,
         start_node_name: isOutbound ? selectedNode.name : targetNode.name,
         end_node_id: isOutbound ? targetNode.id : selectedNode.id,
         end_node_name: isOutbound ? targetNode.name : selectedNode.name,
-        relation_type: vals.relation_name || 'RELATED_TO',
-        relation_name: vals.relation_name || '关联',
+        relation_type: definition?.code || customName,
+        relation_name: definition ? definition.name || definition.code : customName,
+        properties: relationPropertyValues(definition?.properties || [], newRelForm.getFieldValue('properties')),
         status: 'active',
       });
       message.success('已添加关联关系');
       newRelForm.resetFields();
       await fetchData();
-    } catch (err: any) {
-      message.error(`添加关系失败：${err?.message || err}`);
+    } catch (err) {
+      if (!(err && typeof err === 'object' && 'errorFields' in err)) message.error(`添加关系失败：${errorText(err)}`);
+    } finally {
+      setSavingRelationship(false);
     }
   };
 
-  // Edit relationship name
-  const handleUpdateRelationship = async (relId: string, newName: string) => {
-    if (!newName.trim()) {
-      message.warning('关系名称不能为空');
-      return;
-    }
+  const handleUpdateRelationship = async (
+    relation: { id: string; properties?: Record<string, unknown> }, fields: RelationPropertyDefinition[],
+  ) => {
+    if (savingRelationship) return;
     try {
-      await updateKgRelationship(relId, { relation_name: newName.trim(), relation_type: newName.trim() });
+      const values = await editRelForm.validateFields();
+      setSavingRelationship(true);
+      await updateKgRelationship(relation.id, {
+        relation_name: values.relation_name.trim(),
+        ...(fields.length && { properties: relationPropertyValues(fields, values.properties, relation.properties) }),
+      });
       message.success('关联关系已更新');
       setEditingRelId(null);
       await fetchData();
-    } catch (err: any) {
-      message.error(`更新关系失败：${err?.message || err}`);
+    } catch (err) {
+      if (!(err && typeof err === 'object' && 'errorFields' in err)) message.error(`更新关系失败：${errorText(err)}`);
+    } finally {
+      setSavingRelationship(false);
     }
   };
 
@@ -929,6 +1028,13 @@ export function GraphData() {
     },
   ];
   const currentRelations = selectedNode ? (relationsByNodeId[selectedNode.id] || []) : [];
+  const definitionForRelation = (relation: { start_node_id: string; end_node_id: string; relation_type: string }) => {
+    const source = allNodes.find(node => node.id === relation.start_node_id)?.label || '';
+    const target = allNodes.find(node => node.id === relation.end_node_id)?.label || '';
+    return relationOptionsFor(source, target).find(definition => definition.code === relation.relation_type);
+  };
+  const editingRelation = editingRelId ? currentRelations.find(relation => relation.id === editingRelId) : undefined;
+  const editingRelationFields = editingRelation ? definitionForRelation(editingRelation)?.properties || [] : [];
   const syncedNodesCount = useMemo(() => {
     return allNodes.filter(n => n.is_synced).length;
   }, [allNodes]);
@@ -1359,7 +1465,8 @@ export function GraphData() {
                             || (r.direction === 'outbound' ? r.end_node_name : r.start_node_name);
                           const otherCat = otherNode?.label || '';
                           const currentNodeName = selectedNode?.name || '';
-                          const isEditing = editingRelId === r.id;
+                          const propertyNames = new Map(definitionForRelation(r)?.properties.map(field => [field.code, field.name]));
+                          const propertyEntries = Object.entries(r.properties || {});
                           // 关系证据：新格式 dict {quote,page_no,section_title}，
                           // 旧格式 list [quote]。显示在关系行下方。
                           let relEvidence: { quote: string; page?: number } | null = null;
@@ -1408,21 +1515,11 @@ export function GraphData() {
                                       </Typography.Text>
                                     </Tooltip>
                                   )}
-                                  {isEditing ? (
-                                    <Input
-                                      size="small"
-                                      value={editingRelName}
-                                      onChange={e => setEditingRelName(e.target.value)}
-                                      style={{ width: 140, borderRadius: 6 }}
-                                      onPressEnter={() => handleUpdateRelationship(r.id, editingRelName)}
-                                    />
-                                  ) : (
-                                    <Tooltip title={`关系名：这条边的语义（如「症状」= 左侧节点的症状是右侧节点）`}>
-                                      <Typography.Text strong style={{ color: '#0891B2', fontSize: 13 }}>
-                                        —&nbsp;{r.relation_name}&nbsp;→
-                                      </Typography.Text>
-                                    </Tooltip>
-                                  )}
+                                  <Tooltip title={r.relation_type}>
+                                    <Typography.Text strong style={{ color: '#0891B2', fontSize: 13 }}>
+                                      —&nbsp;{r.relation_name}&nbsp;→
+                                    </Typography.Text>
+                                  </Tooltip>
                                   {r.direction === 'inbound' && (
                                     <Tooltip title="当前审核节点">
                                       <Typography.Text strong style={{ fontSize: 14, color: '#0E7490' }}>
@@ -1441,24 +1538,20 @@ export function GraphData() {
                                 </Space>
 
                                 <Space size={4}>
-                                  {isEditing ? (
-                                    <>
-                                      <Button type="link" size="small" style={{ color: '#0E7490' }} onClick={() => handleUpdateRelationship(r.id, editingRelName)}>
-                                        保存
-                                      </Button>
-                                      <Button type="link" size="small" onClick={() => setEditingRelId(null)}>
-                                        取消
-                                      </Button>
-                                    </>
-                                  ) : (
-                                    <Button
-                                      type="link"
-                                      size="small"
-                                      onClick={() => { setEditingRelId(r.id); setEditingRelName(r.relation_name); }}
-                                    >
-                                      修改关系名
-                                    </Button>
-                                  )}
+                                  <Button
+                                    type="link"
+                                    size="small"
+                                    onClick={() => {
+                                      editRelForm.resetFields();
+                                      editRelForm.setFieldsValue({
+                                        relation_name: r.relation_name,
+                                        properties: relationPropertyValues(definitionForRelation(r)?.properties || [], r.properties),
+                                      });
+                                      setEditingRelId(r.id);
+                                    }}
+                                  >
+                                    {propertyNames.size > 0 ? '关系属性' : '编辑关系'}
+                                  </Button>
                                   <Popconfirm
                                     title="删除此关联关系?"
                                     onConfirm={() => handleDeleteRelationship(r)}
@@ -1472,6 +1565,18 @@ export function GraphData() {
                                   </Popconfirm>
                                 </Space>
                               </div>
+                              {propertyEntries.length > 0 && (
+                                <Descriptions size="small" column={1} style={{ marginTop: 8 }}>
+                                  {propertyEntries.map(([code, value]) => (
+                                    <Descriptions.Item key={code} label={propertyNames.get(code) || code}>
+                                      <Typography.Text style={{ whiteSpace: 'pre-wrap' }}>
+                                        {typeof value === 'boolean' ? (value ? '是' : '否')
+                                          : typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')}
+                                      </Typography.Text>
+                                    </Descriptions.Item>
+                                  ))}
+                                </Descriptions>
+                              )}
                           {relEvidence?.quote && (
                             <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed #E2E8F0' }}>
                               <Space size={6} wrap align="start">
@@ -1496,7 +1601,20 @@ export function GraphData() {
                       title={<span style={{ fontSize: 13, fontWeight: 600 }}>新建关联关系</span>}
                       style={{ borderRadius: 10, background: '#F8FAFC' }}
                     >
-                      <Form form={newRelForm} layout="vertical" initialValues={{ direction: 'outbound' }}>
+                      <Form
+                        form={newRelForm}
+                        layout="vertical"
+                        initialValues={{ direction: 'outbound' }}
+                        onValuesChange={changed => {
+                          if ('direction' in changed || 'target_node_id' in changed) {
+                            newRelForm.setFieldValue('relation_type', undefined);
+                          }
+                          if ('direction' in changed || 'target_node_id' in changed || 'relation_type' in changed) {
+                            newRelForm.setFieldValue('properties', {});
+                            newRelForm.setFieldValue('relation_name', undefined);
+                          }
+                        }}
+                      >
                         <Row gutter={12}>
                           <Col span={8}>
                             <Form.Item name="direction" label="方向" style={{ marginBottom: 12 }}>
@@ -1521,11 +1639,38 @@ export function GraphData() {
                           </Col>
                         </Row>
 
-                        <Form.Item name="relation_name" label="关系名称 (如: 常见症状 / 推荐用药)" rules={[{ required: true, message: '请输入关系名称' }]} style={{ marginBottom: 16 }}>
-                          <Input placeholder="输入关系名称" style={{ borderRadius: 6 }} />
-                        </Form.Item>
+                        <Row gutter={12} align="middle">
+                          <Col flex="auto">
+                            <Form.Item name="relation_type" label="关系类型" rules={[{ required: true, message: '请选择关系类型' }]}>
+                              <Select
+                                disabled={!newRelTarget}
+                                placeholder={newRelTarget ? '选择关系类型' : '请先选择目标节点'}
+                                options={[
+                                  ...newRelOptions.map(relation => ({ value: relation.code, label: relation.name || relation.code })),
+                                  { value: CUSTOM_RELATION, label: '自定义关系' },
+                                ]}
+                              />
+                            </Form.Item>
+                          </Col>
+                          {!!newRelDefinition?.properties.length && (
+                            <Col>
+                              <Button onClick={() => {
+                                newRelPropertiesForm.resetFields();
+                                newRelPropertiesForm.setFieldValue('properties', newRelForm.getFieldValue('properties') || {});
+                                setNewRelPropertiesOpen(true);
+                              }}>
+                                关系属性
+                              </Button>
+                            </Col>
+                          )}
+                        </Row>
+                        {newRelType === CUSTOM_RELATION && (
+                          <Form.Item name="relation_name" label="关系名称" rules={[{ required: true, whitespace: true, message: '请输入关系名称' }]}>
+                            <Input />
+                          </Form.Item>
+                        )}
 
-                        <Button type="primary" block icon={<PlusOutlined />} style={{ background: '#0E7490', borderRadius: 8 }} onClick={handleAddRelationship}>
+                        <Button type="primary" block icon={<PlusOutlined />} style={{ background: '#0E7490', borderRadius: 8 }} loading={savingRelationship} onClick={handleAddRelationship}>
                           添加关联关系
                         </Button>
                       </Form>
@@ -1537,6 +1682,41 @@ export function GraphData() {
           />
         )}
       </Drawer>
+
+      <Modal
+        title="关系属性"
+        open={newRelPropertiesOpen}
+        forceRender
+        onCancel={() => setNewRelPropertiesOpen(false)}
+        onOk={() => {
+          newRelForm.setFieldValue('properties', newRelPropertiesForm.getFieldValue('properties') || {});
+          setNewRelPropertiesOpen(false);
+        }}
+        okText="确定"
+        cancelText="取消"
+      >
+        <Form form={newRelPropertiesForm} layout="vertical">
+          <RelationPropertyFields fields={newRelDefinition?.properties || []} />
+        </Form>
+      </Modal>
+
+      <Modal
+        title={editingRelationFields.length ? '关系属性' : '编辑关系'}
+        open={Boolean(editingRelation)}
+        forceRender
+        onCancel={() => setEditingRelId(null)}
+        onOk={() => editingRelation && handleUpdateRelationship(editingRelation, editingRelationFields)}
+        confirmLoading={savingRelationship}
+        okText="保存"
+        cancelText="取消"
+      >
+        <Form form={editRelForm} layout="vertical">
+          <Form.Item name="relation_name" label="关系名称" rules={[{ required: true, whitespace: true, message: '请输入关系名称' }]}>
+            <Input />
+          </Form.Item>
+          {editingRelation && <RelationPropertyFields fields={editingRelationFields} />}
+        </Form>
+      </Modal>
 
       {/* 溯源原文查看（RAG 式）：证据 chunk 前后文 + 引句高亮 */}
       <Modal

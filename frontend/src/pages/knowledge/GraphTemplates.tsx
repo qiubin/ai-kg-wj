@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { listKnowledgeTemplates, saveKnowledgeTemplate, updateKnowledgeTemplate, deleteKnowledgeTemplate, listTemplateGroups, createTemplateGroup, renameTemplateGroup, type GraphTemplateGroup } from '../../api/knowledge';
 import { getPromptConfigs } from '../../api/prompts';
 import { defaultTemplateGroup, graphTemplateGroup, GRAPH_TEMPLATE_GROUPS } from '../../utils/graphTemplateGroups';
+import { readRelationProperties, type RelationPropertyDefinition } from '../../utils/graphRelationProperties';
 
 interface PropertyItem {
   name: string;
@@ -13,6 +14,7 @@ interface PropertyItem {
   field_type: string;
   display?: string;
   targetClassCode?: string;
+  rel_properties?: RelationPropertyDefinition[];
 }
 
 // 当前后端/抽取使用新格式 node_classes / relation_templates；
@@ -124,6 +126,7 @@ function toPageModel(payload: any): PageModel {
         order: Number(r.order) || 0,
         field_type: 'relation',
         targetClassCode: r.targetClassCode || r.target_class_code || '',
+        ...(Array.isArray(r.rel_properties) ? { rel_properties: readRelationProperties(r.rel_properties) } : {}),
       })),
     );
     return {
@@ -181,6 +184,7 @@ function toPayload(payload: any, model: PageModel, allowEmpty = false): any {
         order: Number(r.order) || 0,
         field_type: 'relation',
         targetClassCode: r.targetClassCode || r.target_class_code || '',
+        ...(Array.isArray(r.rel_properties) ? { rel_properties: readRelationProperties(r.rel_properties) } : {}),
       }));
   next.node_classes = [
     {
@@ -217,12 +221,76 @@ function toPayload(payload: any, model: PageModel, allowEmpty = false): any {
       sourceClassCode: model.code || (old?.sourceClassCode || old?.source_class_code || ''),
       targetClassCode: r.targetClassCode || (old?.targetClassCode || old?.target_class_code || ''),
       order: r.order,
+      ...(r.rel_properties && {
+        rel_properties: r.rel_properties.map(({ options, ...field }, index) => ({
+          ...field,
+          code: field.code.trim(),
+          name: field.name.trim(),
+          order: index + 1,
+          ...(field.type === 'select' && options?.length ? { options } : {}),
+        })),
+      }),
     });
   });
   delete next.node_label;
   delete next.node_name;
   delete next.properties;
   return next;
+}
+
+const RELATION_PROPERTY_TYPES = [
+  { value: 'string', label: '文本' },
+  { value: 'textarea', label: '长文本' },
+  { value: 'number', label: '数字' },
+  { value: 'integer', label: '整数' },
+  { value: 'boolean', label: '是 / 否' },
+  { value: 'select', label: '单选' },
+];
+
+function RelationPropertyEditor() {
+  return (
+    <Form.List name="rel_properties">
+      {(fields, { add, remove }) => (
+        <>
+          {fields.map(({ name, key }) => (
+            <div key={key}>
+              <Row gutter={8} align="top">
+                <Col span={7}>
+                  <Form.Item label="属性名称" name={[name, 'name']} rules={[{ required: true, whitespace: true, message: '请输入属性名称' }]}>
+                    <Input placeholder="用药说明" />
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item label="属性编码" name={[name, 'code']} rules={[
+                    { required: true, message: '请输入属性编码' },
+                    { pattern: /^[A-Za-z_][A-Za-z0-9_]*$/, message: '使用字母、数字或下划线，首位不能是数字' },
+                  ]}>
+                    <Input placeholder="usage_note" />
+                  </Form.Item>
+                </Col>
+                <Col span={7}>
+                  <Form.Item label="类型" name={[name, 'type']} rules={[{ required: true }]}>
+                    <Select options={RELATION_PROPERTY_TYPES} />
+                  </Form.Item>
+                </Col>
+                <Col span={2}>
+                  <Button type="text" danger icon={<DeleteOutlined />} aria-label="删除关系属性" onClick={() => remove(name)} style={{ marginTop: 30 }} />
+                </Col>
+              </Row>
+              <Form.Item noStyle shouldUpdate>
+                {({ getFieldValue }) => getFieldValue(['rel_properties', name, 'type']) === 'select' && (
+                  <Form.Item label="可选值" name={[name, 'options']}>
+                    <Select mode="tags" tokenSeparators={[',', '，']} placeholder="输入一个选项并按回车" />
+                  </Form.Item>
+                )}
+              </Form.Item>
+            </div>
+          ))}
+          <Button type="dashed" icon={<PlusOutlined />} onClick={() => add({ type: 'string' })}>添加关系属性</Button>
+        </>
+      )}
+    </Form.List>
+  );
 }
 
 export function GraphTemplates() {
@@ -249,9 +317,10 @@ export function GraphTemplates() {
   const [isItemModalOpen, setIsItemModalOpen] = useState(false);
   const [itemForm] = Form.useForm();
   const [editingItem, setEditingItem] = useState<{ type: 'full_node' | 'property' | 'relation', index?: number } | null>(null);
+  const [relationPropertyForm] = Form.useForm();
+  const [relationPropertyIndex, setRelationPropertyIndex] = useState<number | null>(null);
   
   const chartRef = useRef<HTMLDivElement>(null);
-  const chartInstance = useRef<echarts.ECharts | null>(null);
   // 代码内置的默认提示词：用于预填输入框与「恢复默认」——空文本框+截断示例
   // 是"不知道怎么配置"的根因。
   const [promptDefaults, setPromptDefaults] = useState<Record<string, string>>({});
@@ -471,8 +540,23 @@ export function GraphTemplates() {
     const list = propType === 'relation' ? model.relations : model.properties;
     const prop = list[idx];
     setEditingItem({ type: propType, index: idx });
-    itemForm.setFieldsValue(prop);
+    itemForm.resetFields();
+    itemForm.setFieldsValue(propType === 'relation' ? { ...prop, rel_properties: prop.rel_properties || [] } : prop);
     setIsItemModalOpen(true);
+  };
+
+  const openRelationProperties = (index: number) => {
+    const relation = itemForm.getFieldValue(['node_relations', index]);
+    relationPropertyForm.resetFields();
+    relationPropertyForm.setFieldValue('rel_properties', readRelationProperties(relation?.rel_properties));
+    setRelationPropertyIndex(index);
+  };
+
+  const saveRelationProperties = async () => {
+    const values = await relationPropertyForm.validateFields().catch(() => undefined);
+    if (!values || relationPropertyIndex === null) return;
+    itemForm.setFieldValue(['node_relations', relationPropertyIndex, 'rel_properties'], values.rel_properties || []);
+    setRelationPropertyIndex(null);
   };
 
   const handleDeleteTemplate = () => {
@@ -624,7 +708,8 @@ export function GraphTemplates() {
         // 折叠面板未打开时 Form.List 不会挂载，validateFields() 里就没有对应字段。
         // 这种"没碰过"的面板必须保留原数据，不能当作用户清空。
         const propsTouched = Array.isArray(values.node_properties);
-        const relsTouched = Array.isArray(values.node_relations);
+        const editedRelations = itemForm.getFieldValue('node_relations');
+        const relsTouched = Array.isArray(values.node_relations) && Array.isArray(editedRelations);
         model.properties = propsTouched
           ? values.node_properties.map((p: any, index: number) => {
               const old = existingProps.find(x => x.code === p.code);
@@ -637,7 +722,7 @@ export function GraphTemplates() {
             })
           : existingProps;
         model.relations = relsTouched
-          ? values.node_relations.map((r: any, index: number) => {
+          ? editedRelations.map((r: PropertyItem, index: number) => {
               const old = existingRels.find(x => x.code === r.code);
               return withoutDisplay({
                 ...(old || {}),
@@ -751,14 +836,10 @@ export function GraphTemplates() {
 
   // ECharts render logic
   useEffect(() => {
-    if (!chartRef.current || !selectedTemplate) return;
+    const element = chartRef.current;
+    if (!element || !selectedTemplate) return;
+    let chart: echarts.ECharts | undefined;
 
-    if (chartInstance.current) {
-      chartInstance.current.dispose();
-    }
-    
-    chartInstance.current = echarts.init(chartRef.current);
-    
     const model = pageModel || EMPTY_MODEL;
     const spokes = [
       ...model.properties.map((p, i) => ({ ...p, __kind: 'property', __index: i })),
@@ -781,15 +862,15 @@ export function GraphTemplates() {
 
     spokes.forEach((p, idx) => {
       const isRelation = p.__kind === 'relation';
-      
+
       // 关系：菱形 (diamond), 柔和黄绿色 或 柔和紫色
       // 属性：圆角矩形 (roundRect), 柔和蓝色
-      const color = isRelation ? '#fac858' : '#73c0de'; 
+      const color = isRelation ? '#fac858' : '#73c0de';
       const borderColor = isRelation ? '#f8b422' : '#5ab1ef';
       const fontColor = isRelation ? '#333' : '#fff';
       const symbol = isRelation ? 'diamond' : 'roundRect';
       const symbolSize = isRelation ? 70 : [90, 36];
-      
+
       eNodes.push({
         id: `prop_${idx}`,
         name: p.name,
@@ -802,7 +883,9 @@ export function GraphTemplates() {
       eLinks.push({
         source: 'root',
         target: `prop_${idx}`,
-        lineStyle: { 
+        tooltip: { show: false },
+        emphasis: { disabled: true },
+        lineStyle: {
           color: isRelation ? '#fac858' : '#a0c5e8',
           width: isRelation ? 2 : 1.5,
           type: isRelation ? 'dashed' : 'solid'
@@ -814,8 +897,7 @@ export function GraphTemplates() {
       tooltip: {
         formatter: '{b}'
       },
-      animationDurationUpdate: 1500,
-      animationEasingUpdate: 'quinticInOut' as const,
+      animation: false,
       series: [
         {
           type: 'graph',
@@ -838,10 +920,42 @@ export function GraphTemplates() {
       ]
     };
 
-    chartInstance.current.setOption(option);
-    
-    chartInstance.current.on('click', (params) => {
+    const fitToCanvas = (chart: echarts.ECharts) => {
+      const width = chart.getWidth();
+      const height = chart.getHeight();
+      const padding = 16;
+      if (width <= padding * 2 || height <= padding * 2) return;
+
+      // 缩放连线和节点的间距，节点本身的缩放比例由 ECharts 决定，复测实际边界。
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const bounds = chart.getZr().storage.getDisplayList(true).reduce<echarts.graphic.BoundingRect | null>(
+          (combined, item) => {
+            const rect = item.getPaintRect();
+            if (!combined) return rect.clone();
+            combined.union(rect);
+            return combined;
+          }, null,
+        );
+        if (!bounds || (bounds.x >= padding && bounds.y >= padding &&
+            bounds.x + bounds.width <= width - padding && bounds.y + bounds.height <= height - padding)) return;
+
+        const centerX = width / 2;
+        const centerY = height / 2;
+        chart.dispatchAction({
+          type: 'graphRoam',
+          seriesIndex: 0,
+          dx: centerX - bounds.x - bounds.width / 2,
+          dy: centerY - bounds.y - bounds.height / 2,
+          zoom: Math.min(1, (width - padding * 2) / bounds.width, (height - padding * 2) / bounds.height),
+          originX: centerX,
+          originY: centerY,
+        });
+      }
+    };
+
+    const editFromChart = (params: echarts.ECElementEvent) => {
       if (params.dataType === 'node' && params.data) {
+        chart?.dispatchAction({ type: 'hideTip' });
         const data = params.data as any;
         const nodeId = data.id as string;
         if (nodeId === 'root') {
@@ -852,14 +966,28 @@ export function GraphTemplates() {
           if (item) openPropOrRelEditor(item.__index, item.__kind as 'property' | 'relation');
         }
       }
-    });
+    };
 
-    const handleResize = () => chartInstance.current?.resize();
-    window.addEventListener('resize', handleResize);
+    const updateCanvas = () => {
+      const { clientWidth, clientHeight } = element;
+      if (clientWidth <= 32 || clientHeight <= 32) return;
+      if (!chart) {
+        chart = echarts.init(element);
+        chart.setOption(option);
+        chart.on('click', editFromChart);
+      } else {
+        if (clientWidth === chart.getWidth() && clientHeight === chart.getHeight()) return;
+        chart.dispatchAction({ type: 'hideTip' });
+        chart.resize();
+      }
+      fitToCanvas(chart);
+    };
+    updateCanvas();
+    const observer = new ResizeObserver(updateCanvas);
+    observer.observe(element);
     return () => {
-      window.removeEventListener('resize', handleResize);
-      chartInstance.current?.dispose();
-      chartInstance.current = null;
+      observer.disconnect();
+      chart?.dispose();
     };
   }, [selectedTemplate, pageModel]);
 
@@ -954,9 +1082,9 @@ export function GraphTemplates() {
           ) : (
             <>
               <div style={{ position: 'absolute', top: 16, left: 16, zIndex: 10 }}>
-                 <Typography.Text type="secondary">💡 提示：点击中心大节点编辑全部，点击单个周围节点仅修改单项</Typography.Text>
+                <Button icon={<EditOutlined />} onClick={openFullNodeEditor}>编辑节点与关系</Button>
               </div>
-              <div ref={chartRef} style={{ width: '100%', height: '100%' }}></div>
+              <div ref={chartRef} style={{ position: 'absolute', inset: 0 }}></div>
             </>
           )}
         </div>
@@ -1113,18 +1241,19 @@ export function GraphTemplates() {
 
                 <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#52c41a' }}>节点关系</Typography.Text>} key="2" style={{ border: '1px solid #e8e8e8', borderRadius: 8, background: '#fafafa' }}>
                   <Row gutter={8} style={{ paddingBottom: 8, marginBottom: 8, borderBottom: '1px solid #f0f0f0', fontWeight: 500, color: '#666' }}>
-                    <Col span={5}>名称</Col>
+                    <Col span={4}>名称</Col>
                     <Col span={5}>字段编号 (Code)</Col>
                     <Col span={3}>顺序</Col>
-                    <Col span={9}>目标类型</Col>
+                    <Col span={7}>目标类型</Col>
+                    <Col span={4}>属性</Col>
                     <Col span={1}></Col>
                   </Row>
                   <Form.List name="node_relations">
                     {(fields, { remove }) => (
                       <>
                         {fields.map(({ key, name, ...restField }) => (
-                          <Row key={key} gutter={8} style={{ marginBottom: 12 }} align="middle">
-                            <Col span={5}>
+                          <Row key={key} gutter={8} align="middle" style={{ marginBottom: 12 }}>
+                            <Col span={4}>
                               <Form.Item {...restField} name={[name, 'name']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
                                 <Input placeholder="关系名称" />
                               </Form.Item>
@@ -1139,7 +1268,7 @@ export function GraphTemplates() {
                                 <InputNumber min={1} placeholder="序号" style={{ width: '100%' }} />
                               </Form.Item>
                             </Col>
-                            <Col span={9}>
+                            <Col span={7}>
                               <Form.Item {...restField} name={[name, 'targetClassCode']} style={{ marginBottom: 0 }}>
                                 <Select
                                   allowClear
@@ -1149,6 +1278,9 @@ export function GraphTemplates() {
                                   options={classOptions}
                                 />
                               </Form.Item>
+                            </Col>
+                            <Col span={4}>
+                              <Button size="small" onClick={() => openRelationProperties(name)}>关系属性</Button>
                             </Col>
                             <Col span={1} style={{ textAlign: 'center' }}>
                               <DeleteOutlined onClick={() => remove(name)} style={{ color: '#ff4d4f', cursor: 'pointer', fontSize: 16 }} title="删除" />
@@ -1258,12 +1390,34 @@ export function GraphTemplates() {
                   )}
                 </Col>
               </Row>
+              {editingItem?.type === 'relation' && (
+                <>
+                  <Divider titlePlacement="start">关系属性</Divider>
+                  <RelationPropertyEditor />
+                </>
+              )}
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 数字越小越靠前；新增时默认接在末尾，可在此或列表里直接改。
               </Typography.Text>
             </>
           )}
         </Form>
+
+        <Modal
+          title={relationPropertyIndex === null ? '关系属性'
+            : `关系属性 · ${itemForm.getFieldValue(['node_relations', relationPropertyIndex, 'name']) || '当前关系'}`}
+          open={relationPropertyIndex !== null}
+          forceRender
+          width={640}
+          onOk={saveRelationProperties}
+          onCancel={() => setRelationPropertyIndex(null)}
+          okText="确定"
+          cancelText="取消"
+        >
+          <Form form={relationPropertyForm} layout="vertical">
+            <RelationPropertyEditor />
+          </Form>
+        </Modal>
       </Modal>
 
       {/* 添加节点属性：多选现有定义，或输入新名称 */}

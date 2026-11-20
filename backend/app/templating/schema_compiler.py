@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.templating.graph_relation_properties import relation_property_schema
+
 # Constraint keywords understood in the legacy `constraint` string.
 _MAX_LENGTH_PATTERN = re.compile(r"(?:不超过|最多|≤|<=)\s*(\d+)\s*(?:字|个|字符)?")
 _ENUM_PATTERN = re.compile(r"(?:取值为|只能是|enum|枚举)[：:]\s*(.+)")
@@ -110,6 +112,7 @@ def compile_graph_schema(
         "start": {"type": "string"},
         "type": {"type": "string", "description": "关系类型，必须是给定类型之一"},
         "end": {"type": "string"},
+        "evidence": {"type": "string", "description": "支持该关系的原文原句"},
     }
     labels = [str(nc.get("classCode") or nc.get("code") or nc.get("label") or "") for nc in node_classes]
     labels = [l for l in labels if l]
@@ -119,6 +122,22 @@ def compile_graph_schema(
         node_props["label"]["enum"] = labels
     if rels:
         rel_props["type"]["enum"] = rels
+
+    edge_fields: dict[str, list[dict[str, Any]]] = {}
+    for relation in relation_templates:
+        for code, schema in relation_property_schema(relation).items():
+            variants = edge_fields.setdefault(code, [])
+            if schema not in variants:
+                variants.append(schema)
+    if edge_fields:
+        rel_props["properties"] = {
+            "type": "object",
+            "properties": {
+                code: variants[0] if len(variants) == 1 else {"anyOf": variants}
+                for code, variants in edge_fields.items()
+            },
+            "additionalProperties": False,
+        }
 
     # Node attributes: union of extractable property codes declared by every
     # node class (platform-managed identity/lifecycle fields are excluded).

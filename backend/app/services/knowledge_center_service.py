@@ -36,6 +36,13 @@ from app.templating import (
     compile_graph_schema,
     compile_knowledge_schema,
 )
+from app.templating.graph_relation_properties import (
+    add_default_relation_properties,
+    relation_fields_for_edge,
+    relation_property_schema,
+    relation_template_key,
+    valid_relation_property,
+)
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -1254,6 +1261,13 @@ class KnowledgeCenterService:
                 if "ddd" in (source, target):
                     changed = True
                     continue
+                if add_default_relation_properties(rt):
+                    changed = True
+                    conn.execute(
+                        "UPDATE kg_relation_templates SET payload_json = ? WHERE template_id = ? "
+                        "AND relation_code = ? AND source_class_code = ? AND target_class_code = ?",
+                        (self.db.json_dumps(rt), row["id"], *relation_template_key(rt)),
+                    )
                 kept_relations.append(rt)
 
             if not kept_classes:
@@ -1360,6 +1374,7 @@ class KnowledgeCenterService:
             declared |= set(self._graph_class_catalog().keys())
         violations: list[str] = []
         for rt in relation_templates:
+            relation_property_schema(rt)
             rel_code = str(rt.get("relationCode") or rt.get("code") or "").strip()
             source = str(rt.get("sourceClassCode") or rt.get("source_class_code") or "").strip()
             target = str(rt.get("targetClassCode") or rt.get("target_class_code") or "").strip()
@@ -1594,10 +1609,10 @@ class KnowledgeCenterService:
 
         指纹取**闭包后** payload：模板本体或闭包引用的类/关系（其他模板的
         出边定义）任一变化都会改变闭包结果，进而击穿缓存。
-        g-v5: 并入模板指纹（g-v4 只含门限参数，模板变化被旧缓存掩盖）。
+        g-v6: 关系属性参与抽取与校验。
         """
         return (
-            f"g-v5:tpl={self._payload_fingerprint(payload)}:"
+            f"g-v6:tpl={self._payload_fingerprint(payload)}:"
             f"merge={1 if self._get_config('graph_auto_merge_enabled', True) else 0}:"
             f"minq={self._get_config('graph_min_node_quality', 0.6)}:"
             f"rej={self._get_config('graph_reject_node_quality', 0.3)}:"
@@ -3683,22 +3698,43 @@ class KnowledgeCenterService:
                     gate_nodes or merged["nodes"], relation_templates, chunks
                 )
                 existing_rels = {
-                    (str(r.get("start", "")), str(r.get("type", "")), str(r.get("end", "")))
+                    (str(r.get("start", "")), str(r.get("type", "")), str(r.get("end", ""))): r
                     for r in merged["relationships"]
                 }
-                candidates = [
-                    c for c in candidates
-                    if (c["start"], c["type"], c["end"]) not in existing_rels
-                ]
+                property_schemas = {relation_template_key(rt): relation_property_schema(rt) for rt in relation_templates}
+                to_verify = []
+                missing_properties = {}
+                for candidate in candidates:
+                    key = (candidate["start"], candidate["type"], candidate["end"])
+                    existing = existing_rels.get(key)
+                    fields = relation_fields_for_edge(
+                        property_schemas, candidate["type"], candidate["src_label"], candidate["tgt_label"],
+                    ) or {}
+                    values = (existing or {}).get("properties")
+                    values = values if isinstance(values, dict) else {}
+                    missing = {code for code, schema in fields.items()
+                               if not valid_relation_property(values.get(code), schema)}
+                    if existing is None or missing:
+                        to_verify.append(candidate)
+                        missing_properties[key] = missing
+                candidates = to_verify
                 if candidates:
                     verified = await self._verify_relation_candidates(
                         candidates, relation_templates, model
                     )
                     for rel in verified:
                         key = (str(rel["start"]), str(rel["type"]), str(rel["end"]))
-                        if key not in existing_rels:
-                            existing_rels.add(key)
+                        existing = existing_rels.get(key)
+                        if existing is None:
+                            existing_rels[key] = rel
                             merged["relationships"].append(rel)
+                        elif rel.get("properties") and missing_properties.get(key):
+                            values = existing.get("properties")
+                            existing["properties"] = {
+                                **(values if isinstance(values, dict) else {}),
+                                **{code: value for code, value in rel["properties"].items()
+                                   if code in missing_properties[key]},
+                            }
                     logger.info(
                         "graph relation candidates doc=%s generated=%d verified=%d",
                         doc_id, len(candidates), len(verified),
@@ -5125,14 +5161,12 @@ class KnowledgeCenterService:
             return []
         relation_desc = self.prompt_service._build_relation_descriptions(relation_templates)
         pair_allowed: dict[tuple[str, str], set[str]] = {}
+        property_schemas = {}
         for rt in relation_templates:
-            code = str(rt.get("relationCode") or rt.get("code") or "").strip()
-            pair = (
-                str(rt.get("sourceClassCode") or rt.get("source_class_code") or "").strip(),
-                str(rt.get("targetClassCode") or rt.get("target_class_code") or "").strip(),
-            )
+            code, source, target = relation_template_key(rt)
             if code:
-                pair_allowed.setdefault(pair, set()).add(code)
+                pair_allowed.setdefault((source, target), set()).add(code)
+                property_schemas[(code, source, target)] = relation_property_schema(rt)
         batch_size = max(1, int(self._get_config("graph_relation_verify_batch", 12)))
         batches = [candidates[i : i + batch_size] for i in range(0, len(candidates), batch_size)]
 
@@ -5178,11 +5212,17 @@ class KnowledgeCenterService:
                 if allowed and rel_type not in allowed:
                     rel_type = cand["type"]
                 
-                # 2026-11-10: 提取边属性（检验检查依据关系）
-                properties = item.get("properties")
-                if properties and isinstance(properties, dict):
-                    # 验证并清理边属性
-                    clean_props = {}
+                properties = item.get("properties") or {}
+                if not isinstance(properties, dict):
+                    properties = {}
+                fields = relation_fields_for_edge(
+                    property_schemas, rel_type, cand["src_label"], cand["tgt_label"],
+                ) or {}
+                clean_props = {
+                    code: properties[code] for code, schema in fields.items()
+                    if code in properties and valid_relation_property(properties[code], schema)
+                }
+                if rel_type in {"DISEASE_HAS_LAB_BASIS", "DISEASE_HAS_EXAM_BASIS"}:
                     if "direction" in properties:  # LAB
                         clean_props["direction"] = str(properties["direction"]).upper()
                     if "polarity" in properties:  # EXAM
@@ -5196,8 +5236,7 @@ class KnowledgeCenterService:
                             clean_props["strength"] = 0.5  # 默认中等强度
                     if "evidence_text" in properties:
                         clean_props["evidence_text"] = str(properties["evidence_text"])
-                    properties = clean_props if clean_props else None
-                
+
                 confirmed.append({
                     "start": cand["start"], "type": rel_type, "end": cand["end"],
                     # 模型逐字摘录的原文优先；没给就退回候选生成的共现片段。
@@ -5205,7 +5244,7 @@ class KnowledgeCenterService:
                     "evidence": str(item.get("evidence") or cand.get("evidence") or ""),
                     "confidence": 0.9,
                     "verified_candidate": True,
-                    "properties": properties,  # 边属性（可能为None）
+                    "properties": clean_props or None,
                 })
             return confirmed
 
@@ -5399,10 +5438,18 @@ class KnowledgeCenterService:
                     continue
                 # 同一条关系重复出现：保留带原文引句的那条（证据优先于顺序）
                 existing = rels[rel_index[key]]
+                preferred, other = existing, rel
                 if not str(existing.get("evidence") or "").strip() and str(
                     rel.get("evidence") or ""
                 ).strip():
-                    rels[rel_index[key]] = rel
+                    preferred, other = rel, existing
+                properties = {}
+                for edge in (other, preferred):
+                    values = edge.get("properties")
+                    if isinstance(values, dict):
+                        properties.update({code: value for code, value in values.items()
+                                           if value is not None and value != ""})
+                rels[rel_index[key]] = {**preferred, "properties": properties} if properties else preferred
         return {"nodes": list(node_map.values()), "relationships": rels}
 
     def _graph_relation_quality(
@@ -5536,14 +5583,14 @@ class KnowledgeCenterService:
 
         rel_codes: set[str] = set()
         rel_pairs: dict[str, set[tuple[str, str]]] = {}
+        property_schemas = {}
         for rt in relation_templates or []:
-            code = str(rt.get("relationCode") or rt.get("code") or "").strip()
+            code, source, target = relation_template_key(rt)
             if code:
                 rel_codes.add(code)
-                rel_pairs.setdefault(code, set()).add((
-                    str(rt.get("sourceClassCode") or "").strip(),
-                    str(rt.get("targetClassCode") or "").strip(),
-                ))
+                rel_pairs.setdefault(code, set()).add((source, target))
+                property_schemas[(code, source, target)] = relation_property_schema(rt)
+        declared_edge_keys = {code for fields in property_schemas.values() for code in fields}
 
         parsed_nodes = parsed.get("nodes") or []
         # 跨类同名归一：同一实体被分片判成多类别（"蛋白尿"=Disease+Symptom+
@@ -5998,8 +6045,20 @@ class KnowledgeCenterService:
                 # 依据边属性提升：模型把方向/极性写在**依据节点**上，而同步侧
                 # `_rel_properties` 读的是**边属性**。不提升就会出现"节点有
                 # polarity=POS、边上什么都没有"，CDSS 按 direction 过滤时全丢。
-                rel_props = dict(r.get("properties") or {})
+                raw_properties = r.get("properties")
+                rel_props = dict(raw_properties) if isinstance(raw_properties, dict) else {}
+                fields = relation_fields_for_edge(
+                    property_schemas, str(rel_type), name_label.get(start_name, ""), name_label.get(end_name, ""),
+                ) or {}
                 basis_key = basis_edge_prop.get(rel_type)
+                if declared_edge_keys:
+                    basis_fields = {basis_key, "evidence_text", "source_name", "reference_range", "role", "strength"}
+                    rel_props = {
+                        code: value for code, value in rel_props.items()
+                        if (code in fields and valid_relation_property(value, fields[code]))
+                        or (basis_key and code in basis_fields and code not in fields)
+                        or (not fields and code not in declared_edge_keys)
+                    }
                 if basis_key:
                     target_props = node_props_by_name.get(end_name) or {}
                     for key in (basis_key, "evidence_text", "source_name", "reference_range"):
@@ -6107,11 +6166,16 @@ class KnowledgeCenterService:
                 rel_evidence_json = self.db.json_dumps(rel_evidence_payload) if rel_evidence_payload else ""
                 rel_confidence = float(r.get("confidence") or 0)
                 existing = conn.execute(
-                    "SELECT id FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
+                    "SELECT id, properties_json FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
                     "AND relation_type = ? AND end_node_name = ?",
                     (doc_id, start_name, rel_type, end_name),
                 ).fetchone()
                 if existing:
+                    previous = self.db.json_loads(existing["properties_json"], {})
+                    if isinstance(previous, dict):
+                        for code, schema in fields.items():
+                            if code not in rel_props and valid_relation_property(previous.get(code), schema):
+                                rel_props[code] = previous[code]
                     rid = existing["id"]
                     conn.execute(
                         "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
@@ -6925,6 +6989,31 @@ class KnowledgeCenterService:
             updated_row["properties"] = self.db.json_loads(updated_row.pop("properties_json"), {})
             return updated_row
 
+    def _validate_relationship_properties(
+        self, conn: Any, relation_type: str, start_id: str, end_id: str, properties: dict[str, Any],
+    ) -> None:
+        if not properties:
+            return
+        labels = {
+            row["id"]: row["label"] for row in conn.execute(
+                "SELECT id, label FROM kg_nodes WHERE id IN (?, ?)", (start_id, end_id),
+            )
+        }
+        schemas = {}
+        for row in conn.execute(
+            "SELECT payload_json FROM kg_relation_templates WHERE relation_code = ? "
+            "ORDER BY (template_id LIKE 'tpl_biz_%') DESC, template_id",
+            (relation_type,),
+        ):
+            template = self.db.json_loads(row["payload_json"], {})
+            schemas.setdefault(relation_template_key(template), relation_property_schema(template))
+        fields = relation_fields_for_edge(
+            schemas, relation_type, labels.get(start_id, ""), labels.get(end_id, ""),
+        ) or {}
+        for code, schema in fields.items():
+            if code in properties and not valid_relation_property(properties[code], schema):
+                raise ValueError(f"关系属性「{schema['description']}」的值无效")
+
     def update_kg_relationship(
         self,
         rel_id: str,
@@ -6943,6 +7032,9 @@ class KnowledgeCenterService:
             curr_props = self.db.json_loads(row["properties_json"], {}) or {}
             if properties is not None:
                 curr_props = dict(properties)
+                self._validate_relationship_properties(
+                    conn, new_type, row["start_node_id"], row["end_node_id"], curr_props,
+                )
             now = utc_now()
             conn.execute(
                 "UPDATE kg_relationships SET relation_name = ?, relation_type = ?, properties_json = ?, status = ?, updated_at = ? WHERE id = ?",
@@ -6959,6 +7051,11 @@ class KnowledgeCenterService:
         now = utc_now()
         rel_id = f"rel_{uuid.uuid4().hex[:12]}"
         with self.db.connect() as conn:
+            relation_type = payload.get("relation_type") or "RELATED_TO"
+            properties = payload.get("properties") or {}
+            self._validate_relationship_properties(
+                conn, relation_type, payload["start_node_id"], payload["end_node_id"], properties,
+            )
             conn.execute(
                 "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -6969,9 +7066,9 @@ class KnowledgeCenterService:
                     payload["start_node_name"],
                     payload["end_node_id"],
                     payload["end_node_name"],
-                    payload.get("relation_type") or "RELATED_TO",
+                    relation_type,
                     payload.get("relation_name") or payload.get("relation_type") or "关联",
-                    self.db.json_dumps(payload.get("properties") or {}),
+                    self.db.json_dumps(properties),
                     payload.get("status") or "pending",
                     now,
                     now,

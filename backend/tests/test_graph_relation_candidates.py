@@ -4,10 +4,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from app.core.config import Settings
 from app.db.database import Database
+from app.services.business_sync_service import BusinessSyncService
 from app.services.knowledge_center_service import KnowledgeCenterService
+from app.templating import SchemaValidator, compile_graph_schema
 
 NODE_CLASSES = [
     {"classCode": "Disease", "className": "疾病", "properties": [
@@ -83,6 +86,69 @@ class RelationCandidateGenerationTest(unittest.TestCase):
 
 
 class RelationCandidateVerifyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_template_property_reaches_oracle_relationship_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = build_service(tmp)
+            relation = {
+                "relationCode": "TREATMENT_PALN_HAS_DRUG", "relationName": "包含药品",
+                "sourceClassCode": "TREATMENT_PALN", "targetClassCode": "Drug",
+                "rel_properties": [
+                    {"code": "usage_note", "name": "用药说明", "type": "textarea"},
+                    {"code": "weight", "name": "权重", "type": "number"},
+                ],
+            }
+            nodes = [
+                {"label": "TREATMENT_PALN", "name": "方案甲"},
+                {"label": "Drug", "name": "药品乙"},
+            ]
+            classes = [{"classCode": node["label"]} for node in nodes]
+            service.save_template("治疗方案", "graph", {"node_classes": classes, "relation_templates": [relation]})
+
+            async def fake_chat(prompt, **_kwargs):
+                self.assertIn("usage_note", prompt)
+                return json.dumps({"items": [{
+                    "index": 1, "confirmed": True, "evidence": "方案甲包含药品乙",
+                    "properties": {"usage_note": "原文说明", "weight": 0, "unconfigured": "忽略"},
+                }]})
+
+            service.llm._chat = fake_chat
+            verified = await service._verify_relation_candidates([{
+                "start": "方案甲", "type": relation["relationCode"], "end": "药品乙",
+                "src_label": "TREATMENT_PALN", "tgt_label": "Drug",
+            }], [relation], "fake-model")
+            expected = {"usage_note": "原文说明", "weight": 0}
+            self.assertEqual(verified[0]["properties"], expected)
+            validator = SchemaValidator(compile_graph_schema(classes, [relation]))
+            extracted = {key: value for key, value in verified[0].items()
+                         if key in {"start", "type", "end", "evidence", "properties"}}
+            self.assertEqual(validator.validate({"nodes": [
+                {"label": node["label"], "name": node["name"]} for node in nodes
+            ], "relationships": [extracted]}), [])
+
+            _, persisted = service._persist_graph(
+                "doc_edge_props", {"nodes": nodes, "relationships": verified}, classes, [relation],
+            )
+            _, reextracted = service._persist_graph(
+                "doc_edge_props", {"nodes": nodes, "relationships": [{**verified[0], "properties": {}}]}, classes, [relation],
+            )
+            self.assertEqual(reextracted[0]["id"], persisted[0]["id"])
+            self.assertEqual(reextracted[0]["properties"], expected)
+            with self.assertRaisesRegex(ValueError, "权重"):
+                service.update_kg_relationship(persisted[0]["id"], properties={"weight": "数字"})
+            service.update_kg_relationship(persisted[0]["id"], properties={**expected, "usage_note": "人工确认"})
+            with service.db.connect() as conn:
+                row = dict(conn.execute("SELECT * FROM kg_relationships WHERE id = ?", (persisted[0]["id"],)).fetchone())
+
+            cursor = Mock()
+            BusinessSyncService(service.db, service.settings)._update_neo_rel(
+                cursor, row, 42, 10, 20, ("TREATMENT_PALN", "方案甲", "Drug", "药品乙"), "batch", "operator",
+            )
+            sql, bindings = cursor.execute.call_args.args
+            self.assertIn("UPDATE zycdss.neo4j_relationship", sql)
+            self.assertIn("PROPERTIES = :3", sql)
+            self.assertEqual(json.loads(bindings[2])["usage_note"], "人工确认")
+            self.assertEqual(json.loads(bindings[2])["weight"], 0)
+
     async def test_verify_confirms_and_retypes_within_allowed_codes(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = build_service(tmp)
