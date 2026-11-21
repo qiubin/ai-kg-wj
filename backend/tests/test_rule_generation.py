@@ -38,6 +38,11 @@ class _FakeLLM:
     def _extract_json(text: str) -> str:
         return text
 
+    async def chat_json(self, user: str, **_kwargs):
+        # 回归：规则起草改走 LLMClient 公开方法 chat_json，替身同步对齐
+        text = await self._chat(user)
+        return json.loads(self._extract_json(text))
+
 
 def _make_settings(root: Path) -> Settings:
     settings = Settings()

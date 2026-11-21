@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from datetime import datetime, timedelta
 from typing import Any
 
 from app.core.config import Settings
@@ -124,13 +125,37 @@ class TaskService:
             )
 
     def _rescue_stale_jobs(self) -> None:
-        """Jobs left in a running state by a previous process are dead."""
+        """只结算心跳过期（updated_at 早于 90 秒前）且仍在跑的任务。
+
+        回归背景：原先无条件把所有 running/parsing/extracting 置 failed，
+        多 worker 部署下会误杀其他进程正在跑的任务，改为只结算心跳过期的。
+        复查实报：15 分钟阈值 vs 20s 心跳——重启后残留任务以 running 姿态
+        滞留最长 15 分钟，且被 _find_running_job 当活任务复用（复用一个没人
+        驱动的任务 → 前端永远转圈）。心跳 20s 一跳，90s（4 跳+余量）足够
+        判死；其他 worker 的活任务每 20s 刷新，不会误杀。
+        """
+        # 回归背景：与 utc_now() 同格式（ISO 秒级 + Z），可直接字符串比较。
+        cutoff = (datetime.utcnow() - timedelta(seconds=90)).isoformat(timespec="seconds") + "Z"
         with self.db.connect() as conn:
             conn.execute(
                 "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? "
-                "WHERE status IN ('running','parsing','extracting')",
-                (JOB_FAILED, "服务重启，任务中断，请重试", utc_now()),
+                "WHERE status IN ('running','parsing','extracting') AND updated_at < ?",
+                (JOB_FAILED, "任务心跳超时（90 秒无更新，进程可能已重启），已被结算，请重试", utc_now(), cutoff),
             )
+
+    _last_sweep: float = 0.0
+
+    def _sweep_stale_jobs(self) -> None:
+        """读路径上的陈旧任务清扫（复查实报：重启后残留任务可能一直显示
+        运行中——rescue 只在进程启动跑一次，之后无人结算）。30s 节流，
+        与 rescue 同款 90s 心跳阈值，多 worker 活任务心跳新鲜不受影响。"""
+        import time as _time
+
+        now_mono = _time.monotonic()
+        if now_mono - TaskService._last_sweep < 30:
+            return
+        TaskService._last_sweep = now_mono
+        self._rescue_stale_jobs()
 
     async def submit_extraction(
         self,
@@ -142,7 +167,9 @@ class TaskService:
         pack_id: str | None = None,
     ) -> dict[str, Any]:
         """Submit (or reuse) an extraction job and return immediately."""
-        doc_ids = list(dict.fromkeys(doc_ids or ([doc_id] if doc_id else [])))
+        # 排序归一（复查实报）：[B,A] 与 [A,B] 是同一批文档——写入与查重
+        # 必须同一口径，否则换序提交查不到原任务会再跑一次。
+        doc_ids = sorted(dict.fromkeys(doc_ids or ([doc_id] if doc_id else [])))
         if not doc_ids:
             raise ValueError("at least one document is required")
         # 选包抽取：包给默认图谱模板；显式传了模板则以显式为准（高级覆盖）。
@@ -168,14 +195,23 @@ class TaskService:
         # Fail fast on invalid inputs instead of letting the background task
         # discover them later (doc/template existence).
         for doc_ref in doc_ids:
-            self.document_service.get_document(doc_ref)  # KeyError -> 404
+            doc = self.document_service.get_document(doc_ref)  # KeyError -> 404
+            # 回归（复查实报）：缺页/失败的文档若不在此拦截，抽取会在
+            # 残缺切片上产出"看似成功"的知识。只拦截明确的非 parsed 状态
+            # （failed/parsing/…）；status 为 NULL 的存量/测试数据放行。
+            doc_status = str(doc.get("status") or "").strip()
+            if doc_status and doc_status != "parsed":
+                raise ValueError(
+                    f"文档 {doc.get('filename') or doc_ref} 状态为 {doc_status}（需 parsed），"
+                    "请先完成/修复解析再抽取"
+                )
         if knowledge_template_id:
             self.knowledge_center.get_template(knowledge_template_id)  # KeyError -> 404
         if graph_template_id:
             self.knowledge_center.get_template(graph_template_id)  # KeyError -> 404
 
         # Idempotency: an in-flight job for the same doc + templates wins.
-        existing = self._find_running_job(doc_ids, knowledge_template_id, graph_template_id)
+        existing = self._find_running_job(doc_ids, knowledge_template_id, graph_template_id, pack_id)
         if existing:
             return {"job_id": existing, "status": JOB_RUNNING, "reused": True}
 
@@ -203,17 +239,25 @@ class TaskService:
         self._tasks[job_id] = task
         return {"job_id": job_id, "status": JOB_RUNNING, "reused": False}
 
-    def retry_job(self, job_id: str) -> dict[str, Any]:
-        """Re-run a failed job from scratch (parse is content-hash cached)."""
+    async def retry_job(self, job_id: str) -> dict[str, Any]:
+        """Re-run a failed job from scratch (parse is content-hash cached).
+
+        async：被 FastAPI 端点在事件循环内 await——此前同步 def 在线程池里
+        裸调 asyncio.create_task 必抛 RuntimeError(no running loop) → 500。
+        """
         job = self.get_job(job_id)
         if not job:
             raise KeyError(f"Job not found: {job_id}")
+        if job["status"] != JOB_FAILED:
+            # 无守卫时对 running 任务重试会出现同 job 两个并发 _run：
+            # 双份心跳、进度互相覆盖、LLM 成本翻倍。
+            raise ValueError(f"仅失败任务可重试（当前状态: {job['status']}）")
         with self.db.connect() as conn:
             conn.execute(
                 "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, progress = ?, updated_at = ? WHERE id = ?",
                 (JOB_RUNNING, "", 0, utc_now(), job_id),
             )
-            
+
         from app.core.notifier import notifier
         import asyncio
         payload = {
@@ -230,7 +274,7 @@ class TaskService:
             loop.create_task(notifier.broadcast(payload))
         except RuntimeError:
             pass
-            
+
         task = asyncio.create_task(self._run(job_id))
         self._tasks[job_id] = task
         return {"job_id": job_id, "status": JOB_RUNNING}
@@ -388,6 +432,7 @@ class TaskService:
     # ── queries ──
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
+        self._sweep_stale_jobs()
         with self.db.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM knowledge_extraction_jobs WHERE id = ?", (job_id,)
@@ -399,6 +444,7 @@ class TaskService:
         return job
 
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+        self._sweep_stale_jobs()
         with self.db.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM knowledge_extraction_jobs ORDER BY created_at DESC LIMIT ?",
@@ -412,6 +458,7 @@ class TaskService:
         return jobs
 
     def list_history(self, page: int, page_size: int, doc_id: str | None, status: str | None) -> dict[str, Any]:
+        self._sweep_stale_jobs()
         filters, params = [], []
         if doc_id:
             filters.append(
@@ -460,17 +507,34 @@ class TaskService:
             return {"kind": "current", **document_extraction_results(self.db, conn, doc_id)}
 
     def _find_running_job(
-        self, doc_ids: list[str], knowledge_template_id: str | None, graph_template_id: str | None
+        self, doc_ids: list[str], knowledge_template_id: str | None, graph_template_id: str | None,
+        pack_id: str | None = None,
     ) -> str | None:
-        doc_ids_json = self.db.json_dumps(list(dict.fromkeys(doc_ids)))
+        """同批文档+模板+包的**活**任务复用。
+
+        回归（复查实报）：
+        1. 幂等键按集合比较（排序后比对），兼容历史未排序的 doc_ids_json——
+           [B,A] 存储的旧任务也要被 [A,B] 的提交命中，否则换序提交会双跑。
+        2. 只复用心跳新鲜（90s 内）的任务；重启后残留的 running 任务
+           没人驱动，复用它会让前端永远转圈——过期任务交给清扫/重启结算。
+        3. pack_id 参与匹配——两个知识包共用同一默认模板时，选包 B
+           不得复用包 A 的任务（统计/血缘按包归属）。
+        """
+        wanted = sorted(dict.fromkeys(doc_ids or []))
+        cutoff = (datetime.utcnow() - timedelta(seconds=90)).isoformat(timespec="seconds") + "Z"
         with self.db.connect() as conn:
-            row = conn.execute(
-                "SELECT id FROM knowledge_extraction_jobs "
-                "WHERE doc_ids_json = ? AND knowledge_template_id IS ? AND graph_template_id IS ? "
-                "AND status IN ('running','parsing','extracting') LIMIT 1",
-                (doc_ids_json, knowledge_template_id, graph_template_id),
-            ).fetchone()
-        return row["id"] if row else None
+            rows = conn.execute(
+                "SELECT id, doc_ids_json FROM knowledge_extraction_jobs "
+                "WHERE knowledge_template_id IS ? AND graph_template_id IS ? AND pack_id IS ? "
+                "AND status IN ('running','parsing','extracting') "
+                "AND updated_at >= ? LIMIT 20",
+                (knowledge_template_id, graph_template_id, pack_id, cutoff),
+            ).fetchall()
+        for row in rows:
+            stored = sorted(set(self.db.json_loads(row["doc_ids_json"], []) or []))
+            if stored == wanted:
+                return row["id"]
+        return None
 
     def _set_status(
         self,

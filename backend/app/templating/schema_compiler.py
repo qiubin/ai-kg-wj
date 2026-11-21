@@ -136,6 +136,9 @@ def compile_graph_schema(
                 code: variants[0] if len(variants) == 1 else {"anyOf": variants}
                 for code, variants in edge_fields.items()
             },
+            # 回归背景：OpenAI strict 模式要求每个对象都枚举 required
+            # （含全部属性键），嵌套对象缺 required 会被 400 拒绝。
+            "required": list(edge_fields.keys()),
             "additionalProperties": False,
         }
 
@@ -161,6 +164,8 @@ def compile_graph_schema(
             "type": "object",
             "properties": prop_union,
             "additionalProperties": False,
+            # 回归背景：同上，strict 模式嵌套对象需枚举全部属性键为 required。
+            "required": list(prop_union.keys()),
             "description": "实体属性，只填原文中明确出现的信息，找不到留空字符串",
         }
 
@@ -181,7 +186,7 @@ def compile_graph_schema(
                 "items": {
                     "type": "object",
                     "properties": rel_props,
-                    "required": ["start", "type", "end"],
+                    "required": ["start", "type", "end", "properties"] if edge_fields else ["start", "type", "end"],
                     "additionalProperties": False,
                 },
             },

@@ -458,6 +458,7 @@ class GraphPersistMixin:
                     # 人工补字典/补 canonical，而不是 active 带病发布。
                     # 例外：所见字典为空（未播种/载入失败）时不打标，避免
                     # 闸门把整类依据标红——但仍落 pending 等字典。
+                    status = "pending"
                     exam_gate_ready = True
                     if label == "ExamBasis":
                         try:
@@ -524,7 +525,11 @@ class GraphPersistMixin:
                     conn.execute(
                         "UPDATE kg_nodes SET properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
                         "score_detail_json = ?, evidence_json = ?, confidence = ?, source_section = ?, "
-                        "dict_code = ?, dict_term_code = ?, updated_at = ? WHERE id = ?",
+                        "dict_code = ?, dict_term_code = ?, "
+                        # 重抽后内容已变：陈旧的 AI 预审建议必须作废，否则
+                        # 「采纳 AI 建议」会把未复审的 v2 内容一键放行。
+                        "ai_verdict = NULL, ai_reason = NULL, ai_confidence = NULL, "
+                        "ai_reviewed_at = NULL, reviewed_by = NULL, updated_at = ? WHERE id = ?",
                         (self.db.json_dumps(props), status, quality_score, self.db.json_dumps(quality_flags),
                          self.db.json_dumps(score_detail),
                          evidence_json, confidence, source_section, dict_code, dict_term_code, now, nid),
@@ -708,7 +713,10 @@ class GraphPersistMixin:
                     conn.execute(
                         "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
                         "relation_name = ?, properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
-                        "evidence_json = ?, confidence = ?, updated_at = ? WHERE id = ?",
+                        "evidence_json = ?, confidence = ?, "
+                        # 同 kg_nodes：重抽即作废陈旧 AI 建议。
+                        "ai_verdict = NULL, ai_reason = NULL, ai_confidence = NULL, "
+                        "ai_reviewed_at = NULL, reviewed_by = NULL, updated_at = ? WHERE id = ?",
                         (start_id, end_id, rel_cn_name, self.db.json_dumps(rel_props),
                          rel_status, rel_q, self.db.json_dumps(rel_flags),
                          rel_evidence_json, rel_confidence, now, rid),
@@ -759,7 +767,15 @@ class GraphPersistMixin:
             # 所以：判定不过的节点与关系一律并入 rejected，由下面的 purge 清掉。
             # 代价已知：原文"不推荐用比伐芦定"这类信息会丢，因为模板没有"禁忌"
             # 这种边能表达它 —— 那是模板要补的事，不是留孤儿节点的理由。
-            detached_nodes = [n for n in nodes if n["status"] == "pending"]
+            # 例外：依据码域闸落 pending 的节点（basis_no_dict_code）不能清。
+            # 它们 pending 的原因是"字典缺码等人工补"，不是挂靠拓扑——
+            # README/交付记录承诺的"节点整批 pending 等字典"若被这里清掉，
+            # 受控抽取的人工补字典闭环就断了（pending 面板永远空）。
+            detached_nodes = [
+                n for n in nodes
+                if n["status"] == "pending"
+                and "basis_no_dict_code" not in (n.get("quality_flags") or [])
+            ]
             if detached_nodes:
                 detached_names = {str(n["name"]) for n in detached_nodes}
                 conn.executemany(
@@ -776,7 +792,12 @@ class GraphPersistMixin:
                     if "unattached" not in node["quality_flags"]:
                         node["quality_flags"].append("unattached")
                 for rel in relationships:
-                    if rel["status"] == "pending":
+                    # 只清触碰被清节点的 pending 边；依据边（终点是存活的
+                    # 无码依据节点）保持 pending，审核面板可见。
+                    if rel["status"] == "pending" and (
+                        rel["start_node_name"] in detached_names
+                        or rel["end_node_name"] in detached_names
+                    ):
                         rel["status"] = "rejected"
                         if "unattached" not in rel["quality_flags"]:
                             rel["quality_flags"].append("unattached")
@@ -785,15 +806,15 @@ class GraphPersistMixin:
                     len(detached_nodes), "Disease" in root_classes,
                 )
 
-
-        # 同名异类旧行清理：归名/同名折叠只在内存里合并，上一轮落库的行
-        # （如 AMI 改名后与上一轮的 Complication 急性心肌梗死 同名）会留下来，
-        # 因为 upsert 键是 (label, name)。这里只删"名字在本次图里、但
-        # (label, name) 不在本次图里"的行——不碰本次没抽到的其它数据。
-        try:
-            keep_pairs = {(str(n["label"]), str(n["name"])) for n in nodes}
-            keep_names = {name for _, name in keep_pairs}
-            with self.db.connect() as conn:
+            # ── 收尾清理（回归背景：原为独立事务，主提交成功而清理失败会留
+            # 下半态行；移入主 with 块内、主提交前执行，保证原子）─────────
+            # 同名异类旧行清理：归名/同名折叠只在内存里合并，上一轮落库的行
+            # （如 AMI 改名后与上一轮的 Complication 急性心肌梗死 同名）会留下来，
+            # 因为 upsert 键是 (label, name)。这里只删"名字在本次图里、但
+            # (label, name) 不在本次图里"的行——不碰本次没抽到的其它数据。
+            try:
+                keep_pairs = {(str(n["label"]), str(n["name"])) for n in nodes}
+                keep_names = {name for _, name in keep_pairs}
                 stale_ids = [
                     row["id"]
                     for row in conn.execute(
@@ -807,18 +828,17 @@ class GraphPersistMixin:
                         (stale_id, stale_id),
                     )
                     conn.execute("DELETE FROM kg_nodes WHERE id = ?", (stale_id,))
-            if stale_ids:
-                logger.info("graph stale duplicate purge: %d row(s)", len(stale_ids))
-        except Exception as exc:  # 清理失败不影响本次结果，下轮重抽会再试
-            logger.warning("graph stale duplicate purge skipped (non-fatal): %s", exc)
+                if stale_ids:
+                    logger.info("graph stale duplicate purge: %d row(s)", len(stale_ids))
+            except Exception as exc:  # 清理失败不影响本次结果，下轮重抽会再试
+                logger.warning("graph stale duplicate purge skipped (non-fatal): %s", exc)
 
-        # Physical purge: drop only outright rejects. `pending`（前端“未挂接”）
-        # 是数据保留态——资产库展示 active+pending，人工补一条关系或修改
-        # 结构后由 _refresh_graph_attachment 重新结算；业务同步只推送
-        # active 行。这里绝不能顺手删 pending，否则未挂接数据连同补挂入口
-        # 一起消失。
-        if bool(self._get_config("graph_purge_low_score", True)):
-            with self.db.connect() as conn:
+            # Physical purge: drop only outright rejects. `pending`（前端“未挂接”）
+            # 是数据保留态——资产库展示 active+pending，人工补一条关系或修改
+            # 结构后由 _refresh_graph_attachment 重新结算；业务同步只推送
+            # active 行。这里绝不能顺手删 pending，否则未挂接数据连同补挂入口
+            # 一起消失。
+            if bool(self._get_config("graph_purge_low_score", True)):
                 conn.execute(
                     "DELETE FROM kg_nodes WHERE doc_id = ? AND status = 'rejected'",
                     (doc_id,),

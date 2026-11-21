@@ -28,6 +28,7 @@ def assess_quality(
     source_page_count: int | None = None,
     processed_page_count: int | None = None,
     failed_pages: list[int] | None = None,
+    dropped_pages: list[int] | None = None,
 ) -> dict[str, Any]:
     """Compute quality metrics for a parsed document.
 
@@ -35,6 +36,12 @@ def assess_quality(
     - garbled_ratio: ratio of replacement/control chars in visible text
     - empty_page_ratio: ratio of pages with no extractable text
     - score: 0..1 overall readability score
+
+    dropped_pages：降级路径（docling 不可用）按设计丢弃的失败页。
+    回归：router 注释曾声称 fitz 双栏失败页 "dropped by design"，但
+    is_low_quality 的 coverage_ratio<0.98 一票否决让这类文档整档硬失败，
+    与注释意图矛盾。丢弃页计入 effective_coverage_ratio（覆盖+有意丢弃），
+    豁免一票否决；coverage_ratio 本身保持诚实口径不篡改。
     """
     text = _text_of(blocks)
     if char_count is None:
@@ -60,6 +67,18 @@ def assess_quality(
     table_count = sum(1 for b in blocks if b.type == BLOCK_TABLE)
     heading_count = sum(1 for b in blocks if b.type == BLOCK_HEADING)
 
+    # 有意丢弃页（降级路径）计入有效覆盖：coverage_ratio 保持诚实，
+    # effective_coverage_ratio = 覆盖 + 丢弃，用于一票否决豁免与奖励项。
+    dropped = sorted({int(p) for p in (dropped_pages or [])})
+    effective_coverage = coverage_ratio
+    if dropped and source_page_count:
+        dropped_ratio = min(
+            len(set(dropped) & set(range(1, source_page_count + 1)))
+            / max(source_page_count, 1),
+            1.0,
+        )
+        effective_coverage = round(min(1.0, coverage_ratio + dropped_ratio), 4)
+
     # Readability score: content presence, structure, noise.
     score = 0.0
     if visible > 0:
@@ -68,15 +87,25 @@ def assess_quality(
         score += 0.2
     if table_count > 0 or heading_count > 1:
         score += 0.2
-    if garbled_ratio <= 0.02 and empty_page_ratio <= 0.3 and coverage_ratio >= 0.98:
+    if empty_page_ratio <= 0.3 and effective_coverage >= 0.98:
         score += 0.1
+    # 回归：mojibake 曾只通过 +0.1 奖励项间接影响得分，乱码文档仍能拿高分
+    # 绕过质量闸。乱码惩罚权重提升到 0.3（0.1 → 0.3）。
+    if garbled_ratio > 0.02:
+        score = round(max(score - 0.3, 0.0), 2)
     score = round(min(score, 1.0), 2)
+    # 回归：is_garbled 此前全仓零调用（死代码）；明确乱码直接判低质，
+    # 触发 router 的 OCR 重试 / 硬失败路径。
+    if is_garbled({"garbled_ratio": garbled_ratio}):
+        score = min(score, 0.1)
 
     return {
         "page_count": effective_page_count,
         "source_page_count": source_page_count or effective_page_count,
         "processed_page_count": processed_page_count,
         "coverage_ratio": coverage_ratio,
+        "effective_coverage_ratio": effective_coverage,
+        "dropped_pages": dropped,
         "failed_pages": sorted(set(failed_pages or [])),
         "block_count": len(blocks),
         "text_block_count": sum(1 for b in blocks if b.type != BLOCK_TABLE),
@@ -97,7 +126,17 @@ def is_garbled(quality: dict[str, Any], threshold: float = 0.05) -> bool:
 
 def is_low_quality(quality: dict[str, Any], threshold: float = 0.3) -> bool:
     """True when the overall readability score is below the threshold."""
-    coverage = quality.get("coverage_ratio")
+    # 回归：一票否决用 effective_coverage_ratio——降级路径按设计丢弃的页
+    # （dropped_pages）不应再把整档打成低质硬失败。
+    coverage = quality.get("effective_coverage_ratio", quality.get("coverage_ratio"))
     if coverage is not None and float(coverage) < 0.98:
+        return True
+    # 回归（复查实报）：10 页只读到 1 页时 coverage 0.1 + dropped 0.9，
+    # effective 被丢弃页补到 1.0 照样过闸——丢弃占比超 20% 属灾难性缺页
+    # （复查复现 10 页读 7 页=30% 仍放行），必须硬失败；小幅丢弃豁免的
+    # 初衷只覆盖零星双栏/表格页。
+    dropped = quality.get("dropped_pages") or []
+    source_pages = int(quality.get("source_page_count") or 0)
+    if dropped and source_pages and len(dropped) / source_pages > 0.2:
         return True
     return float(quality.get("score") or 0) < threshold

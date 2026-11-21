@@ -279,7 +279,9 @@ class TaskServiceTest(unittest.IsolatedAsyncioTestCase):
                     break
                 await __import__("asyncio").sleep(0.05)
             kc.fail = False
-            retried = service.retry_job(result["job_id"])
+            # retry_job 已改 async（同步版本在无事件循环的线程池里裸调
+            # asyncio.create_task 必炸，API 端点 500 的根因）。
+            retried = await service.retry_job(result["job_id"])
             self.assertEqual(retried["status"], JOB_RUNNING)
             for _ in range(100):
                 job = service.get_job(result["job_id"])

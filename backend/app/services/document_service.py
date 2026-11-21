@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -17,11 +18,31 @@ from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
 
+# 回归：上传缺少扩展名白名单，任意文件（含无后缀 unknown）都会落盘并进入解析
+# 管线。白名单大小写不敏感；名单之外（含空文件名/无后缀）在落盘前直接拒绝。
+ALLOWED_UPLOAD_SUFFIXES = frozenset({".txt", ".md", ".csv", ".json", ".pdf", ".docx"})
+
+# 回归救援只应在进程启动后执行一次；每个请求都会新建 DocumentService，
+# 若每次都跑会把正在后台解析中的文档误标为 failed。
+_RESCUE_LOCK = threading.Lock()
+_RESCUE_DONE = False
+
 
 class DocumentService:
     def __init__(self, db: Database, settings: Settings):
+        global _RESCUE_DONE
         self.db = db
         self.settings = settings
+        # 回归：进程重启后 status='parsing' 的文档永久滞留（无人再写终态）。
+        # 与 TaskService._rescue_stale_jobs 同模式：启动时一次性置为 failed。
+        with _RESCUE_LOCK:
+            if not _RESCUE_DONE:
+                with db.connect() as conn:
+                    conn.execute(
+                        "UPDATE documents SET status = 'failed', error = ?, updated_at = ? WHERE status = 'parsing'",
+                        ("服务重启，解析中断，请重试", utc_now()),
+                    )
+                _RESCUE_DONE = True
         self.parser = ParserClient(settings)
         self.chunker = ChunkService(settings)
         # Enhancement-only LLM usage (heading structure review); the
@@ -30,8 +51,13 @@ class DocumentService:
         self.structure = StructureService(settings, llm)
 
     def create_document(self, filename: str, mime_type: str | None, file_obj) -> dict[str, Any]:
-        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
         safe_name = Path(filename).name
+        # 回归：扩展名白名单校验（大小写不敏感），拒绝在落盘前完成。
+        if Path(safe_name).suffix.lower() not in ALLOWED_UPLOAD_SUFFIXES:
+            raise ValueError(
+                f"不支持的文件类型：仅允许 {'/'.join(sorted(ALLOWED_UPLOAD_SUFFIXES))}"
+            )
+        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
         suffix = Path(safe_name).suffix
         stored_name = f"{doc_id}{suffix}"
         file_path = self.settings.upload_dir / stored_name
@@ -102,7 +128,31 @@ class DocumentService:
                 ORDER BY d.created_at DESC
                 """
             ).fetchall()
-        return [dict(row) for row in rows]
+        docs = [dict(row) for row in rows]
+        # 复查实报：列表页读的是本接口——缺页明细必须在这里透出，
+        # 否则前端的「已解析·缺页」黄标永远不出现。一次性取各文档
+        # 首个 chunk 的解析元数据（dropped_pages 存于 parse_quality）。
+        try:
+            doc_ids = [d["id"] for d in docs]
+            if doc_ids:
+                placeholders = ",".join("?" * len(doc_ids))
+                with self.db.connect() as conn2:
+                    meta_rows = conn2.execute(
+                        "SELECT doc_id, metadata_json FROM chunks c "
+                        f"WHERE doc_id IN ({placeholders}) "
+                        "AND chunk_index = (SELECT MIN(chunk_index) FROM chunks WHERE doc_id = c.doc_id)",
+                        doc_ids,
+                    ).fetchall()
+                by_doc = {r["doc_id"]: r["metadata_json"] for r in meta_rows}
+                for d in docs:
+                    quality = (self.db.json_loads(by_doc.get(d["id"]) or "{}", {}) or {}).get("parse_quality") or {}
+                    dropped = quality.get("dropped_pages") or []
+                    if dropped:
+                        d["dropped_pages"] = dropped
+                        d["source_page_count"] = quality.get("source_page_count")
+        except Exception:  # 元数据缺失不影响列表
+            pass
+        return docs
 
     def get_document(self, doc_id: str) -> dict[str, Any]:
         with self.db.connect() as conn:
@@ -118,7 +168,24 @@ class DocumentService:
             ).fetchone()
         if not row:
             raise KeyError(f"Document not found: {doc_id}")
-        return dict(row)
+        item = dict(row)
+        # 复查实报：小幅缺页（≤20%）降级通过后，用户在页面上看不到
+        # 缺了哪几页——从首个 chunk 的解析元数据透出，前端黄标提示。
+        try:
+            with self.db.connect() as conn:
+                meta_row = conn.execute(
+                    "SELECT metadata_json FROM chunks WHERE doc_id = ? ORDER BY chunk_index LIMIT 1",
+                    (doc_id,),
+                ).fetchone()
+            if meta_row and meta_row["metadata_json"]:
+                quality = (self.db.json_loads(meta_row["metadata_json"], {}) or {}).get("parse_quality") or {}
+                dropped = quality.get("dropped_pages") or []
+                if dropped:
+                    item["dropped_pages"] = dropped
+                    item["source_page_count"] = quality.get("source_page_count")
+        except Exception:  # 元数据缺失不应影响文档读取
+            pass
+        return item
 
     def get_chunks(self, doc_id: str) -> list[dict[str, Any]]:
         with self.db.connect() as conn:

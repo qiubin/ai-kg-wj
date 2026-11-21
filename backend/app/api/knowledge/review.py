@@ -3,7 +3,11 @@
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.knowledge.providers import get_ai_review_service
-from app.schemas.knowledge import AiReviewRequest, KgReviewBatchRequest
+from app.schemas.knowledge import (
+    AiReviewRequest,
+    KgAiAdoptRollbackRequest,
+    KgReviewBatchRequest,
+)
 from app.services.ai_review_service import (
     AiReviewService,
     NodeReviewChanged,
@@ -61,6 +65,22 @@ def kg_review_batch(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/kg/ai-adopt-rollback")
+def kg_ai_adopt_rollback(
+    payload: KgAiAdoptRollbackRequest,
+    service: AiReviewService = Depends(get_ai_review_service),
+):
+    """回滚 AI 采纳：reviewed_by='ai' 且 active 的行退回 pending 并清血缘。
+
+    回归背景：一键采纳 AI 建议后发现问题没有撤销手段，本端点只回退
+    AI 血缘的行，人审结果不受影响，并同步失效业务库已同步实体。
+    """
+    return service.rollback_ai_adopted(
+        doc_id=payload.doc_id, node_ids=payload.node_ids, rel_ids=payload.rel_ids,
+        force=payload.force,
+    )
 
 
 @router.get("/kg/pending")

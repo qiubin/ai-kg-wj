@@ -13,6 +13,10 @@ class DocumentOut(BaseModel):
     created_at: str
     updated_at: str
     chunk_count: int = 0
+    # 复查实报：response_model 过滤未声明字段——服务层塞了 dropped_pages
+    # 也到不了页面。声明在 Out 模型上，列表/详情才能透出。
+    dropped_pages: list[int] | None = None
+    source_page_count: int | None = None
 
 
 class ChunkOut(BaseModel):

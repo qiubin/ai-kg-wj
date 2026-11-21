@@ -23,6 +23,25 @@ class Settings(BaseSettings):
     parser_timeout_seconds: int = 120
     # Local parse hard timeout (docling document_timeout + outer wait_for guard).
     parser_local_timeout_seconds: int = 300
+    # docling document_timeout（内层硬停）的可配置基准值。
+    parser_docling_timeout_seconds: int = 300
+
+    @property
+    def parser_docling_document_timeout(self) -> int:
+        """实际传给 DoclingEngine 的 document_timeout（内层硬停）。
+
+        回归：内层曾与外层守卫 parser_local_timeout_seconds 相等（都 300s），
+        docling 僵死线程可一直跑到外层超时之后仍持 heavy 闸，外层
+        wait_for 先放弃但线程不释放闸，形成持闸窗口。初始化时钳制：
+        内层 = min(配置值, 外层 - 30s)，保证内层严格小于外层。
+        """
+        outer = self.parser_local_timeout_seconds
+        inner = min(self.parser_docling_timeout_seconds, outer - 30)
+        assert inner < outer, (
+            "docling document_timeout 必须严格小于 parser_local_timeout_seconds"
+        )
+        return inner
+
     # Bound native OCR/layout work so concurrent uploads cannot exhaust RAM.
     # This gates the heavy Docling engine; light engines use the bound below.
     parser_max_concurrency: int = 1

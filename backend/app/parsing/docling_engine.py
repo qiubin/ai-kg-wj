@@ -21,6 +21,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from app.core.config import get_settings
+
 from app.parsing.base import (
     BLOCK_HEADING,
     BLOCK_LIST,
@@ -81,7 +83,13 @@ def warmup_converters(ocr: bool = False) -> bool:
         from docling.document_converter import DocumentConverter
     except ImportError:
         return False
-    _shared_converter(DocumentConverter, ocr=ocr, timeout_seconds=300)
+    # 回归：内层 document_timeout 钳制后（外层-30s），预热若仍用 300 构建
+    # 会造出一个永远不会被路由命中的转换器（按 timeout 键缓存），首次
+    # 解析重新付模型加载成本。预热用同一钳制值。
+    _shared_converter(
+        DocumentConverter, ocr=ocr,
+        timeout_seconds=get_settings().parser_docling_document_timeout,
+    )
     return True
 
 
@@ -122,7 +130,10 @@ class DoclingEngine(ParseEngine):
                 )
             else:
                 convert_started = time.perf_counter()
-                result = converter.convert(str(self.file_path))
+                # 回归：_converter_lock 原来只保护"构建"不保护"使用"，docling
+                # 管线非线程安全，并发 convert 会互踩。convert 调用也须持锁串行。
+                with _converter_lock((self.ocr, self.timeout_seconds)):
+                    result = converter.convert(str(self.file_path))
                 logger.info(
                     "docling convert file=%s pages=%s elapsed=%.1fs",
                     self.file_path.name, source_page_count,
@@ -179,8 +190,9 @@ class DoclingEngine(ParseEngine):
         try:
             import fitz
         except ImportError:
-            # PyMuPDF is an optional optimization; preserve the old path when absent.
-            result = converter.convert(str(self.file_path))
+            # 无 PyMuPDF 时整档单次 convert，同样须持锁（见 parse 内注释）。
+            with _converter_lock((self.ocr, self.timeout_seconds)):
+                result = converter.convert(str(self.file_path))
             blocks, _ = self._blocks_from_document(result.document, 0, 0, "")
             return blocks, source_page_count, []
 
@@ -205,7 +217,8 @@ class DoclingEngine(ParseEngine):
                         batch.close()
                     try:
                         convert_started = time.perf_counter()
-                        result = converter.convert(str(batch_path))
+                        with _converter_lock((self.ocr, self.timeout_seconds)):
+                            result = converter.convert(str(batch_path))
                         logger.info(
                             "docling batch %d/%d pages=%d-%d elapsed=%.1fs",
                             batch_no, batch_total, start + 1, end,

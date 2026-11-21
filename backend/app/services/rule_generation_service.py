@@ -41,7 +41,7 @@ from app.db.schema import ensure_once
 logger = logging.getLogger("zoe-cdss")
 
 # 判定语义统一走 app.services.judgment（单一实现）；本服务只做组合。
-from app.services.judgment import DIRECTIONS, infer_lab_reference_range, judgment_text
+from app.services.judgment import DIRECTIONS, evaluate_judgment, infer_lab_reference_range, judgment_text
 
 # 依据边类型 → 方向属性键（与 knowledge_center_service.basis_edge_prop 同口径）
 BASIS_EDGE_PROP = {
@@ -392,17 +392,16 @@ class RuleGenerationService:
             return []
         system, user = self._build_prompt(disease_code, disease_name, edges)
         try:
-            result_text = await asyncio.wait_for(
-                self.llm._chat(
+            # 回归：改用 LLMClient 公开方法 chat_json，不再触碰私有 _chat/_extract_json。
+            data = await asyncio.wait_for(
+                self.llm.chat_json(
                     user,
                     system=system,
                     temperature=0.0,
                     max_tokens=1024,
-                    json_mode=True,
                 ),
                 timeout=_LLM_TIMEOUT,
             )
-            data = json.loads(self.llm._extract_json(result_text))
         except Exception as exc:
             logger.warning(
                 "rule draft LLM skipped disease=%s: %s", disease_code, exc
@@ -816,6 +815,74 @@ class RuleGenerationService:
             item["condition_text"] = format_condition_text(cond)
             items.append(item)
         return {"total": total, "page": page, "page_size": page_size, "items": items}
+
+    def simulate_rule(
+        self, rule_id: str, findings: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """规则试算（回归新增）：逐叶走 evaluate_judgment，组合语义对齐前端 evaluateRule。
+
+        - k_of_n：命中叶数 ≥ min_hit（min_hit 下限 2，与前端一致）
+        - all_groups：组间 AND、组内 OR（每组至少 1 叶命中）
+        - 单叶 matched=None = 信息缺失/待查，不参与命中
+        """
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM generated_rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        cond = json.loads(row["condition_json"] or "{}")
+        cond.setdefault("logic_mode", "k_of_n")
+        leaves = cond.get("leaves") or []
+        finding_map = {str(f.get("code") or ""): f for f in findings}
+
+        leaf_results: list[dict[str, Any]] = []
+        hit = 0
+        for pos, leaf in enumerate(leaves, start=1):
+            f = finding_map.get(str(leaf.get("lab_code") or ""))
+            result = evaluate_judgment(leaf.get("judgment") or {}, f)
+            if result.get("matched") is True:
+                hit += 1
+            leaf_results.append(
+                {
+                    "code": leaf.get("lab_code"),
+                    "lab_name": leaf.get("lab_name"),
+                    "group_no": int(leaf.get("group_no") or pos),
+                    "matched": result.get("matched"),
+                    "detail": result.get("detail", ""),
+                }
+            )
+
+        if cond.get("logic_mode") == "all_groups":
+            groups: dict[int, list[dict[str, Any]]] = {}
+            for lr, leaf in zip(leaf_results, leaves):
+                groups.setdefault(lr["group_no"], []).append(lr)
+            group_hits = sum(
+                1 for g in groups.values() if any(r["matched"] is True for r in g)
+            )
+            triggered = len(groups) > 0 and group_hits == len(groups)
+        else:
+            min_hit = max(2, int(row["min_hit"] or cond.get("min_hit") or 2))
+            group_hits = hit
+            triggered = hit >= min_hit
+
+        missing = [r["lab_name"] or r["code"] for r in leaf_results if r["matched"] is None]
+        if triggered:
+            explanation = (
+                f"已满足 {hit}/{len(leaves)} 项条件，触发"
+                f"「{row['disease_name']}」疑似推荐。"
+            )
+        elif missing:
+            explanation = f"当前满足 {hit} 项；待查项：{'、'.join(str(m) for m in missing)}。"
+        else:
+            explanation = f"当前仅满足 {hit} 项，不触发推荐。"
+        return {
+            "triggered": triggered,
+            "hit_leaves": hit,
+            "group_hits": group_hits,
+            "leaf_results": leaf_results,
+            "explanation": explanation,
+        }
 
     @staticmethod
     def _activate_referenced_standards(conn: Any, leaves: list[dict[str, Any]], now: str) -> int:

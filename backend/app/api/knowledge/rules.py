@@ -33,6 +33,21 @@ class RuleSaveRequest(BaseModel):
     approve: bool = False
 
 
+class RuleSimulateFinding(BaseModel):
+    code: str
+    available: bool = True
+    dir: str = ""                        # POS/NEG/HIGH/LOW（回报方向）
+    value: float | None = None           # 定量实测值
+    ref_upper: float | None = None       # 回报参考上限（缺失=待查，不默认）
+    ref_lower: float | None = None
+    unit: str = ""
+
+
+class RuleSimulateRequest(BaseModel):
+    rule_id: str
+    findings: list[RuleSimulateFinding]
+
+
 class RuleApproveRequest(BaseModel):
     min_hit: int | None = None          # 可选：调整门槛
     drop_leaf_index: int | None = None  # 可选：删减第 i 个叶子（0 起）
@@ -130,6 +145,17 @@ def reject_rule_draft(
     result = service.reject_rule(rule_id, reason=body.reason)
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail="拒绝失败")
+    return result
+
+
+@router.post("/generated-rules/simulate")
+def simulate_rule_draft(payload: RuleSimulateRequest, service=Depends(get_rule_generation_service)):
+    """规则试算：逐叶 {matched,detail} + 汇总；求值全部走 judgment.evaluate_judgment。"""
+    result = service.simulate_rule(
+        payload.rule_id, [f.model_dump() for f in payload.findings]
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="规则不存在")
     return result
 
 

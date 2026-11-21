@@ -279,6 +279,21 @@ class StoreMixin:
                 if "source_section" not in cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN source_section TEXT NOT NULL DEFAULT ''")
 
+            # AI 预审列：graph_persist 重抽时会重置这些列（陈旧建议作废），
+            # 因此不能等 AiReviewService 首次构造才迁移——纯抽取部署也会
+            # 触碰这些列。与 ai_review_service._ensure_ai_columns 同构幂等。
+            for table in ("kg_nodes", "kg_relationships"):
+                cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                for col, ddl in (
+                    ("ai_verdict", "TEXT"),
+                    ("ai_reason", "TEXT"),
+                    ("ai_confidence", "REAL"),
+                    ("ai_reviewed_at", "TEXT"),
+                    ("reviewed_by", "TEXT"),
+                ):
+                    if col not in cols:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
             # Extraction job stats (per-status node/relation counts).
             job_cols_stats = {row["name"] for row in conn.execute("PRAGMA table_info(knowledge_extraction_jobs)").fetchall()}
             if "stats_json" not in job_cols_stats:
@@ -691,6 +706,20 @@ class StoreMixin:
 
     def delete_template(self, template_id: str) -> None:
         with self.db.connect() as conn:
+            # 回归背景：模板删除后若 graph_template_groups.default_template_id
+            # 仍指向它，抽取入口按包取默认模板会 404——删模板前先清引用。
+            # 回归（复查实报）：全新库上 graph_template_groups 尚未建表
+            # （它由 GraphTemplateGroupService 按需创建），UPDATE 直接报
+            # "no such table"——先探测存在性。
+            has_groups = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_template_groups'"
+            ).fetchone()
+            if has_groups:
+                conn.execute(
+                    "UPDATE graph_template_groups SET default_template_id = NULL "
+                    "WHERE default_template_id = ?",
+                    (template_id,),
+                )
             conn.execute("DELETE FROM knowledge_templates WHERE id = ?", (template_id,))
             conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (template_id,))
             conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (template_id,))
@@ -706,13 +735,31 @@ class StoreMixin:
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
         declared = set()
+        violations: list[str] = []
+        # 回归背景：节点属性编码此前零校验，重复/非法/保留字编码会一路
+        # 存进模板并在抽取期产生脏属性——参照关系属性做同口径校验。
+        seen_node_props: set[tuple[str, str]] = set()
+        node_reserved = {"source", "evidence", "mention", "quote"}
         for nc in node_classes:
             code = str(nc.get("classCode") or nc.get("code") or nc.get("label") or "").strip()
             if code:
                 declared.add(code)
+            for prop in nc.get("properties") or []:
+                if not isinstance(prop, dict):
+                    continue
+                prop_code = str(prop.get("code") or prop.get("id") or "").strip()
+                if not prop_code:
+                    continue
+                cls = code or "?"
+                if prop_code in node_reserved:
+                    violations.append(f"节点类型 {cls} 的属性编码 {prop_code} 为系统保留字段")
+                elif not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prop_code):
+                    violations.append(f"节点类型 {cls} 的属性编码 {prop_code} 不符合 [A-Za-z_][A-Za-z0-9_]* 规范")
+                elif (cls, prop_code) in seen_node_props:
+                    violations.append(f"节点类型 {cls} 的属性编码重复：{prop_code}")
+                seen_node_props.add((cls, prop_code))
         if relation_templates:
             declared |= set(self._graph_class_catalog().keys())
-        violations: list[str] = []
         for rt in relation_templates:
             relation_property_schema(rt)
             rel_code = str(rt.get("relationCode") or rt.get("code") or "").strip()

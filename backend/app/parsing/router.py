@@ -121,6 +121,16 @@ class ParseRouter:
         with gate:
             yield
 
+    @contextmanager
+    def _heavy_gate_scope(self):
+        # 回归：_recover_tables_locally（pdfplumber + ONNX + OCR）原在引擎闸外
+        # 执行，绕过 heavy 并发限制；重负载步骤须并入 heavy 闸保护。
+        if self.heavy_gate is None:
+            yield
+            return
+        with self.heavy_gate:
+            yield
+
     @staticmethod
     @lru_cache(maxsize=None)
     def _dependency_version(package: str) -> str:
@@ -195,7 +205,7 @@ class ParseRouter:
             logger.info("fitz unsuitable (%s), falling back to docling", exc)
             engine = DoclingEngine(
                 file_path, mime_type, ocr=False,
-                timeout_seconds=self.settings.parser_local_timeout_seconds,
+                timeout_seconds=self.settings.parser_docling_document_timeout,
                 batch_pages=self.settings.parser_pdf_batch_pages,
             )
             with self._engine_gate(engine):
@@ -231,7 +241,8 @@ class ParseRouter:
             # at a fraction of the Docling retry cost. Pages they resolve
             # leave the recovery set; the rest still go to Docling.
             stage = time.perf_counter()
-            table_pages = self._recover_tables_locally(file_path, result, table_pages)
+            with self._heavy_gate_scope():
+                table_pages = self._recover_tables_locally(file_path, result, table_pages)
             timings["table_rec"] = round(time.perf_counter() - stage, 2)
             # Replace semantics: fitz output for these pages is either missing
             # (dropped two-column pages) or garbled (table linearisation), so
@@ -242,42 +253,76 @@ class ParseRouter:
             recovered_table_pages = set(result.metadata.get("table_rec_pages") or [])
             recovery_pages = sorted(set(failed_pages) | set(table_pages))
             if recovery_pages and source_page_count:
-                ratio = len(recovery_pages) / source_page_count
-                stage = time.perf_counter()
-                if ratio <= 0.5:
-                    logger.info(
-                        "fitz layout-recovery pages %s/%s (failed=%s tables=%s), docling retry",
-                        len(recovery_pages), source_page_count, len(failed_pages), len(table_pages),
-                    )
-                    retried = self._retry_pages_with_docling(
-                        file_path, mime_type, result, recovery_pages,
-                        ocr=False,
-                        replace=not recovered_table_pages,
-                        keep_pages=recovered_table_pages or None,
-                    )
-                    timings["docling_retry"] = round(time.perf_counter() - stage, 2)
-                    if retried is not None:
-                        result, quality = retried
+                # 回归：注释曾声称 fitz 双栏失败页 "dropped by design"，但
+                # quality 的 coverage_ratio<0.98 一票否决使其整档硬失败，与
+                # 注释意图矛盾。现口径：Docling 可用但重试后仍失败 → 硬失败
+                # （质量闸兜底，不变）；Docling 不可用/未装（降级路径）→ 丢弃
+                # 失败页并记录 metadata.dropped_pages + warning，不再整档硬
+                # 失败，chunker 噪声过滤兜底。
+                docling_ready = self._dependency_version("docling") != "missing"
+                if not docling_ready:
+                    if failed_pages:
+                        logger.warning(
+                            "docling unavailable; dropping fitz failed pages %s by design "
+                            "(chunker noise filters cover them), file=%s",
+                            failed_pages, file_path.name,
+                        )
+                        metadata = result.metadata or {}
+                        dropped = sorted(
+                            set(metadata.get("dropped_pages") or []) | set(failed_pages)
+                        )
+                        metadata["dropped_pages"] = dropped
+                        result.metadata = metadata
+                        quality = assess_quality(
+                            result.blocks,
+                            source_page_count=metadata.get("source_page_count"),
+                            processed_page_count=metadata.get("processed_page_count"),
+                            failed_pages=metadata.get("failed_pages"),
+                            dropped_pages=dropped,
+                        )
                         result.quality = quality
+                    else:
+                        logger.warning(
+                            "docling unavailable; table pages %s keep fitz output, file=%s",
+                            sorted(table_pages), file_path.name,
+                        )
                 else:
-                    logger.info(
-                        "fitz recovery set %s/%s too large, falling back to docling",
-                        len(recovery_pages), source_page_count,
-                    )
-                    engine = DoclingEngine(
-                        file_path, mime_type, ocr=False,
-                        timeout_seconds=self.settings.parser_local_timeout_seconds,
-                        batch_pages=self.settings.parser_pdf_batch_pages,
-                    )
-                    with self._engine_gate(engine):
-                        result = engine.parse()
-                    quality = assess_quality(
-                        result.blocks,
-                        source_page_count=(result.metadata or {}).get("source_page_count"),
-                        processed_page_count=(result.metadata or {}).get("processed_page_count"),
-                        failed_pages=(result.metadata or {}).get("failed_pages"),
-                    )
-                    result.quality = quality
+                    ratio = len(recovery_pages) / source_page_count
+                    stage = time.perf_counter()
+                    if ratio <= 0.5:
+                        logger.info(
+                            "fitz layout-recovery pages %s/%s (failed=%s tables=%s), docling retry",
+                            len(recovery_pages), source_page_count, len(failed_pages), len(table_pages),
+                        )
+                        retried = self._retry_pages_with_docling(
+                            file_path, mime_type, result, recovery_pages,
+                            ocr=False,
+                            replace=not recovered_table_pages,
+                            keep_pages=recovered_table_pages or None,
+                        )
+                        timings["docling_retry"] = round(time.perf_counter() - stage, 2)
+                        if retried is not None:
+                            result, quality = retried
+                            result.quality = quality
+                    else:
+                        logger.info(
+                            "fitz recovery set %s/%s too large, falling back to docling",
+                            len(recovery_pages), source_page_count,
+                        )
+                        engine = DoclingEngine(
+                            file_path, mime_type, ocr=False,
+                            timeout_seconds=self.settings.parser_docling_document_timeout,
+                            batch_pages=self.settings.parser_pdf_batch_pages,
+                        )
+                        with self._engine_gate(engine):
+                            result = engine.parse()
+                        quality = assess_quality(
+                            result.blocks,
+                            source_page_count=(result.metadata or {}).get("source_page_count"),
+                            processed_page_count=(result.metadata or {}).get("processed_page_count"),
+                            failed_pages=(result.metadata or {}).get("failed_pages"),
+                        )
+                        result.quality = quality
 
         # OCR retry only applies to docling output: fitz failed pages are
         # two-column layout pages (not scans) and are dropped by design —
@@ -318,7 +363,7 @@ class ParseRouter:
                 stage = time.perf_counter()
                 ocr_engine = DoclingEngine(
                     file_path, mime_type, ocr=True,
-                    timeout_seconds=self.settings.parser_local_timeout_seconds,
+                    timeout_seconds=self.settings.parser_docling_document_timeout,
                     batch_pages=self.settings.parser_pdf_batch_pages,
                 )
                 with self._engine_gate(ocr_engine):
@@ -445,18 +490,24 @@ class ParseRouter:
         ruled = extract_ruled_tables(file_path, page_no)
         for bbox, matrix in ruled:
             found.append({"rect": bbox, "matrix": matrix, "method": "ruled"})
-        if not ruled:
-            regions = find_hline_regions(page, captions)
-            # 无横线的表（纯 caption 定位）只在该 caption 尚未被规则区域覆盖
-            # 时补进来：两套线索取并集，而不是二选一。
-            for band in find_caption_regions(page):
-                if not any(_rect_overlap(band, region) > 0 for region in regions):
-                    regions.append(band)
-            for clip in regions:
-                for matrix in extract_lineless_tables(
-                    file_path, page_no, recognizer, clip
-                ):
-                    found.append({"rect": clip, "matrix": matrix, "method": "local-model"})
+        # 回归：同页框表+无框表并存时 `if not ruled` 短路，无框表永远漏
+        # 恢复。改为：ruled 存在时仍探测无框表信号（hline 分带 + caption
+        # 区域），只对未被已恢复 ruled 矩形覆盖的区域跑 LORE——增量补齐，
+        # 不覆盖已恢复矩阵。
+        regions = find_hline_regions(page, captions)
+        # 无横线的表（纯 caption 定位）只在该 caption 尚未被规则区域覆盖
+        # 时补进来：两套线索取并集，而不是二选一。
+        for band in find_caption_regions(page):
+            if not any(_rect_overlap(band, region) > 0 for region in regions):
+                regions.append(band)
+        ruled_rects = [bbox for bbox, _ in ruled]
+        for clip in regions:
+            if any(_rect_overlap(clip, rect) > 0 for rect in ruled_rects):
+                continue
+            for matrix in extract_lineless_tables(
+                file_path, page_no, recognizer, clip
+            ):
+                found.append({"rect": clip, "matrix": matrix, "method": "local-model"})
         if not found:
             return []
 
@@ -585,7 +636,7 @@ class ParseRouter:
                         subset.close()
                     engine = DoclingEngine(
                         temp_path, mime_type, ocr=ocr,
-                        timeout_seconds=self.settings.parser_local_timeout_seconds,
+                        timeout_seconds=self.settings.parser_docling_document_timeout,
                         batch_pages=max(1, len(indices)),
                     )
                     with self._engine_gate(engine):
@@ -705,14 +756,14 @@ class ParseRouter:
                     file_path,
                     mime_type,
                     ocr=True,
-                    timeout_seconds=self.settings.parser_local_timeout_seconds,
+                    timeout_seconds=self.settings.parser_docling_document_timeout,
                     batch_pages=self.settings.parser_pdf_batch_pages,
                 )
             return DoclingEngine(
                 file_path,
                 mime_type,
                 ocr=False,
-                timeout_seconds=self.settings.parser_local_timeout_seconds,
+                timeout_seconds=self.settings.parser_docling_document_timeout,
                 batch_pages=self.settings.parser_pdf_batch_pages,
             )
         raise RuntimeError(

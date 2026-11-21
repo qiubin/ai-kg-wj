@@ -116,6 +116,22 @@ def evaluate_judgment(judgment: dict[str, Any], finding: dict[str, Any] | None) 
     kind = str(judgment.get("kind") or "")
     if kind == "direction":
         target = str(judgment.get("direction") or "").upper()
+        # 回归：direction+lab 且带回参考区间时按数值判定（与前端试算沙盒语义一致），
+        # 缺参考上限 = 待查（matched=None），禁止默认数值兜底。
+        try:
+            ref_u = float(finding.get("ref_upper") or 0)
+            ref_l = float(finding.get("ref_lower") or 0)
+        except (TypeError, ValueError):
+            ref_u, ref_l = 0.0, 0.0
+        if target in ("HIGH", "LOW") and ref_u > 0:
+            try:
+                val = float(finding["value"])
+            except (KeyError, TypeError, ValueError):
+                return {"matched": None, "detail": "缺少定量实测值"}
+            matched = val > ref_u if target == "HIGH" else val < ref_l
+            op = ">" if target == "HIGH" else "<"
+            bound = ref_u if target == "HIGH" else ref_l
+            return {"matched": matched, "detail": f"{val:g} {op} {bound:g}"}
         actual = str(finding.get("dir") or finding.get("direction") or "").upper()
         matched = bool(target and actual == target)
         return {"matched": matched, "detail": f"当前 {DIRECTION_LABELS.get(actual, actual or '未知')}"}

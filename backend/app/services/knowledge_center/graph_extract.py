@@ -71,7 +71,10 @@ class GraphExtractionMixin:
         # Attach identification evidence/section/confidence to merged nodes so
         # persistence can record provenance. 缓存命中时从 parsed 内恢复（类级
         # _graph_entity_info 会被后续文档覆盖），未命中走实时识别结果。
-        cached_info = parsed.pop("_entity_info_cache", None)
+        # 回归 2026-11：缓存对象是类级缓存的同一引用，直接 pop 会就地
+        # 污染缓存——同进程二次重抽时 _entity_info_cache 已被拿走，识别
+        # 证据全部丢失。先浅拷贝再取，缓存原样保留。
+        cached_info = dict(parsed).pop("_entity_info_cache", None)
         entity_info: dict[tuple[str, str], dict[str, Any]] = {}
         if isinstance(cached_info, dict) and cached_info:
             for key, value in cached_info.items():
@@ -459,6 +462,12 @@ class GraphExtractionMixin:
                     except LLMTransientError:
                         self._llm_gate.on_failure()
                         raise
+                # 回归背景：轻调用成功后也计量 on_success，否则门只被
+                # on_failure 收缩、恢复迟钝；在 async with 之外调用，
+                # 锁已释放，不持锁计量。
+                self._llm_gate.on_success()
+                # 解析必须留在 try 内：被挪出后 presence 未定义 NameError
+                # 会经 gather 吞成「识别结果为空」，掩盖真实故障（e2e 实跑发现）。
                 presence = SchemaValidator.parse_llm_json(presence_text)
             except Exception as exc:
                 logger.warning(
@@ -512,6 +521,9 @@ class GraphExtractionMixin:
                     except LLMTransientError:
                         self._llm_gate.on_failure()
                         raise
+                # 回归背景：识别轻调用成功后也计量 on_success（与 on_failure
+                # 对称），避免门收缩后恢复迟钝；锁外调用保障安全。
+                self._llm_gate.on_success()
                 try:
                     data = SchemaValidator.parse_llm_json(result_text)
                 except ValueError:
@@ -995,6 +1007,9 @@ class GraphExtractionMixin:
                     except LLMTransientError:
                         self._llm_gate.on_failure()
                         raise
+                # 回归背景：验证轻调用成功后也计量 on_success（与 on_failure
+                # 对称），避免门收缩后恢复迟钝；锁外调用保障安全。
+                self._llm_gate.on_success()
                 try:
                     data = SchemaValidator.parse_llm_json(result_text)
                 except ValueError:
@@ -1034,10 +1049,23 @@ class GraphExtractionMixin:
                     if code in properties and valid_relation_property(properties[code], schema)
                 }
                 if rel_type in {"DISEASE_HAS_LAB_BASIS", "DISEASE_HAS_EXAM_BASIS"}:
+                    # 回归 2026-11：clean_props 只认 schema 声明字段，验证
+                    # 提示词明确要求模型给出 reference_range（LAB 依据的
+                    # 参考区间），却被白名单外丢弃导致 100% 丢失——与
+                    # direction/polarity 同类特批透传。
+                    if "reference_range" in properties:
+                        clean_props["reference_range"] = str(properties["reference_range"]).strip()
+                    # 回归 2026-11：方向/极性只 upper() 不验取值域，中文
+                    # 方向值（如"升高"）入库同步业务库后 recommendBasis
+                    # 匹配不到方向而失效。upper() 后不在枚举内即丢弃。
                     if "direction" in properties:  # LAB
-                        clean_props["direction"] = str(properties["direction"]).upper()
+                        _dir = str(properties["direction"]).upper()
+                        if _dir in {"HIGH", "LOW"}:
+                            clean_props["direction"] = _dir
                     if "polarity" in properties:  # EXAM
-                        clean_props["polarity"] = str(properties["polarity"]).upper()
+                        _pol = str(properties["polarity"]).upper()
+                        if _pol in {"POS", "NEG"}:
+                            clean_props["polarity"] = _pol
                     if "role" in properties:
                         clean_props["role"] = str(properties["role"]).upper()
                     if "strength" in properties:
@@ -1047,7 +1075,6 @@ class GraphExtractionMixin:
                             clean_props["strength"] = 0.5  # 默认中等强度
                     if "evidence_text" in properties:
                         clean_props["evidence_text"] = str(properties["evidence_text"])
-
                 confirmed.append({
                     "start": cand["start"], "type": rel_type, "end": cand["end"],
                     # 模型逐字摘录的原文优先；没给就退回候选生成的共现片段。

@@ -125,11 +125,23 @@ class GraphTemplateGroupService:
         sources = [str(s).strip() for s in payload.get('dict_sources') or [] if str(s).strip()]
         default_template = str(payload.get('default_template_id') or '').strip()
         description = str(payload.get('description') or '').strip()[:200]
+        # 回归背景：dict_sources 非空而 categories 为空时，空类别名单会让
+        # 包级白名单整体失效（中医包挂上西医码域之类的错配）；未知源编码
+        # 多为手滑拼错，静默落库后 readiness 只会静默跳过。
+        if sources and not categories:
+            raise ValueError('配置了字典源时类别名单不能为空（空名单会使包级白名单失效）')
+        if sources:
+            from app.services import dict_sources as _dict_sources
+            known = set(_dict_sources.all_source_codes())
+            unknown = [s for s in sources if s not in known]
+            if unknown:
+                raise ValueError(f'未知字典源编码：{", ".join(unknown)}')
         return categories, sources, default_template, description
 
     def create_group(self, name, config: dict | None = None):
         name = self._name(name)
         categories, sources, default_template, description = self._pack_config(config)
+        self._check_default_template(default_template)
         group_id = f'group_{uuid.uuid4().hex[:12]}'
         try:
             with self.db.connect() as conn:
@@ -143,6 +155,24 @@ class GraphTemplateGroupService:
         except sqlite3.IntegrityError as exc:
             raise ValueError('该分类名称已存在') from exc
         return self.get_group(group_id)
+
+    def _check_default_template(self, default_template: str) -> None:
+        """回归背景：default_template_id 悬空引用会让抽取入口按包取默认模板时 404。"""
+        if not default_template:
+            return
+        with self.db.connect() as conn:
+            # 纯分组库（无模板表，如分组脚本独立跑）无从校验，跳过。
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_templates'"
+            ).fetchone()
+            if not has_table:
+                return
+            row = conn.execute(
+                "SELECT template_type FROM knowledge_templates WHERE id = ?",
+                (default_template,),
+            ).fetchone()
+        if row is None or row['template_type'] != 'graph':
+            raise ValueError(f'default_template_id 指向的图谱模板不存在：{default_template}')
 
     def update_group(self, group_id, name: str | None = None, config: dict | None = None):
         """改名和/或更新包配置。未传的字段保持原值。"""
@@ -160,6 +190,7 @@ class GraphTemplateGroupService:
             params.append(self._name(name))
         if config is not None:
             categories, sources, default_template, description = self._pack_config(config)
+            self._check_default_template(default_template)
             sets.extend(['categories_json = ?', 'dict_sources_json = ?',
                          'default_template_id = ?', 'description = ?'])
             params.extend([json.dumps(categories), json.dumps(sources),
@@ -207,9 +238,13 @@ class GraphTemplateGroupService:
                     # 干净库上还没建表 = 全部未导入，不算错误。
                     counts = {}
         sources = []
+        # 回归背景：未知 dict_source 编码此前静默 continue，配置错了的包
+        # 在 readiness 上看不到任何异常——改为 warnings 透传给前端。
+        warnings = []
         for code in group['dict_sources']:
             source = dict_sources.get_source(code)
             if source is None:
+                warnings.append(f'未知字典源编码：{code}')
                 continue
             sources.append({
                 'code': code,
@@ -225,6 +260,7 @@ class GraphTemplateGroupService:
                 for c in categories
             ],
             'sources': sources,
+            'warnings': warnings,
             'default_template_id': group['default_template_id'],
         }
 

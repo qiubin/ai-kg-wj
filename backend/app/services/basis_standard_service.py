@@ -114,7 +114,13 @@ class BasisStandardService:
             return 0
         now = _utc_now()
         affected = 0
-        rows = conn.execute("SELECT id, status, condition_json FROM generated_rules").fetchall()
+        # 回归：规则量增长后全表扫描变慢；先用 LIKE 预过滤疑似行再在内存精确判断
+        # （standard_id 以独立 JSON 字段存于 condition_json，LIKE 只是粗筛，行为不变）。
+        rows = conn.execute(
+            "SELECT id, status, condition_json FROM generated_rules "
+            "WHERE condition_json LIKE ?",
+            (f"%{standard_id}%",),
+        ).fetchall()
         for r in rows:
             cond = json.loads(r["condition_json"] or "{}")
             leaves = cond.get("leaves") or []

@@ -2042,8 +2042,22 @@ class BusinessSyncService:
         try:
             cur = conn.cursor()
             self._ensure_rule_tables(cur)
+            # 回归（复查实报）：ROLLBACK TO SAVEPOINT 自身失败（连接断/会话
+            # 级错误）时事务已不可信，绝不能再走末尾 commit 把半条规则落库。
+            # 毒化标志置位后：停止处理剩余规则、整体回滚、status=error。
+            txn_broken = False
+            txn_broken_reason = ""
             for rule in rules:
                 leaves = rule["condition"].get("leaves", [])
+                # 回归 2026-11 评审：一条规则 = 头 INSERT/UPDATE + DELETE 叶子
+                # + N 叶 INSERT 的多语句序列；原先逐条 try/catch 但末尾统一
+                # commit，叶 INSERT 失败后已执行的头写入/DELETE 仍落库，Oracle
+                # 出现缺叶规则。改为每条规则前 SAVEPOINT，异常时回滚到该点，
+                # 成功后 RELEASE，保证单条规则的原子性。
+                cur.execute("SAVEPOINT sp_rule")
+                # 异常回滚时用于回退计数的基线（在 try 外初始化，避免部分失败路径 NameError）
+                head_is_insert = False
+                rule_leaf_base = leaf_count
                 try:
                     cur.execute("SELECT ID FROM ZYCDSS.KG_RULES WHERE ID = :1", (rule["id"],))
                     exists = cur.fetchone()
@@ -2064,6 +2078,7 @@ class BusinessSyncService:
                         )
                         updated += 1
                     else:
+                        head_is_insert = True
                         cur.execute(
                             "INSERT INTO ZYCDSS.KG_RULES "
                             "(ID, DISEASE_CODE, DISEASE_NAME, CONDITION_TEXT, MIN_HIT, LEAF_COUNT, "
@@ -2097,19 +2112,58 @@ class BusinessSyncService:
                         leaf_count += 1
                     log_entries.append((rule["id"], "zycdss.kg_rules", rule["id"]))
                 except Exception as exc:  # noqa: BLE001
+                    # 回滚本条规则已执行的部分写入，避免缺叶规则落库；
+                    # 计数同步回退（含已写入的头与叶子），保证返回值与库内一致
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_rule")
+                    except Exception as rollback_exc:  # noqa: BLE001
+                        logger.exception(
+                            "rollback to savepoint failed for rule %s: %s", rule.get("id"), rollback_exc
+                        )
+                        txn_broken = True
+                        txn_broken_reason = (
+                            f"规则 {rule.get('id')} 写入失败且回滚失败（{rollback_exc}），"
+                            "已整体回滚本次同步"
+                        )
+                        failed.append({
+                            "id": rule["id"], "disease": rule.get("disease_name"),
+                            "reason": f"{exc}; 回滚失败: {rollback_exc}",
+                        })
+                        break
+                    if head_is_insert:
+                        inserted -= 1
+                    else:
+                        updated -= 1
+                    leaf_count = rule_leaf_base
                     logger.exception("sync rule %s failed", rule.get("id"))
                     failed.append({"id": rule["id"], "disease": rule.get("disease_name"), "reason": str(exc)})
+                else:
+                    try:
+                        cur.execute("RELEASE SAVEPOINT sp_rule")
+                    except Exception:  # noqa: BLE001
+                        logger.exception("release savepoint failed for rule %s", rule.get("id"))
             invalidated = 0
-            if rule_ids is None and doc_id is None:
-                invalidated = self._invalidate_missing(
-                    cur, "KG_RULES", {r["id"] for r in rules}, disease_code=disease_code
-                )
-            conn.commit()
+            if txn_broken:
+                conn.rollback()
+                # 复查实报：整批撤销后「已写入」计数与同步日志必须归零——
+                # 它们描述的是提交结果，而提交并未发生；残留计数会让
+                # 对账与运维误判业务库里存在这些行。
+                inserted = 0
+                updated = 0
+                leaf_count = 0
+                log_entries = []
+            else:
+                if rule_ids is None and doc_id is None:
+                    invalidated = self._invalidate_missing(
+                        cur, "KG_RULES", {r["id"] for r in rules}, disease_code=disease_code
+                    )
+                conn.commit()
         finally:
             conn.close()
         if log_entries:
             self._record_sync_log("kg_rule", log_entries, batch_id)
-        return {
+        status = "error" if txn_broken else ("success" if not failed else "partial")
+        result = {
             "target": "zycdss.kg_rules / zycdss.kg_rule_leaves",
             "total": len(rules),
             "inserted": inserted,
@@ -2118,5 +2172,8 @@ class BusinessSyncService:
             "invalidated": invalidated,
             "failed": failed,
             "batch_id": batch_id,
-            "status": "success" if not failed else "partial",
+            "status": status,
         }
+        if txn_broken_reason:
+            result["message"] = txn_broken_reason
+        return result

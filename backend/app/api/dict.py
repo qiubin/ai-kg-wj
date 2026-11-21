@@ -27,7 +27,7 @@ from app.db.oracle import config_from_mapping, connect as oracle_connect
 from app.services import dict_sources
 from app.services.dict_matcher import DictMatcher
 from app.services.dict_synonyms import plan_updates
-from app.services.sys_config_service import SysConfigService
+from app.services.exam_basis_dict import CATEGORY as EXAM_BASIS_CATEGORY, ExamBasisDict
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -389,6 +389,10 @@ def create_term(payload: TermIn, db: Database = Depends(get_db)) -> dict[str, An
             (tid, payload.code, payload.term, json.dumps(payload.synonyms, ensure_ascii=False),
              payload.category, payload.icd_category, int(payload.is_core), now, now),
         )
+    # 回归 2026-11：ExamBasisDict 是类级缓存且无失效钩子，人工补 canonical
+    # 后闸门/归名要等进程重启才生效。terms 写路径在此显式失效，立即生效。
+    if payload.category == EXAM_BASIS_CATEGORY:
+        ExamBasisDict.invalidate()
     _get_matcher(db)._built_rows = -1
     return {"id": tid}
 
@@ -410,6 +414,9 @@ def update_term(term_id: str, payload: TermIn, db: Database = Depends(get_db)) -
             (payload.code, payload.term, json.dumps(payload.synonyms, ensure_ascii=False),
              payload.category, payload.icd_category, int(payload.is_core), now, term_id),
         )
+    # 回归 2026-11：同 create_term——exam_basis 类别变更后失效类级缓存。
+    if payload.category == EXAM_BASIS_CATEGORY or row["category"] == EXAM_BASIS_CATEGORY:
+        ExamBasisDict.invalidate()
     _get_matcher(db)._built_rows = -1
     return {"id": term_id}
 
@@ -424,5 +431,8 @@ def delete_term(term_id: str, db: Database = Depends(get_db)) -> dict[str, Any]:
             raise HTTPException(404, "词条不存在")
         _require_local_category(row["category"])
         conn.execute("DELETE FROM nlp_lexicon_terms WHERE id = ?", (term_id,))
+    # 回归 2026-11：同 create_term——exam_basis 类别删除后失效类级缓存。
+    if row["category"] == EXAM_BASIS_CATEGORY:
+        ExamBasisDict.invalidate()
     _get_matcher(db)._built_rows = -1
     return {"deleted": term_id}

@@ -2,7 +2,7 @@ import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-
+from starlette.concurrency import run_in_threadpool
 from app.api.deps import get_document_service
 from app.api.knowledge import get_knowledge_center_service
 from app.core.config import get_settings
@@ -82,7 +82,14 @@ async def upload_document(file: UploadFile = File(...), service: DocumentService
     so extraction (a separate user action) never waits for parsing.
     """
     try:
-        doc = service.create_document(file.filename or "unknown", file.content_type, file.file)
+        # 回归：create_document 内含同步磁盘复制 + fitz 页数探测，直接在 async
+        # 端点里跑会阻塞事件循环；重活丢进线程池执行。
+        doc = await run_in_threadpool(
+            service.create_document,
+            file.filename or "unknown",
+            file.content_type,
+            file.file,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -114,6 +121,13 @@ def get_document_chunks(doc_id: str, service: DocumentService = Depends(get_docu
 
 @router.post("/{doc_id}/parse", response_model=ParseResult)
 async def parse_document(doc_id: str, service: DocumentService = Depends(get_document_service)):
+    # 回归：入口未查状态，POST /parse 可与在跑解析并发，状态互踩。
+    try:
+        doc = service.get_document(doc_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if doc.get("status") == "parsing":
+        raise HTTPException(status_code=409, detail="该文档正在解析中，请勿重复触发")
     try:
         return await service.parse_document(doc_id)
     except KeyError as exc:

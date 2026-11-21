@@ -849,6 +849,9 @@ class KnowledgeExtractionMixin:
             except LLMTransientError:
                 self._llm_gate.on_failure()
                 raise
+        # 回归背景：识别轻调用成功后也计量 on_success（与 on_failure 对称），
+        # 避免门收缩后恢复迟钝；锁外调用保障安全。
+        self._llm_gate.on_success()
         data: dict[str, Any] = {}
         candidates: list[Any] = []
         try:

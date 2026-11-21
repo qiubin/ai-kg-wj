@@ -13,10 +13,16 @@ class TextEngine(ParseEngine):
     SUPPORTED_SUFFIXES = {".txt", ".md", ".markdown", ".log"}
 
     def parse(self) -> ParseResult:
+        # 回归：原实现 errors='replace' 使 GBK 回退分支成为死代码（utf-8 永不抛
+        # UnicodeDecodeError，乱码被静默替换）。改为 strict 解码链：utf-8 → gbk
+        # → 最终 replace 兜底，保证换错编码时能真正走 GBK 路径。
         try:
-            text = self.file_path.read_text(encoding="utf-8", errors="replace")
+            text = self.file_path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
-            text = self.file_path.read_text(encoding="gbk", errors="replace")
+            try:
+                text = self.file_path.read_text(encoding="gbk")
+            except UnicodeDecodeError:
+                text = self.file_path.read_text(encoding="utf-8", errors="replace")
         text = text.strip()
         if not text:
             raise self._fail("empty text content")

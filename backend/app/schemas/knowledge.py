@@ -24,6 +24,9 @@ class ExtractRequest(BaseModel):
     knowledge_template_id: str | None = None
     graph_template_id: str | None = None
     pack_id: str | None = None
+    # 前端 extractGraph 一直发送该字段；b6d3119 起 API 不再透传，
+    # 而服务层签名要求必填 → TypeError → 500。字段可选，缺省走通用知识。
+    knowledge_type: str | None = None
 
 
 class ExtractResponse(BaseModel):
@@ -182,3 +185,14 @@ class KgReviewBatchRequest(BaseModel):
     node_ids: list[str] | None = None
     rel_ids: list[str] | None = None
     only_ai_verdict: str | None = None  # approve | reject | uncertain
+
+
+class KgAiAdoptRollbackRequest(BaseModel):
+    """回滚 AI 采纳：不传任何范围则回滚全部 AI 血缘的 active 行。"""
+
+    doc_id: str | None = None
+    node_ids: list[str] | None = None
+    rel_ids: list[str] | None = None
+    # Oracle 长期不可用时的运维出口：跳过业务库失效先回滚本地，
+    # 由 reconcile 脚本兜底。默认 False（失效优先，失败可重试）。
+    force: bool = False

@@ -16,6 +16,10 @@ from app.templating.graph_relation_properties import (
 )
 
 logger = logging.getLogger("zoe-cdss")
+# 回归：图谱状态是审核闸门的唯一依据，任意字符串一旦写入即绕闸，
+# 这里收口为固定枚举（与 ai_review_service/_refresh_graph_attachment 对齐）。
+_KG_STATUSES = ("pending", "active", "rejected")
+
 
 
 class AssetsMixin:
@@ -93,7 +97,13 @@ class AssetsMixin:
             loops = conn.execute(
                 "DELETE FROM kg_relationships WHERE start_node_id = end_node_id"
             ).rowcount
-            # (doc, start, type, end) 唯一：合并后出现的重复边只留一条
+            # 回归：被去重删除的重复边也同步过业务库，必须收集进失效
+            # 集合，否则业务库里残留幽灵边。
+            dupe_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM kg_relationships WHERE id NOT IN ("
+                " SELECT MIN(id) FROM kg_relationships"
+                " GROUP BY doc_id, start_node_id, relation_type, end_node_id)"
+            ).fetchall()]
             dupes = conn.execute(
                 "DELETE FROM kg_relationships WHERE id NOT IN ("
                 " SELECT MIN(id) FROM kg_relationships"
@@ -140,7 +150,7 @@ class AssetsMixin:
             )
 
         # 3.1) 取消同步：源节点与其旧边在业务库置失效、Neo4j 删边/删孤立节点
-        self._invalidate_business_rows([source_id, *affected_rel_ids])
+        self._invalidate_business_rows([source_id, *affected_rel_ids, *dupe_ids])
 
         # 4) 可选：把源名称沉淀为字典同义词（有标准码才挂，防脏字典）
         dict_synonym_added = False
@@ -272,7 +282,10 @@ class AssetsMixin:
             return {}
         try:
             if getattr(self, "_biz_sync_service", None) is None:
-                from .business_sync_service import BusinessSyncService
+                # 回归（复查实报）：相对导入 `.business_sync_service` 解析到
+                # app.services.knowledge_center.business_sync_service——不存在，
+                # ImportError 被 except 吞掉，业务失效从未真正执行。
+                from app.services.business_sync_service import BusinessSyncService
 
                 self._biz_sync_service = BusinessSyncService(self.db, self.settings)
             return self._biz_sync_service.invalidate_local_entities(ids, doc_title=doc_title) or {}
@@ -555,7 +568,15 @@ class AssetsMixin:
             new_name = name.strip() if name is not None and name.strip() else row["name"]
             new_label = label.strip() if label is not None and label.strip() else row["label"]
             new_code = code if code is not None else row["code"]
+            # 回归：status 无枚举校验会被任意字符串绕过审核闸门。
+            if status is not None and status not in _KG_STATUSES:
+                raise ValueError(f"status 必须是 {list(_KG_STATUSES)}")
             new_status = status if status is not None else row["status"]
+            # 回归：pending→active 是人工放行动作，补记血缘 reviewed_by='human'
+            # （已有血缘如 AI 采纳的 'ai' 不覆盖）。
+            new_reviewed_by = row["reviewed_by"]
+            if new_status == "active" and row["status"] == "pending" and not (new_reviewed_by or "").strip():
+                new_reviewed_by = "human"
 
             curr_props = self.db.json_loads(row["properties_json"], {}) or {}
             if properties is not None:
@@ -620,11 +641,11 @@ class AssetsMixin:
             # 都以 dict_term_code 为权威展示，只写 code 会让编号"改完又跳回"。
             conn.execute(
                 "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, "
-                "quality_score = ?, quality_flags = ?, score_detail_json = ?, dict_term_code = ?, "
-                "dict_code = ?, updated_at = ? WHERE id = ?",
+                "reviewed_by = ?, quality_score = ?, quality_flags = ?, score_detail_json = ?, "
+                "dict_term_code = ?, dict_code = ?, updated_at = ? WHERE id = ?",
                 (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status,
-                 quality_score, self.db.json_dumps(quality_flags), self.db.json_dumps(score_detail),
-                 dict_term, dict_code, now, node_id),
+                 new_reviewed_by, quality_score, self.db.json_dumps(quality_flags),
+                 self.db.json_dumps(score_detail), dict_term, dict_code, now, node_id),
             )
             if new_name != old_name:
                 conn.execute(
@@ -689,7 +710,15 @@ class AssetsMixin:
                 raise KeyError(f"KG relationship not found: {rel_id}")
             new_name = relation_name.strip() if relation_name is not None and relation_name.strip() else row["relation_name"]
             new_type = relation_type.strip() if relation_type is not None and relation_type.strip() else row["relation_type"]
+            # 回归：status 无枚举校验会被任意字符串绕过审核闸门。
+            if status is not None and status not in _KG_STATUSES:
+                raise ValueError(f"status 必须是 {list(_KG_STATUSES)}")
             new_status = status if status is not None else row["status"]
+            # 回归：pending→active 是人工放行动作，补记血缘 reviewed_by='human'
+            # （已有血缘如 AI 采纳的 'ai' 不覆盖）。
+            new_reviewed_by = row["reviewed_by"]
+            if new_status == "active" and row["status"] == "pending" and not (new_reviewed_by or "").strip():
+                new_reviewed_by = "human"
             curr_props = self.db.json_loads(row["properties_json"], {}) or {}
             if properties is not None:
                 curr_props = dict(properties)
@@ -698,8 +727,10 @@ class AssetsMixin:
                 )
             now = utc_now()
             conn.execute(
-                "UPDATE kg_relationships SET relation_name = ?, relation_type = ?, properties_json = ?, status = ?, updated_at = ? WHERE id = ?",
-                (new_name, new_type, self.db.json_dumps(curr_props), new_status, now, rel_id),
+                "UPDATE kg_relationships SET relation_name = ?, relation_type = ?, properties_json = ?, "
+                "status = ?, reviewed_by = ?, updated_at = ? WHERE id = ?",
+                (new_name, new_type, self.db.json_dumps(curr_props), new_status,
+                 new_reviewed_by, now, rel_id),
             )
             if new_status != row["status"] and row["doc_id"]:
                 # 关系启停会改变连通性：重算该文件节点的入图资格

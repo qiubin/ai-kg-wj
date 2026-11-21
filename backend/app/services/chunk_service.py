@@ -774,7 +774,9 @@ class ChunkService:
         if len(chunks) <= 1:
             return chunks
         merged: list[ChunkDraft] = []
-        for draft in chunks:
+        # 回归 2026-11：next_index=len(merged)+1 用合并后列表长度估算原文
+        # 邻居，片段被并入错误对象导致文本顺序错乱。改用原列表下标取邻居。
+        for idx, draft in enumerate(chunks):
             if draft.content_type == "table":
                 merged.append(draft)
                 continue
@@ -798,7 +800,7 @@ class ChunkService:
                     prev.content = (prev.content.rstrip() + "\n" + content).strip()
                     continue
             # The chunk right after the current draft in the original list.
-            next_index = len(merged) + 1
+            next_index = idx + 1
             if (
                 next_index < len(chunks)
                 and chunks[next_index].content_type != "table"

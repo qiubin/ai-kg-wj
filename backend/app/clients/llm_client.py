@@ -279,6 +279,30 @@ class LLMClient:
         return self._finalize_result(
             result, max_tokens, request_id, prompt_chars, provider_ms, model_name, allow_partial=allow_partial
         )
+
+    async def chat_json(
+        self,
+        user: str,
+        system: str = "",
+        model: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+    ) -> Any:
+        """公开包装：JSON 模式对话并解析为 Python 对象（内部复用 _chat/_extract_json）。
+
+        回归背景：规则起草等服务曾直接调 self.llm._chat 私有方法，破坏封装；
+        统一走此公开入口。
+        """
+        text = await self._chat(
+            user,
+            system=system,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=True,
+        )
+        return json.loads(self._extract_json(text))
+
     async def _chat_messages(
         self,
         messages: list[dict[str, str]],

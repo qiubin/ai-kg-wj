@@ -13,6 +13,22 @@ def _bounded_gate(limit: int) -> threading.BoundedSemaphore:
     return threading.BoundedSemaphore(max(1, limit))
 
 
+# 回归：闸门曾是实例属性，多实例（每个请求各建 ParserClient/DocumentService）
+# 时信号量互不相通，解析并发限制失效。改为模块级单例：首次创建按 settings
+# 初始化，进程内所有 ParserClient 共享同一对 heavy/light 信号量。
+_GATE_SINGLETONS: dict[str, threading.BoundedSemaphore] = {}
+_GATE_INIT_LOCK = threading.Lock()
+
+
+def _shared_gate(name: str, limit: int) -> threading.BoundedSemaphore:
+    with _GATE_INIT_LOCK:
+        gate = _GATE_SINGLETONS.get(name)
+        if gate is None:
+            gate = _bounded_gate(limit)
+            _GATE_SINGLETONS[name] = gate
+        return gate
+
+
 class ParserClient:
     """Document parser adapter with a normalized parse artifact contract.
 
@@ -30,8 +46,8 @@ class ParserClient:
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.light_gate = _bounded_gate(settings.parser_light_max_concurrency)
-        self.heavy_gate = _bounded_gate(settings.parser_max_concurrency)
+        self.light_gate = _shared_gate("light", settings.parser_light_max_concurrency)
+        self.heavy_gate = _shared_gate("heavy", settings.parser_max_concurrency)
         self.router = ParseRouter(
             settings, light_gate=self.light_gate, heavy_gate=self.heavy_gate
         )

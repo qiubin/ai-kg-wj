@@ -316,8 +316,15 @@ class AiReviewService:
             ]
         return nodes, rels
 
-    def list_pending(self, doc_id: str | None = None, limit: int = 200) -> dict[str, list[dict[str, Any]]]:
-        """待审核条目（含 AI 建议列）：GraphData 待审视图的数据源。"""
+    def list_pending(
+        self, doc_id: str | None = None, limit: int = 200,
+    ) -> dict[str, Any]:
+        """待审核条目（含 AI 建议列）：GraphData 待审视图的数据源。
+
+        回归背景：原先静默 LIMIT 200 截断，调用方无法感知还有多少待审；
+        现在先 COUNT 再 LIMIT，返回 total_nodes/total_rels/has_more 供
+        API 层透传提示。
+        """
         node_sql = (
             "SELECT id, doc_id, label, name, code, properties_json, status, "
             "dict_term_code, ai_verdict, ai_reason, ai_confidence, ai_reviewed_at "
@@ -328,13 +335,26 @@ class AiReviewService:
             "properties_json, status, ai_verdict, ai_reason, ai_confidence, ai_reviewed_at "
             "FROM kg_relationships WHERE status = 'pending'"
         )
+        count_node_sql = "SELECT COUNT(*) AS c FROM kg_nodes WHERE status = 'pending'"
+        count_rel_sql = "SELECT COUNT(*) AS c FROM kg_relationships WHERE status = 'pending'"
         if doc_id:
             node_sql += " AND doc_id = ?"
             rel_sql += " AND doc_id = ?"
+            count_node_sql += " AND doc_id = ?"
+            count_rel_sql += " AND doc_id = ?"
         with self.db.connect() as conn:
-            nodes = [dict(r) for r in conn.execute(node_sql + " LIMIT ?", [doc_id, limit] if doc_id else [limit])]
-            rels = [dict(r) for r in conn.execute(rel_sql + " LIMIT ?", [doc_id, limit] if doc_id else [limit])]
-        return {"nodes": nodes, "relationships": rels}
+            params = [doc_id] if doc_id else []
+            nodes = [dict(r) for r in conn.execute(node_sql + " LIMIT ?", [*params, limit])]
+            rels = [dict(r) for r in conn.execute(rel_sql + " LIMIT ?", [*params, limit])]
+            total_nodes = conn.execute(count_node_sql, params).fetchone()["c"]
+            total_rels = conn.execute(count_rel_sql, params).fetchone()["c"]
+        return {
+            "nodes": nodes,
+            "relationships": rels,
+            "total_nodes": total_nodes,
+            "total_rels": total_rels,
+            "has_more": total_nodes > limit or total_rels > limit,
+        }
 
     async def _review_items(self, kind: str, items: list[dict]) -> list[dict[str, Any]]:
         """One LLM call per batch; returns validated review rows."""
@@ -378,8 +398,14 @@ class AiReviewService:
                 rid, verdict = str(row.get("id") or ""), str(row.get("verdict") or "")
                 if rid not in valid_ids or verdict not in _VERDICTS:
                     continue
+                # 回归：confidence=0 是有效值，用 `or` 兜底会把它吞成 0.5；
+                # 只有缺字段/非法值才回退默认。
+                raw_confidence = row.get("confidence")
                 try:
-                    confidence = max(0.0, min(1.0, float(row.get("confidence") or 0.5)))
+                    confidence = (
+                        0.5 if raw_confidence is None
+                        else max(0.0, min(1.0, float(raw_confidence)))
+                    )
                 except (TypeError, ValueError):
                     confidence = 0.5
                 accepted.append({
@@ -450,6 +476,12 @@ class AiReviewService:
             raise ValueError(f"only_ai_verdict 必须是 {sorted(_VERDICTS)}")
         status = "active" if action == "approve" else "rejected"
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        # 回归：显式空列表（如 node_ids=[]）是"这一边什么都不选"，
+        # 不能退化成 doc 全量误伤另一边，直接 no-op。
+        if (node_ids is not None and not node_ids and not rel_ids) or (
+            rel_ids is not None and not rel_ids and not node_ids
+        ):
+            return {"nodes": 0, "relationships": 0}
         result: dict[str, int] = {"nodes": 0, "relationships": 0}
         with self.db.connect() as conn:
             for table, ids in (("kg_nodes", node_ids), ("kg_relationships", rel_ids)):
@@ -476,6 +508,11 @@ class AiReviewService:
                 if only_ai_verdict:
                     clauses.append("ai_verdict = ?")
                     params.append(only_ai_verdict)
+                    # 回归：陈旧 AI 建议不得采纳——建议生成后行又被编辑过
+                    # （ai_reviewed_at 早于 updated_at）说明 verdict 针对的
+                    # 不是当前内容，跳过该行留给人工/重新预审。
+                    # （未预审时间戳的行按原语义处理，不额外拦截。）
+                    clauses.append("(ai_reviewed_at IS NULL OR ai_reviewed_at >= updated_at)")
                 updated = conn.execute(
                     f"UPDATE {table} SET status = ?, reviewed_by = ?, updated_at = ? "
                     f"WHERE {' AND '.join(clauses)}",
@@ -483,3 +520,114 @@ class AiReviewService:
                 ).rowcount
                 result["nodes" if table == "kg_nodes" else "relationships"] = updated
         return result
+
+    def rollback_ai_adopted(
+        self,
+        doc_id: str | None = None,
+        node_ids: list[str] | None = None,
+        rel_ids: list[str] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """回滚 AI 采纳：reviewed_by='ai' 且 active 的行退回 pending。
+
+        设计纪律（复查实报三轮收敛）：
+        1. 范围——node_ids 只动节点表；rel_ids 只动关系表；都为 None 才按
+           doc_id/全库扩散；**同时给 doc_id 与 ids 时取交集**（ids 还要
+           属于该文档），不得撤到文档之外。
+        2. 失效优先——已同步业务库的实体必须**先确认失效成功**再翻本地
+           状态；失效失败时本地保持 active+ai 不动（撤回可整批重试），
+           返回 invalidation_failed。旧版本地先翻状态、失效失败后二次
+           点击再也匹配不到那批行，医生端永远残留旧数据。
+        3. force=True 跳过失效（Oracle 长期不可用时的运维出口），响应
+           标记 invalidation_skipped，由 reconcile 脚本兜底。
+        """
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        result: dict[str, Any] = {"nodes": 0, "relationships": 0}
+        scoped: dict[str, list[str]] = {}
+        with self.db.connect() as conn:
+            for table, ids in (("kg_nodes", node_ids), ("kg_relationships", rel_ids)):
+                clauses = ["reviewed_by = 'ai'", "status = 'active'"]
+                params: list[Any] = []
+                other = rel_ids if table == "kg_nodes" else node_ids
+                if ids is not None:
+                    if not ids:
+                        continue  # 显式空列表：该表不动。
+                    clauses.append(f"id IN ({','.join('?' * len(ids))})")
+                    params.extend(ids)
+                    if doc_id:
+                        # 交集语义：显式 ids 仍受 doc_id 约束
+                        clauses.append("doc_id = ?")
+                        params.append(doc_id)
+                elif other is not None:
+                    continue
+                elif doc_id:
+                    clauses.append("doc_id = ?")
+                    params.append(doc_id)
+                # 三者皆无：显式全量回滚
+                scoped[table] = [
+                    r["id"] for r in conn.execute(
+                        f"SELECT id FROM {table} WHERE {' AND '.join(clauses)}", params
+                    )
+                ]
+        affected = scoped.get("kg_nodes", []) + scoped.get("kg_relationships", [])
+        if not affected:
+            return result
+
+        # ── 失效优先（可重试的保证：失败时上面 SELECT 到的行保持原状态）──
+        mapped = self._count_sync_mappings(affected)
+        if mapped and not force:
+            try:
+                from app.core.config import get_settings
+                from app.services.business_sync_service import BusinessSyncService
+
+                stats = BusinessSyncService(self.db, get_settings()).invalidate_local_entities(affected) or {}
+                # 复查实报：invalidate_local_entities 不抛异常，失败只体现在
+                # 返回的 failed 计数（Oracle 异常内部已吞）——只查"返回非空"
+                # 会把失效失败当成功，本地照样翻状态，再点撤回就匹配不到了。
+                failed = int(stats.get("failed") or 0)
+                if failed:
+                    raise RuntimeError(f"业务库失效有 {failed} 项未确认")
+            except Exception as exc:
+                logger.error("ai adopt rollback invalidation failed: %s", exc)
+                result["invalidation_failed"] = True
+                result["invalidation_detail"] = (
+                    f"{mapped} 个实体已同步业务库但失效失败（{exc}）。"
+                    "本地状态未回滚，修复 Oracle 后重试本操作即可；"
+                    "或用 force 模式先回滚本地、由对账脚本兜底失效"
+                )
+                return result
+        elif mapped and force:
+            result["invalidation_skipped"] = True
+
+        # ── 失效已确认（或无映射/force）：翻本地状态 ──
+        with self.db.connect() as conn:
+            for table, rows in scoped.items():
+                if not rows:
+                    continue
+                placeholders = ",".join("?" * len(rows))
+                updated = conn.execute(
+                    f"UPDATE {table} SET status = 'pending', reviewed_by = NULL, "
+                    f"updated_at = ? WHERE id IN ({placeholders})",
+                    [now, *rows],
+                ).rowcount
+                result["nodes" if table == "kg_nodes" else "relationships"] = updated or 0
+        logger.info("ai adopt rollback: %s", result)
+        return result
+
+    def _count_sync_mappings(self, local_ids: list[str]) -> int:
+        """这些本地实体里有多少已同步业务库（决定失效是否必须先行）。"""
+        try:
+            with self.db.connect() as conn:
+                has_log = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='business_sync_log'"
+                ).fetchone()
+                if not has_log:
+                    return 0
+                placeholders = ",".join("?" * len(local_ids))
+                return conn.execute(
+                    "SELECT COUNT(*) AS n FROM business_sync_log "
+                    f"WHERE entity_type IN ('kg_node','kg_relationship') AND local_id IN ({placeholders})",
+                    local_ids,
+                ).fetchone()["n"]
+        except Exception:
+            return 0

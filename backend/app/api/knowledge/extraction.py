@@ -26,6 +26,8 @@ async def extract_document(
             knowledge_template_id=payload.knowledge_template_id,
             graph_template_id=payload.graph_template_id,
             pack_id=payload.pack_id,
+            # 服务层签名必填；旧调用方不传时按通用知识处理。
+            knowledge_type=payload.knowledge_type or "9999",
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -69,9 +71,11 @@ def get_extraction_result(job_id: str, doc_id: str, task_service: TaskService = 
 
 
 @router.post("/extract/jobs/{job_id}/retry", response_model=ExtractResponse)
-def retry_job(job_id: str, task_service: TaskService = Depends(get_task_service)):
+async def retry_job(job_id: str, task_service: TaskService = Depends(get_task_service)):
     """Re-run a failed extraction job (parse is content-hash cached)."""
     try:
-        return task_service.retry_job(job_id)
+        return await task_service.retry_job(job_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
