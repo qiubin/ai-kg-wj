@@ -18,34 +18,38 @@
 
 ---
 
-## 项目结构
-
 ```text
 zoe-cdss-knowledge/
 ├── backend/
-│   ├── app.py            # 后端统一启动入口 (python app.py)
+│   ├── app.py                # 后端统一启动入口 (python app.py)
 │   ├── app/
-│   │   ├── api/          # FastAPI 路由 (documents, knowledge, crawler, prompts, stats)
-│   │   ├── clients/      # 云解析、LLM 适配层
-│   │   ├── core/         # 配置 (config.py)
-│   │   ├── db/           # SQLite 数据库管理 (database.py)
-│   │   ├── schemas/      # Pydantic 类型 Schema
-│   │   └── services/     # 文档解析、切片、知识中心、提示词服务
-│   ├── data/             # SQLite 数据库与解析数据存储
+│   │   ├── api/              # FastAPI 路由 (documents, knowledge, dict, chat, stats, sys_config...)
+│   │   ├── clients/          # 云解析、LLM 适配层
+│   │   ├── core/             # 配置与通知 (config.py, notifier.py)
+│   │   ├── db/               # SQLite 数据库管理 + Oracle 连接 (database.py, oracle.py)
+│   │   ├── parsing/          # 文档解析管线 (PyMuPDF 快路径 / Docling 重解析 / 表格识别 / 缓存)
+│   │   ├── schemas/          # Pydantic 类型 Schema
+│   │   ├── services/         # 切片、知识中心、字典、审核、规则、业务同步等服务
+│   │   └── templating/       # 图谱模板 schema 编译与校验
+│   ├── tests/                # pytest 测试（48 个测试文件）
+│   ├── scripts/              # 运维/评测/迁移脚本（对账、清库、基准测试）
+│   ├── data/                 # SQLite 数据库与解析数据存储（运行时产物）
 │   ├── requirements.txt
 │   └── .env.example
 ├── frontend/
 │   ├── src/
-│   │   ├── api/
-│   │   ├── components/
-│   │   ├── pages/
-│   │   └── types/
+│   │   ├── api/              # 后端接口封装
+│   │   ├── components/       # 布局、AI 助手、表格详情等公共组件
+│   │   ├── pages/            # 页面（documents / knowledge / settings）
+│   │   ├── types/            # TS 类型定义
+│   │   └── utils/            # 规则求值、模板分组等工具
 │   ├── package.json
 │   └── .env.example
-├── Dockerfile            # 前后端一体化多阶段构建 Dockerfile
-├── docker-compose.yml     # 容器编排文件
-├── deploy.bat            # Windows 本地一键部署脚本
-└── deploy.ps1            # 自动化同步部署 PowerShell 脚本
+├── docs/                     # 产品文档 + architecture 决策与链路文档
+├── Dockerfile                # 前后端一体化多阶段构建 Dockerfile
+├── docker-compose.yml        # 容器编排文件
+├── deploy.bat                # Windows 本地一键部署入口
+└── deploy.ps1                # 自动化同步部署 PowerShell 脚本
 ```
 
 ---
