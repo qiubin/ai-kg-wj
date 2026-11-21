@@ -1,7 +1,7 @@
 import { DownOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Badge, Button, Card, Dropdown, Modal, Segmented, Select, Space, Table, Tag, Tooltip, Typography, message } from 'antd';
 import { useCallback, useEffect, useState } from 'react';
-import { aiReviewPending, kgReviewBatch, listKgPending, type AiVerdictRow } from '../../api/knowledge';
+import { aiReviewPending, kgAiAdoptRollback, kgReviewBatch, listKgPending, type AiVerdictRow } from '../../api/knowledge';
 import { tableDetailColumn } from '../../components/TableDetails';
 import { NodeAiReviewDialog } from './NodeAiReview';
 
@@ -33,6 +33,7 @@ export function PendingReviewPanel({
   onChanged: () => void;
 }) {
   const [data, setData] = useState<{ nodes: AiVerdictRow[]; relationships: AiVerdictRow[] }>({ nodes: [], relationships: [] });
+  const [pendingMeta, setPendingMeta] = useState<{ hasMore?: boolean; total?: number }>({});
   const [docId, setDocId] = useState(initialDocId);
   const [verdictFilter, setVerdictFilter] = useState<string>('all');
   const [loading, setLoading] = useState(false);
@@ -42,7 +43,17 @@ export function PendingReviewPanel({
   const load = useCallback(() => {
     setLoading(true);
     listKgPending(docId)
-      .then(setData)
+      .then((res) => {
+        setData(res);
+        // 防御式读取：后端截断返回 has_more/total_nodes/total_rels 时提示，字段缺失则不显示（兼容旧响应）
+        const hasMore = Boolean(res.has_more);
+        const totalNodes = Number(res.total_nodes);
+        const totalRels = Number(res.total_rels);
+        const parts = [totalNodes, totalRels].filter((n) => Number.isFinite(n) && n >= 0);
+        setPendingMeta(hasMore && parts.length === 2 && parts[0] + parts[1] > 0
+          ? { hasMore, total: parts[0] + parts[1] }
+          : {});
+      })
       .catch(() => message.error('待审核数据读取失败'))
       .finally(() => setLoading(false));
   }, [docId]);
@@ -73,10 +84,64 @@ export function PendingReviewPanel({
       content: `将处理所选文档中 AI ${VERDICT_META[verdict].label}的待审核节点和关系。`,
       okText: `全部${verb}`,
       onOk: async () => {
-        const result = await kgReviewBatch({ action, doc_id: docId, only_ai_verdict: verdict });
-        message.success(`已${verb}：节点 ${result.nodes}，关系 ${result.relationships}`);
-        load();
-        onChanged();
+        try {
+          const result = await kgReviewBatch({ action, doc_id: docId, only_ai_verdict: verdict });
+          message.success(`已${verb}：节点 ${result.nodes}，关系 ${result.relationships}`);
+          load();
+          onChanged();
+        } catch (err) {
+          message.error(err instanceof Error ? err.message : `批量${verb}失败`);
+          throw err; // 保持弹窗不关闭，便于重试
+        }
+      },
+    });
+  };
+
+  // 单条人工审核：按节点 ID 通过/拒绝（二次确认后调用批量接口，范围仅该节点）
+  const reviewSingleNode = (row: AiVerdictRow, action: 'approve' | 'reject') => {
+    const verb = action === 'approve' ? '通过' : '拒绝';
+    Modal.confirm({
+      title: `确认${verb}节点「${row.name || row.label || row.id}」？`,
+      content: `仅处理该待审节点，不影响其他数据。`,
+      okText: verb,
+      okButtonProps: action === 'reject' ? { danger: true } : undefined,
+      onOk: async () => {
+        try {
+          const result = await kgReviewBatch({ action, node_ids: [row.id] });
+          message.success(`已${verb} ${result.nodes} 个节点`);
+          load();
+          onChanged();
+        } catch (err) {
+          message.error(err instanceof Error ? err.message : `${verb}失败`);
+          throw err;
+        }
+      },
+    });
+  };
+
+  // 回归：一键采纳 AI 建议没有撤销手段，这里按血缘整批回滚（仅
+  // reviewed_by='ai' 且 active 的行退回 pending，人审结果不受影响）。
+  const rollbackAiAdopted = () => {
+    Modal.confirm({
+      title: '确认回滚 AI 采纳？',
+      content: `将把${docId ? '所选文档中' : '全部'}由 AI 采纳通过的节点和关系退回待审核，已同步到业务库的数据会一并失效。人工审核的结果不受影响。`,
+      okText: '回滚',
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        try {
+          const result = await kgAiAdoptRollback(docId ? { doc_id: docId } : {});
+          if (result.invalidation_failed) {
+            // 业务库失效未确认：回滚本身成功，但同步失效未完成，仅警告提示
+            message.warning(result.invalidation_detail || '业务库数据失效未确认，请稍后核对');
+          } else {
+            message.success(`已回滚：节点 ${result.nodes}，关系 ${result.relationships}`);
+          }
+          load();
+          onChanged();
+        } catch (err) {
+          message.error(err instanceof Error ? err.message : '回滚失败');
+          throw err;
+        }
       },
     });
   };
@@ -133,10 +198,16 @@ export function PendingReviewPanel({
           }} disabled={!docId || reviewing || loading} trigger={['click']}>
             <Button disabled={!docId || reviewing || loading}>批量处理 <DownOutlined /></Button>
           </Dropdown>
+          <Button danger disabled={reviewing || loading} onClick={rollbackAiAdopted}>回滚 AI 采纳</Button>
         </Space>
       </div>
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         待审节点 <Badge count={data.nodes.length} color="#0E7490" overflowCount={9999} /> · 待审关系 <Badge count={data.relationships.length} color="#6366F1" overflowCount={9999} />
+        {pendingMeta.hasMore && pendingMeta.total != null && (
+          <Typography.Text type="warning" style={{ marginLeft: 12 }}>
+            仅显示前 {data.nodes.length + data.relationships.length} 条，共 {pendingMeta.total} 条，请先批量处理或按文档筛选
+          </Typography.Text>
+        )}
       </Typography.Text>
       <Table
         size="small"
@@ -159,11 +230,13 @@ export function PendingReviewPanel({
           ),
         }), {
           title: '操作',
-          width: 108,
+          width: 148,
           render: (_, row) => (
-            <Button type="link" size="small" onClick={() => setReviewedNode(row)}>
-              AI 审核
-            </Button>
+            <Space size={0}>
+              <Button type="link" size="small" onClick={() => reviewSingleNode(row, 'approve')}>通过</Button>
+              <Button type="link" size="small" danger onClick={() => reviewSingleNode(row, 'reject')}>拒绝</Button>
+              <Button type="link" size="small" onClick={() => setReviewedNode(row)}>AI 审核</Button>
+            </Space>
           ),
         }]}
       />

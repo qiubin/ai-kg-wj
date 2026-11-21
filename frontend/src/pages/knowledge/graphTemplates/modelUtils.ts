@@ -172,7 +172,7 @@ export function toPayload(payload: any, model: PageModel, allowEmpty = false): a
       }));
   const modelRels = (allowEmpty || model.relations?.length) ? model.relations
     : (payload?.relation_templates || []).map((r: any) => ({
-        name: r.relationName || r.relationName || r.relationCode || '',
+        name: r.relationName || r.relation_name || r.relationCode || r.relation_code || '',
         code: r.relationCode || r.relation_code || '',
         order: Number(r.order) || 0,
         field_type: 'relation',

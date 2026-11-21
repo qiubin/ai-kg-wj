@@ -415,6 +415,40 @@ export async function rejectGeneratedRule(ruleId: string, reason: string) {
   return data as { ok: boolean };
 }
 
+export interface RuleSimulateFinding {
+  code: string;
+  available: boolean;
+  dir: string;
+  value: number | null;
+  ref_upper: number | null;
+  ref_lower: number | null;
+  unit: string;
+}
+
+export interface RuleSimulateLeafResult {
+  code: string;
+  lab_name: string;
+  group_no: number;
+  matched: boolean | null;
+  detail: string;
+}
+
+export interface RuleSimulateResult {
+  triggered: boolean;
+  hit_leaves: number;
+  group_hits: number;
+  leaf_results: RuleSimulateLeafResult[];
+  explanation: string;
+}
+
+export async function simulateGeneratedRule(ruleId: string, findings: RuleSimulateFinding[]) {
+  const { data } = await api.post('/knowledge/generated-rules/simulate', {
+    rule_id: ruleId,
+    findings,
+  });
+  return data as RuleSimulateResult;
+}
+
 // ── 概念配置（判定口径，rule_concepts）────────────────────────────
 
 export interface RuleConcept {
@@ -627,7 +661,14 @@ export interface AiVerdictRow {
   ai_reviewed_at?: string | null;
 }
 
-export async function listKgPending(docId?: string): Promise<{ nodes: AiVerdictRow[]; relationships: AiVerdictRow[] }> {
+export async function listKgPending(docId?: string): Promise<{
+  nodes: AiVerdictRow[];
+  relationships: AiVerdictRow[];
+  /** 截断标记与总数（后端可选返回，旧版本可能缺失） */
+  has_more?: boolean;
+  total_nodes?: number;
+  total_rels?: number;
+}> {
   const { data } = await api.get('/knowledge/kg/pending', { params: docId ? { doc_id: docId } : {} });
   return data;
 }
@@ -650,6 +691,16 @@ export async function kgReviewBatch(payload: {
   only_ai_verdict?: 'approve' | 'reject' | 'uncertain';
 }): Promise<{ nodes: number; relationships: number }> {
   const { data } = await api.post('/knowledge/kg/review-batch', payload);
+  return data;
+}
+
+// 回归：一键采纳 AI 建议后需要撤销手段——回滚 AI 血缘的 active 行。
+export async function kgAiAdoptRollback(payload: {
+  doc_id?: string;
+  node_ids?: string[];
+  rel_ids?: string[];
+}): Promise<{ nodes: number; relationships: number; invalidation_failed?: boolean; invalidation_detail?: string }> {
+  const { data } = await api.post('/knowledge/kg/ai-adopt-rollback', payload);
   return data;
 }
 

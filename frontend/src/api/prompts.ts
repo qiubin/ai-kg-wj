@@ -16,3 +16,13 @@ export async function getPromptConfigs() {
   const { data } = await api.get('/prompts');
   return data as PromptConfigs;
 }
+
+export async function savePromptConfigs(configs: Record<string, string>) {
+  const { data } = await api.put('/prompts', { configs });
+  return data as { success: boolean; saved_keys: string[] };
+}
+/** 删除单个 key 的 DB 覆盖行（恢复为代码内置默认值） */
+export async function deletePromptConfig(key: string) {
+  const { data } = await api.delete(`/prompts/${encodeURIComponent(key)}`);
+  return data as { success: boolean; key: string; removed: boolean };
+}

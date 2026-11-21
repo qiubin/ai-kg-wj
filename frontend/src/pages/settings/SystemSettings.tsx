@@ -1,10 +1,11 @@
-import { DatabaseOutlined, InfoCircleOutlined, RobotOutlined, SettingOutlined } from '@ant-design/icons';
+import { DatabaseOutlined, FileTextOutlined, InfoCircleOutlined, RobotOutlined, SettingOutlined } from '@ant-design/icons';
 import { Tabs, Typography } from 'antd';
 import { useSearchParams } from 'react-router-dom';
 import { AssistantSettings } from './AssistantSettings';
 import { DatabaseConfig } from './DatabaseConfig';
 import { EnvSettings } from './EnvSettings';
 import { ModelSettings } from './ModelSettings';
+import { PromptSettings } from './PromptSettings';
 
 export function SystemSettings() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -55,13 +56,23 @@ export function SystemSettings() {
       ),
       children: <AssistantSettings />,
     },
+    {
+      key: 'prompts',
+      label: (
+        <span>
+          <FileTextOutlined />
+          提示词
+        </span>
+      ),
+      children: <PromptSettings />,
+    },
   ];
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
       <Typography.Title level={3} style={{ marginBottom: 16 }}>系统配置</Typography.Title>
       <Tabs
-        activeKey={['model', 'database', 'env', 'assistant'].includes(currentTab) ? currentTab : 'model'}
+        activeKey={['model', 'database', 'env', 'assistant', 'prompts'].includes(currentTab) ? currentTab : 'model'}
         onChange={handleTabChange}
         items={tabItems}
         style={{ flex: 1 }}

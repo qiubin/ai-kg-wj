@@ -10,6 +10,9 @@ export interface DocumentItem {
   created_at: string;
   updated_at: string;
   chunk_count: number;
+  /** 解析降级通过时被丢弃的页码（后端 get_document 透出，≤20% 缺页仍可解析） */
+  dropped_pages?: number[];
+  source_page_count?: number | null;
 }
 
 export interface ChunkItem {

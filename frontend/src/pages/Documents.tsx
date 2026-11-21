@@ -422,6 +422,13 @@ export function Documents() {
         if (failure) {
           return <Tooltip title={failure}><Tag color="error">图谱抽取失败</Tag></Tooltip>;
         }
+        if (record.dropped_pages?.length) {
+          return (
+            <Tooltip title={`解析时缺 ${record.dropped_pages.length} 页（第 ${record.dropped_pages.join('、')} 页），内容不完整，抽取结果可能缺失`}>
+              <Tag color="warning">已解析·缺页 {record.dropped_pages.length}</Tag>
+            </Tooltip>
+          );
+        }
         return <Tag color={statusColor[v] || 'default'}>{statusText[v] || v}</Tag>;
       } },
     { title: '分块数', dataIndex: 'chunk_count', width: 90 },

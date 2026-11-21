@@ -3,6 +3,7 @@ import { CheckOutlined, EditOutlined } from '@ant-design/icons';
 import { Button, Col, Divider, Drawer, Row, Segmented, Slider, Space, Switch, Tag, Typography } from 'antd';
 import { GeneratedRule, GeneratedRuleLeaf } from '../../../api/knowledge';
 import {
+  RuleEvalSummary,
   SimLeafInput,
   buildPresetInputs,
   evaluateRule,
@@ -10,6 +11,9 @@ import {
   leafKey,
   parseReferenceRange,
 } from '../../../utils/ruleEvaluator';
+// 复查实报：本地试算与后端 judgment.py 在"缺参考区间"等边界仍有分叉，
+// 页面改为以后端 simulate 结果为准（防抖异步），本地仅作即时预览兜底。
+import { simulateGeneratedRule } from '../../../api/knowledge';
 import { KIND_META, STATUS_META, WireItem, plainJudgmentText } from './shared';
 
 export function RuleDetailDrawer(props: {
@@ -38,10 +42,55 @@ export function RuleDetailDrawer(props: {
     setSimInputs(buildPresetInputs(detailRule.condition.leaves || [], 'positive'));
   }, [detailRule?.id, detailRule?.updated_at]);
 
-  const simEval = useMemo(() => {
+  // 后端权威试算结果（到达后覆盖本地即时预览）
+  const [remoteEval, setRemoteEval] = useState<RuleEvalSummary | null>(null);
+  // 复查实报：快速切换规则/连续拖滑杆时，旧请求可能晚到覆盖新结果——
+  // 序号护栏：只有最新一次发起的响应才允许落地。
+  const simSeqRef = useRef(0);
+
+  useEffect(() => {
+    setRemoteEval(null);
+    if (!detailRule) return;
+    const leaves = detailRule.condition.leaves || [];
+    const seq = ++simSeqRef.current;
+    const timer = setTimeout(() => {
+      const findings = leaves.map((leaf, i) => {
+        const inp = simInputs[leafKey(leaf, i)];
+        const parsed = parseReferenceRange(leaf.reference_range);
+        return {
+          code: leaf.lab_code,
+          available: inp ? inp.available : false,
+          dir: inp?.dir || 'POS',
+          value: Number(inp?.value ?? 0),
+          ref_upper: Number(inp?.refUpper ?? parsed?.upper ?? 0),
+          ref_lower: Number(parsed?.lower ?? 0),
+          unit: inp?.unit || '',
+        };
+      });
+      simulateGeneratedRule(detailRule.id, findings)
+        .then((r) => {
+          if (seq !== simSeqRef.current) return; // 旧响应晚到：丢弃
+          const groupCount = new Set(leaves.map((l, i) => l.group_no ?? i + 1)).size;
+          setRemoteEval({
+            triggered: r.triggered,
+            leafResults: (r.leaf_results || []).map((x) => ({ matched: x.matched, detail: x.detail })),
+            hitLeaves: r.hit_leaves ?? 0,
+            unknownLeaves: (r.leaf_results || []).filter((x) => x.matched === null).length,
+            groupHits: r.group_hits ?? 0,
+            totalGroups: groupCount,
+            explanation: r.explanation || '',
+          });
+        })
+        .catch(() => { /* 后端不可用：保持本地预览 */ });
+    }, 400);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailRule?.id, detailRule?.updated_at, simInputs]);
+
+  const simEval = useMemo<RuleEvalSummary | null>(() => {
     if (!detailRule) return null;
-    return evaluateRule(detailRule, simInputs);
-  }, [detailRule, simInputs]);
+    return remoteEval ?? evaluateRule(detailRule, simInputs);
+  }, [detailRule, simInputs, remoteEval]);
 
   // 详情抽屉内绘制左→中→右贝塞尔图形连线
   const recomputeWires = useCallback(() => {

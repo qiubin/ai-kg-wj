@@ -165,7 +165,11 @@ export function evaluateLeaf(
 
   if (j.kind === 'direction') {
     const target = String(j.direction || 'POS').toUpperCase();
-    if (parsedRef && leaf.item_kind === 'lab' && (target === 'HIGH' || target === 'LOW')) {
+    if (leaf.item_kind === 'lab' && (target === 'HIGH' || target === 'LOW')) {
+      // 回归：缺参考区间 = 待查（matched=null），不得默认数值兜底
+      if (!parsedRef) {
+        return { matched: null, detail: '缺少参考上限' };
+      }
       const val = Number(input.value);
       const matched = target === 'HIGH' ? val > parsedRef.upper : val < parsedRef.lower;
       return {
@@ -181,14 +185,21 @@ export function evaluateLeaf(
   }
   const val = Number(input.value);
   if (j.kind === 'percentile') {
-    const refU = Number(input.refUpper || 1);
+    // 回归：refUpper 缺失/0 = 待查，不再 Number(x||1) 默认兜底
+    const refU = Number(input.refUpper);
+    if (!refU || refU <= 0) {
+      return { matched: null, detail: '缺少参考上限' };
+    }
     return {
       matched: val > refU,
       detail: `${val}${unitStr}${refNote || `（上限 ${refU}）`}`,
     };
   }
   if (j.kind === 'uln_multiplier') {
-    const refU = Number(input.refUpper || 1);
+    const refU = Number(input.refUpper);
+    if (!refU || refU <= 0) {
+      return { matched: null, detail: '缺少参考上限' };
+    }
     const mult = Number(j.multiplier || 2);
     const cutoff = Number((mult * refU).toPrecision(4));
     return {
@@ -222,23 +233,49 @@ export function evaluateRule(
   const unknownLeaves = leafResults.filter((r) => r.matched === null).length;
 
   const minHit = Math.max(2, Number(rule.min_hit || rule.condition.min_hit || 2));
-  const triggered = hitLeaves >= minHit;
   const missingNames = leaves
     .filter((_, i) => leafResults[i].matched === null)
     .map((l) => l.lab_name);
-  const explanation = triggered
-    ? `已满足 ${hitLeaves}/${leaves.length} 项条件，触发「${rule.disease_name}」疑似推荐。`
-    : missingNames.length > 0
-    ? `当前满足 ${hitLeaves}/${minHit} 项；待查项：${missingNames.join('、')}。`
-    : `当前仅满足 ${hitLeaves} 项（需至少 ${minHit} 项），不触发推荐。`;
+
+  let triggered: boolean;
+  let explanation: string;
+  let groupHits = hitLeaves;
+  let totalGroups = leaves.length;
+
+  if (rule.condition.logic_mode === 'all_groups') {
+    // 按组判定：每组（group_no）至少 1 叶命中，且所有组都满足才触发
+    const groups = new Map<number, { names: string[]; hit: boolean }>();
+    leaves.forEach((leaf, i) => {
+      const no = leaf.group_no ?? i; // 未分组的叶各自视为独立组
+      const g = groups.get(no) ?? { names: [], hit: false };
+      g.names.push(leaf.lab_name);
+      if (leafResults[i].matched === true) g.hit = true;
+      groups.set(no, g);
+    });
+    const missed = [...groups.entries()].filter(([, g]) => !g.hit);
+    triggered = groups.size > 0 && missed.length === 0;
+    explanation = triggered
+      ? `${groups.size} 组条件全部满足（共命中 ${hitLeaves}/${leaves.length} 项），触发「${rule.disease_name}」疑似推荐。`
+      : `分组判定：${missed.length}/${groups.size} 组未满足（${missed.map(([no, g]) => `第${no}组：${g.names.join('、')}`).join('；')}），不触发推荐。`;
+    groupHits = groups.size - missed.length;
+    totalGroups = groups.size;
+  } else {
+    // k_of_n：命中叶数达到 min_hit（下限 2）即触发
+    triggered = hitLeaves >= minHit;
+    explanation = triggered
+      ? `已满足 ${hitLeaves}/${leaves.length} 项条件，触发「${rule.disease_name}」疑似推荐。`
+      : missingNames.length > 0
+      ? `当前满足 ${hitLeaves}/${minHit} 项；待查项：${missingNames.join('、')}。`
+      : `当前仅满足 ${hitLeaves} 项（需至少 ${minHit} 项），不触发推荐。`;
+  }
 
   return {
     triggered,
     leafResults,
     hitLeaves,
     unknownLeaves,
-    groupHits: hitLeaves,
-    totalGroups: leaves.length,
+    groupHits,
+    totalGroups,
     explanation,
   };
 }
