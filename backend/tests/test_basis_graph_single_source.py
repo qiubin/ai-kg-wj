@@ -68,7 +68,7 @@ class TemplateContractTest(unittest.TestCase):
 class NormalizationTest(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location(
-            "kcs", BACKEND / "app" / "services" / "knowledge_center_service.py"
+            "kcs", BACKEND / "app" / "services" / "knowledge_center" / "normalization.py"
         )
         mod = importlib.util.module_from_spec(spec)
         sys.modules.setdefault("kcs", mod)

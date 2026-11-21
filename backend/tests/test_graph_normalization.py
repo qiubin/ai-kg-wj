@@ -5,11 +5,11 @@ from pathlib import Path
 
 from app.core.config import Settings
 from app.db.database import Database, utc_now
-from app.services.knowledge_center_service import (
-    KnowledgeCenterService,
+from app.services.knowledge_center.normalization import (
     build_graph_normalization_maps,
     normalize_graph_output,
 )
+from app.services.knowledge_center_service import KnowledgeCenterService
 
 
 GRAPH_LLM_CHINESE = json.dumps(

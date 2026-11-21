@@ -36,3 +36,6 @@ pyahocorasick>=2.0
 oracledb>=2.5.0
 # 拼音首字母码（k_knowledge.SPELL_CODE / neo4j_node PROPERTIES.spellShort）
 pypinyin>=0.53.0
+# ---- 测试（pytest 套件依赖；pytest-asyncio 供 async 测试用，缺它套件红）----
+pytest>=8.0
+pytest-asyncio>=1.0

@@ -1,0 +1,1309 @@
+"""GraphExtractionMixin：图谱 LLM 链路（识别→批量抽取→关系候选→验证→合并）。"""
+
+import json
+import logging
+import re
+from typing import Any, Callable
+
+from app.clients.llm_client import LLMProviderError, LLMTransientError
+from app.services.evidence_retrieval_service_v2 import (
+    EvidenceRetriever,
+    FieldQuery,
+    build_evidence_text,
+)
+from app.services.knowledge_center.normalization import (
+    GRAPH_LABEL_ALIASES,
+    normalize_graph_output,
+)
+from app.templating import SchemaValidator, compile_graph_schema
+from app.templating.graph_relation_properties import (
+    relation_fields_for_edge,
+    relation_property_schema,
+    relation_template_key,
+    valid_relation_property,
+)
+
+logger = logging.getLogger("zoe-cdss")
+
+
+class GraphExtractionMixin:
+    def _graph_cache_strategy(self, payload: dict[str, Any]) -> str:
+        """Graph-side cache strategy, incl. post-closure template fingerprint.
+
+        指纹取**闭包后** payload：模板本体或闭包引用的类/关系（其他模板的
+        出边定义）任一变化都会改变闭包结果，进而击穿缓存。
+        g-v6: 关系属性参与抽取与校验。
+        """
+        return (
+            f"g-v6:tpl={self._payload_fingerprint(payload)}:"
+            f"merge={1 if self._get_config('graph_auto_merge_enabled', True) else 0}:"
+            f"minq={self._get_config('graph_min_node_quality', 0.6)}:"
+            f"rej={self._get_config('graph_reject_node_quality', 0.3)}:"
+            f"relq={self._get_config('graph_min_relation_quality', 0.5)}:"
+            f"cov={self._get_config('graph_min_evidence_coverage', 0.2)}:"
+            f"budget={self._get_config('graph_candidate_budget', 0)}:"
+            f"seg={self._get_config('graph_section_candidate_limit', 0)}:"
+            f"batch={self._get_config('llm_graph_batch_size', 4)}:"
+            f"mode={self._get_config('llm_entity_identify_mode', 'auto')}:"
+            f"relcand={self._get_config('graph_relation_candidates_enabled', True)}:"
+            f"relmax={self._get_config('graph_relation_candidate_max', 80)}"
+        )
+    async def _extract_graph_with_llm(
+        self, doc_id: str, title: str, text: str, payload: dict[str, Any],
+        graph_template_id: str, content_hash: str, model: str,
+        progress: Callable[..., None] | None = None,
+        pack_categories: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """LLM graph extraction with cache + optional long-doc map-reduce."""
+        # 图类型闭包：单类模板的关系模板引用了大量未声明的类，端点不存在时
+        # 关系恒产出 0 个候选，节点也拿不到关系分。抽之前按关系定义补类。
+        payload = self._expand_graph_template_closure(payload)
+        # Strategy in the cache key: tuning gates, budgets, and the template
+        # fingerprint all invalidate cached results (see _graph_cache_strategy).
+        strategy = self._graph_cache_strategy(payload)
+        cache_key = self._cache_key("g", doc_id, graph_template_id, model, f"{content_hash}:{strategy}")
+        parsed = self._cache_get(cache_key)
+        if parsed is None:
+            parsed = await self._llm_extract_graph(
+                doc_id, text, payload, model, progress=progress
+            )
+            self._cache_put(cache_key, parsed)
+        # Attach identification evidence/section/confidence to merged nodes so
+        # persistence can record provenance. 缓存命中时从 parsed 内恢复（类级
+        # _graph_entity_info 会被后续文档覆盖），未命中走实时识别结果。
+        cached_info = parsed.pop("_entity_info_cache", None)
+        entity_info: dict[tuple[str, str], dict[str, Any]] = {}
+        if isinstance(cached_info, dict) and cached_info:
+            for key, value in cached_info.items():
+                # 键格式 "label\u0000name"（_llm_extract_graph 快照）
+                label, sep, name = str(key).partition("\u0000")
+                if sep and isinstance(value, dict):
+                    entity_info[(label, name)] = value
+        else:
+            for node in parsed.get("nodes") or []:
+                label = str(node.get("label", "")).strip()
+                name = str(node.get("name", "")).strip()
+                info = self._graph_entity_info.get((label, name)) or self._graph_entity_info.get(
+                    (label, re.sub(r"\s+", "", name))
+                )
+                if info:
+                    entity_info[(label, name)] = info
+        # 文档全文供 AC 字典匹配（正文出现频次 = 匹配置信证据）。
+        try:
+            parsed["_document_text"], _doc_title = self._document_text(doc_id)
+        except Exception:
+            parsed["_document_text"] = ""
+        return self._persist_graph(
+            doc_id,
+            parsed,
+            payload.get("node_classes", []),
+            payload.get("relation_templates", []),
+            entity_info=entity_info,
+            pack_categories=pack_categories,
+        )
+    async def _llm_extract_graph(
+        self, doc_id: str, text: str, payload: dict[str, Any], model: str,
+        progress: Callable[..., None] | None = None,
+    ) -> dict[str, Any]:
+        """Retrieval-first graph extraction with batching and relation pruning.
+
+        Identifies candidate entities across node classes in parallel segments,
+        filters candidates against evidence presence, and extracts entities in
+        small batches (3-5 entities per LLM call) with pruned relation templates.
+        """
+        node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
+        relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
+        chunks = self._retrieval_chunks(doc_id, text)
+        layout_info = self._detect_document_layout(chunks, text)
+        doc_layout = layout_info.get("layout", "single_entity_focus")
+        retriever = EvidenceRetriever(chunks)
+
+        entities = await self._identify_graph_entities(text, node_classes, model, doc_layout=doc_layout)
+        # Resume support: entities already persisted for this doc (pending or
+        # reviewed) are skipped, so a retry only re-runs failed segments.
+        existing = self._existing_graph_entities(doc_id)
+        todo = [e for e in entities if (e["label"], e["name"]) not in existing]
+        skipped_existing = len(entities) - len(todo)
+        if skipped_existing:
+            logger.info(
+                "graph resume doc=%s skipped %d already-persisted entities",
+                doc_id, skipped_existing,
+            )
+        entities = todo
+
+        # Evidence-scored candidate selection: dedup + mention scoring replace
+        # the old order-based head truncation, then the pre-gates drop
+        # candidates with no evidence presence / insufficient coverage.
+        entities = self._score_graph_candidates(entities, chunks)
+        # 同义 surface form 归并（STEMI↔急性ST段抬高型心肌梗死 这类缩写/全称
+        # 混用）：合并在批量抽取**之前**，重复节点与重复边从根上不会产生。
+        entities = await self._merge_synonym_entities(doc_id, entities, model)
+        # Evidence-coverage pre-gate: the entity's own evidence must back the
+        # class's expected properties (mirrors the knowledge-side rule, which
+        # counts fields whose evidence mentions the entity).
+        #
+        # 曾经的实现拿**属性中文名**去正文里找字面匹配（hits = 属性名出现在证据里的个数），
+        # 那是词面巧合而不是证据强度：疾病类的属性名是「诊断依据 / ICD10诊断编码 /
+        # 年龄低限制」，正文永远不会这么写 → 疾病候选覆盖率恒为 0 被误杀；而药品/并发症
+        # 的属性名含泛化词「名称」，正文凡出现"名称"二字就算命中 → 无关节点反而放行。
+        prop_names_map = self._class_expected_prop_names(node_classes)
+        for entity in entities:
+            label = str(entity.get("label", ""))
+            expected_names = prop_names_map.get(label) or []
+            if not expected_names:
+                continue
+            info = self._graph_entity_info.get(
+                (label, re.sub(r"\s+", "", str(entity.get("name", ""))))
+            )
+            if not info or "coverage" in info:
+                continue
+            info["coverage"] = self._entity_evidence_coverage(
+                retriever, label, str(entity.get("name", "")), expected_names
+            )
+        kept_entities = []
+        for entity in entities:
+            name = entity["name"]
+            info = self._graph_entity_info.get(
+                (str(entity.get("label", "")), re.sub(r"\s+", "", name)), entity
+            )
+            if int(info.get("mentions", 0)) <= 0 and not info.get("evidence"):
+                logger.debug("graph candidate skipped (no evidence presence): %s", name)
+                continue
+            coverage = info.get("coverage")
+            if coverage is not None and coverage < float(self._get_config("graph_min_evidence_coverage", 0.2)):
+                logger.info(
+                    "graph candidate skipped (evidence coverage %.2f below gate): %s",
+                    coverage, name,
+                )
+                continue
+            kept_entities.append(entity)
+        if kept_entities:
+            entities = kept_entities
+
+        logger.info(
+            "graph entity identification doc=%s classes=%s entities=%d",
+            doc_id, len(node_classes), len(entities),
+        )
+        if progress:
+            progress(f"graph entity identification completed ({len(entities)} items)", 20)
+
+        total = len(entities)
+        done = 0
+        failed_entities = 0
+        batch_size = max(1, int(self._get_config("llm_graph_batch_size", 4)))
+        # Token-budget packing (LightRAG-style): fixed-N batches put 4
+        # long-evidence entities into one prompt and blow the output budget
+        # (finish=length → whole batch lost, measured 267/356 failures).
+        # Pack by estimated evidence length instead: each entity's evidence
+        # contributes ~retrieval chars; cap keeps prompts under budget while
+        # still merging short entities up to batch_size.
+        batch_char_budget = max(
+            2000,
+            int(self.settings.llm_retrieval_max_context_chars)  # per-call input budget
+            // 2,  # evidence ≈ half the prompt; the rest is template+focus
+        )
+        batches: list[list[dict[str, str]]] = []
+        current: list[dict[str, str]] = []
+        current_chars = 0
+
+        def entity_weight(e: dict[str, str]) -> int:
+            # Rough proxy: name + label + query; real evidence is retrieved
+            # per-entity inside the call, top_k=6 × ~700 chars ≈ name×N.
+            # Using the query length keeps packing deterministic without
+            # pre-retrieval cost.
+            return 1600 + 60 * max(1, len(str(e.get("name", ""))))
+
+        for entity in entities:
+            w = entity_weight(entity)
+            if current and (
+                len(current) >= batch_size or current_chars + w > batch_char_budget
+            ):
+                batches.append(current)
+                current, current_chars = [], 0
+            current.append(entity)
+            current_chars += w
+        if current:
+            batches.append(current)
+
+        async def extract_batch(
+            batch: list[dict[str, str]], depth: int = 0
+        ) -> dict[str, Any] | None:
+            """One batch; on failure halve and retry each half (LightRAG-style).
+
+            A 4-entity batch failing wholesale wastes 4 entities' worth of
+            latency; halving localises the failure to the offending entity
+            (truncation-prone long evidence) and rescues the rest. Single
+            entities that still fail are genuinely bad and stay skipped.
+            """
+            nonlocal done, failed_entities
+            try:
+                result = await self._extract_graph_entities_batch(
+                    retriever, payload, node_classes, relation_templates, batch, model
+                )
+            except Exception as exc:
+                if len(batch) > 1 and depth < 2:
+                    mid = len(batch) // 2
+                    logger.warning(
+                        "graph batch failed (%d entities), halving and retrying: %s",
+                        len(batch), str(exc)[:120],
+                    )
+                    left = await extract_batch(batch[:mid], depth + 1)
+                    right = await extract_batch(batch[mid:], depth + 1)
+                    done += len(batch)
+                    if progress:
+                        percent = 20 + int(50 * done / max(1, total))
+                        progress(f"graph entities {min(done, total)}/{total}", percent)
+                    if left is None and right is None:
+                        return None
+                    merged: dict[str, Any] = {"nodes": [], "relationships": []}
+                    for part in (left, right):
+                        if part:
+                            merged["nodes"].extend(part.get("nodes") or [])
+                            merged["relationships"].extend(
+                                part.get("relationships") or []
+                            )
+                    return merged
+                names = ", ".join(e.get("name", "") for e in batch)
+                logger.warning(
+                    "graph entity batch extraction failed names=[%s]: %s",
+                    names, exc,
+                )
+                result = None
+                failed_entities += len(batch)
+            done += len(batch)
+            if progress:
+                percent = 20 + int(50 * done / max(1, total))
+                first_name = batch[0].get("name", "") if batch else ""
+                progress(f"graph entities {min(done, total)}/{total}: {first_name}等", percent)
+            return result
+
+        results = await self._gather_bounded(
+            [extract_batch(batch) for batch in batches],
+            self._get_config("llm_extract_max_concurrency", 8),
+        )
+        results = [result for result in results if result is not None]
+        # 之前用 len(entities) - len(results) 统计，把"批次数"当成"实体数"，
+        # 2 实体/批时会误报成一半失败。这里按真正失败的实体数计。
+        if failed_entities:
+            logger.warning(
+                "graph entity extraction skipped %d/%d entities (%d/%d batches failed)",
+                failed_entities, total, len(batches) - len(results), len(batches),
+            )
+        if not results:
+            raise RuntimeError("图谱实体抽取全部失败（不降级）")
+        merged = self._merge_graph(results)
+        # Phase 2 relation candidate pipeline: locally propose type-closured,
+        # co-occurring pairs, then let the LLM only confirm/deny them. This
+        # recovers relations the entity-batch pass misses and keeps endpoint
+        # types valid by construction (no free-form endpoints).
+        if bool(self._get_config("graph_relation_candidates_enabled", True)) and relation_templates:
+            norm_chunk_texts = [
+                re.sub(r"\s+", "", f"{c.get('section_title') or ''}{c.get('content') or ''}")
+                for c in chunks
+            ]
+
+            def occurrence_backed(node: dict[str, Any]) -> bool:
+                """名称在至少一个检索 chunk 里出现（零属性但证据支撑）。"""
+                key = re.sub(r"\s+", "", str(node.get("name") or ""))
+                return bool(key) and any(key in t for t in norm_chunk_texts)
+
+            try:
+                # Candidates only from nodes that will plausibly survive the
+                # quality gate — relations anchored to junk nodes would dangle.
+                # 属性为空但已识别成节点（label 合法、有证据出现）的端点保留：
+                # 治疗方案类模板只有 name/examPlanCode/examPlanDesc 三个属性，
+                # LLM 常只回名字不填属性——把这类节点挡在候选外会死锁
+                # （属性空 -> 无关系候选 -> 拿不到关系分 -> 永远 pending），
+                # 关系验证阶段（LLM confirm/deny）本身就是防垃圾的兜底。
+                gate_nodes = [
+                    n for n in merged["nodes"]
+                    if any(
+                        str(v or "").strip()
+                        for v in (n.get("properties") or {}).values()
+                    ) or occurrence_backed(n)
+                ]
+                candidates = self._generate_relation_candidates(
+                    gate_nodes or merged["nodes"], relation_templates, chunks
+                )
+                existing_rels = {
+                    (str(r.get("start", "")), str(r.get("type", "")), str(r.get("end", ""))): r
+                    for r in merged["relationships"]
+                }
+                property_schemas = {relation_template_key(rt): relation_property_schema(rt) for rt in relation_templates}
+                to_verify = []
+                missing_properties = {}
+                for candidate in candidates:
+                    key = (candidate["start"], candidate["type"], candidate["end"])
+                    existing = existing_rels.get(key)
+                    fields = relation_fields_for_edge(
+                        property_schemas, candidate["type"], candidate["src_label"], candidate["tgt_label"],
+                    ) or {}
+                    values = (existing or {}).get("properties")
+                    values = values if isinstance(values, dict) else {}
+                    missing = {code for code, schema in fields.items()
+                               if not valid_relation_property(values.get(code), schema)}
+                    if existing is None or missing:
+                        to_verify.append(candidate)
+                        missing_properties[key] = missing
+                candidates = to_verify
+                if candidates:
+                    verified = await self._verify_relation_candidates(
+                        candidates, relation_templates, model
+                    )
+                    for rel in verified:
+                        key = (str(rel["start"]), str(rel["type"]), str(rel["end"]))
+                        existing = existing_rels.get(key)
+                        if existing is None:
+                            existing_rels[key] = rel
+                            merged["relationships"].append(rel)
+                        elif rel.get("properties") and missing_properties.get(key):
+                            values = existing.get("properties")
+                            existing["properties"] = {
+                                **(values if isinstance(values, dict) else {}),
+                                **{code: value for code, value in rel["properties"].items()
+                                   if code in missing_properties[key]},
+                            }
+                    logger.info(
+                        "graph relation candidates doc=%s generated=%d verified=%d",
+                        doc_id, len(candidates), len(verified),
+                    )
+            except Exception as exc:
+                logger.warning("graph relation candidate step failed (non-fatal): %s", exc)
+        # 依据归属兜底（2026-11）：依据节点多出现在"检查/检验"章节，与病名不同片，
+        # 而同片共现才产候选 —— 于是依据节点抽得出来、边却产不出来（实测边召回
+        # 只有节点召回的 1/2）。这里改用**依据节点自己的原文引句**判归属：
+        # 引句里只出现一个疾病名，就把该依据挂到那个疾病上。
+        try:
+            attributed = self._attribute_basis_nodes(merged, chunks)
+            if attributed:
+                logger.info("basis attribution doc=%s added %d relation(s)", doc_id, attributed)
+        except Exception as exc:
+            logger.warning("basis attribution skipped (non-fatal): %s", exc)
+        # 孤立疾病定向补抽：批量抽取按 4 实体/批打包，疾病常和它的关系不在同一批，
+        # 抽完一条边都没有。这类疾病在落库阶段会被"根未挂接"直接拒绝 —— 但拒绝
+        # 之前先补抽一次。补不到的才拒（数据不将就），补到的就是白捡的。
+        try:
+            rescued = await self._rescue_orphan_diseases(
+                merged, retriever, payload, node_classes, relation_templates, model
+            )
+            if rescued:
+                logger.info("orphan disease rescue doc=%s recovered %d disease(s)", doc_id, rescued)
+        except Exception as exc:
+            logger.warning("orphan disease rescue skipped (non-fatal): %s", exc)
+        # 识别证据快照进 parsed：外层抽取缓存命中后 _graph_entity_info 已被
+        # 后续文档覆盖，mention 只能从这里恢复（键拼成字符串以进 JSON）。
+        merged["_entity_info_cache"] = {
+            f"{label}\u0000{name}": info
+            for (label, name), info in self._graph_entity_info.items()
+        }
+        return merged
+    async def _identify_graph_entities(
+        self,
+        text: str,
+        node_classes: list[dict[str, Any]],
+        model: str,
+        doc_layout: str = "single_entity_focus",
+    ) -> list[dict[str, str]]:
+        """List distinct entity names per node class across segments in parallel.
+
+        Extracts all node classes in a single batched prompt per segment
+        using the light model when available, reducing LLM calls by
+        len(node_classes)x.
+        """
+        segments = [
+            segment
+            for segment in self._split_by_sections(
+                text, limit=self.settings.llm_graph_identify_segment_chars
+            )
+            if segment and segment.strip()
+        ]
+        if not segments:
+            segments = [text] if text and text.strip() else []
+
+        identify_model = self.llm.light_model() or model
+        mode = str(self._get_config("llm_entity_identify_mode", "auto")).strip().lower()
+        effective_mode = doc_layout if mode == "auto" else mode
+        # Per-section candidate cap: a cost fuse applied before scoring, so one
+        # runaway segment cannot blow up the batched extraction calls. The old
+        # global head-truncation on llm_graph_max_entities is gone — candidate
+        # selection is now evidence-scored in _score_graph_candidates.
+        section_limit = int(self._get_config("graph_section_candidate_limit", 40))
+
+        declared_codes = set()
+        for nc in node_classes:
+            code = str(nc.get("classCode") or nc.get("code") or nc.get("label") or "").strip()
+            if code:
+                declared_codes.add(code)
+                cn = str(nc.get("className") or nc.get("name") or "").strip()
+                if cn:
+                    declared_codes.add(cn)
+
+        # Many-class merged templates (46 classes) blow the identification
+        # output budget if every segment asks for all classes at once. Above
+        # the threshold we run a tiny class-presence call first and scope the
+        # structured identification to the classes actually present.
+        scope_threshold = int(self._get_config("graph_identify_scope_threshold", 8))
+        many_classes = len(node_classes) > scope_threshold
+
+        async def scope_segment_classes(segment: str) -> list[dict[str, Any]]:
+            system, prompt = self.prompt_service.build_graph_class_presence_prompt(
+                node_classes, segment,
+            )
+            try:
+                async with self._llm_gate:
+                    try:
+                        presence_text = await self.llm._chat(
+                            prompt, system=system, model=identify_model, temperature=0.0,
+                            max_tokens=512, json_mode=True,
+                        )
+                    except LLMTransientError:
+                        self._llm_gate.on_failure()
+                        raise
+                presence = SchemaValidator.parse_llm_json(presence_text)
+            except Exception as exc:
+                logger.warning(
+                    "graph class presence slice failed len=%s: %s (falling back to all classes)",
+                    len(segment), exc,
+                )
+                return node_classes
+            items: list[Any] = []
+            if isinstance(presence, dict):
+                items = presence.get("items") or presence.get("classes") or presence.get("labels") or []
+            elif isinstance(presence, list):
+                items = presence
+            codes: set[str] = set()
+            for item in items:
+                raw = str(item.get("name") or item.get("label") or item.get("value") or item) if isinstance(item, dict) else str(item)
+                raw = raw.strip()
+                if raw:
+                    codes.add(raw)
+                    codes.add(GRAPH_LABEL_ALIASES.get(raw, raw))
+            if not codes:
+                return []
+            scoped = [
+                nc for nc in node_classes
+                if str(nc.get("classCode") or nc.get("code") or "").strip() in codes
+                or str(nc.get("className") or nc.get("name") or "").strip() in codes
+            ]
+            return scoped
+
+        async def identify_segment(segment: str) -> list[dict[str, str]]:
+            scoped_classes = node_classes
+            if many_classes:
+                scoped_classes = await scope_segment_classes(segment)
+                if not scoped_classes:
+                    logger.debug("graph identify segment has no matching classes, skipped")
+                    return []
+            system, prompt = self.prompt_service.build_graph_multi_class_identify_prompt(
+                node_classes=scoped_classes,
+                segment=segment,
+                mode=effective_mode,
+            )
+            max_tokens = int(self._get_config("llm_graph_identify_max_tokens", 6144))
+            try:
+                async with self._llm_gate:
+                    try:
+                        result_text = await self.llm._chat(
+                            prompt, system=system, model=identify_model, temperature=0.0,
+                            max_tokens=max_tokens,
+                            json_mode=True,
+                            allow_partial=True,
+                        )
+                    except LLMTransientError:
+                        self._llm_gate.on_failure()
+                        raise
+                try:
+                    data = SchemaValidator.parse_llm_json(result_text)
+                except ValueError:
+                    # Truncated output: salvage the complete item objects we got.
+                    data = self._salvage_truncated_identify_json(result_text)
+                    if data is None:
+                        raise
+                    logger.info("graph identify slice salvaged from truncated output")
+            except Exception as exc:
+                logger.warning(
+                    "graph entity identification slice failed len=%s: %s",
+                    len(segment), exc,
+                )
+                return []
+
+            def make_candidate(name: str, label: str, evidence: str = "", section: str = "") -> dict[str, str] | None:
+                """Validate one candidate: the label must resolve to a class
+                declared by the template (or a known alias). Unlabelled names
+                only survive when the template has exactly one class — the old
+                'dump everything into the first class' fallback is gone."""
+                name = name.strip()
+                if not name:
+                    return None
+                label = label.strip()
+                if not label:
+                    if len(node_classes) == 1:
+                        label = str(node_classes[0].get("classCode") or node_classes[0].get("code") or "NODE")
+                    else:
+                        logger.debug("graph candidate dropped (no label): %s", name)
+                        return None
+                canonical = GRAPH_LABEL_ALIASES.get(label, label)
+                if declared_codes and canonical not in declared_codes and label not in declared_codes:
+                    logger.warning("graph candidate dropped (label %r not in template): %s", label, name)
+                    return None
+                return {
+                    "label": canonical if canonical in declared_codes else label,
+                    "name": name,
+                    "evidence": str(evidence or "").strip()[:200],
+                    "section": str(section or "").strip()[:100],
+                }
+
+            candidates: list[dict[str, str]] = []
+            if isinstance(data, dict):
+                items = data.get("items") or data.get("entities") or data.get("names")
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            cand = make_candidate(
+                                str(item.get("name") or item.get("value") or ""),
+                                str(item.get("label") or item.get("type") or ""),
+                                str(item.get("evidence") or item.get("quote") or ""),
+                                str(item.get("section") or item.get("chapter") or ""),
+                            )
+                        else:
+                            cand = make_candidate(str(item), "")
+                        if cand:
+                            candidates.append(cand)
+                else:
+                    # Legacy shape: {classCode: [names]} — kept for back-compat.
+                    for class_code, candidate_list in data.items():
+                        if not isinstance(candidate_list, list):
+                            continue
+                        for item in candidate_list:
+                            n = str(item.get("name") or item.get("value") or "") if isinstance(item, dict) else str(item)
+                            cand = make_candidate(n, str(class_code))
+                            if cand:
+                                candidates.append(cand)
+            if section_limit > 0 and len(candidates) > section_limit:
+                logger.info(
+                    "graph identify section cap: %d -> %d candidates", len(candidates), section_limit,
+                )
+                candidates = candidates[:section_limit]
+            return candidates
+
+        # 识别遍数 > 1 时重复跑并取并集：实测同一文档两次独立抽取，实体召回
+        # 差异明显（心指数/SaO2/PaO2 时有时无）。识别只占整条链路约 1/10 的调用，
+        # 加倍换召回稳定性是划算的。
+        passes = max(1, int(self._get_config("graph_identify_passes", 1)))
+        results: list[Any] = []
+        for pass_index in range(passes):
+            part = await self._gather_bounded(
+                [identify_segment(segment) for segment in segments],
+                self._get_config("llm_extract_max_concurrency", 8),
+            )
+            results.extend(part)
+            if pass_index + 1 < passes:
+                logger.info(
+                    "graph identify pass %d/%d done, rerunning for recall union",
+                    pass_index + 1, passes,
+                )
+
+        # Global dedup by (label, name); first evidence/section wins.
+        merged: dict[tuple[str, str], dict[str, str]] = {}
+        for res in results:
+            if not isinstance(res, list):
+                continue
+            for cand in res:
+                key = (str(cand.get("label", "")), str(cand.get("name", "")))
+                if key not in merged:
+                    merged[key] = cand
+
+        entities: list[dict[str, str]] = list(merged.values())
+
+        if not entities:
+            raise RuntimeError("LLM 图谱实体识别结果为空（不降级，请检查文档与提示词）")
+        return entities
+
+    _graph_entity_info: dict[tuple[str, str], dict[str, Any]] = {}
+
+    @staticmethod
+    def _salvage_truncated_identify_json(text: str) -> dict[str, Any] | None:
+        """Recover the complete item objects from a truncated identify response.
+
+        Entity-dense segments can still hit the output budget even with
+        two-pass scoping; the prefix up to the last complete object is usually
+        valid data worth keeping instead of losing the whole slice.
+        """
+        stripped = (text or "").strip()
+        for i in range(len(stripped) - 1, -1, -1):
+            if stripped[i] != "}":
+                continue
+            prefix = stripped[: i + 1]
+            for suffix in ("", "]}", "]}}", "}"):
+                try:
+                    data = json.loads(prefix + suffix)
+                except ValueError:
+                    continue
+                if isinstance(data, dict) and (
+                    data.get("items") or data.get("entities") or data.get("names") or data
+                ):
+                    return data
+        return None
+
+    @staticmethod
+    def _class_expected_prop_names(
+        node_classes: list[dict[str, Any]],
+    ) -> dict[str, list[str]]:
+        """label -> extractable property display names declared by the template
+        (used for the local evidence-coverage pre-gate)."""
+        expected: dict[str, list[str]] = {}
+        for nc in node_classes or []:
+            label = str(nc.get("classCode") or nc.get("code") or nc.get("label") or "")
+            if not label:
+                continue
+            names: list[str] = []
+            for p in nc.get("properties") or []:
+                pn = str(p.get("name") or p.get("label") or "").strip()
+                if pn and len(pn) >= 2 and pn not in names:
+                    names.append(pn)
+            expected[label] = names
+        return expected
+
+    async def _merge_synonym_entities(
+        self, doc_id: str, entities: list[dict[str, str]], model: str,
+    ) -> list[dict[str, str]]:
+        """同义 surface form 归并（识别后、批量抽取前，每文档一次 LLM 调用）。
+
+        指南里同一实体缩写/全称混用（STEMI 134 次 vs 急性ST段抬高型心肌梗死
+        4 次），识别按原文抽会各自成节点、知识重复挂。这里按类型分组让
+        模型判定"严格同义"组合并到主名称（词频最高者）；上下位/包含关系
+        （心肌梗死⊃急性心肌梗死⊃STEMI）不合并——亚型知识挂到泛称上在
+        CDSS 层面是医疗错误。被合并的别名记录进 entity['merged_aliases']，
+        落库时写入 evidence_json.aliases 供审核页展示与追溯。
+        """
+        if not bool(self._get_config("graph_auto_merge_enabled", True)):
+            return entities
+        groups: dict[str, dict[str, dict[str, str]]] = {}
+        for e in entities:
+            label = str(e.get("label", "")).strip()
+            name = str(e.get("name", "")).strip()
+            if label and name:
+                groups.setdefault(label, {}).setdefault(name, e)
+        prompt_groups = [
+            (label, list(named.values()))
+            for label, named in groups.items()
+            if len(named) >= 2
+        ]
+        if not prompt_groups:
+            return entities
+
+        allowed: dict[tuple[str, str], dict[str, str]] = {
+            (label, str(it.get("name", ""))): it
+            for label, items in prompt_groups
+            for it in items
+        }
+        system, prompt = self.prompt_service.build_entity_merge_prompt(prompt_groups)
+        try:
+            result_text = await self.llm._chat(
+                prompt, system=system,
+                model=self.llm.light_model() or model,
+                temperature=0.0, max_tokens=2048, json_mode=True,
+            )
+            data = SchemaValidator.parse_llm_json(result_text)
+        except Exception as exc:
+            logger.warning("graph synonym merge skipped (non-fatal): %s", exc)
+            return entities
+
+        removed: set[int] = set()
+        merged_groups = 0
+        for g in (data.get("groups") or []) if isinstance(data, dict) else []:
+            if not isinstance(g, dict):
+                continue
+            label = str(g.get("label", "")).strip()
+            canonical_name = str(g.get("canonical", "")).strip()
+            aliases = [str(a).strip() for a in (g.get("aliases") or []) if str(a).strip()]
+            canonical = allowed.get((label, canonical_name))
+            alias_ents = [allowed[(label, a)] for a in aliases if (label, a) in allowed]
+            if not canonical or not aliases or len(alias_ents) != len(aliases):
+                continue  # 主名称或别名不在本组候选里：模型幻觉，丢弃
+            if any(ae is canonical for ae in alias_ents):
+                continue
+            # 模型把缩写选成主名时纠正：组里有中文全称就让中文名当主名。
+            # 字典归名只覆盖"字典里有标准词"的实体（STEMI→急性ST段抬高型
+            # 心肌梗死），没有字典条目的概念（AD↔主动脉夹层）只能靠这条
+            # 保住可读的中文名，否则图里永远显示缩写。
+            if self._ASCII_ONLY_RE.match(canonical_name):
+                cjk_aliases = [
+                    ae for ae in alias_ents
+                    if not self._ASCII_ONLY_RE.match(str(ae.get("name") or ""))
+                ]
+                if cjk_aliases:
+                    promoted = max(cjk_aliases, key=lambda e: len(str(e.get("name") or "")))
+                    alias_ents = [canonical, *[ae for ae in alias_ents if ae is not promoted]]
+                    canonical = promoted
+                    canonical_name = str(promoted.get("name") or "")
+            merged_aliases = [str(x) for x in (canonical.get("merged_aliases") or [])]
+            for ae in alias_ents:
+                merged_aliases.append(ae["name"])
+                merged_aliases.extend(str(x) for x in (ae.get("merged_aliases") or []))
+                removed.add(id(ae))
+                # 主名称无证据时借用别名证据，覆盖率预门要检查原文出现
+                if not str(canonical.get("evidence") or "").strip() and ae.get("evidence"):
+                    canonical["evidence"] = ae["evidence"]
+                    canonical["section"] = ae.get("section", "")
+            canonical["merged_aliases"] = merged_aliases
+            info = self._graph_entity_info.get(
+                (label, re.sub(r"\s+", "", canonical_name))
+            )
+            if info is not None:
+                info["merged_aliases"] = merged_aliases
+            merged_groups += 1
+        if merged_groups:
+            logger.info(
+                "graph synonym merge doc=%s merged=%d groups, removed %d aliases",
+                doc_id, merged_groups, len(removed),
+            )
+        return [e for e in entities if id(e) not in removed]
+
+    def _score_graph_candidates(
+        self,
+        entities: list[dict[str, str]],
+        chunks: list[dict[str, Any]],
+    ) -> list[dict[str, str]]:
+        """Dedup and evidence-score identified candidates.
+
+        Replaces the old `entities[:max_entities]` head-truncation: selection
+        is now driven by how strongly the corpus supports each candidate
+        (mention count, section spread, identification evidence). The global
+        graph_candidate_budget (0 = unlimited) is applied after sorting.
+        """
+        texts = [
+            re.sub(r"\s+", "", f"{c.get('section_title') or ''}{c.get('content') or ''}")
+            for c in chunks
+        ]
+        sections = [str(c.get("section_title") or "") for c in chunks]
+
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for cand in entities:
+            label = str(cand.get("label", "")).strip()
+            name = str(cand.get("name", "")).strip()
+            if not name:
+                continue
+            key = (label, re.sub(r"\s+", "", name))
+            if key not in merged:
+                merged[key] = {"label": label, "name": name,
+                               "evidence": str(cand.get("evidence") or ""),
+                               "section": str(cand.get("section") or "")}
+
+        for key, cand in merged.items():
+            name_key = key[1]
+            hit_sections = {
+                sections[i] for i, t in enumerate(texts) if name_key and name_key in t
+            }
+            cand["mentions"] = sum(1 for t in texts if name_key and name_key in t)
+            cand["section_count"] = len({s for s in hit_sections if s})
+            coverage = cand.pop("_coverage", None)
+            if coverage is not None:
+                cand["coverage"] = coverage
+            mentions = int(cand["mentions"])
+            secs = int(cand["section_count"])
+            cand["candidate_score"] = round(min(1.0,
+                0.30 * (min(mentions, 5) / 5)
+                + 0.20 * (min(secs, 3) / 3)
+                + (0.50 if cand["evidence"] else 0.0)), 3)
+
+        scored = sorted(
+            merged.values(),
+            key=lambda c: (c["candidate_score"], c["mentions"], len(c["name"])),
+            reverse=True,
+        )
+        budget = int(self._get_config("graph_candidate_budget", 0))
+        if budget > 0 and len(scored) > budget:
+            logger.info("graph candidate budget applied: %d -> %d", len(scored), budget)
+            scored = scored[:budget]
+        self._graph_entity_info = {
+            (c["label"], re.sub(r"\s+", "", c["name"])): c for c in scored
+        }
+        # 识别证据随 parsed 一起外层缓存：抽取缓存命中时 _llm_extract_graph
+        # 被跳过、类级 _graph_entity_info 已被后续文档覆盖，mention 会静默
+        # 丢失（线上现象：重抽节点 evidence_json 只剩 dict 条目）。
+        return scored
+
+    def _entity_evidence_coverage(
+        self,
+        retriever: EvidenceRetriever,
+        label: str,
+        name: str,
+        expected_prop_names: list[str],
+        max_props: int = 8,
+    ) -> float:
+        """实例级证据覆盖率:该实体在"按属性检索到的证据"里被提到的属性占比。
+
+        与知识链路 `_extract_entity` 的前置门禁同一判定口径 —— 比的是**实体名是否出现在
+        该属性的证据里**,而不是"属性名是否出现在正文里"(那是词面巧合,会把疾病类全滤掉)。
+        命中数一旦够不到阈值就提前退出,避免为注定被丢弃的候选跑完全部检索。
+        """
+        if not expected_prop_names:
+            return 1.0
+        props = expected_prop_names[:max_props]
+        name_key = re.sub(r"\s+", "", name)
+        if not name_key:
+            return 0.0
+        threshold = float(self._get_config("graph_min_evidence_coverage", 0.2)) * len(props)
+        kept = 0
+        for index, prop_name in enumerate(props):
+            query = FieldQuery(
+                f"{label}:{name}:{prop_name}", prop_name, "property", f"{name} {prop_name}"
+            )
+            for chunk in retriever.retrieve(query, top_k=2):
+                text = re.sub(r"\s+", "", f"{chunk.section_title or ''}{chunk.content or ''}")
+                if name_key in text:
+                    kept += 1
+                    break
+            if kept + (len(props) - index - 1) < threshold:
+                break  # 剩余属性全命中也不达标
+        return round(kept / len(props), 3)
+
+    def _generate_relation_candidates(
+        self,
+        nodes: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        chunks: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Local relation candidate generation (zero LLM cost).
+
+        A pair becomes a candidate only when: both endpoints exist as
+        extracted nodes, their labels match a template relation's
+        source/target class (type closure), and they co-occur in at least
+        one chunk. Candidates with the relation's trigger word (relationName)
+        in the shared chunk rank first.
+        """
+        if not nodes or not relation_templates or not chunks:
+            return []
+        norm_texts = [
+            re.sub(r"\s+", "", f"{c.get('section_title') or ''}{c.get('content') or ''}")
+            for c in chunks
+        ]
+        raw_texts = [f"{c.get('section_title') or ''} {c.get('content') or ''}" for c in chunks]
+        occurrence: dict[str, list[int]] = {}
+        by_label: dict[str, list[dict[str, Any]]] = {}
+        for node in nodes:
+            name = str(node.get("name", "")).strip()
+            label = str(node.get("label", "")).strip()
+            if not name or not label:
+                continue
+            if name not in occurrence:
+                key = re.sub(r"\s+", "", name)
+                occurrence[name] = [i for i, t in enumerate(norm_texts) if key and key in t]
+            by_label.setdefault(label, []).append(node)
+
+        candidates: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for rt in relation_templates:
+            code = str(rt.get("relationCode") or rt.get("code") or "").strip()
+            src = str(rt.get("sourceClassCode") or rt.get("source_class_code") or "").strip()
+            tgt = str(rt.get("targetClassCode") or rt.get("target_class_code") or "").strip()
+            rel_name = str(rt.get("relationName") or rt.get("relation_name") or "").strip()
+            if not (code and src and tgt):
+                continue
+            for s in by_label.get(src, []):
+                s_idx = occurrence.get(s["name"], [])
+                if not s_idx:
+                    continue
+                for t in by_label.get(tgt, []):
+                    if s["name"] == t["name"]:
+                        continue
+                    t_idx = occurrence.get(t["name"], [])
+                    if not t_idx:
+                        continue
+                    shared = [i for i in s_idx if i in t_idx]
+                    if not shared:
+                        continue
+                    triple = (s["name"], code, t["name"])
+                    if triple in seen:
+                        continue
+                    seen.add(triple)
+                    chunk_text = raw_texts[shared[0]]
+                    # 证据窗口围绕两端实体：chunk 头 150 字常被章节标题占满，
+                    # 真正支撑关系的句子（"尤其适合院前溶栓时使用"）不在其中，
+                    # 验证模型只见共现不见语义只能否认。以先出现实体为中心截窗。
+                    norm_chunk = re.sub(r"\s+", "", chunk_text)
+                    center = norm_chunk.find(re.sub(r"\s+", "", s["name"]))
+                    if center > 60:
+                        start_pos = center - 60
+                        chunk_text = "…" + norm_chunk[start_pos:start_pos + 210]
+                    candidates.append({
+                        "start": s["name"], "end": t["name"], "type": code,
+                        "src_label": src, "tgt_label": tgt,
+                        "evidence": chunk_text[:220],
+                        "trigger": bool(rel_name) and rel_name in chunk_text,
+                        "shared": len(shared),
+                    })
+        candidates.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
+        cap = int(self._get_config("graph_relation_candidate_max", 80))
+        if cap > 0 and len(candidates) > cap:
+            # 按关系类型均衡截断：全局 top-N 会被高频关系（疾病->症状 110 条）
+            # 挤占，低频关系（疾病->治疗方案、方案->药品）整类出局，产出结构性
+            # 缺失。每个关系类型先保底配额，再按原排序补满总配额。
+            by_type: dict[str, list[dict[str, Any]]] = {}
+            for cand in candidates:
+                by_type.setdefault(cand["type"], []).append(cand)
+            per_type_quota = max(1, cap // max(1, len(by_type)))
+            kept: list[dict[str, Any]] = []
+            rest: list[dict[str, Any]] = []
+            for group in by_type.values():
+                kept.extend(group[:per_type_quota])
+                rest.extend(group[per_type_quota:])
+            rest.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
+            kept.extend(rest[: max(0, cap - len(kept))])
+            kept.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
+            logger.info(
+                "relation candidates capped: %d -> %d (types=%d, per-type floor=%d)",
+                len(candidates), len(kept), len(by_type), per_type_quota,
+            )
+            candidates = kept
+        return candidates
+
+    async def _verify_relation_candidates(
+        self,
+        candidates: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        model: str,
+    ) -> list[dict[str, Any]]:
+        """LLM confirmation of local candidates. The model may only confirm/deny
+        and retype within the pair's allowed relation codes — it can never
+        invent endpoints, so direction/type mismatches are ruled out."""
+        if not candidates:
+            return []
+        relation_desc = self.prompt_service._build_relation_descriptions(relation_templates)
+        pair_allowed: dict[tuple[str, str], set[str]] = {}
+        property_schemas = {}
+        for rt in relation_templates:
+            code, source, target = relation_template_key(rt)
+            if code:
+                pair_allowed.setdefault((source, target), set()).add(code)
+                property_schemas[(code, source, target)] = relation_property_schema(rt)
+        batch_size = max(1, int(self._get_config("graph_relation_verify_batch", 12)))
+        batches = [candidates[i : i + batch_size] for i in range(0, len(candidates), batch_size)]
+
+        async def verify_batch(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            system, prompt = self.prompt_service.build_graph_relation_verify_prompt(
+                cands, relation_desc,
+            )
+            try:
+                async with self._llm_gate:
+                    try:
+                        result_text = await self.llm._chat(
+                            prompt, system=system, model=model, temperature=0.0,
+                            max_tokens=2560, json_mode=True, allow_partial=True,
+                        )
+                    except LLMTransientError:
+                        self._llm_gate.on_failure()
+                        raise
+                try:
+                    data = SchemaValidator.parse_llm_json(result_text)
+                except ValueError:
+                    data = self._salvage_truncated_identify_json(result_text)
+                    if data is None:
+                        raise
+            except Exception as exc:
+                logger.warning("relation verify batch failed (%d candidates): %s", len(cands), exc)
+                return []
+            items = data.get("items") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                return []
+            confirmed: list[dict[str, Any]] = []
+            for item in items:
+                if not isinstance(item, dict) or not item.get("confirmed"):
+                    continue
+                try:
+                    idx = int(item.get("index")) - 1
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= idx < len(cands)):
+                    continue
+                cand = cands[idx]
+                allowed = pair_allowed.get((cand["src_label"], cand["tgt_label"]), set())
+                rel_type = str(item.get("type") or cand["type"]).strip()
+                if allowed and rel_type not in allowed:
+                    rel_type = cand["type"]
+                
+                properties = item.get("properties") or {}
+                if not isinstance(properties, dict):
+                    properties = {}
+                fields = relation_fields_for_edge(
+                    property_schemas, rel_type, cand["src_label"], cand["tgt_label"],
+                ) or {}
+                clean_props = {
+                    code: properties[code] for code, schema in fields.items()
+                    if code in properties and valid_relation_property(properties[code], schema)
+                }
+                if rel_type in {"DISEASE_HAS_LAB_BASIS", "DISEASE_HAS_EXAM_BASIS"}:
+                    if "direction" in properties:  # LAB
+                        clean_props["direction"] = str(properties["direction"]).upper()
+                    if "polarity" in properties:  # EXAM
+                        clean_props["polarity"] = str(properties["polarity"]).upper()
+                    if "role" in properties:
+                        clean_props["role"] = str(properties["role"]).upper()
+                    if "strength" in properties:
+                        try:
+                            clean_props["strength"] = float(properties["strength"])
+                        except (TypeError, ValueError):
+                            clean_props["strength"] = 0.5  # 默认中等强度
+                    if "evidence_text" in properties:
+                        clean_props["evidence_text"] = str(properties["evidence_text"])
+
+                confirmed.append({
+                    "start": cand["start"], "type": rel_type, "end": cand["end"],
+                    # 模型逐字摘录的原文优先；没给就退回候选生成的共现片段。
+                    # 两者都不算"编造"，但只有原文原句能当依据展示。
+                    "evidence": str(item.get("evidence") or cand.get("evidence") or ""),
+                    "confidence": 0.9,
+                    "verified_candidate": True,
+                    "properties": clean_props or None,
+                })
+            return confirmed
+
+        results = await self._gather_bounded(
+            [verify_batch(b) for b in batches],
+            self._get_config("llm_extract_max_concurrency", 8),
+        )
+        verified: list[dict[str, Any]] = []
+        for r in results:
+            if isinstance(r, list):
+                verified.extend(r)
+        return verified
+
+    async def _extract_graph_entities_batch(
+        self,
+        retriever: EvidenceRetriever,
+        payload: dict[str, Any],
+        node_classes: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        entities: list[dict[str, str]],
+        model: str,
+    ) -> dict[str, Any]:
+        """Extract a batch of entities and their direct relationships in one focused LLM call."""
+        if len(entities) == 1:
+            return await self._extract_graph_entity(
+                retriever, payload, node_classes, relation_templates, entities[0], model
+            )
+
+        fields = []
+        evidence_dict = {}
+        focus_lines = []
+        batch_labels = {e["label"] for e in entities}
+        for entity in entities:
+            name = entity["name"]
+            label = entity["label"]
+            field = FieldQuery(
+                f"{label}:{name}", name, "property",
+                f"{name} {label} 治疗 诊断 用药 检查 症状 并发症 关系 定义",
+            )
+            fields.append(field)
+            evidence_dict[field.field_id] = retriever.retrieve(field, top_k=6)
+            focus_lines.append(f"- 实体「{name}」（类型 {label}）")
+
+        source = build_evidence_text(
+            fields, evidence_dict,
+            self.settings.llm_retrieval_max_context_chars,
+        )
+        focus = "本次抽取聚焦以下实体及其直接关联的节点和关系：\n" + "\n".join(focus_lines)
+
+        # Prune relation templates: keep templates where source or target matches any batch label
+        pruned_relations = [
+            rt for rt in relation_templates
+            if (rt.get("sourceClassCode") or rt.get("source_class_code")) in batch_labels
+            or (rt.get("targetClassCode") or rt.get("target_class_code")) in batch_labels
+        ] or relation_templates
+
+        return await self._llm_graph_segment(
+            f"{focus}\n\n{source}", payload, node_classes, pruned_relations, model
+        )
+
+    async def _extract_graph_entity(
+        self,
+        retriever: EvidenceRetriever,
+        payload: dict[str, Any],
+        node_classes: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        entity: dict[str, str],
+        model: str,
+    ) -> dict[str, Any]:
+        """Extract one entity and its direct relationships from focused evidence."""
+        name = entity["name"]
+        label = entity["label"]
+        field = FieldQuery(
+            f"{label}:{name}", name, "property",
+            f"{name} {label} 治疗 诊断 用药 检查 症状 并发症 关系 定义",
+        )
+        evidence = retriever.retrieve(field, top_k=10)
+        source = build_evidence_text(
+            [field], {field.field_id: evidence},
+            self.settings.llm_retrieval_max_context_chars,
+        )
+        focus = f"本次抽取聚焦实体「{name}」（类型 {label}）：只提取与该实体直接相关的节点和关系。"
+
+        # Prune relation templates for single entity
+        pruned_relations = [
+            rt for rt in relation_templates
+            if (rt.get("sourceClassCode") or rt.get("source_class_code")) == label
+            or (rt.get("targetClassCode") or rt.get("target_class_code")) == label
+        ] or relation_templates
+
+        return await self._llm_graph_segment(
+            f"{focus}\n\n{source}", payload, node_classes, pruned_relations, model
+        )
+
+    async def _llm_graph_segment(
+        self, text: str, payload: dict[str, Any], node_classes: list[dict[str, Any]], relation_templates: list[dict[str, Any]], model: str,
+    ) -> dict[str, Any]:
+        system, prompt = self.prompt_service.build_graph_prompt(
+            template_payload=payload,
+            node_classes=node_classes,
+            relation_templates=relation_templates,
+            document_text=text,
+        )
+        compiled = compile_graph_schema(node_classes, relation_templates) if self._get_config("llm_json_schema", False) else None
+        validator = SchemaValidator(compiled)
+        data: dict[str, Any] | None = None
+        errors: list[dict[str, str]] = []
+        for attempt in range(2):  # one self-healing retry on parse/schema errors
+            try:
+                result_text = await self.llm._chat(
+                    prompt, system=system, model=model, temperature=0.0,
+                    max_tokens=self._get_config("llm_extract_max_tokens", 4096),
+                    json_mode=True, json_schema=compiled,
+                )
+                data = SchemaValidator.parse_llm_json(result_text)
+                # The model mixes className ("疾病") with classCode ("Disease")
+                # and Chinese relation names with codes; canonicalize before
+                # validation/merge so one type never splits into labels.
+                data = normalize_graph_output(node_classes, relation_templates, data)
+            except LLMTransientError as exc:
+                # Network/rate-limit failures: transport retries are
+                # exhausted; shrink concurrency and fail fast (no repair).
+                self._llm_gate.on_failure()
+                raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
+            except LLMProviderError as exc:
+                raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
+            except ValueError as exc:
+                if attempt == 0:
+                    logger.warning("graph extract JSON parse failed; retrying with a self-healing prompt (model=%s)", model)
+                    prompt += "\n\n上一次响应不是合法 JSON 对象。请重新执行原任务，只输出完整、合法的 JSON 对象，不要输出解释、Markdown 或思考过程。"
+                    continue
+                raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
+            except Exception as exc:
+                raise RuntimeError(f"LLM 图谱抽取失败（不降级）: {exc}") from exc
+            errors = validator.validate(data)
+            if not errors:
+                self._llm_gate.on_success()
+                break
+            logger.warning(
+                "graph extract validation failed (attempt %s/2): %s",
+                attempt + 1, errors[:5],
+            )
+            prompt = prompt + "\n\n" + validator.repair_prompt(errors)
+
+        if data is None:
+            raise RuntimeError("LLM 图谱抽取返回空结果（不降级，请检查提示词与模型输出）")
+        if errors:
+            detail = "; ".join(f"{e['path']}: {e['message']}" for e in errors[:5])
+            raise RuntimeError(f"LLM 图谱抽取结果校验失败（不降级）: {detail}")
+        return {"nodes": data.get("nodes") or [], "relationships": data.get("relationships") or []}
+
+    @staticmethod
+    def _merge_graph(results: list[dict[str, Any]]) -> dict[str, Any]:
+        """Merge per-entity graph results.
+
+        Nodes dedup by (label, name); properties from later results are merged
+        in without overwriting existing values. Relationships dedup by
+        (start, type, end).
+        """
+        node_map: dict[tuple[str, str], dict[str, Any]] = {}
+        rels: list[dict[str, Any]] = []
+        rel_index: dict[tuple[str, str, str], int] = {}
+        seen: set[tuple[str, str, str]] = set()
+        for r in results:
+            for n in r.get("nodes", []):
+                label = str(n.get("label", ""))
+                name = str(n.get("name", ""))
+                if not name:
+                    continue
+                key = (label, name)
+                if key in node_map:
+                    props = node_map[key].setdefault("properties", {})
+                    for k, v in (n.get("properties") or {}).items():
+                        if v and k not in props:
+                            props[k] = v
+                else:
+                    node_map[key] = {
+                        "label": label, "name": name,
+                        "properties": dict(n.get("properties") or {}),
+                    }
+            for rel in r.get("relationships", []):
+                key = (
+                    str(rel.get("start", "")),
+                    str(rel.get("type", "")),
+                    str(rel.get("end", "")),
+                )
+                if key not in seen:
+                    seen.add(key)
+                    rel_index[key] = len(rels)
+                    rels.append(rel)
+                    continue
+                # 同一条关系重复出现：保留带原文引句的那条（证据优先于顺序）
+                existing = rels[rel_index[key]]
+                preferred, other = existing, rel
+                if not str(existing.get("evidence") or "").strip() and str(
+                    rel.get("evidence") or ""
+                ).strip():
+                    preferred, other = rel, existing
+                properties = {}
+                for edge in (other, preferred):
+                    values = edge.get("properties")
+                    if isinstance(values, dict):
+                        properties.update({code: value for code, value in values.items()
+                                           if value is not None and value != ""})
+                rels[rel_index[key]] = {**preferred, "properties": properties} if properties else preferred
+        return {"nodes": list(node_map.values()), "relationships": rels}
+
+    def _graph_relation_quality(
+        self,
+        rel: dict[str, Any],
+        start_id: str,
+        end_id: str,
+        name_label: dict[str, str],
+        rel_codes: set[str],
+        rel_pairs: dict[str, set[tuple[str, str]]],
+    ) -> tuple[float, list[str]]:
+        """Score one relationship: 结构合规 0.6（端点 0.25 / 类型 0.2 / 方向 0.15）
+        + 原文引句 0.4（由 pass 2 决定，这里只算结构分）。
+
+        改口径的原因：早前结构项给满 0.35/0.25/0.4、pass 2 又加 0.4 补偿，
+        结果所有合规关系一律 1.0，分数完全没有区分度。现在结构分封顶 0.6，
+        是否 1.0 只取决于这条关系有没有 LLM 给出的原文引句——关系的价值本来
+        就是"合规 + 有依据"两件事，不造假的连续分。
+        """
+        flags: list[str] = []
+        score = 0.0
+        s_name = str(rel.get("start", "")).strip()
+        e_name = str(rel.get("end", "")).strip()
+        rel_type = str(rel.get("type", "")).strip()
+        if start_id and end_id:
+            score += 0.25
+        else:
+            flags.append("endpoint_missing")
+        if rel_codes and rel_type:
+            if rel_type in rel_codes:
+                score += 0.20
+                s_label = name_label.get(s_name, "")
+                e_label = name_label.get(e_name, "")
+                pairs = rel_pairs.get(rel_type, set())
+                if s_label and e_label and (s_label, e_label) in pairs:
+                    score += 0.15
+                elif s_label and e_label:
+                    flags.append("direction_mismatch")
+                else:
+                    score += 0.08
+            else:
+                flags.append("unknown_relation_type")
+        elif rel_type:
+            # No template type system available: accept the relation type as-is.
+            score += 0.30
+        return round(score, 3), flags
