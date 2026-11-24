@@ -24,6 +24,11 @@ from app.services import dict_bindings, dict_local_synonyms
 # 查询键里视为噪声的字符：空白、连字符、下划线、间隔号、引号。
 # 字典词条写 "D-二聚体"，临床写 "D二聚体"；"β 受体阻滞剂" 也多带空格。
 _NOISE_RE = re.compile(r"[\s\-_·'\"“”‘’]")
+# LabBasis 抽取时常把方向/状态词粘在指标名末尾（如"血清肌钙蛋白增高"、"肌钙蛋白升高"），
+# 匹配检验字典时剥离这些方向后缀，避免误判为无码或污染同义词表。
+_LAB_DIRECTION_SUFFIX_RE = re.compile(
+    r"(?:水平)?(?:显著|明显|持续|进行性|轻度|中度|重度)?(?:增高|升高|上升|偏高|降低|下降|减低|偏低|阳性|阴性|异常)$"
+)
 
 
 def _norm(surface: str) -> str:
@@ -36,6 +41,12 @@ def _norm(surface: str) -> str:
     """
     s = unicodedata.normalize("NFKC", surface or "")
     return _NOISE_RE.sub("", s).lower()
+
+
+def _strip_lab_direction_suffix(surface: str) -> str:
+    """剥离检验依据名称末尾的方向/状态修饰词（保留至少 2 个字符的主指标名）。"""
+    cleaned = _LAB_DIRECTION_SUFFIX_RE.sub("", (surface or "").strip()).strip()
+    return cleaned if len(_norm(cleaned)) >= 2 else ""
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -301,19 +312,21 @@ class DictMatcher:
                         return False
                     return self._terms[idx].category == want_category
 
-                # 1) 名称本身就是标准名或别名（两侧去空白比对）
-                idx = self._name_to_idx.get(key)
-                if idx is not None and _accept(idx):
-                    entry = self._terms[idx]
-                    match.matched = True
-                    match.exact = True
-                    match.dict_code = entry.dict_code
-                    match.term_code = entry.code
-                    match.standard_term = entry.term
-                else:
+                def _try_exact_or_alias(query_key: str) -> bool:
+                    if not query_key:
+                        return False
+                    idx = self._name_to_idx.get(query_key)
+                    if idx is not None and _accept(idx):
+                        entry = self._terms[idx]
+                        match.matched = True
+                        match.exact = True
+                        match.dict_code = entry.dict_code
+                        match.term_code = entry.code
+                        match.standard_term = entry.term
+                        return True
                     idxs = [
                         i
-                        for i in (self._alias_to_idx.get(key) or [])
+                        for i in (self._alias_to_idx.get(query_key) or [])
                         if _accept(i)
                     ] if built else []
                     codes = {str(self._terms[i].code or "").strip() for i in idxs}
@@ -322,13 +335,24 @@ class DictMatcher:
                         # 同一个写法在不同码下都有登记（同义词越补越容易撞车）。
                         # 宁缺毋错：不自动挂码，标记 conflict 交人工确认。
                         match.conflict = True
-                    elif idxs:
+                        return False
+                    if idxs:
                         entry = self._terms[idxs[0]]
                         match.matched = True
                         match.exact = True
                         match.dict_code = entry.dict_code
                         match.term_code = entry.code
                         match.standard_term = entry.term
+                        return True
+                    return False
+
+                # 1) 名称本身就是标准名或别名（两侧去空白比对）
+                _try_exact_or_alias(key)
+                # 1b) 检验依据名称带方向尾巴时（如"血清肌钙蛋白增高"），剥离方向词再精确/别名匹配
+                if not match.matched and not match.conflict and want_category == "lab_subitem":
+                    stripped = _strip_lab_direction_suffix(name)
+                    if stripped and _norm(stripped) != key:
+                        _try_exact_or_alias(_norm(stripped))
                 if not match.matched and built and surface_counts:
                     # 2) 名称是某标准词的子串且该词在文档中出现（变体→标准），
                     #    同类别内取最长标准词（去空白比对）。

@@ -285,5 +285,132 @@ class OrphanGraphPurgeTest(unittest.TestCase):
             self.assertEqual(count(db, "SELECT COUNT(*) FROM kg_relationships WHERE id='r_live'"), 1)
 
 
+class DeleteDocumentRulesCascadeTest(unittest.TestCase):
+    """删文档级联清理规则中心：单项依据标准、组合规则、跨文档规则置 stale 及业务库失效传播。"""
+
+    def test_cascade_deletes_single_doc_standards_and_rules_and_stales_cross_doc(self):
+        from unittest.mock import MagicMock
+        from app.services.basis_standard_service import BasisStandardService
+        from app.services.rule_generation_service import RuleGenerationService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = make_service(tmp)
+            BasisStandardService(db)
+            RuleGenerationService(db)
+            seed_document(db, "doc_a")
+            seed_document(db, "doc_b")
+            now = utc_now()
+            with db.connect() as conn:
+                # 节点与关系：n_d 由 doc_a 与 doc_b 共同支撑；r_a 仅属于 doc_a，r_b 仅属于 doc_b
+                from app.services.knowledge_center.graph_consolidation import (
+                    ensure_source_tables_exist,
+                    upsert_node_source,
+                    upsert_rel_source,
+                )
+
+                ensure_source_tables_exist(conn)
+                for nid, doc_id, label, name in [
+                    ("n_d", "doc_a", "Disease", "急性心肌梗死"),
+                    ("n_la", "doc_a", "LabBasis", "肌钙蛋白"),
+                    ("n_lb", "doc_b", "ExamBasis", "ST段抬高"),
+                ]:
+                    conn.execute(
+                        "INSERT INTO kg_nodes(id, doc_id, label, name, code, dict_term_code, properties_json, status, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, '', '', '{}', 'active', ?, ?)",
+                        (nid, doc_id, label, name, now, now),
+                    )
+                upsert_node_source(conn, node_id="n_d", doc_id="doc_a", name="急性心肌梗死", label="Disease", now=now)
+                upsert_node_source(conn, node_id="n_d", doc_id="doc_b", name="急性心肌梗死", label="Disease", now=now)
+                upsert_node_source(conn, node_id="n_la", doc_id="doc_a", name="肌钙蛋白", label="LabBasis", now=now)
+                upsert_node_source(conn, node_id="n_lb", doc_id="doc_b", name="ST段抬高", label="ExamBasis", now=now)
+                conn.execute(
+                    "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
+                    "relation_type, relation_name, properties_json, status, created_at, updated_at) "
+                    "VALUES ('r_a', 'doc_a', 'n_d', '急性心肌梗死', 'n_la', '肌钙蛋白', 'DISEASE_HAS_LAB_BASIS', '检验依据', '{}', 'active', ?, ?)",
+                    (now, now),
+                )
+                conn.execute(
+                    "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
+                    "relation_type, relation_name, properties_json, status, created_at, updated_at) "
+                    "VALUES ('r_b', 'doc_b', 'n_d', '急性心肌梗死', 'n_lb', 'ST段抬高', 'DISEASE_HAS_EXAM_BASIS', '检查依据', '{}', 'active', ?, ?)",
+                    (now, now),
+                )
+                upsert_rel_source(conn, rel_id="r_a", doc_id="doc_a", relation_name="检验依据", now=now)
+                upsert_rel_source(conn, rel_id="r_b", doc_id="doc_b", relation_name="检查依据", now=now)
+                # 单项标准：std_a 来自 doc_a/r_a，std_b 来自 doc_b/r_b
+                for sid, eid, did, iname in [
+                    ("std_a", "r_a", "doc_a", "肌钙蛋白"),
+                    ("std_b", "r_b", "doc_b", "ST段抬高"),
+                ]:
+                    conn.execute(
+                        "INSERT INTO basis_standards(id, edge_id, doc_id, disease_code, disease_name, "
+                        "item_kind, item_code, item_name, judgment_json, evidence_text, source_name, "
+                        "status, content_hash, created_at, updated_at) "
+                        "VALUES (?, ?, ?, 'I21', '急性心肌梗死', 'lab', 'C1', ?, '{}', '', '', 'active', 'h', ?, ?)",
+                        (sid, eid, did, iname, now, now),
+                    )
+                # 组合规则：rule_a 仅依赖 doc_a，rule_cross 同时依赖 doc_a 与 doc_b
+                conn.execute(
+                    "INSERT INTO generated_rules(id, doc_id, disease_code, disease_name, rule_type, "
+                    "condition_json, min_hit, dedup_key, source_edge_ids, evidence_texts, llm_reason, "
+                    "test_case_json, status, content_hash, created_at, updated_at) "
+                    "VALUES ('rule_a', 'doc_a', 'I21', '急性心肌梗死', 'combination', ?, 1, 'dk_a', '[\"r_a\"]', '[]', '', 'null', 'active', 'ha', ?, ?)",
+                    (json.dumps({"leaves": [{"edge_id": "r_a", "standard_id": "std_a"}]}), now, now),
+                )
+                conn.execute(
+                    "INSERT INTO generated_rules(id, doc_id, disease_code, disease_name, rule_type, "
+                    "condition_json, min_hit, dedup_key, source_edge_ids, evidence_texts, llm_reason, "
+                    "test_case_json, status, content_hash, created_at, updated_at) "
+                    "VALUES ('rule_cross', '', 'I21', '急性心肌梗死', 'combination', ?, 2, 'dk_c', '[\"r_a\",\"r_b\"]', '[]', '', 'null', 'active', 'hc', ?, ?)",
+                    (json.dumps({"leaves": [{"edge_id": "r_a", "standard_id": "std_a"}, {"edge_id": "r_b", "standard_id": "std_b"}]}), now, now),
+                )
+                # 同步日志：模拟 std_a 与 rule_a 曾同步到 Oracle
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS business_sync_log ("
+                    "entity_type TEXT, local_id TEXT, target_table TEXT, business_id TEXT, batch_id TEXT, synced_at TEXT)"
+                )
+                conn.execute(
+                    "INSERT INTO business_sync_log VALUES ('kg_standard', 'std_a', 'zycdss.kg_standards', 'std_a', 'b1', ?)",
+                    (now,),
+                )
+                conn.execute(
+                    "INSERT INTO business_sync_log VALUES ('kg_rule', 'rule_a', 'zycdss.kg_rules', 'rule_a', 'b1', ?)",
+                    (now,),
+                )
+
+            fake_sync = MagicMock()
+            fake_sync.invalidate_local_entities.return_value = {}
+            fake_sync.invalidate_standards_and_rules.return_value = {
+                "invalidated_standards": 1, "invalidated_rules": 1, "failed": 0,
+            }
+            service._biz_sync_service = fake_sync
+
+            # 1) 删除 doc_a：std_a、rule_a 删除并通知业务库失效；rule_cross 仍有 doc_b 的 r_b/std_b 支撑 -> 置 stale 不误删
+            stats_a = service.delete_document_cascade("doc_a")
+            hard_delete_document(db, "doc_a")
+            self.assertEqual(stats_a["deleted_basis_standards"], 1)
+            self.assertEqual(stats_a["deleted_generated_rules"], 1)
+            self.assertEqual(stats_a["staled_generated_rules"], 1)
+            self.assertEqual(stats_a["invalidated_standards"], 1)
+            self.assertEqual(stats_a["invalidated_rules"], 1)
+            fake_sync.invalidate_standards_and_rules.assert_called_once_with(["std_a"], ["rule_a"])
+
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM basis_standards WHERE id = 'std_a'"), 0)
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM basis_standards WHERE id = 'std_b'"), 1)
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM generated_rules WHERE id = 'rule_a'"), 0)
+            with db.connect() as conn:
+                cross_st = conn.execute("SELECT status FROM generated_rules WHERE id = 'rule_cross'").fetchone()["status"]
+            self.assertEqual(cross_st, "stale")
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM business_sync_log WHERE local_id IN ('std_a','rule_a')"), 0)
+
+            # 2) 再删除 doc_b：std_b 和失去全部支撑的 rule_cross 一并清空
+            stats_b = service.delete_document_cascade("doc_b")
+            hard_delete_document(db, "doc_b")
+            self.assertEqual(stats_b["deleted_basis_standards"], 1)
+            self.assertEqual(stats_b["deleted_generated_rules"], 1)
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM basis_standards"), 0)
+            self.assertEqual(count(db, "SELECT COUNT(*) FROM generated_rules"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

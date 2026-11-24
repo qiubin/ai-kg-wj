@@ -750,10 +750,27 @@ class GraphPersistMixin:
                                 except Exception:
                                     context = quote_for_check
                             names = {start_name}
-                            for alias in (node_props_by_name.get(start_name) or {}).get("aliases") or []:
+                            s_props = node_props_by_name.get(start_name) or {}
+                            raw_aliases = s_props.get("aliases") or []
+                            if isinstance(raw_aliases, str):
+                                raw_aliases = re.split(r"[；;、,，\n]+", raw_aliases)
+                            for alias in raw_aliases:
                                 if str(alias).strip():
                                     names.add(str(alias).strip())
-                            if not any(n and n in context for n in names):
+                            alias_syn = s_props.get("aliasSynonym")
+                            if isinstance(alias_syn, str) and alias_syn.strip():
+                                for alias in re.split(r"[；;、,，\n]+", alias_syn):
+                                    if alias.strip():
+                                        names.add(alias.strip())
+                            elif isinstance(alias_syn, list):
+                                for alias in alias_syn:
+                                    if str(alias).strip():
+                                        names.add(str(alias).strip())
+                            ctx_compact = re.sub(r"\s+", "", context).lower()
+                            if not any(
+                                n and re.sub(r"\s+", "", n).lower() in ctx_compact
+                                for n in names
+                            ):
                                 gate_flags.append("basis_evidence_mismatch")
                             # 否定/干扰判定只看**模型引用的那一句**，不能看整段：
                             # 临床指南每段都有"排除/鉴别/禁忌"，按段判定会全灭（实测 22/26 被拦）。

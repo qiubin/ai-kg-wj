@@ -507,16 +507,16 @@ class GraphSchemaMixin:
                         (now, row["id"]),
                     )
                     changed += 1
-            elif row["id"] not in (keep_ids or set()):
+            elif row["status"] == "active" and row["id"] not in (keep_ids or set()):
                 demoted.append(row["id"])
         if demoted:
-            # 全局唯一主表保护：若某节点在其它文档仍有 active 边挂接，不能因本篇
-            # 断边而误删主节点。
+            # 全局唯一主表保护：若某节点在其它文档仍有 active 边，或仍有待核对的 pending 边挂接，
+            # 不能因编辑/删除其它关系而连带误删节点及其待核对关系。
             globally_connected: set[str] = set()
             placeholders = ",".join("?" * len(demoted))
             for rel in conn.execute(
                 f"SELECT start_node_id, end_node_id FROM kg_relationships "
-                f"WHERE status = 'active' AND (start_node_id IN ({placeholders}) OR end_node_id IN ({placeholders}))",
+                f"WHERE status IN ('active', 'pending') AND (start_node_id IN ({placeholders}) OR end_node_id IN ({placeholders}))",
                 (*demoted, *demoted),
             ).fetchall():
                 globally_connected.add(str(rel["start_node_id"]))

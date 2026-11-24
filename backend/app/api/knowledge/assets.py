@@ -124,6 +124,8 @@ def update_kg_node(
             code=payload.code,
             properties=payload.properties,
             status=payload.status,
+            resolved_conflict_keys=payload.resolved_conflict_keys,
+            adopted_property_sources=payload.adopted_property_sources,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -165,6 +167,7 @@ def update_kg_relationship(
             relation_type=payload.relation_type,
             properties=payload.properties,
             status=payload.status,
+            clear_review_flags=payload.clear_review_flags,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

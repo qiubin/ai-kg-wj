@@ -38,6 +38,7 @@ class KnowledgeExtractionMixin:
         knowledge_type: str,
         job_id: str | None = None,
         pack_categories: list[str] | None = None,
+        focus_diseases: list[str] | None = None,
     ) -> dict[str, Any]:
         if not knowledge_template_id and not graph_template_id:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
@@ -149,7 +150,7 @@ class KnowledgeExtractionMixin:
                 idx_graph = len(tasks)
                 tasks.append(self._extract_graph_with_llm(
                     doc_id, title, text, graph_template["payload"], graph_template_id, content_hash, model,
-                    progress=progress, pack_categories=pack_categories,
+                    progress=progress, pack_categories=pack_categories, focus_diseases=focus_diseases,
                 ))
 
             results = await self._gather_or_raise(tasks) if tasks else []

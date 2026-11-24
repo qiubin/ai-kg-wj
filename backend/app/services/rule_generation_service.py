@@ -649,6 +649,99 @@ class RuleGenerationService:
         )
         return await self._generate(edges)
 
+    def _touched_diseases_for_docs(self, doc_ids: list[str]) -> dict[str, str]:
+        """查询这批文档涉及到的全部病种 {disease_code: disease_name}（兼容全局多文档来源快照表）。"""
+        clean_docs = [str(d).strip() for d in (doc_ids or []) if str(d or "").strip()]
+        if not clean_docs:
+            return {}
+        ph = ",".join("?" * len(clean_docs))
+        diseases: dict[str, str] = {}
+        with self.db.connect() as conn:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "kg_relationships" not in tables or "kg_nodes" not in tables:
+                return {}
+            has_rel_sources = "kg_rel_sources" in tables
+            rel_filter = (
+                f"(r.doc_id IN ({ph}) OR EXISTS (SELECT 1 FROM kg_rel_sources rs "
+                f"WHERE rs.rel_id = r.id AND rs.doc_id IN ({ph})))"
+                if has_rel_sources
+                else f"r.doc_id IN ({ph})"
+            )
+            params = [*clean_docs, *clean_docs] if has_rel_sources else list(clean_docs)
+            rows = conn.execute(
+                "SELECT DISTINCT s.name AS disease_name, s.code AS disease_code, "
+                "       s.dict_term_code AS disease_dict_code, s.properties_json AS sprops "
+                "FROM kg_relationships r "
+                "JOIN kg_nodes s ON s.id = r.start_node_id "
+                "WHERE r.status = 'active' "
+                "AND UPPER(r.relation_type) IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS', 'HAS_SYMPTOM') "
+                f"AND {rel_filter}",
+                params,
+            ).fetchall()
+            for r in rows:
+                sprops = json.loads(r["sprops"] or "{}")
+                d_code = str(
+                    r["disease_dict_code"]
+                    or r["disease_code"]
+                    or sprops.get("code")
+                    or sprops.get("dictTermCode")
+                    or sprops.get("icd10")
+                    or ""
+                ).strip()
+                if d_code:
+                    diseases.setdefault(d_code, str(r["disease_name"] or d_code))
+        return diseases
+
+    async def generate_for_docs_by_disease(
+        self,
+        doc_ids: list[str],
+        *,
+        focus_diseases: list[str] | None = None,
+    ) -> dict[str, int]:
+        """按病种维度跨文档汇总全部有效依据边后统一起草组合规则。
+
+        - 先定位本批文档涉及的病种（若指定 focus_diseases 则仅保留命中的目标病种）；
+        - 再对每个目标病种加载全局跨文档依据边与症状边，避免多份指南拆分孤立起草导致凑不齐组合。
+        """
+        touched = self._touched_diseases_for_docs(doc_ids)
+        if focus_diseases:
+            from app.services.knowledge_center.normalization import (
+                expand_focus_disease_context,
+                matches_focus_disease,
+            )
+
+            focus_ctx = expand_focus_disease_context(self.db, focus_diseases)
+            if focus_ctx.get("names") or focus_ctx.get("codes"):
+                touched = {
+                    code: name
+                    for code, name in touched.items()
+                    if matches_focus_disease(name, focus_ctx, code=code)
+                }
+        if not touched:
+            return {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
+
+        combined: list[dict[str, Any]] = []
+        seen_edges: set[str] = set()
+        for disease_code in sorted(touched.keys()):
+            for edge in self._load_basis_edges(
+                doc_id=None,
+                include_pending_standards=True,
+                include_symptoms=True,
+                disease_code_filter=disease_code,
+            ):
+                eid = str(edge.get("edge_id") or "")
+                if eid and eid in seen_edges:
+                    continue
+                if eid:
+                    seen_edges.add(eid)
+                combined.append(edge)
+        return await self._generate(combined)
+
     async def generate_all(self, disease_code: str | None = None) -> dict[str, int]:
         """全量或按单个病种重新起草组合规则（一步串联待审标准与核心症状）。"""
         edges = self._load_basis_edges(

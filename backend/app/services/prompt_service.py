@@ -328,6 +328,7 @@ class PromptService:
         node_classes: list[dict[str, Any]],
         segment: str,
         mode: str = "core_only",
+        focus_diseases: list[str] | None = None,
     ) -> tuple[str, str]:
         """Assemble a single prompt to identify entities across all node classes.
 
@@ -350,6 +351,19 @@ class PromptService:
             '"evidence": "高血压是最常见的心血管疾病之一", "section": "流行病学"}]}\n'
             "（无相关实体时返回 {\"items\": []}；只返回 JSON，不要 markdown 代码块）"
         )
+        clean_focus = [str(x).strip() for x in (focus_diseases or []) if str(x).strip()]
+        focus_system_rule = ""
+        focus_prompt_block = ""
+        if clean_focus:
+            focus_joined = "、".join(clean_focus)
+            focus_system_rule = (
+                f"\n5. 【病种聚焦约束】本次仅聚焦目标病种：{focus_joined}（含其明确临床亚型、分型与中英文缩写）。"
+                "只提取与目标病种直接相关的实体；仅在鉴别诊断章节提及的其他疾病不要展开其自身的检验/检查/治疗/用药。"
+            )
+            focus_prompt_block = (
+                f"目标聚焦病种（含其亚型与同义缩写）：{focus_joined}\n"
+                "请围绕上述目标病种提取直接相关的实体，忽略与目标病种无关的旁系疾病诊疗信息。\n\n"
+            )
 
         if mode in ("core_only", "single_entity_focus"):
             system = (
@@ -359,9 +373,11 @@ class PromptService:
                 "2. 名称必须与原文表述完全一致，不要自行改写\n"
                 f"3. {type_rules}\n"
                 "4. 只返回 JSON 对象，不要包含额外文字"
+                f"{focus_system_rule}"
             )
             prompt = (
                 f"从下方文档片段中，提取重点阐述的核心医学实体，每个实体附带类型、证据片段与所在章节。\n\n"
+                f"{focus_prompt_block}"
                 f"目标实体类型定义：\n{classes_str}\n\n"
                 f"{output_format}\n\n"
                 f"文档片段：\n{segment}"
@@ -373,9 +389,11 @@ class PromptService:
                 "1. 从原文中提取，名称与原文表述一致，不要改写，去重，宁全勿漏\n"
                 f"2. {type_rules}\n"
                 "3. 只返回 JSON 对象，不要使用 markdown 代码块"
+                f"{focus_system_rule}"
             )
             prompt = (
                 f"从下方文档片段中，列出所有属于目标类型的实体，每个实体附带类型、证据片段与所在章节。\n\n"
+                f"{focus_prompt_block}"
                 f"目标实体类型定义：\n{classes_str}\n\n"
                 f"{output_format}\n\n"
                 f"文档片段：\n{segment}"

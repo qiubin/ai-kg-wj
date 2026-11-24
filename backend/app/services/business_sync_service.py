@@ -600,6 +600,66 @@ class BusinessSyncService:
             conn.close()
         return result
 
+    def invalidate_standards_and_rules(
+        self,
+        standard_ids: list[str] | None = None,
+        rule_ids: list[str] | None = None,
+    ) -> dict[str, int]:
+        """将已删除的依据标准与组合规则在 Oracle 业务库置 VALID_FLAG=0（非致命，Oracle 不可用静默跳过）。"""
+        s_ids = [str(x).strip() for x in (standard_ids or []) if str(x or "").strip()]
+        r_ids = [str(x).strip() for x in (rule_ids or []) if str(x or "").strip()]
+        result = {"invalidated_standards": 0, "invalidated_rules": 0, "failed": 0}
+        if not s_ids and not r_ids:
+            return result
+        try:
+            conn = self._connect()
+        except Exception as exc:
+            logger.warning("standards/rules invalidate skipped (Oracle 不可用): %s", exc)
+            result["failed"] = len(s_ids) + len(r_ids)
+            return result
+        try:
+            cur = conn.cursor()
+            if s_ids:
+                for i in range(0, len(s_ids), 500):
+                    chunk = s_ids[i:i + 500]
+                    binds = {f"s{j}": v for j, v in enumerate(chunk)}
+                    cur.execute(
+                        f"UPDATE ZYCDSS.KG_STANDARDS SET VALID_FLAG = 0, MODIFY_TIME = SYSDATE "
+                        f"WHERE ID IN ({','.join(':' + k for k in binds)}) AND VALID_FLAG = 1",
+                        binds,
+                    )
+                    result["invalidated_standards"] += cur.rowcount or 0
+            if r_ids:
+                for i in range(0, len(r_ids), 500):
+                    chunk = r_ids[i:i + 500]
+                    binds = {f"r{j}": v for j, v in enumerate(chunk)}
+                    in_clause = ",".join(":" + k for k in binds)
+                    cur.execute(
+                        f"UPDATE ZYCDSS.KG_RULES SET VALID_FLAG = 0, MODIFY_TIME = SYSDATE "
+                        f"WHERE ID IN ({in_clause}) AND VALID_FLAG = 1",
+                        binds,
+                    )
+                    result["invalidated_rules"] += cur.rowcount or 0
+                    try:
+                        cur.execute(
+                            f"UPDATE ZYCDSS.KG_RULE_LEAVES SET VALID_FLAG = 0 "
+                            f"WHERE RULE_ID IN ({in_clause}) AND VALID_FLAG = 1",
+                            binds,
+                        )
+                    except Exception:
+                        pass
+            conn.commit()
+        except Exception as exc:
+            logger.warning("standards/rules invalidate failed: %s", exc)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            result["failed"] = len(s_ids) + len(r_ids)
+        finally:
+            conn.close()
+        return result
+
     def _get_template_info(self, template_id: str) -> dict[str, Any]:
         if not template_id:
             return {"name": "", "payload": {}}
@@ -909,9 +969,18 @@ class BusinessSyncService:
         node_ids: list[str] | None = None,
         doc_id: str | None = None,
         dry_run: bool = False,
+        include_pending: bool = False,
+        include_rules: bool = False,
     ) -> dict[str, Any]:
-        """Push graph node instances (+ their associated relationships) to Oracle."""
-        nodes, rels = self._load_graph_data(node_ids, doc_id)
+        """Push graph node instances (+ their associated relationships) to Oracle.
+
+        - include_pending=True（同步即确认）：范围内待核对（pending）的节点和关系一并参与同步，
+          写入业务库成功后自动在本地置为 active（reviewed_by='human'）；缺字典码被强契约拦截的
+          仍留在 failed 并维持原状态。
+        - include_rules=True：图谱同步完成后，自动刷新并确认对应病种的依据标准与组合规则，
+          一并写入 ZYCDSS.KG_STANDARDS / KG_RULES / KG_RULE_LEAVES。
+        """
+        nodes, rels = self._load_graph_data(node_ids, doc_id, include_pending=include_pending)
         if not nodes and not rels:
             return self._graph_result(0, 0, 0, 0, 0, 0, [], "本地无匹配的图谱数据")
 
@@ -966,7 +1035,7 @@ class BusinessSyncService:
                         self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
                         updated_nodes += 1
                     elif str(node.get("label") or "").strip() in self._STRICT_ANCHOR_LABELS:
-                        # 临床强契约类（Disease / LabBasis）：必须成功锚定到标准字典 DICT_ID，
+                        # 临床强契约类（Disease）：必须成功锚定到标准字典 DICT_ID，
                         # 锚不上不同步（宁缺毋错）。
                         identity = self._resolve_dict_identity(cur, node)
                         if not identity or not identity[0]:
@@ -1056,15 +1125,224 @@ class BusinessSyncService:
             conn.close()
         self._record_sync_log("kg_node", node_log_entries, batch_id)
         self._record_sync_log("kg_relationship", rel_log_entries, batch_id)
+
+        auto_approved_nodes = 0
+        auto_approved_relationships = 0
+        if include_pending:
+            synced_pending_node_ids = [
+                nid for nid, _, _ in node_log_entries
+                if any(n["id"] == nid and n.get("status") == "pending" for n in nodes)
+            ]
+            synced_pending_rel_ids = [
+                rid for rid, _, _ in rel_log_entries
+                if any(r["id"] == rid and r.get("status") == "pending" for r in rels)
+            ]
+            if synced_pending_node_ids or synced_pending_rel_ids:
+                now_ts = utc_now()
+                with self.db.connect() as lconn:
+                    if synced_pending_node_ids:
+                        node_cols = {
+                            r["name"] for r in lconn.execute("PRAGMA table_info(kg_nodes)").fetchall()
+                        }
+                        ph = ",".join("?" * len(synced_pending_node_ids))
+                        if "reviewed_by" in node_cols:
+                            cur_n = lconn.execute(
+                                f"UPDATE kg_nodes SET status = 'active', "
+                                f"reviewed_by = COALESCE(NULLIF(reviewed_by, ''), 'human'), "
+                                f"updated_at = ? WHERE status = 'pending' AND id IN ({ph})",
+                                [now_ts, *synced_pending_node_ids],
+                            )
+                        else:
+                            cur_n = lconn.execute(
+                                f"UPDATE kg_nodes SET status = 'active', "
+                                f"updated_at = ? WHERE status = 'pending' AND id IN ({ph})",
+                                [now_ts, *synced_pending_node_ids],
+                            )
+                        auto_approved_nodes = int(cur_n.rowcount or 0)
+                    if synced_pending_rel_ids:
+                        rel_cols = {
+                            r["name"] for r in lconn.execute("PRAGMA table_info(kg_relationships)").fetchall()
+                        }
+                        ph = ",".join("?" * len(synced_pending_rel_ids))
+                        if "reviewed_by" in rel_cols:
+                            cur_r = lconn.execute(
+                                f"UPDATE kg_relationships SET status = 'active', "
+                                f"reviewed_by = COALESCE(NULLIF(reviewed_by, ''), 'human'), "
+                                f"updated_at = ? WHERE status = 'pending' AND id IN ({ph})",
+                                [now_ts, *synced_pending_rel_ids],
+                            )
+                        else:
+                            cur_r = lconn.execute(
+                                f"UPDATE kg_relationships SET status = 'active', "
+                                f"updated_at = ? WHERE status = 'pending' AND id IN ({ph})",
+                                [now_ts, *synced_pending_rel_ids],
+                            )
+                        auto_approved_relationships = int(cur_r.rowcount or 0)
+
+        standards_sync: dict[str, Any] | None = None
+        rules_sync: dict[str, Any] | None = None
+        if include_rules:
+            standards_sync, rules_sync = self._sync_bundled_standards_and_rules(
+                nodes=nodes,
+                synced_node_ids=set(id_map.keys()),
+                full_scope=(not node_ids and not doc_id),
+                doc_id=doc_id,
+                auto_confirm=include_pending,
+            )
+
         term_center_refreshed: bool | None = None
         if inserted_nodes or updated_nodes:
             term_center_refreshed = self._refresh_term_center_snapshot()
+        msg_parts = ["图谱同步完成"]
+        if auto_approved_nodes or auto_approved_relationships:
+            msg_parts.append(f"自动确认 {auto_approved_nodes} 节点 / {auto_approved_relationships} 关系")
+        if standards_sync and standards_sync.get("total", 0) > 0:
+            msg_parts.append(
+                f"依据标准 {standards_sync['total']}（新增 {standards_sync['inserted']} / 更新 {standards_sync['updated']}）"
+            )
+        if rules_sync and rules_sync.get("total", 0) > 0:
+            msg_parts.append(
+                f"组合规则 {rules_sync['total']}（新增 {rules_sync['inserted']} / 更新 {rules_sync['updated']}）"
+            )
         return self._graph_result(
             total_nodes=len(nodes), inserted_nodes=inserted_nodes, updated_nodes=updated_nodes,
             total_rels=len(rels), inserted_rels=inserted_rels, updated_rels=updated_rels,
-            failed=failed, batch_id=batch_id,
+            failed=failed, message="；".join(msg_parts), batch_id=batch_id,
             term_center_refreshed=term_center_refreshed,
+            auto_approved_nodes=auto_approved_nodes,
+            auto_approved_relationships=auto_approved_relationships,
+            standards_sync=standards_sync,
+            rules_sync=rules_sync,
         )
+
+    def _sync_bundled_standards_and_rules(
+        self,
+        *,
+        nodes: list[dict[str, Any]],
+        synced_node_ids: set[str],
+        full_scope: bool,
+        doc_id: str | None,
+        auto_confirm: bool,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """图谱同步后联动刷新、确认并推送对应病种的依据标准与组合规则。"""
+        disease_codes: set[str] = set()
+        for n in nodes:
+            if n.get("id") not in synced_node_ids:
+                continue
+            if str(n.get("label") or "").strip() not in ("Disease", "标准诊断", "疾病"):
+                continue
+            props = self.db.json_loads(n.get("properties_json"), {}) or {}
+            code = str(
+                n.get("dict_term_code")
+                or n.get("code")
+                or props.get("icd10")
+                or props.get("code")
+                or props.get("dictTermCode")
+                or ""
+            ).strip()
+            if code:
+                disease_codes.add(code)
+
+        if not full_scope and not disease_codes:
+            return None, None
+
+        # 1) 刷新依据标准（让本次新激活的依据边立刻生成/更新 basis_standards）
+        try:
+            from app.services.basis_standard_service import BasisStandardService
+
+            BasisStandardService(self.db).generate_from_edges(
+                doc_id=doc_id,
+                focus_diseases=None if full_scope else sorted(disease_codes),
+            )
+        except Exception as exc:
+            logger.warning("bundled basis standard refresh skipped: %s", exc)
+
+        # 2) 自动确认范围内的 pending/stale 依据标准与组合规则（已拒绝的绝不复活）
+        with self.db.connect() as conn:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            has_standards = "basis_standards" in tables
+            has_rules = "generated_rules" in tables
+            if auto_confirm:
+                now_ts = utc_now()
+                if has_standards:
+                    if full_scope:
+                        conn.execute(
+                            "UPDATE basis_standards SET status = 'active', updated_at = ? "
+                            "WHERE status IN ('pending', 'stale')",
+                            (now_ts,),
+                        )
+                    elif disease_codes:
+                        ph = ",".join("?" * len(disease_codes))
+                        conn.execute(
+                            f"UPDATE basis_standards SET status = 'active', updated_at = ? "
+                            f"WHERE status IN ('pending', 'stale') AND disease_code IN ({ph})",
+                            [now_ts, *sorted(disease_codes)],
+                        )
+                if has_rules:
+                    if full_scope:
+                        conn.execute(
+                            "UPDATE generated_rules SET status = 'active', updated_at = ? "
+                            "WHERE status IN ('pending', 'stale')",
+                            (now_ts,),
+                        )
+                    elif disease_codes:
+                        ph = ",".join("?" * len(disease_codes))
+                        conn.execute(
+                            f"UPDATE generated_rules SET status = 'active', updated_at = ? "
+                            f"WHERE status IN ('pending', 'stale') AND disease_code IN ({ph})",
+                            [now_ts, *sorted(disease_codes)],
+                        )
+
+        # 3) 推送依据标准与组合规则到 Oracle
+        standards_summary: dict[str, Any] | None = None
+        rules_summary: dict[str, Any] | None = None
+        scopes: list[str | None] = [None] if full_scope else sorted(disease_codes)
+
+        if has_standards:
+            standards_summary = {
+                "target": "zycdss.kg_standards",
+                "total": 0, "inserted": 0, "updated": 0, "invalidated": 0,
+                "failed": [], "status": "success",
+            }
+            for dcode in scopes:
+                try:
+                    res = self.sync_standards(disease_code=dcode)
+                    standards_summary["total"] += int(res.get("total") or 0)
+                    standards_summary["inserted"] += int(res.get("inserted") or 0)
+                    standards_summary["updated"] += int(res.get("updated") or 0)
+                    standards_summary["invalidated"] += int(res.get("invalidated") or 0)
+                    standards_summary["failed"].extend(res.get("failed") or [])
+                except Exception as exc:
+                    logger.warning("bundled sync_standards(%s) failed: %s", dcode, exc)
+                    standards_summary["failed"].append({"id": dcode or "*", "reason": str(exc)})
+            if standards_summary["failed"]:
+                standards_summary["status"] = "partial"
+
+        if has_rules:
+            rules_summary = {
+                "target": "zycdss.kg_rules / zycdss.kg_rule_leaves",
+                "total": 0, "inserted": 0, "updated": 0, "leaves": 0, "invalidated": 0,
+                "failed": [], "status": "success",
+            }
+            for dcode in scopes:
+                try:
+                    res = self.sync_rules(disease_code=dcode)
+                    rules_summary["total"] += int(res.get("total") or 0)
+                    rules_summary["inserted"] += int(res.get("inserted") or 0)
+                    rules_summary["updated"] += int(res.get("updated") or 0)
+                    rules_summary["leaves"] += int(res.get("leaves") or 0)
+                    rules_summary["invalidated"] += int(res.get("invalidated") or 0)
+                    rules_summary["failed"].extend(res.get("failed") or [])
+                except Exception as exc:
+                    logger.warning("bundled sync_rules(%s) failed: %s", dcode, exc)
+                    rules_summary["failed"].append({"id": dcode or "*", "reason": str(exc)})
+            if rules_summary["failed"]:
+                rules_summary["status"] = "partial"
+
+        return standards_summary, rules_summary
 
     def _refresh_term_center_snapshot(self) -> bool | None:
         """同步成功后按配置联动刷新 CDSS 术语中心快照（非致命）。"""
@@ -1306,6 +1584,10 @@ class BusinessSyncService:
         failed: list[dict[str, str]], message: str = "图谱同步完成",
         batch_id: str | None = None, preview: dict[str, Any] | None = None,
         term_center_refreshed: bool | None = None,
+        auto_approved_nodes: int = 0,
+        auto_approved_relationships: int = 0,
+        standards_sync: dict[str, Any] | None = None,
+        rules_sync: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return {
             "target": "zycdss.neo4j_node / zycdss.neo4j_relationship",
@@ -1318,10 +1600,15 @@ class BusinessSyncService:
             "failed": failed,
             "preview": preview or {},
             "term_center_refreshed": term_center_refreshed,
+            "auto_approved_nodes": auto_approved_nodes,
+            "auto_approved_relationships": auto_approved_relationships,
+            "standards_sync": standards_sync,
+            "rules_sync": rules_sync,
         }
 
     def _load_graph_data(
-        self, node_ids: list[str] | None, doc_id: str | None
+        self, node_ids: list[str] | None, doc_id: str | None,
+        include_pending: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Load graph nodes and their associated downward relationships.
 
@@ -1332,11 +1619,14 @@ class BusinessSyncService:
           any external endpoints.
         - Otherwise (full sync): Load all nodes and all relationships.
         """
+        status_cond = "status IN ('active', 'pending')" if include_pending else "status = 'active'"
+        n_status_cond = "n.status IN ('active', 'pending')" if include_pending else "n.status = 'active'"
+        r_status_cond = "r.status IN ('active', 'pending')" if include_pending else "r.status = 'active'"
         with self.db.connect() as conn:
             if node_ids:
                 placeholders = ",".join("?" * len(node_ids))
                 head_rows = conn.execute(
-                    f"SELECT * FROM kg_nodes WHERE status = 'active' AND id IN ({placeholders})",
+                    f"SELECT * FROM kg_nodes WHERE {status_cond} AND id IN ({placeholders})",
                     list(node_ids),
                 ).fetchall()
                 nodes = [dict(r) for r in head_rows]
@@ -1357,7 +1647,7 @@ class BusinessSyncService:
 
                     ph_ids = ",".join("?" * len(curr_ids))
                     sql = (
-                        f"SELECT * FROM kg_relationships WHERE status = 'active' "
+                        f"SELECT * FROM kg_relationships WHERE {status_cond} "
                         f"AND (start_node_id IN ({ph_ids})"
                     )
                     params = list(curr_ids)
@@ -1391,9 +1681,9 @@ class BusinessSyncService:
                         else:
                             extra = None
                             if eid:
-                                extra = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active' AND id = ?", (eid,)).fetchone()
+                                extra = conn.execute(f"SELECT * FROM kg_nodes WHERE {status_cond} AND id = ?", (eid,)).fetchone()
                             if not extra and ename:
-                                extra = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active' AND name = ? LIMIT 1", (ename,)).fetchone()
+                                extra = conn.execute(f"SELECT * FROM kg_nodes WHERE {status_cond} AND name = ? LIMIT 1", (ename,)).fetchone()
                             if extra is not None:
                                 target_node = dict(extra)
 
@@ -1429,14 +1719,14 @@ class BusinessSyncService:
                 )
                 if has_sources:
                     node_rows = conn.execute(
-                        "SELECT DISTINCT n.* FROM kg_nodes n WHERE n.status = 'active' "
+                        f"SELECT DISTINCT n.* FROM kg_nodes n WHERE {n_status_cond} "
                         "AND (n.doc_id = ? OR EXISTS ("
                         "  SELECT 1 FROM kg_node_sources s WHERE s.node_id = n.id AND s.doc_id = ?"
                         "))",
                         (doc_id, doc_id),
                     ).fetchall()
                     rel_rows = conn.execute(
-                        "SELECT DISTINCT r.* FROM kg_relationships r WHERE r.status = 'active' "
+                        f"SELECT DISTINCT r.* FROM kg_relationships r WHERE {r_status_cond} "
                         "AND (r.doc_id = ? OR EXISTS ("
                         "  SELECT 1 FROM kg_rel_sources s WHERE s.rel_id = r.id AND s.doc_id = ?"
                         "))",
@@ -1444,10 +1734,10 @@ class BusinessSyncService:
                     ).fetchall()
                 else:
                     node_rows = conn.execute(
-                        "SELECT * FROM kg_nodes WHERE status = 'active' AND doc_id = ?", (doc_id,)
+                        f"SELECT * FROM kg_nodes WHERE {status_cond} AND doc_id = ?", (doc_id,)
                     ).fetchall()
                     rel_rows = conn.execute(
-                        "SELECT * FROM kg_relationships WHERE status = 'active' AND doc_id = ?", (doc_id,)
+                        f"SELECT * FROM kg_relationships WHERE {status_cond} AND doc_id = ?", (doc_id,)
                     ).fetchall()
                 nodes = [dict(r) for r in node_rows]
                 node_by_id = {n["id"]: n for n in nodes}
@@ -1466,9 +1756,9 @@ class BusinessSyncService:
                             continue
                         extra = None
                         if eid:
-                            extra = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active' AND id = ?", (eid,)).fetchone()
+                            extra = conn.execute(f"SELECT * FROM kg_nodes WHERE {status_cond} AND id = ?", (eid,)).fetchone()
                         if not extra and ename:
-                            extra = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active' AND name = ? LIMIT 1", (ename,)).fetchone()
+                            extra = conn.execute(f"SELECT * FROM kg_nodes WHERE {status_cond} AND name = ? LIMIT 1", (ename,)).fetchone()
                         if extra is not None:
                             node = dict(extra)
                             node_by_id[node["id"]] = node
@@ -1479,10 +1769,10 @@ class BusinessSyncService:
                 return nodes, rels
 
             else:
-                node_rows = conn.execute("SELECT * FROM kg_nodes WHERE status = 'active'").fetchall()
+                node_rows = conn.execute(f"SELECT * FROM kg_nodes WHERE {status_cond}").fetchall()
                 nodes = [dict(r) for r in node_rows]
                 node_by_id = {n["id"]: n for n in nodes}
-                rel_rows = conn.execute("SELECT * FROM kg_relationships WHERE status = 'active'").fetchall()
+                rel_rows = conn.execute(f"SELECT * FROM kg_relationships WHERE {status_cond}").fetchall()
                 rels = []
                 for r in rel_rows:
                     rel = dict(r)
@@ -1632,8 +1922,10 @@ class BusinessSyncService:
         return self.db.json_dumps(props)
 
 
-    # 临床强契约类：必须成功查到业务表 DICT_ID，锚不上则拒推（宁缺毋错）。
-    _STRICT_ANCHOR_LABELS: set[str] = {"Disease", "LabBasis"}
+    # 临床强契约类：仅疾病（Disease）必须成功查到业务表 DICT_ID，锚不上则拒推；
+    # 检验依据（LabBasis）有 dict_term_code 时照常查 K_LAB_SUBITEM_DICT 回填 DICT_ID/DICT_NAME，
+    # 缺字典码时不拦截，按「标签 + 名称」照常同步写入业务库。
+    _STRICT_ANCHOR_LABELS: set[str] = {"Disease"}
 
     # 兼容兜底表（运行时优先从 dict_bindings + dict_sources 动态解析全部绑定类）。
     _DICT_ID_TABLES: dict[str, tuple[str, str]] = {
@@ -1647,8 +1939,8 @@ class BusinessSyncService:
         """节点 → (DICT_ID, DICT_NAME)：按 dict_bindings + dict_sources 查业务字典/知识表。
 
         覆盖全部已启用绑定类（疾病/检验依据/药品/症状/检验项目/检查项目/治疗/手术/中医方剂 K_KNOWLEDGE TYPE=24 及用户自建绑定）：
-        - 强契约类（Disease / LabBasis）：缺码或查无此码返回 ("", "")，由 sync_graph 拒推；
-        - 其余已绑定类：有 dict_term_code 时查业务表回填 (DICT_ID, DICT_NAME)，无码或未查到返回 None（不阻断同步）；
+        - 强契约类（Disease）：缺码或查无此码返回 ("", "")，由 sync_graph 拒推；
+        - 其余已绑定类（含 LabBasis）：有 dict_term_code 时查业务表回填 (DICT_ID, DICT_NAME)，无码或未查到返回 None（不阻断同步）；
         - 未绑定 / 本地所见字典（ExamBasis）：返回 None（不写 DICT_ID 列）。
         """
         from app.services import dict_bindings, dict_sources
@@ -1666,7 +1958,7 @@ class BusinessSyncService:
         except Exception as exc:
             logger.warning("dict_bindings lookup failed during sync (%s): %s", label, exc)
 
-        if target is None and strict:
+        if target is None:
             fallback = self._DICT_ID_TABLES.get(label)
             if fallback is not None:
                 target = dict_sources.SyncDictTarget(fallback[0], fallback[1], None, "oracle_dict")

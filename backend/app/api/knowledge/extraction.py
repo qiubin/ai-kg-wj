@@ -26,6 +26,7 @@ async def extract_document(
             knowledge_template_id=payload.knowledge_template_id,
             graph_template_id=payload.graph_template_id,
             pack_id=payload.pack_id,
+            focus_diseases=payload.focus_diseases,
             # 服务层签名必填；旧调用方不传时按通用知识处理。
             knowledge_type=payload.knowledge_type or "9999",
         )

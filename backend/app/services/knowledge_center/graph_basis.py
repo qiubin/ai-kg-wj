@@ -274,7 +274,7 @@ class GraphBasisMixin:
         taken: dict[str, str] = {}
         for node in nodes:
             name = str(node.get("name") or "").strip()
-            if name:
+            if name and name not in name_redirect:
                 taken.setdefault(name, str(node.get("label") or ""))
 
         renamed: list[tuple[str, str]] = []
@@ -560,6 +560,8 @@ class GraphBasisMixin:
         node_classes: list[dict[str, Any]],
         relation_templates: list[dict[str, Any]],
         model: str,
+        focus_ctx: dict[str, set[str]] | None = None,
+        focus_diseases: list[str] | None = None,
     ) -> int:
         """对"一条关系都没有"的疾病单独补抽一次，补到的就留下，补不到才拒。
 
@@ -571,6 +573,8 @@ class GraphBasisMixin:
         只保留**与该疾病真正相连**的关系；模型返回的无关节点一律丢弃，避免为了
         凑数把垃圾灌进图谱（不将就）。
         """
+        from app.services.knowledge_center.normalization import matches_focus_disease
+
         cap = int(self._get_config("graph_orphan_rescue_max", 15))
         if cap <= 0:
             return 0
@@ -585,7 +589,24 @@ class GraphBasisMixin:
             if str(n.get("label") or "") == "Disease"
             and str(n.get("name") or "").strip()
             and str(n.get("name")) not in connected
-        ][:cap]
+        ]
+        if focus_ctx and (focus_ctx.get("names") or focus_ctx.get("codes")):
+            focused_orphans = [
+                n for n in orphans
+                if matches_focus_disease(
+                    str(n.get("name") or ""),
+                    focus_ctx,
+                    code=str(
+                        n.get("dict_term_code")
+                        or n.get("code")
+                        or (n.get("properties") or {}).get("icd10")
+                        or (n.get("properties") or {}).get("code")
+                        or ""
+                    ),
+                )
+            ]
+            orphans = focused_orphans
+        orphans = orphans[:cap]
         if not orphans:
             return 0
 
@@ -595,6 +616,7 @@ class GraphBasisMixin:
                     retriever, payload, node_classes, relation_templates,
                     {"label": str(node.get("label") or "Disease"), "name": str(node.get("name") or "")},
                     model,
+                    focus_diseases=focus_diseases,
                 )
             except Exception as exc:
                 logger.warning("orphan rescue failed for %s: %s", node.get("name"), str(exc)[:120])

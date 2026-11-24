@@ -231,9 +231,30 @@ class BasisStandardService:
 
     # ── 起草（幂等，edge_id 唯一）──────────────────────────────────────
 
-    def generate_from_edges(self, doc_id: str | None = None) -> dict[str, int]:
+    def generate_from_edges(
+        self,
+        doc_id: str | None = None,
+        *,
+        focus_diseases: list[str] | None = None,
+    ) -> dict[str, int]:
         """为已审依据边起草/刷新标准。边语义或权威编码变化 → 已批标准置 stale；人工锁定且原文/编码未变则保留。"""
         edges = self._load_edges(doc_id)
+        if focus_diseases:
+            from app.services.knowledge_center.normalization import (
+                expand_focus_disease_context,
+                matches_focus_disease,
+            )
+
+            focus_ctx = expand_focus_disease_context(self.db, focus_diseases)
+            if focus_ctx.get("names") or focus_ctx.get("codes"):
+                edges = [
+                    e for e in edges
+                    if matches_focus_disease(
+                        str(e.get("disease_name") or ""),
+                        focus_ctx,
+                        code=str(e.get("disease_code") or ""),
+                    )
+                ]
         result = {"edges": len(edges), "created": 0, "staled": 0, "skipped": 0}
         now = _utc_now()
         with self.db.connect() as conn:

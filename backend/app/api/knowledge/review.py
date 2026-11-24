@@ -2,20 +2,24 @@
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.api.knowledge.providers import get_ai_review_service
+from app.api.knowledge.providers import get_ai_review_service, get_knowledge_center_service
 from app.schemas.knowledge import (
     AiReviewRequest,
     KgAiAdoptRollbackRequest,
     KgReviewBatchRequest,
+    NodeRelationsAiReviewRequest,
     ResolveExamBasisRequest,
+    StandardizeNodesRequest,
 )
 from app.services.ai_review_service import (
     AiReviewService,
+    NodeRelationsReviewReport,
     NodeReviewChanged,
     NodeReviewReport,
     NodeReviewUnavailable,
 )
 from app.services.exam_basis_dict import list_exam_basis_terms
+from app.services.knowledge_center_service import KnowledgeCenterService
 
 router = APIRouter()
 
@@ -89,6 +93,36 @@ async def ai_review_node(node_id: str, service: AiReviewService = Depends(get_ai
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except NodeReviewUnavailable as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/kg/nodes/{node_id}/ai-review-relations", response_model=NodeRelationsReviewReport)
+async def ai_review_node_relations(
+    node_id: str,
+    payload: NodeRelationsAiReviewRequest,
+    service: AiReviewService = Depends(get_ai_review_service),
+):
+    try:
+        return await service.review_node_relations(
+            node_id,
+            rel_ids=payload.rel_ids,
+            scope=payload.scope,
+            relation_type=payload.relation_type,
+            offset=payload.offset,
+            limit=payload.limit,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="节点不存在或当前状态不支持关系 AI 审核") from exc
+    except NodeReviewUnavailable as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/kg/standardize-nodes")
+def standardize_kg_nodes(
+    payload: StandardizeNodesRequest,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """AI 审核中一键按最新词典与同义词表归并标准词名、补码并合并同码重复节点。"""
+    return service.standardize_nodes_by_dict(node_ids=payload.node_ids)
 
 
 @router.post("/kg/review-batch")

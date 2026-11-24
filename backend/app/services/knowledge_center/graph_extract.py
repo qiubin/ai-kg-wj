@@ -1,5 +1,6 @@
 """GraphExtractionMixin：图谱 LLM 链路（识别→批量抽取→关系候选→验证→合并）。"""
 
+import hashlib
 import json
 import logging
 import re
@@ -13,6 +14,9 @@ from app.services.evidence_retrieval_service_v2 import (
 )
 from app.services.knowledge_center.normalization import (
     GRAPH_LABEL_ALIASES,
+    expand_focus_disease_context,
+    matches_focus_disease,
+    normalize_focus_diseases,
     normalize_graph_output,
 )
 from app.templating import SchemaValidator, compile_graph_schema
@@ -27,14 +31,18 @@ logger = logging.getLogger("zoe-cdss")
 
 
 class GraphExtractionMixin:
-    def _graph_cache_strategy(self, payload: dict[str, Any]) -> str:
+    def _graph_cache_strategy(
+        self,
+        payload: dict[str, Any],
+        focus_diseases: list[str] | None = None,
+    ) -> str:
         """Graph-side cache strategy, incl. post-closure template fingerprint.
 
         指纹取**闭包后** payload：模板本体或闭包引用的类/关系（其他模板的
         出边定义）任一变化都会改变闭包结果，进而击穿缓存。
         g-v6: 关系属性参与抽取与校验。
         """
-        return (
+        base = (
             f"g-v6:tpl={self._payload_fingerprint(payload)}:"
             f"merge={1 if self._get_config('graph_auto_merge_enabled', True) else 0}:"
             f"minq={self._get_config('graph_min_node_quality', 0.6)}:"
@@ -48,24 +56,35 @@ class GraphExtractionMixin:
             f"relcand={self._get_config('graph_relation_candidates_enabled', True)}:"
             f"relmax={self._get_config('graph_relation_candidate_max', 80)}"
         )
+        clean_focus = sorted(normalize_focus_diseases(focus_diseases))
+        if clean_focus:
+            focus_sig = hashlib.md5(
+                json.dumps(clean_focus, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:12]
+            return f"{base}:focus={focus_sig}"
+        return base
+
     async def _extract_graph_with_llm(
         self, doc_id: str, title: str, text: str, payload: dict[str, Any],
         graph_template_id: str, content_hash: str, model: str,
         progress: Callable[..., None] | None = None,
         pack_categories: list[str] | None = None,
+        focus_diseases: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """LLM graph extraction with cache + optional long-doc map-reduce."""
+        clean_focus = normalize_focus_diseases(focus_diseases)
         # 图类型闭包：单类模板的关系模板引用了大量未声明的类，端点不存在时
         # 关系恒产出 0 个候选，节点也拿不到关系分。抽之前按关系定义补类。
         payload = self._expand_graph_template_closure(payload)
         # Strategy in the cache key: tuning gates, budgets, and the template
         # fingerprint all invalidate cached results (see _graph_cache_strategy).
-        strategy = self._graph_cache_strategy(payload)
+        strategy = self._graph_cache_strategy(payload, focus_diseases=clean_focus or None)
         cache_key = self._cache_key("g", doc_id, graph_template_id, model, f"{content_hash}:{strategy}")
         parsed = self._cache_get(cache_key)
         if parsed is None:
             parsed = await self._llm_extract_graph(
-                doc_id, text, payload, model, progress=progress
+                doc_id, text, payload, model, progress=progress,
+                focus_diseases=clean_focus or None,
             )
             self._cache_put(cache_key, parsed)
         # Attach identification evidence/section/confidence to merged nodes so
@@ -107,6 +126,7 @@ class GraphExtractionMixin:
     async def _llm_extract_graph(
         self, doc_id: str, text: str, payload: dict[str, Any], model: str,
         progress: Callable[..., None] | None = None,
+        focus_diseases: list[str] | None = None,
     ) -> dict[str, Any]:
         """Retrieval-first graph extraction with batching and relation pruning.
 
@@ -114,6 +134,12 @@ class GraphExtractionMixin:
         filters candidates against evidence presence, and extracts entities in
         small batches (3-5 entities per LLM call) with pruned relation templates.
         """
+        clean_focus = normalize_focus_diseases(focus_diseases)
+        focus_ctx = (
+            expand_focus_disease_context(getattr(self, "db", None), clean_focus)
+            if clean_focus
+            else None
+        )
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
         chunks = self._retrieval_chunks(doc_id, text)
@@ -121,18 +147,23 @@ class GraphExtractionMixin:
         doc_layout = layout_info.get("layout", "single_entity_focus")
         retriever = EvidenceRetriever(chunks)
 
-        entities = await self._identify_graph_entities(text, node_classes, model, doc_layout=doc_layout)
+        entities = await self._identify_graph_entities(
+            text, node_classes, model, doc_layout=doc_layout, focus_diseases=clean_focus or None
+        )
         # Resume support: entities already persisted for this doc (pending or
         # reviewed) are skipped, so a retry only re-runs failed segments.
-        existing = self._existing_graph_entities(doc_id)
-        todo = [e for e in entities if (e["label"], e["name"]) not in existing]
-        skipped_existing = len(entities) - len(todo)
-        if skipped_existing:
-            logger.info(
-                "graph resume doc=%s skipped %d already-persisted entities",
-                doc_id, skipped_existing,
-            )
-        entities = todo
+        # 聚焦病种模式不跳过既有实体：同一综合指南按病种 B 再抽时，共享症状/检验
+        # 节点虽已在病种 A 落库，仍需参与病种 B 的批次与关系候选构建。
+        if not clean_focus:
+            existing = self._existing_graph_entities(doc_id)
+            todo = [e for e in entities if (e["label"], e["name"]) not in existing]
+            skipped_existing = len(entities) - len(todo)
+            if skipped_existing:
+                logger.info(
+                    "graph resume doc=%s skipped %d already-persisted entities",
+                    doc_id, skipped_existing,
+                )
+            entities = todo
 
         # Evidence-scored candidate selection: dedup + mention scoring replace
         # the old order-based head truncation, then the pre-gates drop
@@ -241,7 +272,8 @@ class GraphExtractionMixin:
             nonlocal done, failed_entities
             try:
                 result = await self._extract_graph_entities_batch(
-                    retriever, payload, node_classes, relation_templates, batch, model
+                    retriever, payload, node_classes, relation_templates, batch, model,
+                    focus_diseases=clean_focus or None,
                 )
             except Exception as exc:
                 if len(batch) > 1 and depth < 2:
@@ -326,7 +358,8 @@ class GraphExtractionMixin:
                     ) or occurrence_backed(n)
                 ]
                 candidates = self._generate_relation_candidates(
-                    gate_nodes or merged["nodes"], relation_templates, chunks
+                    gate_nodes or merged["nodes"], relation_templates, chunks,
+                    focus_ctx=focus_ctx,
                 )
                 existing_rels = {
                     (str(r.get("start", "")), str(r.get("type", "")), str(r.get("end", ""))): r
@@ -387,7 +420,8 @@ class GraphExtractionMixin:
         # 之前先补抽一次。补不到的才拒（数据不将就），补到的就是白捡的。
         try:
             rescued = await self._rescue_orphan_diseases(
-                merged, retriever, payload, node_classes, relation_templates, model
+                merged, retriever, payload, node_classes, relation_templates, model,
+                focus_ctx=focus_ctx, focus_diseases=clean_focus or None,
             )
             if rescued:
                 logger.info("orphan disease rescue doc=%s recovered %d disease(s)", doc_id, rescued)
@@ -406,6 +440,7 @@ class GraphExtractionMixin:
         node_classes: list[dict[str, Any]],
         model: str,
         doc_layout: str = "single_entity_focus",
+        focus_diseases: list[str] | None = None,
     ) -> list[dict[str, str]]:
         """List distinct entity names per node class across segments in parallel.
 
@@ -507,6 +542,7 @@ class GraphExtractionMixin:
                 node_classes=scoped_classes,
                 segment=segment,
                 mode=effective_mode,
+                focus_diseases=focus_diseases,
             )
             max_tokens = int(self._get_config("llm_graph_identify_max_tokens", 6144))
             try:
@@ -876,6 +912,7 @@ class GraphExtractionMixin:
         nodes: list[dict[str, Any]],
         relation_templates: list[dict[str, Any]],
         chunks: list[dict[str, Any]],
+        focus_ctx: dict[str, set[str]] | None = None,
     ) -> list[dict[str, Any]]:
         """Local relation candidate generation (zero LLM cost).
 
@@ -904,6 +941,24 @@ class GraphExtractionMixin:
                 occurrence[name] = [i for i, t in enumerate(norm_texts) if key and key in t]
             by_label.setdefault(label, []).append(node)
 
+        # 病种聚焦过滤：仅当已抽取的疾病节点至少命中 1 个目标病种时生效（未命中时 fail-open 防误空）。
+        matched_focus_diseases: set[str] = set()
+        if focus_ctx and (focus_ctx.get("names") or focus_ctx.get("codes")):
+            for d_node in by_label.get("Disease", []):
+                d_name = str(d_node.get("name") or "").strip()
+                d_props = d_node.get("properties") if isinstance(d_node.get("properties"), dict) else {}
+                d_code = str(
+                    d_node.get("dict_term_code")
+                    or d_node.get("code")
+                    or d_props.get("icd10")
+                    or d_props.get("code")
+                    or ""
+                ).strip()
+                info = self._graph_entity_info.get(("Disease", re.sub(r"\s+", "", d_name))) or {}
+                d_aliases = list(info.get("merged_aliases") or [])
+                if matches_focus_disease(d_name, focus_ctx, code=d_code, aliases=d_aliases):
+                    matched_focus_diseases.add(d_name)
+
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
         for rt in relation_templates:
@@ -914,12 +969,25 @@ class GraphExtractionMixin:
             if not (code and src and tgt):
                 continue
             for s in by_label.get(src, []):
+                if matched_focus_diseases and src == "Disease" and tgt != "Disease":
+                    if s["name"] not in matched_focus_diseases:
+                        continue
                 s_idx = occurrence.get(s["name"], [])
                 if not s_idx:
                     continue
                 for t in by_label.get(tgt, []):
                     if s["name"] == t["name"]:
                         continue
+                    if matched_focus_diseases:
+                        if src != "Disease" and tgt == "Disease" and t["name"] not in matched_focus_diseases:
+                            continue
+                        if (
+                            src == "Disease"
+                            and tgt == "Disease"
+                            and s["name"] not in matched_focus_diseases
+                            and t["name"] not in matched_focus_diseases
+                        ):
+                            continue
                     t_idx = occurrence.get(t["name"], [])
                     if not t_idx:
                         continue
@@ -1104,11 +1172,13 @@ class GraphExtractionMixin:
         relation_templates: list[dict[str, Any]],
         entities: list[dict[str, str]],
         model: str,
+        focus_diseases: list[str] | None = None,
     ) -> dict[str, Any]:
         """Extract a batch of entities and their direct relationships in one focused LLM call."""
         if len(entities) == 1:
             return await self._extract_graph_entity(
-                retriever, payload, node_classes, relation_templates, entities[0], model
+                retriever, payload, node_classes, relation_templates, entities[0], model,
+                focus_diseases=focus_diseases,
             )
 
         fields = []
@@ -1131,6 +1201,12 @@ class GraphExtractionMixin:
             self.settings.llm_retrieval_max_context_chars,
         )
         focus = "本次抽取聚焦以下实体及其直接关联的节点和关系：\n" + "\n".join(focus_lines)
+        if focus_diseases:
+            focus += (
+                f"\n\n【病种聚焦约束】目标病种：{'、'.join(focus_diseases)}（含其亚型与同义缩写）。"
+                "请重点围绕目标病种抽取属性、检验/检查依据、症状、治疗与用药；"
+                "对仅作为鉴别诊断提及的其他疾病，只建立鉴别诊断关系，不要发散抽取其他疾病自身的诊疗/依据边。"
+            )
 
         # Prune relation templates: keep templates where source or target matches any batch label
         pruned_relations = [
@@ -1151,6 +1227,7 @@ class GraphExtractionMixin:
         relation_templates: list[dict[str, Any]],
         entity: dict[str, str],
         model: str,
+        focus_diseases: list[str] | None = None,
     ) -> dict[str, Any]:
         """Extract one entity and its direct relationships from focused evidence."""
         name = entity["name"]
@@ -1165,6 +1242,11 @@ class GraphExtractionMixin:
             self.settings.llm_retrieval_max_context_chars,
         )
         focus = f"本次抽取聚焦实体「{name}」（类型 {label}）：只提取与该实体直接相关的节点和关系。"
+        if focus_diseases:
+            focus += (
+                f"\n【病种聚焦约束】目标病种：{'、'.join(focus_diseases)}（含其亚型与同义缩写）。"
+                "不要为仅在鉴别诊断中提及的旁系疾病发散抽取其自身诊疗/依据边。"
+            )
 
         # Prune relation templates for single entity
         pruned_relations = [

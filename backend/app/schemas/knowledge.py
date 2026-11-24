@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -24,6 +24,8 @@ class ExtractRequest(BaseModel):
     knowledge_template_id: str | None = None
     graph_template_id: str | None = None
     pack_id: str | None = None
+    # 可选目标病种聚焦列表（留空=开放式全篇抽取；填写=按病种聚焦抽取并按病种跨文档起草规则）
+    focus_diseases: list[str] = Field(default_factory=list)
     # 前端 extractGraph 一直发送该字段；b6d3119 起 API 不再透传，
     # 而服务层签名要求必填 → TypeError → 500。字段可选，缺省走通用知识。
     knowledge_type: str | None = None
@@ -48,6 +50,7 @@ class JobOut(BaseModel):
     knowledge_template_id: str | None = None
     graph_template_id: str | None = None
     pack_id: str | None = None
+    focus_diseases: list[str] = Field(default_factory=list)
     template_schema_hash: str | None = None
     template_status: str | None = None
     template_outdated: bool = False
@@ -109,9 +112,13 @@ class KnowledgeSyncRequest(BaseModel):
 class GraphSyncRequest(BaseModel):
     """图谱数据同步到业务库 neo4j_node / neo4j_relationship 的请求。"""
 
-    node_ids: list[str] | None = None  # 指定节点；缺省按 doc_id 或全部 active
+    node_ids: list[str] | None = None  # 指定节点；缺省按 doc_id 或全部
     doc_id: str | None = None
     dry_run: bool = False
+    # 同步即确认：将同步范围内待核对（pending）的节点和关系一并确认并同步
+    include_pending: bool = True
+    # 同步图谱时一并确认并同步对应病种的依据标准（KG_STANDARDS）与组合规则（KG_RULES/KG_RULE_LEAVES）
+    include_rules: bool = True
 
 
 class KnowledgeSyncResponse(BaseModel):
@@ -141,6 +148,10 @@ class GraphSyncResponse(BaseModel):
     failed: list[dict[str, Any]] = Field(default_factory=list)
     preview: dict[str, Any] = Field(default_factory=dict)
     term_center_refreshed: bool | None = None
+    auto_approved_nodes: int = 0
+    auto_approved_relationships: int = 0
+    standards_sync: dict[str, Any] | None = None
+    rules_sync: dict[str, Any] | None = None
 
 
 class KnowledgeItemUpdate(BaseModel):
@@ -154,6 +165,8 @@ class KgNodeUpdate(BaseModel):
     code: str | None = None
     properties: dict[str, Any] | None = None
     status: str | None = None
+    resolved_conflict_keys: list[str] | None = None
+    adopted_property_sources: dict[str, str] | None = None
 
 
 class KgRelationshipUpdate(BaseModel):
@@ -161,6 +174,23 @@ class KgRelationshipUpdate(BaseModel):
     relation_type: str | None = None
     properties: dict[str, Any] | None = None
     status: str | None = None
+    clear_review_flags: bool = False
+
+
+class NodeRelationsAiReviewRequest(BaseModel):
+    """节点关联关系的按范围 / 按选定批次 AI 复核请求。"""
+
+    rel_ids: list[str] | None = None
+    scope: Literal["issues", "all", "selected"] = "issues"
+    relation_type: str | None = None
+    offset: int = 0
+    limit: int = 20
+
+
+class StandardizeNodesRequest(BaseModel):
+    """按最新标准词典与同义词表对指定节点（或全库）执行标准名归一、补码及同码合并。"""
+
+    node_ids: list[str] | None = None
 
 
 class KgRelationshipCreate(BaseModel):

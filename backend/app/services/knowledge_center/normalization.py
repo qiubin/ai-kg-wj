@@ -1,7 +1,9 @@
 """图谱输出归一化：LLM 混用的中文名/编码统一到模板编码。"""
 
+import json
 import logging
 import re
+import unicodedata
 from typing import Any
 
 logger = logging.getLogger("zoe-cdss")
@@ -539,4 +541,180 @@ def normalize_graph_output(
         relationships.append(normalized)
 
     return {"nodes": nodes, "relationships": relationships}
+
+
+# ── focus disease normalization & matching ──────────────────────────────────
+
+_FOCUS_SPLIT_RE = re.compile(r"[,，;；、\n\r]+")
+_FOCUS_NOISE_RE = re.compile(r"[\s\-_·'\"“”‘’()（）\[\]【】]")
+_FOCUS_ASCII_RE = re.compile(r"^[a-z0-9.]+$")
+_FOCUS_CODE_HINT_RE = re.compile(r"^[a-z]\d{2}(?:\.[a-z0-9]+)?$", re.I)
+
+
+def _norm_focus_token(text: Any) -> str:
+    s = unicodedata.normalize("NFKC", str(text or "")).strip().lower()
+    return _FOCUS_NOISE_RE.sub("", s)
+
+
+def normalize_focus_diseases(values: list[str] | str | None) -> list[str]:
+    """清洗并去重可选目标病种列表（保留输入展示顺序，空输入返回 []）。"""
+    if not values:
+        return []
+    raw_items = [values] if isinstance(values, str) else list(values)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for piece in _FOCUS_SPLIT_RE.split(str(item or "")):
+            cleaned = piece.strip()
+            key = _norm_focus_token(cleaned)
+            if not cleaned or not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
+def expand_focus_disease_context(
+    db: Any | None,
+    focus_diseases: list[str] | None,
+) -> dict[str, set[str]]:
+    """将用户输入的目标病种名/编码扩展为归一化匹配上下文（含字典标准名、编码与同义词）。"""
+    cleaned = normalize_focus_diseases(focus_diseases)
+    names: set[str] = set()
+    codes: set[str] = set()
+    raw_lower: set[str] = set()
+    for item in cleaned:
+        norm = _norm_focus_token(item)
+        if norm:
+            names.add(norm)
+        low = unicodedata.normalize("NFKC", item).strip().lower()
+        if low:
+            raw_lower.add(low)
+            if _FOCUS_CODE_HINT_RE.match(low):
+                codes.add(low)
+        # 兼容前端展示格式 "急性心肌梗死 (I21.900)" 或 "急性心肌梗死（I21.900）"
+        m = re.match(r"^(.+?)\s*[（(]([A-Za-z0-9._-]+)[)）]\s*$", item)
+        if m:
+            part_name = _norm_focus_token(m.group(1))
+            part_code = m.group(2).strip().lower()
+            if part_name:
+                names.add(part_name)
+            if part_code:
+                codes.add(part_code)
+                names.add(_norm_focus_token(part_code))
+
+    if not cleaned or db is None:
+        return {"names": names, "codes": codes, "raw": raw_lower}
+
+    try:
+        with db.connect() as conn:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "nlp_lexicon_terms" in tables:
+                rows = conn.execute(
+                    "SELECT code, term, synonyms_json FROM nlp_lexicon_terms "
+                    "WHERE category = 'disease'"
+                ).fetchall()
+                parsed_rows: list[tuple[str, set[str]]] = []
+                parent_prefixes: set[str] = set()
+                for row in rows:
+                    code = str(row["code"] or "").strip().lower()
+                    term = str(row["term"] or "").strip()
+                    try:
+                        syns = json.loads(row["synonyms_json"] or "[]")
+                    except (TypeError, ValueError):
+                        syns = []
+                    cand_norms = {_norm_focus_token(term)}
+                    for s in syns if isinstance(syns, list) else []:
+                        sn = _norm_focus_token(s)
+                        if sn:
+                            cand_norms.add(sn)
+                    cand_norms.discard("")
+                    parsed_rows.append((code, cand_norms))
+                    if (code and code in codes) or (cand_norms & names):
+                        if code:
+                            codes.add(code)
+                            # ICD-10 `.9` 未特指主类码（如 I21.900 急性心肌梗死）自动覆盖同三位类目下亚型
+                            # （如 I21.300x004 STEMI / I21.400 NSTEMI），而具体亚型不反向扩张。
+                            m_parent = re.match(r"^([a-z]\d{2})\.9", code)
+                            if m_parent:
+                                parent_prefixes.add(m_parent.group(1) + ".")
+                        names.update(cand_norms)
+
+                if parent_prefixes:
+                    for code, cand_norms in parsed_rows:
+                        if code and any(code.startswith(pref) for pref in parent_prefixes):
+                            codes.add(code)
+                            names.update(cand_norms)
+
+            if "dict_synonyms" in tables:
+                syn_rows = conn.execute(
+                    "SELECT target_code, target_term, synonym, norm_synonym "
+                    "FROM dict_synonyms WHERE category = 'disease' AND enabled = 1"
+                ).fetchall()
+                for row in syn_rows:
+                    tcode = str(row["target_code"] or "").strip().lower()
+                    tterm_norm = _norm_focus_token(row["target_term"])
+                    snorm = _norm_focus_token(row["synonym"]) or str(row["norm_synonym"] or "").strip().lower()
+                    if (
+                        (tcode and tcode in codes)
+                        or (tterm_norm and tterm_norm in names)
+                        or (snorm and snorm in names)
+                    ):
+                        if tcode:
+                            codes.add(tcode)
+                        if tterm_norm:
+                            names.add(tterm_norm)
+                        if snorm:
+                            names.add(snorm)
+    except Exception as exc:
+        logger.debug("focus disease dict expansion skipped: %s", exc)
+
+    return {"names": names, "codes": codes, "raw": raw_lower}
+
+
+def matches_focus_disease(
+    name: str,
+    focus_ctx: dict[str, set[str]],
+    *,
+    code: str = "",
+    aliases: list[str] | None = None,
+) -> bool:
+    """判断疾病节点/编码是否命中目标聚焦病种（兼容编码、别名、中文子串与 ASCII 词边界）。"""
+    focus_names = focus_ctx.get("names") or set()
+    focus_codes = focus_ctx.get("codes") or set()
+    if not focus_names and not focus_codes:
+        return True
+
+    norm_code = str(code or "").strip().lower()
+    if norm_code and norm_code in focus_codes:
+        return True
+
+    candidates_raw = [str(name or "").strip(), *(str(a or "").strip() for a in (aliases or []))]
+    for raw in candidates_raw:
+        if not raw:
+            continue
+        low_raw = unicodedata.normalize("NFKC", raw).lower()
+        norm = _norm_focus_token(raw)
+        if not norm:
+            continue
+        if norm in focus_names or norm in focus_codes:
+            return True
+        for target in focus_names:
+            if not target:
+                continue
+            if _FOCUS_ASCII_RE.match(target):
+                if len(target) >= 2 and re.search(
+                    rf"(?<![a-z0-9]){re.escape(target)}(?![a-z0-9])", low_raw
+                ):
+                    return True
+            else:
+                if len(target) >= 2 and len(norm) >= 2 and (target in norm or norm in target):
+                    return True
+    return False
+
 

@@ -233,6 +233,76 @@ class GraphConsolidationTest(unittest.TestCase):
             self.assertEqual(props["specialty"], "心内科")  # blank property still backfilled
             self.assertEqual(row["source_count"], 2)
 
+    def test_adopt_single_conflict_preserves_remaining_conflicts_and_source_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, _settings, svc = _make_env(Path(tmp))
+            _insert_doc(db, "doc_2019", "2019指南", "2019.pdf")
+            _insert_doc(db, "doc_2024", "2024共识", "2024.pdf")
+            now = utc_now()
+            with db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO kg_nodes(id, doc_id, label, name, code, dict_term_code, properties_json, status, created_at, updated_at) "
+                    "VALUES ('n1', 'doc_2024', 'Disease', '急性ST段抬高型心肌梗死', 'I21.300', 'I21.300', '{}', 'active', ?, ?)",
+                    (now, now),
+                )
+                upsert_node_source(
+                    conn, node_id="n1", doc_id="doc_2024", name="急性ST段抬高型心肌梗死", label="Disease",
+                    dict_term_code="I21.300",
+                    properties={"diagnosticCriteria": "2024诊断标准", "treatment": "2024治疗方案"},
+                    evidence={
+                        "mention": {"quote": "2024 STEMI 原文", "page_no": 1},
+                        "properties": {
+                            "diagnosticCriteria": {"quote": "2024 诊断依据原句", "page_no": 2},
+                            "treatment": {"quote": "2024 治疗依据原句", "page_no": 5},
+                        },
+                    },
+                    doc_year=2024, now=now,
+                )
+                upsert_node_source(
+                    conn, node_id="n1", doc_id="doc_2019", name="急性ST段抬高型心肌梗死", label="Disease",
+                    dict_term_code="I21.300",
+                    properties={"diagnosticCriteria": "2019诊断标准", "treatment": "2019治疗方案"},
+                    evidence={
+                        "mention": {"quote": "2019 STEMI 原文", "page_no": 1},
+                        "properties": {
+                            "diagnosticCriteria": {"quote": "2019 诊断依据原句", "page_no": 3},
+                            "treatment": {"quote": "2019 治疗依据原句", "page_no": 8},
+                        },
+                    },
+                    doc_year=2019, now=now,
+                )
+                reduce_node(conn, "n1", now=now)
+
+            # 1) Adopt 2019 value for diagnosticCriteria only -> treatment conflict remains, 2019 evidence span restored
+            updated1 = svc.update_kg_node(
+                "n1",
+                properties={"diagnosticCriteria": "2019诊断标准", "treatment": "2024治疗方案"},
+                resolved_conflict_keys=["diagnosticCriteria"],
+                adopted_property_sources={"diagnosticCriteria": "doc_2019"},
+            )
+            self.assertEqual(updated1["properties"]["diagnosticCriteria"], "2019诊断标准")
+            self.assertNotIn("diagnosticCriteria", updated1["conflicts"])
+            self.assertIn("treatment", updated1["conflicts"])
+            flags1 = json.loads(updated1["quality_flags"])
+            self.assertIn("multi_doc_conflict", flags1)
+            ev1 = json.loads(updated1["evidence_json"])
+            self.assertEqual(ev1["properties"]["diagnosticCriteria"]["quote"], "2019 诊断依据原句")
+            self.assertEqual(ev1["properties"]["diagnosticCriteria"]["doc_id"], "doc_2019")
+            self.assertEqual(ev1["properties"]["treatment"]["quote"], "2024 治疗依据原句")
+
+            # 2) Confirm 2024 value for treatment -> conflicts cleared and multi_doc_conflict removed
+            updated2 = svc.update_kg_node(
+                "n1",
+                properties={"diagnosticCriteria": "2019诊断标准", "treatment": "2024治疗方案"},
+                resolved_conflict_keys=["treatment"],
+                adopted_property_sources={"treatment": "doc_2024"},
+            )
+            self.assertEqual(updated2["conflicts"], {})
+            flags2 = json.loads(updated2["quality_flags"])
+            self.assertNotIn("multi_doc_conflict", flags2)
+            ev2 = json.loads(updated2["evidence_json"])
+            self.assertEqual(ev2["properties"]["treatment"]["quote"], "2024 治疗依据原句")
+
 
 if __name__ == "__main__":
     unittest.main()

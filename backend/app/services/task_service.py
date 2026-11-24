@@ -26,6 +26,7 @@ from app.db.database import Database, utc_now
 from app.clients.llm_client import LLMClient
 from app.services.document_service import DocumentService
 from app.services.extraction_results import document_extraction_results
+from app.services.knowledge_center.normalization import normalize_focus_diseases
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.rule_generation_service import RuleGenerationService
 from app.services.sys_config_service import SysConfigService
@@ -112,6 +113,8 @@ class TaskService:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
             if "pack_id" not in job_cols:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN pack_id TEXT")
+            if "focus_diseases_json" not in job_cols:
+                conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN focus_diseases_json TEXT NOT NULL DEFAULT '[]'")
             if "template_schema_hash" not in job_cols:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN template_schema_hash TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_extraction_jobs_status ON knowledge_extraction_jobs(status, updated_at)")
@@ -167,6 +170,7 @@ class TaskService:
         knowledge_type: str,
         doc_ids: list[str] | None = None,
         pack_id: str | None = None,
+        focus_diseases: list[str] | None = None,
     ) -> dict[str, Any]:
         """Submit (or reuse) an extraction job and return immediately."""
         # 排序归一（复查实报）：[B,A] 与 [A,B] 是同一批文档——写入与查重
@@ -174,6 +178,7 @@ class TaskService:
         doc_ids = sorted(dict.fromkeys(doc_ids or ([doc_id] if doc_id else [])))
         if not doc_ids:
             raise ValueError("at least one document is required")
+        focus_list = normalize_focus_diseases(focus_diseases)
         # 选包抽取：包给默认图谱模板；显式传了模板则以显式为准（高级覆盖）。
         if pack_id and not graph_template_id:
             from app.services.graph_template_group_service import GraphTemplateGroupService
@@ -212,8 +217,10 @@ class TaskService:
         if graph_template_id:
             self.knowledge_center.get_template(graph_template_id)  # KeyError -> 404
 
-        # Idempotency: an in-flight job for the same doc + templates wins.
-        existing = self._find_running_job(doc_ids, knowledge_template_id, graph_template_id, pack_id)
+        # Idempotency: an in-flight job for the same doc + templates + pack + focus wins.
+        existing = self._find_running_job(
+            doc_ids, knowledge_template_id, graph_template_id, pack_id, focus_list
+        )
         if existing:
             return {"job_id": existing, "status": JOB_RUNNING, "reused": True}
 
@@ -222,9 +229,9 @@ class TaskService:
         with self.db.connect() as conn:
             schema_hash = self._compute_template_schema_hash(conn, knowledge_template_id, graph_template_id)
             conn.execute(
-                "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, pack_id, knowledge_type, template_schema_hash, status, message, progress, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (job_id, doc_ids[0], self.db.json_dumps(doc_ids), knowledge_template_id, graph_template_id, pack_id, knowledge_type, schema_hash, JOB_RUNNING, "", 0, now, now),
+                "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, pack_id, focus_diseases_json, knowledge_type, template_schema_hash, status, message, progress, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, doc_ids[0], self.db.json_dumps(doc_ids), knowledge_template_id, graph_template_id, pack_id, self.db.json_dumps(focus_list), knowledge_type, schema_hash, JOB_RUNNING, "", 0, now, now),
             )
 
         from app.core.notifier import notifier
@@ -296,6 +303,7 @@ class TaskService:
                 logger.error("job %s not found; task aborted", job_id)
                 return
             doc_ids = job.get("doc_ids") or [job["doc_id"]]
+            focus_diseases = normalize_focus_diseases(job.get("focus_diseases"))
             # Step 1: parse every document (content-hash cache makes repeats cheap).
             self._set_status(job_id, JOB_PARSING, "parsing documents", 5)
             for index, doc_ref in enumerate(doc_ids):
@@ -331,14 +339,17 @@ class TaskService:
                     except KeyError:
                         pack_categories = None
                 async with self._extract_gate:
-                    return await self.knowledge_center.extract_document(
-                        doc_id=doc_ref,
-                        knowledge_template_id=job["knowledge_template_id"],
-                        graph_template_id=job["graph_template_id"],
-                        knowledge_type=job.get("knowledge_type") or "9999",
-                        job_id=sub_job_id,
-                        pack_categories=pack_categories,
-                    )
+                    extract_kwargs: dict[str, Any] = {
+                        "doc_id": doc_ref,
+                        "knowledge_template_id": job["knowledge_template_id"],
+                        "graph_template_id": job["graph_template_id"],
+                        "knowledge_type": job.get("knowledge_type") or "9999",
+                        "job_id": sub_job_id,
+                        "pack_categories": pack_categories,
+                    }
+                    if focus_diseases:
+                        extract_kwargs["focus_diseases"] = focus_diseases
+                    return await self.knowledge_center.extract_document(**extract_kwargs)
 
             failures: list[str] = []
             successful_docs: list[str] = []
@@ -401,23 +412,39 @@ class TaskService:
                 success_message = "完成"
             if failures:
                 success_message += f"（{len(failures)} 份文档失败：{'；'.join(failures)}）"
-            # 依据标准 + 组合规则自动一步串联起草：抽取成功后按本次文档范围执行；
-            # 组合规则直接串联待审标准一并起草，审核人打开工作台即可一处修改、一键通过。
+            # 依据标准 + 组合规则自动一步串联起草：
+            # 1) 依据标准按本次文档（可选按目标病种聚焦）起草/刷新；
+            # 2) 组合规则按病种维度跨文档汇总全局有效依据边统一起草，避免多指南拆分导致凑不齐组合。
             if not failures:
                 if self._basis_standards is not None:
                     try:
                         for did in doc_ids:
-                            stats = self._basis_standards.generate_from_edges(did)
+                            if focus_diseases:
+                                stats = self._basis_standards.generate_from_edges(
+                                    did, focus_diseases=focus_diseases
+                                )
+                            else:
+                                stats = self._basis_standards.generate_from_edges(did)
                             if stats.get("created") or stats.get("staled"):
                                 logger.info("basis standards drafted for %s: %s", did, stats)
                     except Exception as exc:
                         logger.warning("basis standard drafting skipped: %s", exc)
                 if self._rule_generation is not None:
                     try:
-                        for did in doc_ids:
-                            stats = await self._rule_generation.generate_for_doc(did)
+                        if hasattr(self._rule_generation, "generate_for_docs_by_disease"):
+                            stats = await self._rule_generation.generate_for_docs_by_disease(
+                                doc_ids, focus_diseases=focus_diseases or None
+                            )
                             if stats.get("created") or stats.get("staled"):
-                                logger.info("rule drafts generated for %s: %s", did, stats)
+                                logger.info(
+                                    "rule drafts generated by disease for docs=%s focus=%s: %s",
+                                    doc_ids, focus_diseases, stats,
+                                )
+                        else:
+                            for did in doc_ids:
+                                stats = await self._rule_generation.generate_for_doc(did)
+                                if stats.get("created") or stats.get("staled"):
+                                    logger.info("rule drafts generated for %s: %s", did, stats)
                     except Exception as exc:
                         logger.warning("rule draft generation skipped: %s", exc)
             self._set_status(job_id, JOB_SUCCESS, success_message, 100, result_docs=successful_docs)
@@ -580,6 +607,9 @@ class TaskService:
                 return None
             job = dict(row)
             job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json", "[]"), [])
+            job["focus_diseases"] = normalize_focus_diseases(
+                self.db.json_loads(job.pop("focus_diseases_json", "[]"), [])
+            )
             self._annotate_template_drift(conn, [job])
         return job
 
@@ -594,6 +624,9 @@ class TaskService:
             for row in rows:
                 job = dict(row)
                 job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json", "[]"), [])
+                job["focus_diseases"] = normalize_focus_diseases(
+                    self.db.json_loads(job.pop("focus_diseases_json", "[]"), [])
+                )
                 jobs.append(job)
             self._annotate_template_drift(conn, jobs)
         return jobs
@@ -625,6 +658,9 @@ class TaskService:
             for row in rows:
                 job = dict(row)
                 job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json"), []) or [job["doc_id"]]
+                job["focus_diseases"] = normalize_focus_diseases(
+                    self.db.json_loads(job.pop("focus_diseases_json", "[]"), [])
+                )
                 items.append(job)
             self._annotate_template_drift(conn, items)
         return {"items": items, "total": total}
@@ -651,22 +687,23 @@ class TaskService:
     def _find_running_job(
         self, doc_ids: list[str], knowledge_template_id: str | None, graph_template_id: str | None,
         pack_id: str | None = None,
+        focus_diseases: list[str] | None = None,
     ) -> str | None:
-        """同批文档+模板+包的**活**任务复用。
+        """同批文档+模板+包+聚焦病种的**活**任务复用。
 
         回归（复查实报）：
         1. 幂等键按集合比较（排序后比对），兼容历史未排序的 doc_ids_json——
            [B,A] 存储的旧任务也要被 [A,B] 的提交命中，否则换序提交会双跑。
         2. 只复用心跳新鲜（90s 内）的任务；重启后残留的 running 任务
            没人驱动，复用它会让前端永远转圈——过期任务交给清扫/重启结算。
-        3. pack_id 参与匹配——两个知识包共用同一默认模板时，选包 B
-           不得复用包 A 的任务（统计/血缘按包归属）。
+        3. pack_id 与 focus_diseases 参与匹配——两个知识包或不同目标病种不得互相复用。
         """
         wanted = sorted(dict.fromkeys(doc_ids or []))
+        wanted_focus = sorted(x.lower() for x in normalize_focus_diseases(focus_diseases))
         cutoff = (datetime.utcnow() - timedelta(seconds=90)).isoformat(timespec="seconds") + "Z"
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT id, doc_ids_json FROM knowledge_extraction_jobs "
+                "SELECT id, doc_ids_json, focus_diseases_json FROM knowledge_extraction_jobs "
                 "WHERE knowledge_template_id IS ? AND graph_template_id IS ? AND pack_id IS ? "
                 "AND status IN ('running','parsing','extracting') "
                 "AND updated_at >= ? LIMIT 20",
@@ -674,7 +711,13 @@ class TaskService:
             ).fetchall()
         for row in rows:
             stored = sorted(set(self.db.json_loads(row["doc_ids_json"], []) or []))
-            if stored == wanted:
+            stored_focus = sorted(
+                x.lower()
+                for x in normalize_focus_diseases(
+                    self.db.json_loads(row["focus_diseases_json"], []) or []
+                )
+            )
+            if stored == wanted and stored_focus == wanted_focus:
                 return row["id"]
         return None
 

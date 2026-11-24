@@ -117,12 +117,14 @@ def sync_graph_to_business(
     payload: GraphSyncRequest,
     service: BusinessSyncService = Depends(get_business_sync_service),
 ):
-    """需求3：图谱数据同步 —— 图谱节点实例 -> zycdss.neo4j_node / neo4j_relationship。"""
+    """需求3：图谱数据同步 —— 节点/关系 → neo4j_*，可选自动确认待核对项并一并同步依据标准与组合规则。"""
     try:
         return service.sync_graph(
             node_ids=payload.node_ids,
             doc_id=payload.doc_id,
             dry_run=payload.dry_run,
+            include_pending=payload.include_pending,
+            include_rules=payload.include_rules,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

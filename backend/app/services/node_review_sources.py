@@ -125,8 +125,16 @@ def search_review_sources(
         left = min(match.start(), nearby[1].start()) if nearby else match.start()
         right = max(match.end(), nearby[1].end()) if nearby else match.end()
         quote = content[max(0, left - 140):right + 190].strip()
+        doc_id = str(chunk.get("doc_id") or "")
+        primary_doc_id = str(chunks[0].get("doc_id") or "") if chunks else ""
+        source_id = (
+            f"{doc_id}:chunk-{chunk['chunk_index']}"
+            if doc_id and primary_doc_id and doc_id != primary_doc_id
+            else f"chunk-{chunk['chunk_index']}"
+        )
         ranked.append((score, {
-            "source_id": f"chunk-{chunk['chunk_index']}",
+            "source_id": source_id,
+            "doc_id": doc_id,
             "field": "病种回查" if disease_names else "节点回查",
             "matched_term": nearby[0] if nearby else disease_in_heading or term,
             "quote": quote,

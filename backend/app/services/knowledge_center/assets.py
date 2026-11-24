@@ -63,7 +63,12 @@ class AssetsMixin:
         return wrapper
     # ── graph review workflow ──
     def merge_graph_nodes(
-        self, source_id: str, target_id: str, also_dict_synonym: bool = False,
+        self,
+        source_id: str,
+        target_id: str,
+        also_dict_synonym: bool = False,
+        *,
+        invalidate_remote: bool = True,
     ) -> dict[str, Any]:
         """人工合并同类型节点：source 并入 target（target 为主名称保留）。
 
@@ -156,7 +161,13 @@ class AssetsMixin:
             if has_sources:
                 doc_meta = load_doc_meta_map(conn)
                 for keep_rid in touched_keep_rels:
-                    reduce_rel(conn, keep_rid, doc_meta=doc_meta, now=now)
+                    has_src_rows = bool(
+                        conn.execute(
+                            "SELECT 1 FROM kg_rel_sources WHERE rel_id = ? LIMIT 1", (keep_rid,)
+                        ).fetchone()
+                    )
+                    if has_src_rows:
+                        reduce_rel(conn, keep_rid, doc_meta=doc_meta, now=now)
                 # 将 source 节点的来源快照全部迁到 target_id
                 for snap in conn.execute(
                     "SELECT * FROM kg_node_sources WHERE node_id = ?", (source_id,)
@@ -227,7 +238,8 @@ class AssetsMixin:
             )
 
         # 3.1) 取消同步：源节点与其旧边在业务库置失效、Neo4j 删边/删孤立节点
-        self._invalidate_business_rows([source_id, *affected_rel_ids, *dupe_ids])
+        if invalidate_remote:
+            self._invalidate_business_rows([source_id, *affected_rel_ids, *dupe_ids])
 
         # 4) 可选：把源名称沉淀为字典同义词（有标准码才挂，防脏字典）
         dict_synonym_added = False
@@ -240,6 +252,267 @@ class AssetsMixin:
             "removed_self_loops": loops,
             "deduplicated_relationships": dupes,
             "dict_synonym_added": dict_synonym_added,
+        }
+
+    def standardize_nodes_by_dict(
+        self,
+        node_ids: list[str] | None = None,
+        *,
+        invalidate_remote: bool = True,
+    ) -> dict[str, Any]:
+        """按最新词典与同义词表回刷存量图谱节点：补标准码、归一标准词名、合并同码重复节点。
+
+        - 仅对精确/同义词/检验去方向后缀命中（dm.matched and dm.exact）且类别可挂码的节点生效；
+        - 若同类别已存在相同 dict_term_code 或同标准名的存活节点，自动调用 merge_graph_nodes 归并并迁移全部关系；
+        - 同步清理已消除的 basis_no_dict_code / no_code / basis_endpoint_no_code 标记。
+        """
+        from app.services.dict_matcher import get_dict_matcher
+
+        matcher = get_dict_matcher(self.db)
+        now = utc_now()
+
+        with self.db.connect() as conn:
+            node_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kg_nodes)").fetchall()}
+            not_merged = " AND COALESCE(merged_into, '') = ''" if "merged_into" in node_cols else ""
+            if node_ids:
+                ids = [str(x).strip() for x in node_ids if str(x).strip()]
+                if not ids:
+                    return {
+                        "updated_nodes": 0, "merged_nodes": 0, "updated_relationships": 0,
+                        "standardized": [], "merged": [],
+                    }
+                ph = ",".join("?" * len(ids))
+                target_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM kg_nodes WHERE status IN ('active', 'pending'){not_merged} AND id IN ({ph})",
+                        ids,
+                    ).fetchall()
+                ]
+            else:
+                target_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM kg_nodes WHERE status IN ('active', 'pending'){not_merged}"
+                    ).fetchall()
+                ]
+
+            if not target_rows:
+                return {
+                    "updated_nodes": 0, "merged_nodes": 0, "updated_relationships": 0,
+                    "standardized": [], "merged": [],
+                }
+
+            all_live = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT * FROM kg_nodes WHERE status IN ('active', 'pending'){not_merged}"
+                ).fetchall()
+            ]
+            synced_node_ids: set[str] = set()
+            has_sync_log = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_sync_log'"
+                ).fetchone()
+            )
+            if has_sync_log:
+                synced_node_ids = {
+                    str(r["local_id"])
+                    for r in conn.execute(
+                        "SELECT DISTINCT local_id FROM business_sync_log WHERE entity_type = 'kg_node'"
+                    ).fetchall()
+                }
+
+        match_inputs = [
+            {"id": n["id"], "label": n["label"], "name": n["name"]}
+            for n in target_rows
+            if str(n.get("name") or "").strip() and self._dict_codable_label(str(n.get("label") or ""))
+        ]
+        try:
+            matches = matcher.match_nodes(match_inputs, "")
+        except Exception:
+            return {
+                "updated_nodes": 0, "merged_nodes": 0, "updated_relationships": 0,
+                "standardized": [], "merged": [],
+            }
+
+        # 按 (label, term_code) 归组待标准化节点，并把全库已有同码/同标准名节点一并纳入寻找主存活节点
+        groups: dict[tuple[str, str], dict[str, Any]] = {}
+        live_by_id = {n["id"]: n for n in all_live}
+
+        for n in target_rows:
+            dm = matches.get(n["id"])
+            if dm is None or not dm.matched or not dm.exact or not dm.term_code or not dm.standard_term:
+                continue
+            label = str(n.get("label") or "").strip()
+            code = str(dm.term_code).strip()
+            std_name = str(dm.standard_term).strip()
+            dcode = str(dm.dict_code or "").strip()
+            curr_name = str(n.get("name") or "").strip()
+            curr_code = str(n.get("dict_term_code") or "").strip()
+            curr_flags = self.db.json_loads(n.get("quality_flags"), []) or []
+            needs_self_fix = (
+                curr_name != std_name
+                or curr_code != code
+                or "basis_no_dict_code" in curr_flags
+                or "no_code" in curr_flags
+            )
+            # 查找同类别下已有同标准码或同标准名的其他存活节点
+            siblings = [
+                other for other in all_live
+                if other["id"] != n["id"]
+                and str(other.get("label") or "").strip() == label
+                and (
+                    str(other.get("dict_term_code") or "").strip() == code
+                    or str(other.get("name") or "").strip() == std_name
+                )
+            ]
+            if not needs_self_fix and not siblings:
+                continue
+            grp = groups.setdefault(
+                (label, code),
+                {"label": label, "code": code, "dict_code": dcode, "standard_term": std_name, "member_ids": set()},
+            )
+            grp["member_ids"].add(n["id"])
+            for sib in siblings:
+                grp["member_ids"].add(sib["id"])
+
+        standardized_out: list[dict[str, str]] = []
+        merged_out: list[dict[str, Any]] = []
+        updated_nodes = 0
+        merged_nodes = 0
+        updated_rels = 0
+        blocking_node_flags = {"basis_no_dict_code", "dict_conflict", "invalid_entity_name", "unknown_type", "empty_shell"}
+
+        def _clean_endpoint_rels(conn: Any, target_id: str, canonical_name: str) -> int:
+            changed_r = 0
+            c1 = conn.execute(
+                "UPDATE kg_relationships SET start_node_name = ?, updated_at = ? "
+                "WHERE start_node_id = ? AND start_node_name != ?",
+                (canonical_name, now, target_id, canonical_name),
+            ).rowcount or 0
+            c2 = conn.execute(
+                "UPDATE kg_relationships SET end_node_name = ?, updated_at = ? "
+                "WHERE end_node_id = ? AND end_node_name != ?",
+                (canonical_name, now, target_id, canonical_name),
+            ).rowcount or 0
+            changed_r += c1 + c2
+            rel_rows = conn.execute(
+                "SELECT id, status, quality_flags FROM kg_relationships "
+                "WHERE (start_node_id = ? OR end_node_id = ?) AND status IN ('active', 'pending')",
+                (target_id, target_id),
+            ).fetchall()
+            for r in rel_rows:
+                flags = self.db.json_loads(r["quality_flags"], []) or []
+                if not isinstance(flags, list) or "basis_endpoint_no_code" not in flags:
+                    continue
+                new_flags = [f for f in flags if f != "basis_endpoint_no_code"]
+                new_status = "active" if (r["status"] == "pending" and not new_flags) else r["status"]
+                conn.execute(
+                    "UPDATE kg_relationships SET quality_flags = ?, status = ?, updated_at = ? WHERE id = ?",
+                    (self.db.json_dumps(new_flags), new_status, now, r["id"]),
+                )
+                changed_r += 1
+            return changed_r
+
+        for (_label, code), grp in groups.items():
+            members = [live_by_id[mid] for mid in grp["member_ids"] if mid in live_by_id]
+            if not members:
+                continue
+            std_name = grp["standard_term"]
+            dcode = grp["dict_code"]
+
+            # 选主存活节点：优先已同步 / 已挂标准码且已标准名 / active / 名称更接近标准名
+            def _pick_key(m: dict[str, Any]) -> tuple[int, int, int, int, int]:
+                m_name = str(m.get("name") or "").strip()
+                m_code = str(m.get("dict_term_code") or "").strip()
+                return (
+                    0 if (m_code == code and m_name == std_name) else 1,
+                    0 if m["id"] in synced_node_ids else 1,
+                    0 if m.get("status") == "active" else 1,
+                    0 if m_name == std_name else 1,
+                    -len(m_name),
+                )
+
+            members.sort(key=_pick_key)
+            survivor = members[0]
+            sid = survivor["id"]
+            old_name = str(survivor.get("name") or "").strip()
+            old_code = str(survivor.get("dict_term_code") or "").strip()
+
+            with self.db.connect() as conn:
+                row = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (sid,)).fetchone()
+                if row is None:
+                    continue
+                ev = self.db.json_loads(row["evidence_json"], {})
+                if not isinstance(ev, dict):
+                    ev = {}
+                if old_name and old_name != std_name:
+                    aliases = [str(a) for a in (ev.get("aliases") or []) if str(a).strip()]
+                    if old_name not in aliases:
+                        aliases.append(old_name)
+                    ev["aliases"] = aliases
+                flags = self.db.json_loads(row["quality_flags"], []) or []
+                if not isinstance(flags, list):
+                    flags = []
+                new_flags = [f for f in flags if f not in ("basis_no_dict_code", "no_code")]
+                new_status = row["status"]
+                if new_status == "pending" and not any(f in blocking_node_flags for f in new_flags):
+                    new_status = "active"
+
+                if (
+                    old_name != std_name
+                    or old_code != code
+                    or str(row["dict_code"] or "") != dcode
+                    or new_flags != flags
+                    or new_status != row["status"]
+                ):
+                    conn.execute(
+                        "UPDATE kg_nodes SET name = ?, dict_code = ?, dict_term_code = ?, "
+                        "quality_flags = ?, evidence_json = ?, status = ?, updated_at = ? WHERE id = ?",
+                        (
+                            std_name, dcode, code,
+                            self.db.json_dumps(new_flags), self.db.json_dumps(ev),
+                            new_status, now, sid,
+                        ),
+                    )
+                    updated_nodes += 1
+                    standardized_out.append({
+                        "node_id": sid,
+                        "old_name": old_name,
+                        "new_name": std_name,
+                        "code": code,
+                    })
+                updated_rels += _clean_endpoint_rels(conn, sid, std_name)
+
+            # 合并同组其余节点到主存活节点
+            for dup in members[1:]:
+                try:
+                    mres = self.merge_graph_nodes(
+                        dup["id"], sid, also_dict_synonym=False, invalidate_remote=invalidate_remote,
+                    )
+                    merged_nodes += 1
+                    merged_out.append({
+                        "source_id": dup["id"],
+                        "source_name": str(dup.get("name") or ""),
+                        "target_id": sid,
+                        "target_name": std_name,
+                        "code": code,
+                        "migrated_relationships": mres.get("migrated_relationships", 0),
+                    })
+                except Exception as exc:
+                    logger.warning("standardize merge %s -> %s skipped: %s", dup["id"], sid, exc)
+
+            if len(members) > 1:
+                with self.db.connect() as conn:
+                    updated_rels += _clean_endpoint_rels(conn, sid, std_name)
+
+        return {
+            "updated_nodes": updated_nodes,
+            "merged_nodes": merged_nodes,
+            "updated_relationships": updated_rels,
+            "standardized": standardized_out,
+            "merged": merged_out,
         }
 
     def _add_dict_synonym(self, dict_code: str, term_code: str, synonym: str) -> bool:
@@ -366,6 +639,59 @@ class AssetsMixin:
             logger.warning("business invalidation failed (%d ids): %s", len(ids), exc)
             return {}
 
+    def _invalidate_business_rules(
+        self, standard_ids: list[str], rule_ids: list[str]
+    ) -> dict[str, int]:
+        """删除依据标准/组合规则前通知业务库置 VALID_FLAG=0（仅处理曾同步过的条目，非致命）。"""
+        s_ids = [str(x).strip() for x in standard_ids if str(x or "").strip()]
+        r_ids = [str(x).strip() for x in rule_ids if str(x or "").strip()]
+        if not s_ids and not r_ids:
+            return {}
+        synced_s: list[str] = []
+        synced_r: list[str] = []
+        try:
+            with self.db.connect() as conn:
+                has_log = bool(
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_sync_log'"
+                    ).fetchone()
+                )
+                if not has_log:
+                    return {}
+                if s_ids:
+                    ph = ",".join("?" * len(s_ids))
+                    synced_s = [
+                        str(r["local_id"])
+                        for r in conn.execute(
+                            f"SELECT DISTINCT local_id FROM business_sync_log "
+                            f"WHERE entity_type = 'kg_standard' AND local_id IN ({ph})",
+                            s_ids,
+                        ).fetchall()
+                    ]
+                if r_ids:
+                    ph = ",".join("?" * len(r_ids))
+                    synced_r = [
+                        str(r["local_id"])
+                        for r in conn.execute(
+                            f"SELECT DISTINCT local_id FROM business_sync_log "
+                            f"WHERE entity_type = 'kg_rule' AND local_id IN ({ph})",
+                            r_ids,
+                        ).fetchall()
+                    ]
+        except Exception:
+            return {}
+        if not synced_s and not synced_r:
+            return {}
+        try:
+            if getattr(self, "_biz_sync_service", None) is None:
+                from app.services.business_sync_service import BusinessSyncService
+
+                self._biz_sync_service = BusinessSyncService(self.db, self.settings)
+            return self._biz_sync_service.invalidate_standards_and_rules(synced_s, synced_r) or {}
+        except Exception as exc:
+            logger.warning("business standards/rules invalidation failed: %s", exc)
+            return {}
+
     def delete_document_cascade(self, doc_id: str) -> dict[str, int]:
         """Hard-delete every knowledge / graph artefact tied to a document.
 
@@ -468,6 +794,134 @@ class AssetsMixin:
                 "DELETE FROM extraction_cache WHERE instr(cache_key, ?) > 0",
                 (f":{doc_id}:",),
             ).rowcount or 0
+
+            # 规则中心级联清理（依据标准 basis_standards + 组合规则 generated_rules）：
+            # 1) 单项依据标准：若绑定的边已删除或不再存活且属于本文档则删除；
+            #    若该边被其它存活指南共同支撑则改挂存活 doc_id，不误删。
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            deleted_standard_ids: list[str] = []
+            deleted_rule_ids: list[str] = []
+            staled_rules = 0
+            now_ts = utc_now()
+            rel_id_set = set(rel_ids)
+            surviving_rel_ids = {
+                str(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM kg_relationships WHERE status IN ('active', 'pending')"
+                ).fetchall()
+            }
+
+            if "basis_standards" in tables:
+                std_rows = conn.execute(
+                    "SELECT id, edge_id, doc_id FROM basis_standards"
+                ).fetchall()
+                for s in std_rows:
+                    sid = str(s["id"])
+                    eid = str(s["edge_id"] or "")
+                    s_doc = str(s["doc_id"] or "")
+                    if (eid and eid in rel_id_set) or (s_doc == doc_id and eid not in surviving_rel_ids):
+                        deleted_standard_ids.append(sid)
+                    elif s_doc == doc_id and eid in surviving_rel_ids:
+                        # 多文档共享边仍存活：将标准的 doc_id 改挂到该边当前存活 doc_id
+                        edge_doc = conn.execute(
+                            "SELECT doc_id FROM kg_relationships WHERE id = ?", (eid,)
+                        ).fetchone()
+                        if edge_doc and str(edge_doc["doc_id"] or "") and str(edge_doc["doc_id"]) != doc_id:
+                            conn.execute(
+                                "UPDATE basis_standards SET doc_id = ?, updated_at = ? WHERE id = ?",
+                                (str(edge_doc["doc_id"]), now_ts, sid),
+                            )
+                if deleted_standard_ids:
+                    ph = ",".join("?" * len(deleted_standard_ids))
+                    conn.execute(
+                        f"DELETE FROM basis_standards WHERE id IN ({ph})",
+                        deleted_standard_ids,
+                    )
+
+            deleted_std_set = set(deleted_standard_ids)
+            surviving_std_ids: set[str] = set()
+            if "basis_standards" in tables:
+                surviving_std_ids = {
+                    str(r["id"])
+                    for r in conn.execute("SELECT id FROM basis_standards").fetchall()
+                }
+
+            if "generated_rules" in tables:
+                rule_rows = conn.execute(
+                    "SELECT id, doc_id, source_edge_ids, condition_json, status FROM generated_rules"
+                ).fetchall()
+                for rule in rule_rows:
+                    rid = str(rule["id"])
+                    r_doc = str(rule["doc_id"] or "")
+                    try:
+                        src_edges = [str(e) for e in json.loads(rule["source_edge_ids"] or "[]") if str(e)]
+                    except (TypeError, ValueError):
+                        src_edges = []
+                    try:
+                        cond = json.loads(rule["condition_json"] or "{}")
+                        leaves = cond.get("leaves") if isinstance(cond, dict) else []
+                        leaf_stds = [
+                            str(lf.get("standard_id"))
+                            for lf in (leaves or [])
+                            if isinstance(lf, dict) and lf.get("standard_id")
+                        ]
+                        leaf_edges = [
+                            str(lf.get("edge_id"))
+                            for lf in (leaves or [])
+                            if isinstance(lf, dict) and lf.get("edge_id")
+                        ]
+                    except (TypeError, ValueError):
+                        leaf_stds = []
+                        leaf_edges = []
+                    all_edges = list(dict.fromkeys([*src_edges, *leaf_edges]))
+                    touched_by_doc = (
+                        r_doc == doc_id
+                        or any(e in rel_id_set for e in all_edges)
+                        or any(s in deleted_std_set for s in leaf_stds)
+                    )
+                    if not touched_by_doc:
+                        continue
+                    has_surviving_edge = any(e in surviving_rel_ids for e in all_edges)
+                    has_surviving_std = any(s in surviving_std_ids for s in leaf_stds)
+                    if has_surviving_edge or has_surviving_std:
+                        # 跨文档组合规则仍有其他文档边/标准支撑：置 stale 提醒复核而不误删
+                        if rule["status"] != "stale":
+                            conn.execute(
+                                "UPDATE generated_rules SET status = 'stale', updated_at = ? WHERE id = ?",
+                                (now_ts, rid),
+                            )
+                            staled_rules += 1
+                    else:
+                        deleted_rule_ids.append(rid)
+                if deleted_rule_ids:
+                    ph = ",".join("?" * len(deleted_rule_ids))
+                    conn.execute(
+                        f"DELETE FROM generated_rules WHERE id IN ({ph})",
+                        deleted_rule_ids,
+                    )
+
+        rule_stats = self._invalidate_business_rules(deleted_standard_ids, deleted_rule_ids)
+        if (deleted_standard_ids or deleted_rule_ids) and not rule_stats.get("failed"):
+            try:
+                with self.db.connect() as conn:
+                    if deleted_standard_ids:
+                        ph = ",".join("?" * len(deleted_standard_ids))
+                        conn.execute(
+                            f"DELETE FROM business_sync_log WHERE entity_type = 'kg_standard' AND local_id IN ({ph})",
+                            deleted_standard_ids,
+                        )
+                    if deleted_rule_ids:
+                        ph = ",".join("?" * len(deleted_rule_ids))
+                        conn.execute(
+                            f"DELETE FROM business_sync_log WHERE entity_type = 'kg_rule' AND local_id IN ({ph})",
+                            deleted_rule_ids,
+                        )
+            except Exception:
+                pass
+
         vector_ids = section_ids + node_ids + rel_ids
         deleted_vectors = self.vector_service.delete_by_ids(vector_ids) if self.vector_service else 0
         stats = {
@@ -475,9 +929,14 @@ class AssetsMixin:
             "deleted_knowledge_items": int(d_items),
             "deleted_kg_nodes": int(d_nodes),
             "deleted_kg_relationships": int(d_rels),
+            "deleted_basis_standards": len(deleted_standard_ids),
+            "deleted_generated_rules": len(deleted_rule_ids),
+            "staled_generated_rules": int(staled_rules),
             "deleted_extraction_jobs": int(d_jobs),
             "deleted_cache_rows": int(d_cache),
             "deleted_vectors": int(deleted_vectors),
+            "invalidated_standards": int(rule_stats.get("invalidated_standards") or 0),
+            "invalidated_rules": int(rule_stats.get("invalidated_rules") or 0),
         }
         # 业务库 / Neo4j 侧的删除传播结果（Oracle 不可用不影响本地删除）。
         for key in ("invalidated_nodes", "invalidated_relationships", "failed",
@@ -645,6 +1104,8 @@ class AssetsMixin:
         code: str | None = None,
         properties: dict[str, Any] | None = None,
         status: str | None = None,
+        resolved_conflict_keys: list[str] | None = None,
+        adopted_property_sources: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (node_id,)).fetchone()
@@ -669,19 +1130,38 @@ class AssetsMixin:
                 curr_props = dict(properties)
             # 溯源联动：人工改值的属性不再是抽取原文的产物，对应
             # evidence 条目作废（改写值=人工断言，保留旧 span 会误导
-            # 审核与同步）。值未变的条目保留；非结构化旧格式不动。
+            # 审核与同步）。值未变的条目保留；若指定了多文档采纳来源，
+            # 则从 kg_node_sources 迁移目标文档的属性原文依据。
             evidence_doc = self.db.json_loads(row["evidence_json"], {}) or {}
-            if properties is not None and isinstance(evidence_doc, dict) and evidence_doc.get("properties"):
+            if properties is not None and isinstance(evidence_doc, dict):
                 old_props = self.db.json_loads(row["properties_json"], {}) or {}
+                existing_spans = evidence_doc.get("properties") if isinstance(evidence_doc.get("properties"), dict) else {}
                 changed = {
                     pid for pid, val in (properties or {}).items()
                     if str(val or "").strip() != str(old_props.get(pid) or "").strip()
                 }
                 kept_spans = {
-                    pid: span for pid, span in evidence_doc["properties"].items()
+                    pid: span for pid, span in existing_spans.items()
                     if pid not in changed
                 }
-                if kept_spans != evidence_doc["properties"]:
+                if adopted_property_sources and ensure_source_tables_exist(conn):
+                    for pid, src_doc_id in adopted_property_sources.items():
+                        src_did = str(src_doc_id or "").strip()
+                        if not pid or not src_did or pid not in curr_props:
+                            continue
+                        src_row = conn.execute(
+                            "SELECT evidence_json FROM kg_node_sources WHERE node_id = ? AND doc_id = ? LIMIT 1",
+                            (node_id, src_did),
+                        ).fetchone()
+                        if not src_row:
+                            continue
+                        src_ev = self.db.json_loads(src_row["evidence_json"], {}) or {}
+                        src_spans = src_ev.get("properties") if isinstance(src_ev, dict) else None
+                        if isinstance(src_spans, dict) and isinstance(src_spans.get(pid), dict):
+                            adopted_span = dict(src_spans[pid])
+                            adopted_span.setdefault("doc_id", src_did)
+                            kept_spans[pid] = adopted_span
+                if kept_spans != existing_spans:
                     evidence_doc["properties"] = kept_spans
                     conn.execute(
                         "UPDATE kg_nodes SET evidence_json = ? WHERE id = ?",
@@ -725,17 +1205,31 @@ class AssetsMixin:
             )
             # 手工编辑编码：code 列与字典编码列同步——列表/抽屉/业务同步
             # 都以 dict_term_code 为权威展示，只写 code 会让编号"改完又跳回"。
-            # 人工编辑保存后标记 reviewed_by='human' 并清零冲突（防止后续增量重抽覆写人工裁定）。
+            # 人工编辑保存后标记 reviewed_by='human' 并清零冲突（防止后续增量重抽覆写人工裁定）；
+            # 若显式传入 resolved_conflict_keys（单条多文档差异采纳），仅消除对应键的差异，其余未裁定差异保留。
             effective_reviewer = new_reviewed_by or "human"
             node_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kg_nodes)").fetchall()}
+            remaining_conflicts: dict[str, Any] = {}
+            if "conflicts_json" in node_cols and resolved_conflict_keys is not None:
+                existing_conflicts = self.db.json_loads(row["conflicts_json"], {}) or {}
+                if isinstance(existing_conflicts, dict):
+                    resolved_set = {str(k).strip() for k in resolved_conflict_keys if str(k).strip()}
+                    remaining_conflicts = {
+                        k: v
+                        for k, v in existing_conflicts.items()
+                        if k not in resolved_set and isinstance(v, list) and len(v) >= 2
+                    }
+            if remaining_conflicts and "multi_doc_conflict" not in quality_flags:
+                quality_flags = [*quality_flags, "multi_doc_conflict"]
             if "conflicts_json" in node_cols:
                 conn.execute(
                     "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, "
                     "reviewed_by = ?, quality_score = ?, quality_flags = ?, score_detail_json = ?, "
-                    "dict_term_code = ?, dict_code = ?, conflicts_json = '{}', updated_at = ? WHERE id = ?",
+                    "dict_term_code = ?, dict_code = ?, conflicts_json = ?, updated_at = ? WHERE id = ?",
                     (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status,
                      effective_reviewer, quality_score, self.db.json_dumps(quality_flags),
-                     self.db.json_dumps(score_detail), dict_term, dict_code, now, node_id),
+                     self.db.json_dumps(score_detail), dict_term, dict_code,
+                     self.db.json_dumps(remaining_conflicts), now, node_id),
                 )
             else:
                 conn.execute(
@@ -768,6 +1262,9 @@ class AssetsMixin:
                 )
             updated_row = dict(updated_row)
             updated_row["properties"] = self.db.json_loads(updated_row.pop("properties_json"), {})
+            if "conflicts_json" in updated_row:
+                conflicts_val = self.db.json_loads(updated_row.pop("conflicts_json"), {}) or {}
+                updated_row["conflicts"] = conflicts_val if isinstance(conflicts_val, dict) else {}
             return updated_row
 
     def _validate_relationship_properties(
@@ -802,6 +1299,7 @@ class AssetsMixin:
         relation_type: str | None = None,
         properties: dict[str, Any] | None = None,
         status: str | None = None,
+        clear_review_flags: bool = False,
     ) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone()
@@ -824,12 +1322,31 @@ class AssetsMixin:
                 self._validate_relationship_properties(
                     conn, new_type, row["start_node_id"], row["end_node_id"], curr_props,
                 )
+            # 人工/AI 复核确认后，按当前已修正属性清理可消除的软质检标记（保留缺字典码等客观结构标记）
+            curr_flags = self.db.json_loads(row["quality_flags"], []) or []
+            if not isinstance(curr_flags, list):
+                curr_flags = []
+            new_flags = list(curr_flags)
+            if clear_review_flags and new_status == "active":
+                soft_clearable = {
+                    "basis_evidence_mismatch",
+                    "basis_negation_context",
+                    "basis_direction_contradicts_quote",
+                    "basis_evidence_unaligned",
+                }
+                has_dir = bool(str(curr_props.get("direction") or curr_props.get("polarity") or "").strip())
+                has_ev = bool(str(curr_props.get("evidence_text") or "").strip())
+                if has_dir:
+                    soft_clearable.add("basis_no_direction")
+                if has_ev:
+                    soft_clearable.update({"basis_no_evidence", "no_relation_evidence"})
+                new_flags = [f for f in new_flags if f not in soft_clearable]
             now = utc_now()
             conn.execute(
                 "UPDATE kg_relationships SET relation_name = ?, relation_type = ?, properties_json = ?, "
-                "status = ?, reviewed_by = ?, updated_at = ? WHERE id = ?",
-                (new_name, new_type, self.db.json_dumps(curr_props), new_status,
-                 new_reviewed_by, now, rel_id),
+                "quality_flags = ?, status = ?, reviewed_by = ?, updated_at = ? WHERE id = ?",
+                (new_name, new_type, self.db.json_dumps(curr_props), self.db.json_dumps(new_flags),
+                 new_status, new_reviewed_by, now, rel_id),
             )
             if new_status != row["status"] and row["doc_id"]:
                 # 关系启停会改变连通性：重算该文件节点的入图资格
