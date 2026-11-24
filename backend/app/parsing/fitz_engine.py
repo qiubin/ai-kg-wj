@@ -29,6 +29,7 @@ from app.parsing.base import (
     ParseBlock,
     ParseEngine,
     ParseResult,
+    infer_heading_level,
     normalize_noise,
     table_block_to_markdown,
     table_block_to_text,
@@ -43,8 +44,12 @@ logger = logging.getLogger("zoe-cdss")
 # "5.2.2.4", while text-layer fragments from tables and references read
 # "75523.2b(27.9a)" / "2045.1a" / "719.e8." and must stay body text.
 _CN_HEADING_PATTERN = re.compile(
-    r"^(?:第[一二三四五六七八九十百\d]+[章节条部]|[一二三四五六七八九十]+[、．.]|[0-9]{1,2}(?:[.、][0-9]{1,2})*[.、]?)\s*[\u4e00-\u9fff\u3040-\u30ffA-Za-z]"
+    r"^(?:第[一二三四五六七八九十百\d]+[章节条部]|"
+    r"[一二三四五六七八九十]+[、．.]|"
+    r"[（(][一二三四五六七八九十]+[）)]|"
+    r"[0-9]{1,2}(?:[.、．][0-9]{1,2})*[.、．]?)\s*[\u4e00-\u9fff\u3040-\u30ffA-Za-z]"
 )
+_WEB_PRINT_NOISE = {"点击查看表格", "点击查看大图", "查看原图"}
 _MAX_HEADING_LEN = 60
 # Block font size >= page median * this ratio is treated as a heading.
 _HEADING_FONT_RATIO = 1.2
@@ -173,14 +178,33 @@ class FitzEngine(ParseEngine):
         page_no: int,
         current_section: str,
         order: int,
+        skip_two_column_check: bool = False,
     ) -> list[ParseBlock] | None:
         """Extract blocks for one page; None marks a two-column page."""
+        raw_out = self._extract_unmerged_blocks(
+            data, page_no, current_section, order,
+            skip_two_column_check=skip_two_column_check,
+        )
+        if raw_out is None:
+            return None
+        return self._merge_paragraphs(raw_out)
+
+    @classmethod
+    def _extract_unmerged_blocks(
+        cls,
+        data: dict[str, Any],
+        page_no: int,
+        current_section: str,
+        order: int,
+        skip_two_column_check: bool = False,
+    ) -> list[ParseBlock] | None:
+        """Extract pre-merge text/heading blocks with exact per-block bboxes."""
         raw_blocks: list[dict[str, Any]] = [
             b for b in data.get("blocks", []) if b.get("type") == 0
         ]
         if not raw_blocks:
             return []
-        if self._is_two_column(raw_blocks, data):
+        if not skip_two_column_check and cls._is_two_column(raw_blocks, data):
             return None
 
         sizes = [
@@ -194,40 +218,87 @@ class FitzEngine(ParseEngine):
 
         out: list[ParseBlock] = []
         for raw in raw_blocks:
-            text, block_median = self._block_text(raw, page_median)
-            if not text or len(text.strip()) < 2:
+            text, block_median = cls._block_text(raw, page_median)
+            stripped = text.strip()
+            if not stripped or len(stripped) < 2 or stripped in _WEB_PRINT_NOISE:
                 continue
             is_heading = (
                 block_median >= page_median * _HEADING_FONT_RATIO
-                and self._looks_like_heading(text)
+                and cls._looks_like_heading(stripped)
             )
             if not is_heading:
-                # Numbered items ("1.3.5 过量饮酒") the font ratio missed.
-                first_line = text.strip().split("\n", 1)[0]
+                # Numbered items ("1.3.5 过量饮酒", "（一）直接PCI适应证") the font ratio missed.
+                first_line = stripped.split("\n", 1)[0]
                 is_heading = (
                     len(first_line) <= _MAX_HEADING_LEN
-                    and self._is_numbered_heading(first_line)
+                    and cls._is_numbered_heading(first_line)
                 )
-            heading_level = 0
-            if is_heading:
-                # 编号深度即层级：1.3.2 → 3 级。无编号的字号型标题 = 1。
-                first_line = text.strip().split("\n", 1)[0]
-                numbering = re.match(r"^(\d+(?:\.\d+)*)", first_line)
-                heading_level = (
-                    min(6, len(numbering.group(1).split("."))) if numbering else 1
-                )
+            heading_level = infer_heading_level(stripped, default=1) if is_heading else 0
             out.append(
                 ParseBlock(
                     type=BLOCK_HEADING if is_heading else BLOCK_TEXT,
-                    text=text.strip(),
+                    text=stripped,
                     page_no=page_no,
                     section_title=current_section,
                     level=heading_level,
                     order=order + len(out) + 1,
-                    metadata={"block_id": f"block_{order + len(out) + 1}", "content_type": "heading" if is_heading else "text", "bbox": [round(float(v), 2) for v in (raw.get("bbox") or (0, 0, 0, 0))]},
+                    metadata={
+                        "block_id": f"block_{order + len(out) + 1}",
+                        "content_type": "heading" if is_heading else "text",
+                        "bbox": [round(float(v), 2) for v in (raw.get("bbox") or (0, 0, 0, 0))],
+                    },
                 )
             )
-        return self._merge_paragraphs(out)
+        return out
+
+    @classmethod
+    def extract_page_blocks_with_tables(
+        cls,
+        page: Any,
+        page_no: int,
+        tables: list[dict[str, Any]],
+        cover_fn: Any,
+        current_section: str = "",
+    ) -> list[ParseBlock]:
+        """Re-extract a page, dropping raw blocks inside table rects BEFORE merging.
+
+        Running table removal on pre-merge blocks avoids the case where
+        `_merge_paragraphs` glues a pre-table line, table rows, and a
+        post-table heading into one oversized block whose bbox misses the
+        table region.
+        """
+        data = page.get_text("dict")
+        raw_blocks = cls._extract_unmerged_blocks(
+            data, page_no, current_section, 0, skip_two_column_check=True
+        )
+        if not raw_blocks:
+            return [entry["block"] for entry in tables]
+
+        inserted = [False] * len(tables)
+        spliced: list[ParseBlock] = []
+        for block in raw_blocks:
+            hit = None
+            for idx, entry in enumerate(tables):
+                if any(cover_fn(block, rect) for rect in entry["drop"]):
+                    hit = idx
+                    break
+            if hit is None:
+                spliced.append(block)
+                continue
+            if not inserted[hit]:
+                inserted[hit] = True
+                spliced.append(tables[hit]["block"])
+        for idx, entry in enumerate(tables):
+            if not inserted[idx]:
+                table_y0 = float(entry["rect"][1])
+                pos = len(spliced)
+                for i, blk in enumerate(spliced):
+                    bb = (blk.metadata or {}).get("bbox")
+                    if bb and len(bb) >= 4 and float(bb[1]) > table_y0:
+                        pos = i
+                        break
+                spliced.insert(pos, entry["block"])
+        return cls._merge_paragraphs(spliced)
 
     @staticmethod
     def _merge_paragraphs(blocks: list[ParseBlock]) -> list[ParseBlock]:
@@ -239,7 +310,8 @@ class FitzEngine(ParseEngine):
         (x0 within tolerance), the vertical gap stays within ~1.6 line
         heights, and the earlier fragment does NOT end a sentence — a
         sentence-final punctuation mark is the strongest paragraph boundary
-        signal and is never merged across. Headings always break the run.
+        signal and is never merged across. Headings and tables always break
+        the run, and the merged block's bbox is updated to the union box.
         """
         if len(blocks) < 2:
             return blocks
@@ -247,6 +319,7 @@ class FitzEngine(ParseEngine):
         out: list[ParseBlock] = []
 
         run: list[ParseBlock] = []
+        run_bbox: tuple[float, float, float, float] | None = None
 
         def flush() -> None:
             nonlocal run, run_bbox
@@ -266,6 +339,8 @@ class FitzEngine(ParseEngine):
                         text += " "
                     text += part
                 head.text = text
+                if run_bbox is not None and isinstance(head.metadata, dict):
+                    head.metadata["bbox"] = [round(float(v), 2) for v in run_bbox]
                 out.append(head)
             run = []
             run_bbox = None
@@ -389,13 +464,15 @@ class FitzEngine(ParseEngine):
 
     @staticmethod
     def _is_numbered_heading(line: str) -> bool:
-        """`1.3.5 过量饮酒` style label, checked against fragment lookalikes."""
+        """`1.3.5 过量饮酒` / `（一）直接PCI适应证` style label, guarded against fragments."""
         if not line:
             return False
         # Bare "0多万人…" fragments start mid-sentence, not with a real label.
         if _BARE_DIGIT_CJK_RE.match(line):
             return False
         if _SENTENCE_PUNCT_RE.search(line):
+            return False
+        if line.endswith((",", "，", "、", ";", "；")):
             return False
         # A digit-led line with a clause comma is a sentence ("50.9岁)的分析
         # 显示,与正常血压相比…"), not a numbered label.
@@ -486,6 +563,8 @@ class FitzEngine(ParseEngine):
             page = pages.setdefault(block.page_no, {"page_no": block.page_no, "text": "", "tables": []})
             if block.type in (BLOCK_TEXT, BLOCK_HEADING):
                 page["text"] += ("" if not page["text"] else "\n") + block.text
+            elif block.type == BLOCK_TABLE and block.table:
+                page["tables"].append(block.table)
         return [pages[k] for k in sorted(pages)]
 
     @staticmethod

@@ -31,6 +31,8 @@ from app.parsing.base import (
     ParseBlock,
     ParseEngine,
     ParseResult,
+    infer_heading_level,
+    normalize_noise,
     table_block_to_markdown,
     table_block_to_text,
 )
@@ -270,8 +272,21 @@ class DoclingEngine(ParseEngine):
             items = doc.iterate_items()
         except AttributeError:
             raise self._fail("unsupported docling document model (iterate_items missing)") from None
+        # Docling's iterate_items() walks descendants of TableItem as separate
+        # TextItems (level > table_level), emitting every cell a second time as
+        # loose text blocks right after the TableItem. Skip the entire subtree
+        # underneath any TableItem.
+        _, _, TableItem, _ = self._doc_types()
+        skip_under_level: int | None = None
         for item, level in items:
-            block = self._item_block(item, level, current_section, order + 1, page_offset)
+            item_level = int(level) if level is not None else 0
+            if skip_under_level is not None:
+                if item_level > skip_under_level:
+                    continue
+                skip_under_level = None
+            if isinstance(item, TableItem):
+                skip_under_level = item_level
+            block = self._item_block(item, item_level, current_section, order + 1, page_offset)
             if block is None:
                 continue
             order += 1
@@ -359,6 +374,37 @@ class DoclingEngine(ParseEngine):
             "docling item types not found; check the installed docling version"
         )
 
+    def _extract_bbox(self, prov: Any, raw_page_no: int) -> list[float] | None:
+        """Convert a Docling prov bbox to top-left PDF coordinates (PyMuPDF space)."""
+        bbox = getattr(prov, "bbox", None)
+        if bbox is None:
+            return None
+        try:
+            left = float(getattr(bbox, "l"))
+            right = float(getattr(bbox, "r"))
+            top = float(getattr(bbox, "t"))
+            bottom = float(getattr(bbox, "b"))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        origin = str(getattr(bbox, "coord_origin", "") or "").upper()
+        if "BOTTOMLEFT" in origin:
+            page_h = None
+            pages = getattr(self._doc, "pages", None)
+            if pages is not None and hasattr(pages, "get"):
+                page_obj = pages.get(raw_page_no)
+                size = getattr(page_obj, "size", None)
+                if size is not None:
+                    page_h = getattr(size, "height", None)
+            if page_h is not None:
+                y0 = float(page_h) - max(top, bottom)
+                y1 = float(page_h) - min(top, bottom)
+            else:
+                return None
+        else:
+            y0, y1 = min(top, bottom), max(top, bottom)
+        x0, x1 = min(left, right), max(left, right)
+        return [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
+
     def _item_block(
         self,
         item: Any,
@@ -371,19 +417,23 @@ class DoclingEngine(ParseEngine):
 
         ListItem, SectionHeaderItem, TableItem, TextItem = _E._doc_types()
 
-        page_no = 1 + page_offset
+        raw_page_no = 1
         provs = getattr(item, "prov", None) or []
+        bbox: list[float] | None = None
         if provs:
-            page_no = int(getattr(provs[0], "page_no", 1) or 1) + page_offset
+            raw_page_no = int(getattr(provs[0], "page_no", 1) or 1)
+            bbox = self._extract_bbox(provs[0], raw_page_no)
+        page_no = raw_page_no + page_offset
 
         block_type = BLOCK_TEXT
         text = ""
         table: list[list[str]] | None = None
+        heading_level = 0
 
         if isinstance(item, SectionHeaderItem):
             block_type = BLOCK_HEADING
-            text = item.text.strip()
-            level = int(level) if level else 1
+            text = normalize_noise(item.text)
+            heading_level = infer_heading_level(text, default=int(level) if level else 1)
         elif isinstance(item, TableItem):
             block_type = BLOCK_TABLE
             table = self._table_to_matrix(item)
@@ -391,22 +441,26 @@ class DoclingEngine(ParseEngine):
                 return None
         elif isinstance(item, ListItem):
             block_type = BLOCK_LIST
-            text = item.text.strip()
+            text = normalize_noise(item.text)
         elif isinstance(item, TextItem):
-            text = item.text.strip()
+            text = normalize_noise(item.text)
 
         if block_type != BLOCK_TABLE and not text:
             return None
+
+        meta: dict[str, Any] = {"block_id": f"block_{order}", "content_type": block_type}
+        if bbox is not None:
+            meta["bbox"] = bbox
 
         return ParseBlock(
             type=block_type,
             text=text,
             page_no=page_no,
             section_title=current_section,
-            level=level if block_type == BLOCK_HEADING else 0,
+            level=heading_level if block_type == BLOCK_HEADING else 0,
             order=order,
             table=table,
-            metadata={"block_id": f"block_{order}", "content_type": block_type},
+            metadata=meta,
         )
 
     def _table_to_matrix(self, item: Any) -> list[list[str]]:

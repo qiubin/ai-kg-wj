@@ -24,33 +24,78 @@ BLOCK_LIST = "list"
 
 # PDF text layers kern digits apart ("2 0 2 4", "1 . 2 4") and pad CJK runs
 # with spaces ("《 中国 … 》"); both wreck lexical retrieval downstream.
-_DIGIT_SPACE_RE = re.compile(r"(?<=[\d.]) (?=[\d.])")
-# PDF text layers also wrap numbers across line breaks ("8\n0", "2\n0\n3\n0")
-# when a digit lands at the end of a line; these survive the space-only
-# merge above and later become mid-number cut points.
-_DIGIT_NEWLINE_RE = re.compile(r"(?<=\d)\n(?=\d)")
+# Match ONLY runs of single-character digits/dots separated by single spaces,
+# not adjacent multi-digit numbers or ranges ("4-8 8-12", "0.5-1 5-10") — the
+# old lookbehind/lookahead collapsed table columns on a second normalize pass.
+_KERNED_DIGIT_SPACE_RE = re.compile(
+    r"(?<![\d.\-~–—])(\d(?:\.? [\d.])+)(?![\d\-~–—])"
+)
 _CJK_CLASS = "\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af"
+# PDF text layers also wrap single digits across line breaks inside CJK prose
+# ("超过8\n0多万人", "到2\n0\n3\n0年"); restrict to single-digit runs directly
+# before CJK so stacked table/score numbers ("31.0\n31.0~33.9", "9\n7\n3") stay intact.
+_KERNED_DIGIT_NEWLINE_RE = re.compile(
+    rf"(?<![\d.\-~–—])(\d(?:\n\d)+)(?=[{_CJK_CLASS}])"
+)
 _CJK_PUNCT = "\u3000-\u303f\uff00-\uffef《》「」『』〈〉（）〔〕"
 _CJK_SPACE_RE = re.compile(
     rf"(?<=[{_CJK_CLASS}{_CJK_PUNCT}]) (?=[{_CJK_CLASS}{_CJK_PUNCT}])"
 )
 
 
+def _collapse_kerned_digits(match: re.Match[str]) -> str:
+    run = match.group(1)
+    if ". ." in run or run.endswith("."):
+        return run
+    return run.replace(" ", "")
+
+
 def normalize_noise(text: str) -> str:
-    """Undo PDF text-layer spacing artifacts without touching real content."""
+    """Undo PDF text-layer spacing artifacts idempotently without merging table values."""
     text = str(text).replace("\r\n", "\n").replace("\r", "\n")
-    # Merge spaced digits/decimals until stable: "2 0 2 4" -> "2024",
-    # "1 . 2 4" -> "1.24", "8\n0" -> "80". Long runs collapse one break per
-    # pass; paragraph breaks ("\n\n") are never digit-adjacent so they stay.
-    previous = None
-    while previous != text:
-        previous = text
-        text = _DIGIT_SPACE_RE.sub("", text)
-        text = _DIGIT_NEWLINE_RE.sub("", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = _KERNED_DIGIT_SPACE_RE.sub(_collapse_kerned_digits, text)
+    text = _KERNED_DIGIT_NEWLINE_RE.sub(lambda m: m.group(1).replace("\n", ""), text)
     text = _CJK_SPACE_RE.sub("", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+_LEVEL_CHAPTER_RE = re.compile(r"^第\s*[一二三四五六七八九十百\d]+\s*[章部篇]")
+_LEVEL_SECTION_RE = re.compile(r"^第\s*[一二三四五六七八九十百\d]+\s*节")
+_LEVEL_CN_MAJOR_RE = re.compile(r"^[一二三四五六七八九十]+[、．.]")
+_LEVEL_CN_PAREN_RE = re.compile(r"^[（(][一二三四五六七八九十]+[）)]")
+_LEVEL_MULTI_DOT_RE = re.compile(r"^(\d+(?:\s*\.\s*\d+)+)")
+_LEVEL_NUM_SUB_RE = re.compile(r"^\d{1,2}\s*[、．.]\s*[\u4e00-\u9fffA-Za-z]")
+_LEVEL_NUM_MAJOR_RE = re.compile(r"^\d{1,2}\s+[\u4e00-\u9fffA-Za-z]")
+_LEVEL_NUM_PAREN_RE = re.compile(r"^[（(]\d{1,2}[）)]")
+
+
+def infer_heading_level(text: str, default: int = 1) -> int:
+    """Infer hierarchical heading level (1..6) from Chinese/numbered prefixes."""
+    first = (text or "").strip().split("\n", 1)[0].strip()
+    if not first:
+        return max(1, min(6, default))
+    if _LEVEL_CHAPTER_RE.match(first):
+        return 1
+    if _LEVEL_SECTION_RE.match(first):
+        return 2
+    if _LEVEL_CN_MAJOR_RE.match(first):
+        return 1
+    if _LEVEL_CN_PAREN_RE.match(first):
+        return 2
+    multi = _LEVEL_MULTI_DOT_RE.match(first)
+    if multi:
+        parts = [p for p in re.split(r"\s*\.\s*", multi.group(1)) if p]
+        return max(1, min(6, len(parts)))
+    if _LEVEL_NUM_SUB_RE.match(first):
+        return 3
+    if _LEVEL_NUM_MAJOR_RE.match(first):
+        return 1
+    if _LEVEL_NUM_PAREN_RE.match(first):
+        return 4
+    return max(1, min(6, default))
 
 
 @dataclass

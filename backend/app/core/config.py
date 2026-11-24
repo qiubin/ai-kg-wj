@@ -91,6 +91,9 @@ class Settings(BaseSettings):
     # 而引擎解析已有 content-hash 缓存——不缓存复核时，删除重传同一文件
     # 仍要重付 ~29s + ~5K tokens。键含 profile/模型/候选全文。
     parser_structure_review_cache_enabled: bool = True
+    # 解析缓存 LRU 上限：防止长期运行后 parsed_dir/cache 无界增长撑爆磁盘。
+    parser_cache_max_entries: int = 500
+    parser_cache_max_bytes: int = 512 * 1024 * 1024
 
     # --- LLM (OpenAI-compatible) ---
     llm_api_url: str | None = None
@@ -271,6 +274,11 @@ class Settings(BaseSettings):
     neo4j_uri: str = ""
     neo4j_user: str = "neo4j"
     neo4j_password: str = ""
+    # 图谱正式同步成功后，可选自动触发 CDSS 术语中心快照刷新
+    # （例如 http://<cdss-host>/knowledge-dict/term-center/refresh-snapshot）
+    cdss_term_center_refresh_url: str = ""
+    # 发布后 CDSS 消费验证端点（接收固定测试病例 JSON，校验返回命中目标病种/依据）
+    cdss_verify_url: str = ""
 
     # --- File serving ---
     # 对外可访问的文件服务基础地址（如 http://192.168.8.94:5185），

@@ -391,6 +391,7 @@ def extract_lineless_tables(
         matrix = recognizer.recognize(image)
         if matrix is None:
             return []
+        matrix = _trim_lineless_matrix(matrix)
         return [matrix] if gate_matrix(matrix) else []
     except Exception as exc:
         logger.warning("lineless table extract p%s failed: %s", page_no, exc)
@@ -452,11 +453,44 @@ def _row_text(row: dict[str, Any]) -> str:
     return "".join(text for _, text in row["parts"])
 
 
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+_BARE_CAPTION_RE = re.compile(r"^(?:表|Table)\s*\d+$", re.IGNORECASE)
+_DUP_CAPTION_PREFIX_RE = re.compile(r"^(表\s*\d+|Table\s*\d+)\s*\1\b", re.IGNORECASE)
+_CAPTION_NUM_RE = re.compile(r"^(?:表|Table)\s*(\d+)", re.IGNORECASE)
+
+
 def _compact_caption(text: str) -> str:
     """Join kerned caption fragments into one readable line ("表3 全国…")."""
-    joined = re.sub(r"\s+", " ", text).strip()
-    joined = re.sub(r"(表|Table)\s+(?=[0-9０-９])", r"\1", joined, flags=re.IGNORECASE)
+    joined = str(text).translate(_FULLWIDTH_DIGITS)
+    joined = re.sub(r"\s+", " ", joined).strip()
+    joined = re.sub(r"(表|Table)\s+(?=\d)", r"\1", joined, flags=re.IGNORECASE)
+    # 假加粗双层渲染会把 "表1" 重叠输出两次（"表1表1 STEMI…"）。
+    joined = _DUP_CAPTION_PREFIX_RE.sub(r"\1", joined)
     return normalize_noise(joined)
+
+
+def caption_number(text: str) -> str | None:
+    """Return the table number from a normalized caption ("表3 …" -> "3")."""
+    m = _CAPTION_NUM_RE.match((text or "").translate(_FULLWIDTH_DIGITS).strip())
+    return m.group(1) if m else None
+
+
+def _trim_lineless_matrix(matrix: list[list[str]]) -> list[list[str]]:
+    """Strip caption/footnote lines that LORE occasionally absorbs as table rows."""
+    out = [row for row in matrix]
+    while len(out) >= 3:
+        non_empty = [c.strip() for c in out[0] if c.strip()]
+        if len(non_empty) == 1 and re.match(r"^(?:表|Table)\s*\d+\b", non_empty[0], re.IGNORECASE):
+            out = out[1:]
+            continue
+        break
+    while len(out) >= 3:
+        non_empty = [c.strip() for c in out[-1] if c.strip()]
+        if non_empty and len(set(non_empty)) == 1 and non_empty[0].startswith(_FOOTNOTE_PREFIX):
+            out = out[:-1]
+            continue
+        break
+    return out
 
 
 def _caption_text(row: dict[str, Any]) -> str | None:
@@ -467,8 +501,8 @@ def _caption_text(row: dict[str, Any]) -> str | None:
     remainder is a title — never punctuation, never a sentence tail.
     """
     text = _row_text(row)
-    compact = re.sub(r"\s+", "", text)
-    match = re.match(r"^(?:表|Table)\s*([0-9０-９]+)", compact, re.IGNORECASE)
+    compact = re.sub(r"\s+", "", text).translate(_FULLWIDTH_DIGITS)
+    match = re.match(r"^(?:表|Table)\s*([0-9]+)", compact, re.IGNORECASE)
     if not match:
         return None
     if len(compact) > _CAPTION_MAX_LEN:
@@ -488,13 +522,40 @@ def find_caption_lines(
     """Table captions on a page as visual rows (x0,y0,x1,y1,text).
 
     MinerU emits these as ``table_caption`` blocks; the router binds each
-    one to the table whose top edge sits beneath it.
+    one to the table whose top edge sits beneath it. Two-line web-print
+    captions ("表1" on one line + "Killip心功能分级法" right below it)
+    are joined into a single caption entry with their union bbox.
     """
+    visual = rows if rows is not None else _visual_rows(page)
     out: list[tuple[float, float, float, float, str]] = []
-    for row in rows if rows is not None else _visual_rows(page):
+    idx = 0
+    while idx < len(visual):
+        row = visual[idx]
         caption = _caption_text(row)
-        if caption:
-            out.append((row["x0"], row["y0"], row["x1"], row["y1"], caption))
+        if not caption:
+            idx += 1
+            continue
+        x0, y0, x1, y1 = row["x0"], row["y0"], row["x1"], row["y1"]
+        if _BARE_CAPTION_RE.match(caption) and idx + 1 < len(visual):
+            nxt = visual[idx + 1]
+            nxt_text = _compact_caption(_row_text(nxt))
+            gap = nxt["y0"] - y1
+            if (
+                nxt_text
+                and 0 <= gap <= 25.0
+                and len(nxt_text) <= _CAPTION_MAX_LEN
+                and not _caption_text(nxt)
+                and not any(p in nxt_text for p in _CAPTION_SENTENCE_PUNCT)
+                and _overlap_ratio((x0, y0, x1, y0), (nxt["x0"], nxt["y0"], nxt["x1"], nxt["y0"])) > 0
+            ):
+                caption = f"{caption} {nxt_text}"
+                x0 = min(x0, nxt["x0"])
+                y0 = min(y0, nxt["y0"])
+                x1 = max(x1, nxt["x1"])
+                y1 = max(y1, nxt["y1"])
+                idx += 1
+        out.append((x0, y0, x1, y1, caption))
+        idx += 1
     return out
 
 
@@ -504,11 +565,10 @@ def bind_caption(
 ) -> tuple[float, float, float, float, str] | None:
     """Caption directly above a table region (nearest wins, same column).
 
-    MinerU pairs ``table_caption`` with ``table_body`` by layout proximity;
-    the geometric version is: caption bottom above the region top, within
-    ``_CAPTION_GAP_MAX``, horizontally overlapping the table band.
+    When a Chinese journal prints bilingual captions ("表5 …" right above
+    "Table 5 …"), prefer the Chinese caption as the display label.
     """
-    best: tuple[float, float, float, float, str] | None = None
+    candidates: list[tuple[float, float, float, float, str]] = []
     for caption in captions:
         cx0, cy0, cx1, cy1, _text = caption
         gap = region[1] - cy1
@@ -516,9 +576,23 @@ def bind_caption(
             continue
         if _overlap_ratio((cx0, cy0, cx1, cy0), region) <= 0:
             continue
-        if best is None or cy1 > best[3]:
-            best = caption
-    return best
+        candidates.append(caption)
+    if not candidates:
+        return None
+    nearest = max(candidates, key=lambda c: c[3])
+    # 双语表题（英文 Table N 紧贴表顶、中文 表N 在其正上方）优先取中文。
+    if nearest[4].lower().startswith("table"):
+        num = caption_number(nearest[4])
+        cn_matches = [
+            c for c in captions
+            if c[4].startswith("表")
+            and caption_number(c[4]) == num
+            and 0 <= nearest[1] - c[3] <= 30.0
+            and _overlap_ratio((c[0], c[1], c[2], c[1]), region) > 0
+        ]
+        if cn_matches:
+            return max(cn_matches, key=lambda c: c[3])
+    return nearest
 
 
 def find_table_footnote(

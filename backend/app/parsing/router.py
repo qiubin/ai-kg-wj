@@ -17,6 +17,7 @@ files never re-parse.
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
 import threading
 import time
@@ -35,6 +36,7 @@ from app.parsing.fitz_engine import FitzEngine, FitzUnsuitableError
 from app.parsing.table_rec import (
     LinelessRecognizer,
     bind_caption,
+    caption_number,
     extract_lineless_tables,
     extract_ruled_tables,
     find_caption_lines,
@@ -107,7 +109,11 @@ class ParseRouter:
         heavy_gate: threading.BoundedSemaphore | None = None,
     ):
         self.settings = settings
-        self.cache = ParseCache(settings.parsed_dir / "cache")
+        self.cache = ParseCache(
+            settings.parsed_dir / "cache",
+            max_entries=settings.parser_cache_max_entries,
+            max_bytes=settings.parser_cache_max_bytes,
+        )
         self.light_gate = light_gate
         self.heavy_gate = heavy_gate
 
@@ -159,7 +165,9 @@ class ParseRouter:
                 # v9: 表格按区域（bbox）替换而非整页；caption/footnote 逐表绑定；
                 #     规则区域支持栏宽表；markdown 里表格不再丢矩阵。
                 # v10: 单元格罗马数字归一（I类 → Ⅰ类），与正文写法一致。
-                "parse-router-v10",
+                # v11: 修复回补页 replace=False 整页重复、段落合并 bbox 回写与表区
+                #      前移剔除、Docling 路径 1×1 表本地恢复、跳过 TableItem 子树重复块。
+                "parse-router-v11",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",
@@ -212,12 +220,21 @@ class ParseRouter:
                 result = engine.parse()
         timings["engine_parse"] = round(time.perf_counter() - stage, 2)
 
+        probe_info: dict[str, Any] = getattr(engine, "probe_result", None) or {}
+        if not probe_info and file_path.suffix.lower() == ".pdf":
+            probe_info = getattr(self, "_last_probe", None) or {}
+        image_heavy_pages = [int(p) for p in probe_info.get("image_heavy_pages") or []]
+        if image_heavy_pages:
+            result.metadata = dict(result.metadata or {})
+            result.metadata["image_heavy_pages"] = image_heavy_pages
+
         stage = time.perf_counter()
         quality = assess_quality(
             result.blocks,
             source_page_count=(result.metadata or {}).get("source_page_count"),
             processed_page_count=(result.metadata or {}).get("processed_page_count"),
             failed_pages=(result.metadata or {}).get("failed_pages"),
+            image_heavy_pages=image_heavy_pages,
         )
         result.quality = quality
         timings["quality"] = round(time.perf_counter() - stage, 3)
@@ -244,12 +261,12 @@ class ParseRouter:
             with self._heavy_gate_scope():
                 table_pages = self._recover_tables_locally(file_path, result, table_pages)
             timings["table_rec"] = round(time.perf_counter() - stage, 2)
-            # Replace semantics: fitz output for these pages is either missing
+            quality = result.quality
+            # Replace semantics: fitz output for recovery_pages is either missing
             # (dropped two-column pages) or garbled (table linearisation), so
-            # Docling blocks substitute them instead of merging on top.
-            # Pages where local table recovery already produced gated matrices
-            # keep those matrices: the retry uses replace=False so recovered
-            # table blocks survive alongside the re-parsed text blocks.
+            # Docling blocks MUST substitute them (replace=True). Pages where
+            # local table recovery already produced gated matrices are exempted
+            # individually via keep_pages, never by disabling replace globally.
             recovered_table_pages = set(result.metadata.get("table_rec_pages") or [])
             recovery_pages = sorted(set(failed_pages) | set(table_pages))
             if recovery_pages and source_page_count:
@@ -279,6 +296,7 @@ class ParseRouter:
                             processed_page_count=metadata.get("processed_page_count"),
                             failed_pages=metadata.get("failed_pages"),
                             dropped_pages=dropped,
+                            image_heavy_pages=image_heavy_pages,
                         )
                         result.quality = quality
                     else:
@@ -297,7 +315,7 @@ class ParseRouter:
                         retried = self._retry_pages_with_docling(
                             file_path, mime_type, result, recovery_pages,
                             ocr=False,
-                            replace=not recovered_table_pages,
+                            replace=True,
                             keep_pages=recovered_table_pages or None,
                         )
                         timings["docling_retry"] = round(time.perf_counter() - stage, 2)
@@ -316,13 +334,35 @@ class ParseRouter:
                         )
                         with self._engine_gate(engine):
                             result = engine.parse()
+                        if image_heavy_pages:
+                            result.metadata = dict(result.metadata or {})
+                            result.metadata["image_heavy_pages"] = image_heavy_pages
                         quality = assess_quality(
                             result.blocks,
                             source_page_count=(result.metadata or {}).get("source_page_count"),
                             processed_page_count=(result.metadata or {}).get("processed_page_count"),
                             failed_pages=(result.metadata or {}).get("failed_pages"),
+                            image_heavy_pages=image_heavy_pages,
                         )
                         result.quality = quality
+
+        # Docling runs with do_table_structure=False on CPU, so its TableItems
+        # arrive as 1x1 flattened cells (both on full-doc fallback and on
+        # partial-page retries). Rebuild those pages locally via pdfplumber +
+        # LORE using Docling's own TableItem bboxes as region hints.
+        if file_path.suffix.lower() == ".pdf" and self.settings.parser_table_page_detection:
+            flat_hints = self._flat_table_hints(result.blocks)
+            if flat_hints:
+                stage = time.perf_counter()
+                with self._heavy_gate_scope():
+                    self._recover_tables_locally(
+                        file_path,
+                        result,
+                        sorted(flat_hints),
+                        hint_regions_by_page=flat_hints,
+                    )
+                timings["docling_table_rec"] = round(time.perf_counter() - stage, 2)
+                quality = result.quality
 
         # OCR retry only applies to docling output: fitz failed pages are
         # two-column layout pages (not scans) and are dropped by design —
@@ -415,21 +455,43 @@ class ParseRouter:
             file_path, mime_type, base, failed_pages, ocr=True
         )
 
+    @staticmethod
+    def _flat_table_hints(
+        blocks: list[ParseBlock],
+    ) -> dict[int, list[tuple[float, float, float, float]]]:
+        """Pages containing Docling 1x1 flattened tables and their bboxes."""
+        hints: dict[int, list[tuple[float, float, float, float]]] = {}
+        for block in blocks:
+            if (
+                block.type == BLOCK_TABLE
+                and block.table
+                and len(block.table) == 1
+                and len(block.table[0]) == 1
+            ):
+                bucket = hints.setdefault(block.page_no, [])
+                bbox = (block.metadata or {}).get("bbox")
+                if bbox and len(bbox) >= 4:
+                    bucket.append(tuple(float(v) for v in bbox[:4]))
+        return hints
+
+    @staticmethod
+    def _matrix_chars(matrix: list[list[str]]) -> int:
+        return sum(len(str(c).strip()) for row in matrix for c in row)
+
     def _recover_tables_locally(
-        self, file_path: Path, base: ParseResult, table_pages: list[int]
+        self,
+        file_path: Path,
+        base: ParseResult,
+        table_pages: list[int],
+        hint_regions_by_page: dict[int, list[tuple[float, float, float, float]]] | None = None,
     ) -> list[int]:
         """Rebuild table blocks in-place; returns pages still needing Docling.
 
         MinerU-style block semantics: every table is one region (bbox) with
         its own caption and footnote, and only the text inside that region
-        is replaced by the matrix. The fast path's linearised table rows are
-        the only blocks dropped; the page's prose survives.
-
-        Region proposals come from vector rules first (pdfplumber when the
-        table has vertical rules, else horizontal-rule bands), with caption
-        bands as the fallback for tables that draw no rules at all. Pages
-        that yield no gated matrix stay in the return list for the Docling
-        retry.
+        is replaced by the matrix. For native fitz-text pages, table regions
+        are removed on pre-merge blocks so paragraph merging never glues
+        table rows to surrounding prose or headings.
         """
         if not table_pages:
             return []
@@ -444,33 +506,75 @@ class ParseRouter:
         remaining: list[int] = []
         recovered_pages: list[int] = []
         tables_by_page: dict[int, list[dict[str, Any]]] = {}
+        rebuilt_fitz_pages: dict[int, list[ParseBlock]] = {}
+        use_fitz_premerge = (
+            base.parser_name == "fitz-text" and hint_regions_by_page is None
+        )
         try:
             with fitz.open(str(file_path)) as doc:
                 for page_no in table_pages:
                     if not 1 <= page_no <= doc.page_count:
                         continue
                     page = doc.load_page(page_no - 1)
+                    hints = (hint_regions_by_page or {}).get(page_no) or None
                     tables = self._page_tables(
-                        file_path, page_no, page, recognizer
+                        file_path, page_no, page, recognizer,
+                        hint_regions=hints,
                     )
                     if not tables:
                         remaining.append(page_no)
                         continue
                     tables_by_page[page_no] = tables
                     recovered_pages.append(page_no)
+                    if use_fitz_premerge:
+                        rebuilt_fitz_pages[page_no] = FitzEngine.extract_page_blocks_with_tables(
+                            page, page_no, tables, _block_covered
+                        )
         except Exception as exc:
             logger.warning("local table recovery failed: %s", exc)
             return table_pages
         if not recovered_pages:
             return table_pages
 
-        base.blocks = self._splice_table_blocks(base.blocks, tables_by_page)
+        if rebuilt_fitz_pages:
+            by_page: dict[int, list[ParseBlock]] = {}
+            for blk in base.blocks:
+                by_page.setdefault(blk.page_no, []).append(blk)
+            for page_no, page_blocks in rebuilt_fitz_pages.items():
+                by_page[page_no] = page_blocks
+            new_blocks: list[ParseBlock] = []
+            for page_no in sorted(by_page):
+                new_blocks.extend(by_page[page_no])
+            base.blocks = new_blocks
+        else:
+            base.blocks = self._splice_table_blocks(base.blocks, tables_by_page)
+
+        # Refresh reading order and section_title propagation after splicing.
+        current_section = ""
         for order, block in enumerate(base.blocks, start=1):
             block.order = order
+            if block.type == "heading" and block.text:
+                current_section = block.text
+            else:
+                block.section_title = current_section
+
         metadata = base.metadata or {}
-        metadata["table_rec_pages"] = recovered_pages
+        prev_rec = set(metadata.get("table_rec_pages") or [])
+        metadata["table_rec_pages"] = sorted(prev_rec | set(recovered_pages))
+        base.metadata = metadata
         base.markdown = FitzEngine._blocks_to_markdown(base.blocks)
         base.text = FitzEngine._blocks_to_text(base.blocks)
+        base.pages = DoclingEngine._build_pages(
+            base.blocks, metadata.get("source_page_count")
+        )
+        base.quality = assess_quality(
+            base.blocks,
+            source_page_count=metadata.get("source_page_count"),
+            processed_page_count=metadata.get("processed_page_count"),
+            failed_pages=metadata.get("failed_pages"),
+            dropped_pages=metadata.get("dropped_pages"),
+            image_heavy_pages=metadata.get("image_heavy_pages"),
+        )
         logger.info(
             "local table recovery rebuilt %d table page(s): %s",
             len(recovered_pages), recovered_pages,
@@ -483,6 +587,7 @@ class ParseRouter:
         page_no: int,
         page: Any,
         recognizer: LinelessRecognizer,
+        hint_regions: list[tuple[float, float, float, float]] | None = None,
     ) -> list[dict[str, Any]]:
         """Detect + recognise every table on one page (bbox, caption, matrix)."""
         captions = find_caption_lines(page)
@@ -492,22 +597,69 @@ class ParseRouter:
             found.append({"rect": bbox, "matrix": matrix, "method": "ruled"})
         # 回归：同页框表+无框表并存时 `if not ruled` 短路，无框表永远漏
         # 恢复。改为：ruled 存在时仍探测无框表信号（hline 分带 + caption
-        # 区域），只对未被已恢复 ruled 矩形覆盖的区域跑 LORE——增量补齐，
-        # 不覆盖已恢复矩阵。
+        # 区域 + Docling 提供的 TableItem 框），增量补齐或修复残缺框表。
         regions = find_hline_regions(page, captions)
-        # 无横线的表（纯 caption 定位）只在该 caption 尚未被规则区域覆盖
-        # 时补进来：两套线索取并集，而不是二选一。
         for band in find_caption_regions(page):
             if not any(_rect_overlap(band, region) > 0 for region in regions):
                 regions.append(band)
-        ruled_rects = [bbox for bbox, _ in ruled]
+
         for clip in regions:
-            if any(_rect_overlap(clip, rect) > 0 for rect in ruled_rects):
+            overlapping = [
+                entry for entry in found
+                if entry["method"] == "ruled" and _rect_overlap(clip, entry["rect"]) > 0
+            ]
+            if not overlapping:
+                for matrix in extract_lineless_tables(
+                    file_path, page_no, recognizer, clip
+                ):
+                    found.append({"rect": clip, "matrix": matrix, "method": "local-model"})
+                continue
+            # 某些半框表（如部分行缺竖线）会被 pdfplumber 截断只剩 2 行；
+            # 若已有 ruled 在该 clip 内字符覆盖率明显偏低，则用 LORE 补全。
+            if not hasattr(page, "get_text"):
+                continue
+            try:
+                import fitz as _fitz
+
+                clip_rect = _fitz.Rect(*clip)
+                clip_text = re.sub(r"\s+", "", page.get_text("text", clip=clip_rect) or "")
+            except Exception:
+                continue
+            ruled_chars = sum(self._matrix_chars(e["matrix"]) for e in overlapping)
+            ruled_rows = sum(len(e["matrix"]) for e in overlapping)
+            if len(clip_text) < 80 or ruled_chars >= len(clip_text) * 0.55:
+                continue
+            tight_y0 = min(float(e["rect"][1]) for e in overlapping)
+            lore_clip = (
+                clip[0],
+                max(clip[1], tight_y0 - 2.0),
+                clip[2],
+                clip[3],
+            )
+            candidates = extract_lineless_tables(
+                file_path, page_no, recognizer, lore_clip
+            )
+            if not candidates:
+                continue
+            best_matrix = max(candidates, key=self._matrix_chars)
+            if (
+                self._matrix_chars(best_matrix) > ruled_chars * 1.4
+                and len(best_matrix) > ruled_rows
+            ):
+                for entry in overlapping:
+                    found.remove(entry)
+                found.append({"rect": lore_clip, "matrix": best_matrix, "method": "local-model"})
+
+        # 若前面常规区域未能覆盖 Docling 检出的 TableItem 框（如 PPT 无框线表），
+        # 直接拿精确的 TableItem bbox 作为裁剪区补跑一次 LORE。
+        for hint in hint_regions or []:
+            if any(_rect_overlap(hint, entry["rect"]) > 0 for entry in found):
                 continue
             for matrix in extract_lineless_tables(
-                file_path, page_no, recognizer, clip
+                file_path, page_no, recognizer, hint
             ):
-                found.append({"rect": clip, "matrix": matrix, "method": "local-model"})
+                found.append({"rect": hint, "matrix": matrix, "method": "local-model"})
+
         if not found:
             return []
 
@@ -520,6 +672,20 @@ class ParseRouter:
             drop = [rect]
             if caption:
                 drop.append(caption[:4])
+                # 同步清理紧贴表体上方的双语/网页重复同号表题（如 "表1 …" 重复两遍
+                # 或 "表5 …" + "Table 5 …" 并存），避免表题以散块残留在正文里。
+                cap_num = caption_number(caption[4])
+                if cap_num:
+                    for other in captions:
+                        if other is caption:
+                            continue
+                        if caption_number(other[4]) != cap_num:
+                            continue
+                        gap = rect[1] - other[3]
+                        if -15.0 <= gap <= 95.0 and _rect_overlap(
+                            (other[0], rect[1], other[2], rect[3]), rect
+                        ) > 0:
+                            drop.append(other[:4])
             if footnote:
                 drop.append(footnote[:4])
             entry["drop"] = drop
@@ -547,9 +713,9 @@ class ParseRouter:
         """Swap table-region text fragments for their matrix blocks in place.
 
         Reading order is preserved by construction: a table block takes the
-        position of the first fragment inside its region, so column-major
-        and content-stream orders are untouched (sorting by y would scramble
-        two-column pages).
+        position of the first fragment inside its region; if no existing
+        block overlapped (e.g. image-only table), it is inserted by y0
+        coordinate instead of appended to the end of the page.
         """
         by_page: dict[int, list[ParseBlock]] = {}
         page_order: list[int] = []
@@ -577,7 +743,14 @@ class ParseRouter:
                 # 其余碎片块（同表的后续文本行）直接丢弃。
             for index, entry in enumerate(tables):
                 if not inserted[index]:
-                    kept.append(entry["block"])
+                    table_y0 = float(entry["rect"][1])
+                    pos = len(kept)
+                    for i, blk in enumerate(kept):
+                        bb = (blk.metadata or {}).get("bbox")
+                        if bb and len(bb) >= 4 and float(bb[1]) > table_y0:
+                            pos = i
+                            break
+                    kept.insert(pos, entry["block"])
             by_page[page_no] = kept
             if page_no not in page_order:
                 page_order.append(page_no)
@@ -700,6 +873,7 @@ class ParseRouter:
                 source_page_count=metadata.get("source_page_count"),
                 processed_page_count=metadata.get("processed_page_count"),
                 failed_pages=metadata.get("failed_pages"),
+                image_heavy_pages=metadata.get("image_heavy_pages"),
             )
             logger.info(
                 "docling retry pages=%s recovered=%s ocr=%s file=%s",
@@ -721,6 +895,7 @@ class ParseRouter:
             return DocxEngine(file_path, mime_type)
         if suffix == ".pdf":
             probe = self._probe_text_layer(file_path)
+            self._last_probe = probe
             # Text-layer PDFs take the PyMuPDF fast path (seconds, no layout
             # model); the quality gate still guards its output.
             if probe["is_text_layer"] and self.settings.parser_pdf_text_first:
@@ -786,6 +961,7 @@ class ParseRouter:
             "chars_per_page": 0.0,
             "low_text_pages": [],
             "table_like_pages": [],
+            "image_heavy_pages": [],
             "is_text_layer": False,
             "is_scanned": False,
         }
@@ -799,6 +975,7 @@ class ParseRouter:
                 total_chars = 0
                 low_text_pages: list[int] = []
                 table_like_pages: list[int] = []
+                image_heavy_pages: list[int] = []
                 detect_tables = self.settings.parser_table_page_detection
                 min_drawings = self.settings.parser_table_page_min_drawings
                 for index in range(page_count):
@@ -807,6 +984,8 @@ class ParseRouter:
                     total_chars += char_count
                     if char_count < 20:
                         low_text_pages.append(index + 1)
+                    if char_count < 260 and len(page.get_images(full=True)) >= 2:
+                        image_heavy_pages.append(index + 1)
                     if detect_tables:
                         table_like = len(page.get_drawings()) >= min_drawings
                         if not table_like:
@@ -829,6 +1008,7 @@ class ParseRouter:
                     "chars_per_page": round(chars_per_page, 1),
                     "low_text_pages": low_text_pages,
                     "table_like_pages": table_like_pages,
+                    "image_heavy_pages": image_heavy_pages,
                     "is_text_layer": (
                         chars_per_page >= self.settings.parser_text_layer_min_chars_per_page
                         and low_ratio <= self.settings.parser_text_layer_max_low_pages_ratio

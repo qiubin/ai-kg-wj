@@ -10,7 +10,8 @@ from app.parsing.base import normalize_noise  # noqa: F401  (re-exported for cal
 # v5: 跑马页眉按「忽略页码/空白」的指纹去重（此前每页页码不同导致去重失效）。
 # v6: 表格切片带上表名（[TABLE] 表1 推荐类别）与表注。
 # v7: 表格行改用制表符分列（单元格里的半角逗号不再让列右移）。
-CHUNKER_VERSION = 7
+# v8: 长英文跑马页眉去重、写作组/专家组名单截断、网页打印噪音过滤、幂等数字归一。
+CHUNKER_VERSION = 8
 
 
 @dataclass
@@ -69,7 +70,22 @@ _REF_HEADING_RE = re.compile(
 # extraction value. "国家卫生健康委员会" style body mentions never match.
 _COMMITTEE_HEADING_RE = re.compile(
     r"^(?:中国[^，。；;]{0,30}?)?(?:修订|编写|制定|撰)?委员会(?:名单|成员)?$|"
-    r"^(?:编写|修订|制定)人员名单$"
+    r"^(?:编写|修订|制定)人员名单$|"
+    r"^(?:写作组|专家组|共识专家组|编写组|核心专家组|起草组|学术委员会)(?:成员)?$|"
+    r"^(?:本共识)?(?:执笔专家|主要起草人|专家委员会|审稿专家)$|"
+    r"^利益冲突"
+)
+# High-density author/affiliation roster lines at the tail of Chinese guidelines
+# ("何松清（中国人民解放军东部战区总医院），洪梅（南京医科大学第二附属医院）…").
+_AFFILIATION_ITEM_RE = re.compile(
+    r"[\u4e00-\u9fff]{2,4}\s*[（(][^）)]{2,32}(?:医院|医学中心|医学院|大学|研究所)[）)]"
+)
+_ROSTER_PREFIX_RE = re.compile(
+    r"^(?:写作组成员|专家组成员|共识专家组|本共识执笔专家|执笔专家|审稿专家|编写组成员|指导专家|通讯作者)"
+)
+_WEB_UI_NOISE_RE = re.compile(
+    r"^(?:点击查看表格|点击查看大图|查看原图)$|"
+    r"^发表者[：:].{0,120}(?:人已访问|访问人次)"
 )
 # Journal running heads ("中国循环杂志 2024 年 10 月 第 39 卷 第 10 期").
 _JOURNAL_HEADER_RE = re.compile(
@@ -88,6 +104,9 @@ _JOURNAL_HEADER_RE = re.compile(
 _PAGE_NUMBER_RE = re.compile(r"^[-—·•]?\s*\d{1,4}\s*[-—·•]?$")
 # Blocks at most this long can be a running header/footer.
 _MAX_RUNNING_LEN = 40
+# Longer English/bilingual journal banners (e.g. 115-char EHJ slide header)
+# still qualify when repeated verbatim across >=50% of pages (>=3 pages).
+_MAX_LONG_RUNNING_LEN = 180
 
 
 def _running_head_key(text: str) -> str:
@@ -234,7 +253,7 @@ class ChunkService:
 
     @staticmethod
     def _is_decorative_block(text: str) -> bool:
-        """True for single-line journal running heads and bare page numbers.
+        """True for single-line journal running heads, bare page numbers and web-print UI text.
 
         Multi-line blocks are never decorative, so body paragraphs that
         mention years/journals pass through untouched.
@@ -242,9 +261,24 @@ class ChunkService:
         stripped = text.strip()
         if "\n" in stripped:
             return False
-        return bool(_PAGE_NUMBER_RE.match(stripped)) or bool(
-            _JOURNAL_HEADER_RE.match(stripped)
+        return (
+            bool(_PAGE_NUMBER_RE.match(stripped))
+            or bool(_JOURNAL_HEADER_RE.match(stripped))
+            or bool(_WEB_UI_NOISE_RE.match(stripped))
         )
+
+    @staticmethod
+    def _is_roster_block(text: str) -> bool:
+        """True for tail-of-document author/expert hospital rosters with no heading."""
+        stripped = (text or "").strip()
+        if not stripped:
+            return False
+        hits = len(_AFFILIATION_ITEM_RE.findall(stripped))
+        if hits >= 4:
+            return True
+        if _ROSTER_PREFIX_RE.match(stripped) and hits >= 2:
+            return True
+        return False
 
     @staticmethod
     def _is_reference_heading(text: str) -> bool:
@@ -554,7 +588,12 @@ class ChunkService:
                 append_text(text, page_no, block_id)
                 continue
 
-            # text / list: an inline numbering header ("1.3.5 过量饮酒") that
+            # text / list: skip tail-of-document author/expert affiliation rosters
+            # that appear without a standalone committee heading.
+            if (page_no or 0) > ref_threshold_page and self._is_roster_block(text):
+                flush()
+                continue
+            # an inline numbering header ("1.3.5 过量饮酒") that
             # the layout model missed still re-anchors the section.
             if apply_inline_heading(text, page_no, block_id):
                 continue
@@ -572,17 +611,24 @@ class ChunkService:
         }
         if len(pages) < 3:
             return blocks
-        seen: dict[str, set[int]] = {}
+        seen_short: dict[str, set[int]] = {}
+        seen_long: dict[str, set[int]] = {}
         for block in blocks:
             if block.get("type") not in ("text", "list"):
                 continue
             text = block.get("text") or ""
-            if 0 < len(text) <= _MAX_RUNNING_LEN:
-                seen.setdefault(_running_head_key(text), set()).add(
-                    int(block.get("page_no") or block.get("page") or 0)
-                )
+            length = len(text)
+            page_no = int(block.get("page_no") or block.get("page") or 0)
+            if 0 < length <= _MAX_RUNNING_LEN:
+                seen_short.setdefault(_running_head_key(text), set()).add(page_no)
+            elif _MAX_RUNNING_LEN < length <= _MAX_LONG_RUNNING_LEN:
+                seen_long.setdefault(_running_head_key(text), set()).add(page_no)
         repeating = {
-            key for key, page_set in seen.items() if len(page_set) > 0.4 * len(pages)
+            key for key, page_set in seen_short.items() if len(page_set) > 0.4 * len(pages)
+        } | {
+            key
+            for key, page_set in seen_long.items()
+            if len(page_set) >= 3 and len(page_set) >= 0.5 * len(pages)
         }
         if not repeating:
             return blocks

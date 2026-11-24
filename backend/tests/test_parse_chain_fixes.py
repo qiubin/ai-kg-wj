@@ -307,5 +307,138 @@ class ParseLeftoverFixTest(unittest.TestCase):
         # 只增量恢复未被 ruled 覆盖的区域。
         self.assertEqual(calls, [borderless_rect])
 
+    def test_normalize_noise_idempotent_on_number_ranges(self):
+        from app.parsing.base import normalize_noise
+
+        for raw, expected in [
+            ("4-8          8-12    8-12", "4-8 8-12 8-12"),
+            ("0.5-1  5-10  5-14", "0.5-1 5-10 5-14"),
+            ("31.0\n31.0~33.9\n34.0~36.9", "31.0\n31.0~33.9\n34.0~36.9"),
+            ("2 0 2 4 年", "2024 年"),
+            ("3. 1 基本原则", "3.1 基本原则"),
+            ("每年有超过8\n0多万人", "每年有超过80多万人"),
+        ]:
+            once = normalize_noise(raw)
+            twice = normalize_noise(once)
+            self.assertEqual(once, expected)
+            self.assertEqual(twice, expected, f"not idempotent on {raw!r}")
+
+    def test_merge_paragraphs_updates_union_bbox(self):
+        from app.parsing.base import BLOCK_TEXT, ParseBlock
+        from app.parsing.fitz_engine import FitzEngine
+
+        b1 = ParseBlock(
+            type=BLOCK_TEXT, text="前半句内容没有结束", page_no=1, order=1,
+            metadata={"bbox": [80.0, 100.0, 300.0, 112.0]},
+        )
+        b2 = ParseBlock(
+            type=BLOCK_TEXT, text="后半句紧跟其后。", page_no=1, order=2,
+            metadata={"bbox": [80.0, 118.0, 420.0, 130.0]},
+        )
+        merged = FitzEngine._merge_paragraphs([b1, b2])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].metadata["bbox"], [80.0, 100.0, 420.0, 130.0])
+
+    def test_infer_heading_level_hierarchy(self):
+        from app.parsing.base import infer_heading_level
+
+        self.assertEqual(infer_heading_level("一、初始诊断"), 1)
+        self.assertEqual(infer_heading_level("（一）直接PCI适应证"), 2)
+        self.assertEqual(infer_heading_level("1．症状和病史："), 3)
+        self.assertEqual(infer_heading_level("3.1 基本原则"), 2)
+        self.assertEqual(infer_heading_level("1.3.5 过量饮酒"), 3)
+        self.assertEqual(infer_heading_level("4 溶栓治疗"), 1)
+
+    def test_docling_skips_table_descendant_text_items(self):
+        from app.parsing.base import BLOCK_TABLE, BLOCK_TEXT
+        from app.parsing.docling_engine import DoclingEngine
+
+        class FakeList:
+            pass
+
+        class FakeHeader:
+            pass
+
+        class FakeTable:
+            prov = []
+
+        class FakeText:
+            prov = []
+            def __init__(self, text):
+                self.text = text
+
+        class FakeDoc:
+            pages = {}
+            def iterate_items(self):
+                return [
+                    (FakeText("表前正文"), 1),
+                    (FakeTable(), 1),
+                    (FakeText("单元格重复1"), 2),
+                    (FakeText("单元格重复2"), 3),
+                    (FakeText("表后正文"), 1),
+                ]
+
+        eng = DoclingEngine(Path("dummy.pdf"))
+        eng._table_to_matrix = lambda _item: [["列1", "列2"], ["值1", "值2"]]
+        with mock.patch.object(
+            DoclingEngine, "_doc_types", return_value=(FakeList, FakeHeader, FakeTable, FakeText)
+        ):
+            blocks, _ = eng._blocks_from_document(FakeDoc(), 0, 0, "")
+        self.assertEqual([b.type for b in blocks], [BLOCK_TEXT, BLOCK_TABLE, BLOCK_TEXT])
+        self.assertEqual([b.text for b in blocks if b.type == BLOCK_TEXT], ["表前正文", "表后正文"])
+
+    def test_long_running_header_and_roster_filtered(self):
+        from app.services.chunk_service import ChunkService
+
+        svc = ChunkService(Settings(chunk_size=900, chunk_overlap=100))
+        banner = (
+            "Fifth Universal Definition of Myocardial Infarction "
+            "(European Heart Journal; 2026 – doi: 10.1093/eurheartj/ehag101)"
+        )
+        bodies = [
+            "急性ST段抬高型心肌梗死的初始诊断基于持续性缺血胸痛与心电图改变。",
+            "院前及院内急救应尽量缩短心肌缺血总时间，尽快开通梗死相关动脉。",
+            "发病12小时内且预计120分钟内能完成直接PCI的患者应首选直接PCI。",
+            "溶栓治疗后60至90分钟应评估再通指标，包括ST段回落及胸痛缓解。",
+            "急性期抗血小板治疗推荐阿司匹林联合替格瑞洛或氯吡格雷双联方案。",
+            "出院后应长期开展心脏康复、戒烟及血压血脂血糖等二级预防管理。",
+        ]
+        blocks = []
+        idx = 1
+        for p, body in enumerate(bodies, start=1):
+            blocks.append({"id": f"b{idx}", "type": "text", "page_no": p, "text": banner})
+            idx += 1
+            blocks.append({"id": f"b{idx}", "type": "text", "page_no": p, "text": body})
+            idx += 1
+        blocks.append({
+            "id": f"b{idx}",
+            "type": "text",
+            "page_no": 6,
+            "text": "指导专家：马根山（东南大学附属中大医院），徐标（南京大学医学院附属鼓楼医院），孔祥清（南京医科大学第一附属医院）",
+        })
+        idx += 1
+        blocks.append({"id": f"b{idx}", "type": "heading", "page_no": 6, "text": "写作组成员"})
+        idx += 1
+        blocks.append({"id": f"b{idx}", "type": "text", "page_no": 6, "text": "陈纪言（广东省人民医院），高炜（北京大学第三医院）"})
+
+        chunks = svc.build_chunks({"blocks": blocks, "metadata": {}}, doc_title="测试指南")
+        joined = "\n".join(c.content for c in chunks)
+        self.assertNotIn("European Heart Journal", joined)
+        self.assertNotIn("马根山", joined)
+        self.assertNotIn("陈纪言", joined)
+        self.assertIn("急性ST段抬高型心肌梗死的初始诊断", joined)
+
+    def test_splice_table_blocks_inserts_unmatched_by_y0(self):
+        from app.parsing.base import BLOCK_TABLE, BLOCK_TEXT, ParseBlock
+        from app.parsing.router import ParseRouter
+
+        top = ParseBlock(type=BLOCK_TEXT, text="表前段落", page_no=1, order=1, metadata={"bbox": [80, 50, 500, 90]})
+        bot = ParseBlock(type=BLOCK_TEXT, text="表后段落", page_no=1, order=2, metadata={"bbox": [80, 300, 500, 340]})
+        tbl = ParseBlock(type=BLOCK_TABLE, text="表1", page_no=1, order=0, table=[["a", "b"], ["1", "2"]])
+        entry = {"rect": (80.0, 150.0, 500.0, 240.0), "drop": [(80.0, 150.0, 500.0, 240.0)], "block": tbl}
+        spliced = ParseRouter._splice_table_blocks([top, bot], {1: [entry]})
+        self.assertEqual([b.text for b in spliced], ["表前段落", "表1", "表后段落"])
+
+
 if __name__ == "__main__":
     unittest.main()

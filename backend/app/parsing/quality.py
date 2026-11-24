@@ -29,6 +29,7 @@ def assess_quality(
     processed_page_count: int | None = None,
     failed_pages: list[int] | None = None,
     dropped_pages: list[int] | None = None,
+    image_heavy_pages: list[int] | None = None,
 ) -> dict[str, Any]:
     """Compute quality metrics for a parsed document.
 
@@ -65,7 +66,27 @@ def assess_quality(
     )
 
     table_count = sum(1 for b in blocks if b.type == BLOCK_TABLE)
+    flat_table_count = sum(
+        1
+        for b in blocks
+        if b.type == BLOCK_TABLE
+        and b.table
+        and len(b.table) == 1
+        and len(b.table[0]) == 1
+    )
     heading_count = sum(1 for b in blocks if b.type == BLOCK_HEADING)
+
+    # 长文本块重复率（检测局部回补未替换原页等结构性重复异常）。
+    long_keys: list[str] = []
+    for b in blocks:
+        if b.type == BLOCK_TABLE:
+            continue
+        compact = re.sub(r"\s+", "", b.text or "")
+        if len(compact) >= 40:
+            long_keys.append(compact[:80])
+    duplicate_blocks = len(long_keys) - len(set(long_keys))
+    duplicate_block_ratio = round(duplicate_blocks / max(len(long_keys), 1), 4) if long_keys else 0.0
+    img_pages = sorted({int(p) for p in (image_heavy_pages or [])})
 
     # 有意丢弃页（降级路径）计入有效覆盖：coverage_ratio 保持诚实，
     # effective_coverage_ratio = 覆盖 + 丢弃，用于一票否决豁免与奖励项。
@@ -93,6 +114,11 @@ def assess_quality(
     # 绕过质量闸。乱码惩罚权重提升到 0.3（0.1 → 0.3）。
     if garbled_ratio > 0.02:
         score = round(max(score - 0.3, 0.0), 2)
+    # 退化 1×1 表格或明显重复页时温和扣分，避免坏产物依然拿满分 1.0。
+    if table_count > 0 and flat_table_count / table_count >= 0.5:
+        score = round(max(score - 0.15, 0.0), 2)
+    if duplicate_block_ratio >= 0.2:
+        score = round(max(score - 0.15, 0.0), 2)
     score = round(min(score, 1.0), 2)
     # 回归：is_garbled 此前全仓零调用（死代码）；明确乱码直接判低质，
     # 触发 router 的 OCR 重试 / 硬失败路径。
@@ -110,6 +136,9 @@ def assess_quality(
         "block_count": len(blocks),
         "text_block_count": sum(1 for b in blocks if b.type != BLOCK_TABLE),
         "table_count": table_count,
+        "flat_table_count": flat_table_count,
+        "duplicate_block_ratio": duplicate_block_ratio,
+        "image_heavy_pages": img_pages,
         "char_count": char_count,
         "has_text": visible > 0,
         "has_tables": table_count > 0,
