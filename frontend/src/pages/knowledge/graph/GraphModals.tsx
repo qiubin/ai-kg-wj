@@ -1,9 +1,10 @@
 import { CloudUploadOutlined, NodeIndexOutlined } from '@ant-design/icons';
 import { Alert, Button, Form, Input, Modal, Select, Space, Typography } from 'antd';
 import type { FormInstance } from 'antd';
+import { useEffect } from 'react';
 import type { GraphSyncResult } from '../../../api/knowledge';
 import type { RelationPropertyDefinition } from '../../../utils/graphRelationProperties';
-import { RelationPropertyFields, type GraphRelationDefinition, type MergeNodeRow } from './constants';
+import { RelationPropertyFields, relationPropertyValues, type GraphRelationDefinition, type MergeNodeRow } from './constants';
 
 export function NewRelationPropertiesModal({
   newRelPropertiesOpen,
@@ -22,7 +23,8 @@ export function NewRelationPropertiesModal({
     <Modal
       title="关系属性"
       open={newRelPropertiesOpen}
-      forceRender
+      zIndex={1200}
+      destroyOnClose
       onCancel={() => setNewRelPropertiesOpen(false)}
       onOk={() => {
         newRelForm.setFieldValue('properties', newRelPropertiesForm.getFieldValue('properties') || {});
@@ -46,24 +48,64 @@ export function EditRelationModal({
   editRelForm,
   savingRelationship,
 }: {
-  editingRelation: { id: string; properties?: Record<string, unknown> } | undefined;
+  editingRelation: {
+    id: string;
+    start_node_name?: string;
+    end_node_name?: string;
+    relation_name?: string;
+    relation_type?: string;
+    properties?: Record<string, unknown>;
+  } | undefined;
   editingRelationFields: RelationPropertyDefinition[];
   setEditingRelId: (id: string | null) => void;
   handleUpdateRelationship: (relation: { id: string; properties?: Record<string, unknown> }, fields: RelationPropertyDefinition[]) => void;
   editRelForm: FormInstance;
   savingRelationship: boolean;
 }) {
+  const editingId = editingRelation?.id;
+  useEffect(() => {
+    if (!editingRelation) return;
+    editRelForm.resetFields();
+    editRelForm.setFieldsValue({
+      relation_name: editingRelation.relation_name || editingRelation.relation_type || '',
+      properties: relationPropertyValues(editingRelationFields, editingRelation.properties),
+    });
+    // 仅在切换要编辑的关系 ID 时重填表单，避免父组件重渲染清空用户输入
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingId]);
+
   return (
     <Modal
-      title={editingRelationFields.length ? '关系属性' : '编辑关系'}
+      title="编辑关系与属性"
       open={Boolean(editingRelation)}
-      forceRender
+      zIndex={1200}
+      width={560}
+      destroyOnClose
       onCancel={() => setEditingRelId(null)}
       onOk={() => editingRelation && handleUpdateRelationship(editingRelation, editingRelationFields)}
       confirmLoading={savingRelationship}
       okText="保存"
       cancelText="取消"
     >
+      {editingRelation && (
+        <div
+          style={{
+            marginBottom: 14,
+            padding: '8px 12px',
+            borderRadius: 8,
+            background: '#F8FAFC',
+            border: '1px solid #E2E8F0',
+            fontSize: 13,
+            color: '#334155',
+          }}
+        >
+          <b>{editingRelation.start_node_name || '起点'}</b>
+          <span style={{ color: '#0891B2', margin: '0 6px' }}>
+            — {editingRelation.relation_name || editingRelation.relation_type} →
+          </span>
+          <b>{editingRelation.end_node_name || '终点'}</b>
+        </div>
+      )}
       <Form form={editRelForm} layout="vertical">
         <Form.Item name="relation_name" label="关系名称" rules={[{ required: true, whitespace: true, message: '请输入关系名称' }]}>
           <Input />
@@ -81,6 +123,7 @@ export function SyncResultModal({ bizSyncResult, setBizSyncResult }: {
   return (
     <Modal
       open={!!bizSyncResult}
+      zIndex={1200}
       title={<Space><CloudUploadOutlined style={{ color: '#0E7490' }} />图谱同步结果</Space>}
       footer={<Button onClick={() => setBizSyncResult(null)}>知道了</Button>}
       onCancel={() => setBizSyncResult(null)}
@@ -100,6 +143,23 @@ export function SyncResultModal({ bizSyncResult, setBizSyncResult }: {
                   关系 {bizSyncResult.total_relationships}（新增 {bizSyncResult.inserted_relationships} / 更新 {bizSyncResult.updated_relationships}）｜
                   失败 {bizSyncResult.failed.length}
                 </div>
+                {((bizSyncResult.auto_approved_nodes || 0) > 0 || (bizSyncResult.auto_approved_relationships || 0) > 0) && (
+                  <div style={{ marginTop: 4 }}>
+                    本次自动确认：{bizSyncResult.auto_approved_nodes || 0} 个节点 / {bizSyncResult.auto_approved_relationships || 0} 条关系
+                  </div>
+                )}
+                {bizSyncResult.standards_sync && (
+                  <div style={{ marginTop: 4 }}>
+                    依据标准（KG_STANDARDS）：共 {bizSyncResult.standards_sync.total} 条（新增 {bizSyncResult.standards_sync.inserted} / 更新 {bizSyncResult.standards_sync.updated}
+                    {bizSyncResult.standards_sync.invalidated ? ` / 失效 ${bizSyncResult.standards_sync.invalidated}` : ''}）
+                  </div>
+                )}
+                {bizSyncResult.rules_sync && (
+                  <div style={{ marginTop: 4 }}>
+                    组合规则（KG_RULES）：共 {bizSyncResult.rules_sync.total} 条（新增 {bizSyncResult.rules_sync.inserted} / 更新 {bizSyncResult.rules_sync.updated}
+                    {typeof bizSyncResult.rules_sync.leaves === 'number' ? ` / 叶子 ${bizSyncResult.rules_sync.leaves}` : ''}）
+                  </div>
+                )}
                 {bizSyncResult.term_center_refreshed === true && (
                   <div style={{ marginTop: 4 }}>CDSS 术语中心快照：已自动刷新</div>
                 )}
@@ -120,6 +180,20 @@ export function SyncResultModal({ bizSyncResult, setBizSyncResult }: {
               {bizSyncResult.failed.map((f, i) => (
                 <div key={i} style={{ fontSize: 12, marginBottom: 4 }}>
                   <Typography.Text type="danger">[{f.name || f.id}]</Typography.Text>：{f.reason}
+                </div>
+              ))}
+            </div>
+          )}
+          {((bizSyncResult.standards_sync?.failed?.length || 0) > 0 || (bizSyncResult.rules_sync?.failed?.length || 0) > 0) && (
+            <div style={{ marginTop: 10, maxHeight: 160, overflowY: 'auto' }}>
+              {(bizSyncResult.standards_sync?.failed || []).map((f, i) => (
+                <div key={`std-${i}`} style={{ fontSize: 12, marginBottom: 4 }}>
+                  <Typography.Text type="danger">[依据标准 {f.item || f.id || ''}]</Typography.Text>：{f.reason}
+                </div>
+              ))}
+              {(bizSyncResult.rules_sync?.failed || []).map((f, i) => (
+                <div key={`rule-${i}`} style={{ fontSize: 12, marginBottom: 4 }}>
+                  <Typography.Text type="danger">[组合规则 {f.disease || f.id || ''}]</Typography.Text>：{f.reason}
                 </div>
               ))}
             </div>

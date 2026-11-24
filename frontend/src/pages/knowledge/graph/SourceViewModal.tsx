@@ -66,6 +66,7 @@ export function SourceViewModal({ sourceView, setSourceView }: {
   return (
     <Modal
       open={sourceView.open}
+      zIndex={1250}
       onCancel={() => setSourceView(prev => ({ ...prev, open: false }))}
       footer={null}
       width={720}

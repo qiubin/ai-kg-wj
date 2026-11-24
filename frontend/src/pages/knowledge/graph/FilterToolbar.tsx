@@ -25,7 +25,10 @@ export function FilterToolbar({
   extraRight?: React.ReactNode;
 }) {
   const hasFilter = Boolean(
-    filters.status !== 'all' || filters.nodeType || filters.docId || filters.keyword.trim(),
+    filters.status !== DEFAULT_FILTERS.status
+    || filters.nodeType !== DEFAULT_FILTERS.nodeType
+    || filters.docId
+    || filters.keyword.trim(),
   );
 
   return (
@@ -37,9 +40,9 @@ export function FilterToolbar({
           onChange={(val) => onChange({ ...filters, status: val })}
           options={[
             { value: 'all', label: `全部状态 (${counts.all})` },
-            { value: 'pending', label: `待处理 (${counts.pending})` },
-            { value: 'unsynced', label: `未同步 (${counts.unsynced})` },
+            { value: 'unsynced', label: `待同步 (${counts.unsynced})` },
             { value: 'synced', label: `已同步 (${counts.synced})` },
+            { value: 'pending', label: `有问题 (${counts.pending})` },
           ]}
         />
         <Select

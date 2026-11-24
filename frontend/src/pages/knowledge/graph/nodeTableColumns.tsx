@@ -4,7 +4,9 @@ import type { ColumnsType } from 'antd/es/table';
 import type { DocumentItem } from '../../../types';
 import {
   DEFAULT_LABEL_MAP,
+  extractIssueTags,
   GRAPH_QUALITY_FLAG_LABELS,
+  parseQualityFlags,
   scoreDetail,
   storedScore,
   type MergeNodeRow,
@@ -29,17 +31,6 @@ export type NodeTableRow = MergeNodeRow & {
   created_at?: string;
 };
 
-function parseFlags(raw?: string[] | string): string[] {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw.map(String);
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return [];
-  }
-}
-
 const AI_VERDICT_LABEL: Record<string, string> = {
   approve: 'AI 建议通过',
   reject: 'AI 建议拒绝',
@@ -53,61 +44,43 @@ export function buildNodeTableColumns({
   openSourceView,
   openNodeDrawer,
   openResolveExamBasis,
-  approveNode,
   executeSync,
   handleDeleteNode,
 }: {
   labelToNameMap: Record<string, string>;
   docMap: Record<string, DocumentItem>;
-  relationsByNodeId: Record<string, { id: string }[]>;
+  relationsByNodeId: Record<string, { id: string; status?: string; quality_flags?: unknown }[]>;
   openSourceView: (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => void;
   openNodeDrawer: (row: NodeTableRow) => void;
   openResolveExamBasis: (row: NodeTableRow) => void;
-  approveNode: (row: NodeTableRow) => void;
   executeSync: (nodeIds?: string[]) => void;
   handleDeleteNode: (node: NodeTableRow) => void;
 }): ColumnsType<NodeTableRow> {
   return [
     {
       title: '状态',
-      width: 98,
+      width: 96,
       render: (_, r) => {
-        if (r.status === 'pending') {
-          const flags = parseFlags(r.quality_flags);
-          const reasons = flags.map((f) => GRAPH_QUALITY_FLAG_LABELS[f] || f);
-          const aiNote = r.ai_verdict
-            ? `${AI_VERDICT_LABEL[r.ai_verdict] || r.ai_verdict}${r.ai_reason ? `：${r.ai_reason}` : ''}`
-            : '';
+        const aiNote = r.ai_verdict
+          ? `${AI_VERDICT_LABEL[r.ai_verdict] || r.ai_verdict}${r.ai_reason ? `：${r.ai_reason}` : ''}`
+          : '';
+        if (r.is_synced) {
           return (
-            <Tooltip
-              title={
-                <div style={{ fontSize: 12, lineHeight: 1.6 }}>
-                  <div style={{ fontWeight: 600 }}>待处理（暂不参与同步）</div>
-                  {reasons.length > 0 && <div>拦截原因：{reasons.join('；')}</div>}
-                  {aiNote && <div style={{ marginTop: 4 }}>{aiNote}</div>}
-                </div>
-              }
-            >
-              <span className="tpl-meta-item" style={{ color: '#b45309', fontSize: 13 }}>
-                <span className="tpl-dot tpl-dot-warn" />
-                <span>待处理</span>
+            <Tooltip title={aiNote || '已同步到 CDSS 业务库'}>
+              <span className="tpl-meta-item" style={{ color: '#0e7490', fontSize: 13 }}>
+                <span className="tpl-dot tpl-dot-ok" />
+                <span>已同步</span>
               </span>
             </Tooltip>
           );
         }
-        if (r.is_synced) {
-          return (
-            <span className="tpl-meta-item" style={{ color: '#0e7490', fontSize: 13 }}>
-              <span className="tpl-dot tpl-dot-ok" />
-              <span>已同步</span>
-            </span>
-          );
-        }
         return (
-          <span className="tpl-meta-item" style={{ color: '#64748b', fontSize: 13 }}>
-            <span className="tpl-dot tpl-dot-muted" />
-            <span>未同步</span>
-          </span>
+          <Tooltip title={aiNote || '尚未同步到 CDSS，点「同步」可直接确认并推送'}>
+            <span className="tpl-meta-item" style={{ color: '#64748b', fontSize: 13 }}>
+              <span className="tpl-dot tpl-dot-muted" />
+              <span>待同步</span>
+            </span>
+          </Tooltip>
         );
       },
     },
@@ -117,16 +90,13 @@ export function buildNodeTableColumns({
       ellipsis: true,
       render: (v: string, r) => {
         const conflictCount = Object.keys(r.conflicts || {}).length;
-        const flags = parseFlags(r.quality_flags);
-        const noBasisCode = r.status === 'pending' && flags.includes('basis_no_dict_code');
         return (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
             <Typography.Text strong style={{ fontSize: 13.5, color: '#0f172a' }} ellipsis={{ tooltip: v }}>
               {v}
             </Typography.Text>
-            {noBasisCode && <span className="tpl-pill tpl-pill-warn">缺字典码</span>}
             {conflictCount > 0 && (
-              <Tooltip title={`多篇文档存在 ${conflictCount} 项属性差异，点「详情」可对比选用`}>
+              <Tooltip title={`多篇文档存在 ${conflictCount} 项属性差异，点「审核」可对比选用`}>
                 <span className="tpl-pill tpl-pill-gold">差异 {conflictCount}</span>
               </Tooltip>
             )}
@@ -182,7 +152,7 @@ export function buildNodeTableColumns({
       render: (_, r) => {
         const score = storedScore(r);
         const detail = scoreDetail(r);
-        const flags = parseFlags(r.quality_flags);
+        const flags = parseQualityFlags(r.quality_flags);
         const flagText = flags.map((f) => GRAPH_QUALITY_FLAG_LABELS[f] || f).join('；');
         const dotClass = score >= 60 ? 'tpl-dot-ok' : score >= 30 ? 'tpl-dot-warn' : 'tpl-dot-err';
 
@@ -258,14 +228,30 @@ export function buildNodeTableColumns({
     },
     {
       title: '关系',
-      width: 66,
+      width: 112,
       align: 'right' as const,
       render: (_, row) => {
-        const count = new Set((relationsByNodeId[row.id] ?? []).map((rel) => rel.id)).size;
+        const relList = relationsByNodeId[row.id] ?? [];
+        const uniqueMap = new Map<string, { id: string; status?: string; quality_flags?: unknown }>();
+        relList.forEach((rel) => { if (rel?.id) uniqueMap.set(rel.id, rel); });
+        const uniqueRels = [...uniqueMap.values()];
+        const count = uniqueRels.length;
+        const issueCount = uniqueRels.filter(
+          (rel) => rel.status === 'pending' || extractIssueTags(rel.quality_flags).length > 0,
+        ).length;
         return (
-          <span style={{ fontVariantNumeric: 'tabular-nums', color: count > 0 ? '#334155' : '#94a3b8', fontSize: 13 }}>
-            {count}
-          </span>
+          <Space size={4}>
+            <span style={{ fontVariantNumeric: 'tabular-nums', color: count > 0 ? '#334155' : '#94a3b8', fontSize: 13 }}>
+              {count}
+            </span>
+            {issueCount > 0 && (
+              <Tooltip title={`含 ${issueCount} 条标记问题的关系，点「审核」可置顶筛选查看`}>
+                <span className="tpl-pill tpl-pill-warn" style={{ fontSize: 11, padding: '0 6px' }}>
+                  {issueCount}问题
+                </span>
+              </Tooltip>
+            )}
+          </Space>
         );
       },
     },
@@ -310,42 +296,29 @@ export function buildNodeTableColumns({
     },
     {
       title: '操作',
-      width: 205,
+      width: 215,
       align: 'right' as const,
       render: (_, row) => {
-        const isPending = row.status === 'pending';
-        const canResolveBasis = isPending && row.label === 'ExamBasis' && !row.dict_term_code;
+        const canResolveBasis = row.label === 'ExamBasis' && !row.dict_term_code;
         return (
           <Space size={2}>
             <Button type="link" size="small" onClick={() => openNodeDrawer(row)}>
-              详情
+              审核
             </Button>
             {canResolveBasis && (
               <Button type="link" size="small" onClick={() => openResolveExamBasis(row)}>
                 补字典
               </Button>
             )}
-            {isPending ? (
-              <Popconfirm
-                title={`放行节点「${row.name}」？`}
-                description="放行后状态变为可同步；如属检验依据请确认已补充标准编码"
-                okText="放行"
-                cancelText="取消"
-                onConfirm={() => approveNode(row)}
-              >
-                <Button type="link" size="small">放行</Button>
-              </Popconfirm>
-            ) : (
-              <Popconfirm
-                title={`同步节点「${row.name}」到 CDSS？`}
-                description="将同步该节点及其关联关系写入业务库（zycdss.neo4j_node / neo4j_relationship）"
-                okText="同步"
-                cancelText="取消"
-                onConfirm={() => executeSync([row.id])}
-              >
-                <Button type="link" size="small">同步</Button>
-              </Popconfirm>
-            )}
+            <Popconfirm
+              title={`同步「${row.name}」到 CDSS？`}
+              description="将直接确认并同步该节点、关联关系，以及对应病种的依据标准与组合规则"
+              okText="同步"
+              cancelText="取消"
+              onConfirm={() => executeSync([row.id])}
+            >
+              <Button type="link" size="small">同步</Button>
+            </Popconfirm>
             <Popconfirm
               title={`删除节点「${row.name}」？`}
               description="将同时清理关联关系与向量索引"

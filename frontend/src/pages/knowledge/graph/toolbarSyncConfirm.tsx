@@ -3,10 +3,15 @@ import { Alert, Modal, Space, message } from 'antd';
 
 interface SyncCandidate {
   id: string;
+  label?: string;
+  dict_term_code?: string;
   status?: string;
 }
 
-/** 同步到 CDSS 确认：仅同步已放行（active）节点，自动跳过待处理项并明确提示数量。 */
+const isMissingStrictCode = (n: SyncCandidate) =>
+  n.label === 'Disease' && !String(n.dict_term_code || '').trim();
+
+/** 同步到 CDSS 确认：同步即确认，直接同步范围内节点、关系及对应病种的依据标准与组合规则。 */
 export function toolbarSyncConfirm({
   selectedRowKeys,
   filteredNodes,
@@ -18,70 +23,68 @@ export function toolbarSyncConfirm({
   allNodes: SyncCandidate[];
   executeSync: (nodeIds?: string[]) => void;
 }) {
-  const isActive = (n: SyncCandidate) => n.status !== 'pending';
-  const activeAll = allNodes.filter(isActive);
-
   if (selectedRowKeys.length > 0) {
     const picked = allNodes.filter((n) => selectedRowKeys.includes(n.id));
-    const activePicked = picked.filter(isActive);
-    const pendingSkipped = picked.length - activePicked.length;
-    if (activePicked.length === 0) {
-      message.warning('所选节点均为「待处理」状态，请先编辑补码并放行后再同步到 CDSS');
+    if (picked.length === 0) {
+      message.warning('请先勾选要同步的节点');
       return;
     }
+    const missingCodeCount = picked.filter(isMissingStrictCode).length;
     Modal.confirm({
       title: <Space><CloudUploadOutlined style={{ color: '#0E7490' }} /><span>确认同步已选节点到 CDSS？</span></Space>,
       icon: <ExclamationCircleOutlined style={{ color: '#0E7490' }} />,
       content: (
         <div style={{ marginTop: 8 }}>
-          <p>将同步已选的 <b>{activePicked.length}</b> 个可同步节点及其关联关系写入业务库（<code>zycdss.neo4j_node / neo4j_relationship</code>）。</p>
-          {pendingSkipped > 0 && (
+          <p>
+            将直接确认并同步已选的 <b>{picked.length}</b> 个节点、关联关系，以及对应病种的<b>依据标准与组合规则</b>写入业务库。
+          </p>
+          {missingCodeCount > 0 && (
             <p style={{ color: '#b45309', fontSize: 13 }}>
-              另有 {pendingSkipped} 条「待处理」节点将自动跳过，需先补码并放行。
+              提示：其中 {missingCodeCount} 个疾病节点缺少标准字典码，同步结果里会标出失败明细，其余项照常写入。
             </p>
           )}
         </div>
       ),
-      okText: `确认同步 (${activePicked.length} 项)`,
+      okText: `确认同步 (${picked.length} 项)`,
       cancelText: '取消',
-      onOk: () => executeSync(activePicked.map((x) => x.id)),
+      onOk: () => executeSync(picked.map((x) => x.id)),
     });
     return;
   }
 
-  const activeFiltered = filteredNodes.filter(isActive);
-  const pendingFiltered = filteredNodes.length - activeFiltered.length;
-
   if (filteredNodes.length < allNodes.length) {
-    if (activeFiltered.length === 0) {
-      message.warning('当前筛选结果中没有可同步节点（均为「待处理」状态）');
+    if (filteredNodes.length === 0) {
+      message.warning('当前筛选结果中没有可同步节点');
       return;
     }
+    const missingCodeCount = filteredNodes.filter(isMissingStrictCode).length;
     Modal.confirm({
       title: <Space><CloudUploadOutlined style={{ color: '#0E7490' }} /><span>确认同步当前筛选节点到 CDSS？</span></Space>,
       icon: <ExclamationCircleOutlined style={{ color: '#0E7490' }} />,
       content: (
         <div style={{ marginTop: 8 }}>
-          <p>将同步当前筛选结果中的 <b>{activeFiltered.length}</b> 个可同步节点及其关联关系写入业务库。</p>
-          {pendingFiltered > 0 && (
+          <p>
+            将直接确认并同步当前筛选结果中的 <b>{filteredNodes.length}</b> 个节点、关联关系，以及对应病种的<b>依据标准与组合规则</b>写入业务库。
+          </p>
+          {missingCodeCount > 0 && (
             <p style={{ color: '#b45309', fontSize: 13 }}>
-              范围内另有 {pendingFiltered} 条「待处理」节点暂不参与同步。
+              提示：范围内有 {missingCodeCount} 个疾病节点缺少标准字典码，同步结果里会标出失败明细。
             </p>
           )}
         </div>
       ),
-      okText: `确认同步 (${activeFiltered.length} 项)`,
+      okText: `确认同步 (${filteredNodes.length} 项)`,
       cancelText: '取消',
-      onOk: () => executeSync(activeFiltered.map((x) => x.id)),
+      onOk: () => executeSync(filteredNodes.map((x) => x.id)),
     });
     return;
   }
 
-  if (activeAll.length === 0) {
+  if (allNodes.length === 0) {
     message.warning('当前暂无可同步的图谱节点');
     return;
   }
-  const pendingAll = allNodes.length - activeAll.length;
+  const missingCodeAll = allNodes.filter(isMissingStrictCode).length;
   Modal.confirm({
     title: <Space><CloudUploadOutlined style={{ color: '#D97706' }} /><span>确认全量同步到 CDSS？</span></Space>,
     icon: <ExclamationCircleOutlined style={{ color: '#D97706' }} />,
@@ -90,17 +93,17 @@ export function toolbarSyncConfirm({
         <Alert
           type="warning"
           showIcon
-          message={`本次将全量同步 ${activeAll.length} 个已放行节点及关联关系`}
+          message={`本次将全量确认并同步 ${allNodes.length} 个节点、关联关系及全部依据标准与组合规则`}
           description={
-            pendingAll > 0
-              ? `按「标签 + 名称」幂等写入业务库；另有 ${pendingAll} 条「待处理」节点暂不参与同步。`
-              : '按「标签 + 名称」幂等写入与更新业务库（zycdss.neo4j_node / neo4j_relationship）。'
+            missingCodeAll > 0
+              ? `按「标签 + 名称」幂等写入业务库；其中 ${missingCodeAll} 个缺标准字典码的疾病节点会在同步结果中给出失败明细。`
+              : '按「标签 + 名称」幂等写入与更新业务库（neo4j_node / neo4j_relationship / KG_STANDARDS / KG_RULES）。'
           }
           style={{ marginBottom: 8 }}
         />
       </div>
     ),
-    okText: `确认全量同步 (${activeAll.length} 项)`,
+    okText: `确认全量同步 (${allNodes.length} 项)`,
     cancelText: '取消',
     okButtonProps: { danger: true },
     onOk: () => executeSync(),

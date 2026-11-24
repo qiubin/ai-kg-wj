@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import type { KnowledgeTemplate } from '../../../api/knowledge';
 import { readRelationProperties } from '../../../utils/graphRelationProperties';
-import { DEFAULT_LABEL_MAP, type GraphRelationDefinition } from './constants';
+import { COMMON_PROP_LABELS, DEFAULT_LABEL_MAP, type GraphRelationDefinition } from './constants';
 
 // 图谱模板派生数据：关系定义、类别翻译、节点类型选项。
 export function useGraphMeta(templates: KnowledgeTemplate[], allNodes: any[]) {
@@ -23,8 +23,10 @@ export function useGraphMeta(templates: KnowledgeTemplate[], allNodes: any[]) {
   const relationOptionsFor = (source: string, target: string) => {
     const matches = relationDefinitions.filter(relation =>
       relation.code && (!relation.source || relation.source === source) && (!relation.target || relation.target === target));
-    const specificity = (relation: GraphRelationDefinition) => 2 * Number(Boolean(relation.source)) + Number(Boolean(relation.target));
-    matches.sort((a, b) => specificity(b) - specificity(a));
+    // 优先保留端点更精确且携带 rel_properties 属性定义的模板，避免空属性旧模板遮蔽新模板
+    const rank = (relation: GraphRelationDefinition) =>
+      (relation.properties.length > 0 ? 10 : 0) + 2 * Number(Boolean(relation.source)) + Number(Boolean(relation.target));
+    matches.sort((a, b) => rank(b) - rank(a));
     return matches.filter((relation, index) => matches.findIndex(match => match.code === relation.code) === index);
   };
 
@@ -50,6 +52,8 @@ export function useGraphMeta(templates: KnowledgeTemplate[], allNodes: any[]) {
   // Node type options extracted from graph templates + actual data labels
   const nodeTypeOptions = useMemo(() => {
     const typeMap = new Map<string, string>();
+    // 默认筛选项「疾病」置首，确保首屏加载前下拉框直接显示中文「疾病」
+    typeMap.set('Disease', labelToNameMap['Disease'] || '疾病');
     templates.forEach(t => {
       const payload = (t.payload || {}) as any;
       const nodeClasses = payload.node_classes || payload.nodeClasses || [];
@@ -75,5 +79,26 @@ export function useGraphMeta(templates: KnowledgeTemplate[], allNodes: any[]) {
     }));
   }, [templates, allNodes, labelToNameMap]);
 
-  return { relationDefinitions, relationOptionsFor, labelToNameMap, nodeTypeOptions };
+  const propLabelMap = useMemo(() => {
+    const map: Record<string, string> = { ...COMMON_PROP_LABELS };
+    templates.forEach(t => {
+      const payload = (t.payload || {}) as any;
+      const nodeClasses = payload.node_classes || payload.nodeClasses || [];
+      if (Array.isArray(nodeClasses)) {
+        nodeClasses.forEach((nc: any) => {
+          const props = nc?.properties;
+          if (Array.isArray(props)) {
+            props.forEach((prop: any) => {
+              const pkey = String(prop?.code || prop?.id || prop?.key || '').trim();
+              const pname = String(prop?.name || prop?.label || '').trim();
+              if (pkey && pname) map[pkey] = pname;
+            });
+          }
+        });
+      }
+    });
+    return map;
+  }, [templates]);
+
+  return { relationDefinitions, relationOptionsFor, labelToNameMap, nodeTypeOptions, propLabelMap };
 }

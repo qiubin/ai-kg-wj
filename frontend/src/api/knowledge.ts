@@ -130,6 +130,8 @@ export async function extractGraph(payload: {
   graph_template_id?: string;
   /** 知识整包：后端按包默认模板抽取；显式传模板时以模板为准 */
   pack_id?: string;
+  /** 可选目标病种聚焦列表（留空按全文开放式抽取） */
+  focus_diseases?: string[];
 }) {
   const { data } = await api.post('/knowledge/extract', {
     knowledge_type: '9999',
@@ -145,6 +147,7 @@ export interface ExtractJob {
   knowledge_template_id?: string | null;
   graph_template_id?: string | null;
   pack_id?: string | null;
+  focus_diseases?: string[];
   template_schema_hash?: string | null;
   template_status?: 'current' | 'outdated' | 'deleted' | 'unknown';
   template_outdated?: boolean;
@@ -227,7 +230,18 @@ export async function deleteKnowledgeItem(itemId: string) {
   return data;
 }
 
-export async function updateKgNode(nodeId: string, payload: { name?: string; label?: string; code?: string; properties?: Record<string, any>; status?: string }) {
+export async function updateKgNode(
+  nodeId: string,
+  payload: {
+    name?: string;
+    label?: string;
+    code?: string;
+    properties?: Record<string, any>;
+    status?: string;
+    resolved_conflict_keys?: string[];
+    adopted_property_sources?: Record<string, string>;
+  },
+) {
   const { data } = await api.put('/knowledge/kg/nodes/' + nodeId, payload);
   return data;
 }
@@ -275,7 +289,16 @@ export async function createKgRelationship(payload: {
   return data;
 }
 
-export async function updateKgRelationship(relId: string, payload: { relation_name?: string; relation_type?: string; properties?: Record<string, any>; status?: string }) {
+export async function updateKgRelationship(
+  relId: string,
+  payload: {
+    relation_name?: string;
+    relation_type?: string;
+    properties?: Record<string, any>;
+    status?: string;
+    clear_review_flags?: boolean;
+  },
+) {
   const { data } = await api.put('/knowledge/kg/relationships/' + relId, payload);
   return data;
 }
@@ -314,6 +337,27 @@ export interface GraphSyncResult {
   failed: { id: string; name?: string; reason: string }[];
   preview: { nodes?: any[]; relationships?: any[] };
   term_center_refreshed?: boolean | null;
+  auto_approved_nodes?: number;
+  auto_approved_relationships?: number;
+  standards_sync?: {
+    target: string;
+    total: number;
+    inserted: number;
+    updated: number;
+    invalidated?: number;
+    failed?: { id: string; item?: string; reason: string }[];
+    status: string;
+  } | null;
+  rules_sync?: {
+    target: string;
+    total: number;
+    inserted: number;
+    updated: number;
+    leaves?: number;
+    invalidated?: number;
+    failed?: { id: string; disease?: string; reason: string }[];
+    status: string;
+  } | null;
 }
 
 export interface SyncReconcileEntityStats {
@@ -353,13 +397,19 @@ export async function syncKnowledgeToBusiness(payload: {
   return data as KnowledgeSyncResult;
 }
 
-/** 需求3：图谱数据同步 -- 图谱节点实例 -> zycdss.neo4j_node / neo4j_relationship */
+/** 需求3：图谱数据同步 -- 图谱节点/关系 + 依据标准与组合规则一并同步 */
 export async function syncGraphToBusiness(payload: {
   node_ids?: string[];
   doc_id?: string;
   dry_run?: boolean;
+  include_pending?: boolean;
+  include_rules?: boolean;
 }) {
-  const { data } = await api.post('/knowledge/sync-business/graph', payload);
+  const { data } = await api.post('/knowledge/sync-business/graph', {
+    include_pending: true,
+    include_rules: true,
+    ...payload,
+  });
   return data as GraphSyncResult;
 }
 
@@ -684,6 +734,29 @@ export interface NodeReviewSource {
   chunk_index: number;
   page_no?: number | null;
   section_title?: string | null;
+  doc_id?: string;
+}
+
+export interface NodePropertySuggestion {
+  key: string;
+  label: string;
+  action: 'keep' | 'update' | 'add' | 'clear';
+  current_value: string;
+  suggested_value: string;
+  reason: string;
+  evidence: string;
+}
+
+export interface NodeStandardizationHint {
+  node_id: string;
+  label: string;
+  current_name: string;
+  current_code: string;
+  target_name: string;
+  target_code: string;
+  dict_code: string;
+  merge_target_id: string;
+  merge_target_name: string;
 }
 
 export interface NodeReviewReport {
@@ -691,6 +764,9 @@ export interface NodeReviewReport {
   summary: string;
   findings: { area: string; problem: string; evidence: string; suggestion: string }[];
   missing_information: string[];
+  property_suggestions?: NodePropertySuggestion[];
+  field_labels?: Record<string, string>;
+  standardization?: NodeStandardizationHint | null;
   sources: NodeReviewSource[];
   lookup?: {
     scope: 'disease' | 'node';
@@ -708,6 +784,68 @@ export interface NodeReviewReport {
 
 export async function aiReviewNode(nodeId: string, signal?: AbortSignal): Promise<NodeReviewReport> {
   const { data } = await api.post(`/knowledge/kg/nodes/${encodeURIComponent(nodeId)}/ai-review`, null, { signal });
+  return data;
+}
+
+export interface RelationReviewItem {
+  rel_id: string;
+  start_node_name: string;
+  end_node_name: string;
+  relation_type: string;
+  relation_name: string;
+  direction: 'outbound' | 'inbound';
+  current_status: string;
+  quality_flags: string[];
+  current_properties: Record<string, unknown>;
+  action: 'keep' | 'update' | 'delete' | 'uncertain';
+  suggested_properties: Record<string, unknown>;
+  reason: string;
+  evidence: string;
+  doc_id: string;
+  page_no?: number | null;
+  chunk_index?: number | null;
+  section_title?: string | null;
+  endpoint_standardization?: NodeStandardizationHint | null;
+}
+
+export interface NodeRelationsReviewReport {
+  node_id: string;
+  node_name: string;
+  total_in_scope: number;
+  reviewed_count: number;
+  offset: number;
+  has_more: boolean;
+  summary: string;
+  items: RelationReviewItem[];
+}
+
+export async function aiReviewNodeRelations(
+  nodeId: string,
+  payload: {
+    rel_ids?: string[];
+    scope?: 'issues' | 'all' | 'selected';
+    relation_type?: string;
+    offset?: number;
+    limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<NodeRelationsReviewReport> {
+  const { data } = await api.post(
+    `/knowledge/kg/nodes/${encodeURIComponent(nodeId)}/ai-review-relations`,
+    payload,
+    { signal },
+  );
+  return data;
+}
+
+export async function standardizeKgNodes(nodeIds?: string[]): Promise<{
+  updated_nodes: number;
+  merged_nodes: number;
+  updated_relationships: number;
+  standardized: { node_id: string; old_name: string; new_name: string; code: string }[];
+  merged: { source_id: string; source_name: string; target_id: string; target_name: string; code: string; migrated_relationships: number }[];
+}> {
+  const { data } = await api.post('/knowledge/kg/standardize-nodes', nodeIds ? { node_ids: nodeIds } : {});
   return data;
 }
 

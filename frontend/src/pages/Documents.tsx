@@ -2,8 +2,9 @@ import { DeleteOutlined, EyeOutlined, ReloadOutlined, UploadOutlined, BuildOutli
 import { Button, Drawer, List, message, Modal, Space, Table, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert, Switch } from 'antd';
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useEffect, useState, type Key } from 'react';
+import { useEffect, useRef, useState, type Key } from 'react';
 import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocument } from '../api/documents';
+import { searchDictTermsForSynonym } from '../api/dictSynonyms';
 import { backfillRuleSources, extractGraph, listExtractJobs, listTemplateGroups, getTemplateGroupReadiness, type GraphTemplateGroup, type PackReadiness } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
 
@@ -46,10 +47,49 @@ export function Documents() {
 
   const [packReadiness, setPackReadiness] = useState<PackReadiness | null>(null);
   const [templatesLoading, setTemplatesLoading] = useState(true);
+  const [diseaseOptions, setDiseaseOptions] = useState<{ value: string; label: string }[]>([]);
+  const [diseaseSearchLoading, setDiseaseSearchLoading] = useState(false);
+  const diseaseSearchTimerRef = useRef<number | null>(null);
   const [form] = Form.useForm();
 
   const selectedPackId = Form.useWatch('pack_id', form);
   const selectedPack = packs.find((p) => p.id === selectedPackId);
+
+  function loadDiseaseOptions(keyword = '') {
+    if (diseaseSearchTimerRef.current) {
+      window.clearTimeout(diseaseSearchTimerRef.current);
+    }
+    diseaseSearchTimerRef.current = window.setTimeout(async () => {
+      setDiseaseSearchLoading(true);
+      try {
+        const items = await searchDictTermsForSynonym('disease', keyword, 30);
+        const seen = new Set<string>();
+        const opts: { value: string; label: string }[] = [];
+        for (const item of items) {
+          const term = (item.term || '').trim();
+          const code = (item.code || '').trim();
+          if (!term) continue;
+          const value = code ? `${term} (${code})` : term;
+          if (seen.has(value)) continue;
+          seen.add(value);
+          opts.push({ value, label: value });
+        }
+        setDiseaseOptions(opts);
+      } catch {
+        // 字典尚未导入时静默降级为纯手动输入标签
+      } finally {
+        setDiseaseSearchLoading(false);
+      }
+    }, keyword ? 220 : 0);
+  }
+
+  useEffect(() => {
+    return () => {
+      if (diseaseSearchTimerRef.current) {
+        window.clearTimeout(diseaseSearchTimerRef.current);
+      }
+    };
+  }, []);
 
   // 选中包变化：刷新就绪度告警（抽取只按包，模板由包默认决定）。
   useEffect(() => {
@@ -306,6 +346,7 @@ export function Documents() {
     setExtractDocs([record]);
     form.resetFields();
     void fetchTemplates();
+    loadDiseaseOptions('');
     setExtractModalOpen(true);
   }
 
@@ -318,6 +359,7 @@ export function Documents() {
     setExtractDocs(selectedDocs);
     form.resetFields();
     void fetchTemplates();
+    loadDiseaseOptions('');
     setExtractModalOpen(true);
   }
 
@@ -340,10 +382,14 @@ export function Documents() {
       }
 
       const docIds = extractDocs.map((doc) => doc.id);
+      const focusDiseases = Array.isArray(values.focus_diseases)
+        ? values.focus_diseases.map((item: unknown) => String(item || '').trim()).filter(Boolean)
+        : [];
       message.loading({ content: '正在提交图谱抽取任务...', key: 'extract_process' });
       await extractGraph({
         doc_ids: docIds,
         pack_id: values.pack_id,
+        ...(focusDiseases.length > 0 ? { focus_diseases: focusDiseases } : {}),
       });
       message.success({ content: '图谱抽取任务已提交（后台执行），完成后自动提示', key: `extract_process_${docIds.join('_')}` });
       setExtractModalOpen(false);
@@ -571,6 +617,25 @@ export function Documents() {
               description="请到「模板管理 → 图谱模板 → 配置」中指定默认抽取入口模型后再来抽取。"
             />
           )}
+          <Form.Item
+            name="focus_diseases"
+            label="目标病种（可选）"
+            extra="默认留空按全文开放式抽取；指定后将聚焦目标病种及其亚型抽取，并在抽完后按病种跨文档汇总起草规则（支持从疾病字典搜索或直接输入多个病种名/ICD编码）。"
+            style={{ marginTop: 12, marginBottom: 0 }}
+          >
+            <Select
+              mode="tags"
+              allowClear
+              showSearch
+              filterOption={false}
+              loading={diseaseSearchLoading}
+              options={diseaseOptions}
+              tokenSeparators={[',', '，', ';', '；', '、']}
+              placeholder="留空=全篇开放抽取；或搜索/输入如：急性心肌梗死、STEMI"
+              onSearch={(kw) => loadDiseaseOptions(kw)}
+              notFoundContent={diseaseSearchLoading ? '搜索疾病字典中...' : '无匹配词条，可直接回车作为自定义病种输入'}
+            />
+          </Form.Item>
         </Form>
       </Modal>
 

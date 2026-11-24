@@ -1,5 +1,4 @@
 import {
-  CheckOutlined,
   CloudUploadOutlined,
   DownOutlined,
   NodeIndexOutlined,
@@ -49,29 +48,35 @@ import {
 } from '../../api/knowledge';
 import type { DocumentItem } from '../../types';
 import type { RelationPropertyDefinition } from '../../utils/graphRelationProperties';
-import type { DiseaseKnowledgeSection } from './DiseaseKnowledgePanel';
-import { NodeAiReviewDialog, type NodeReviewScope, type ReviewableNode } from './NodeAiReview';
 import {
+  NodeAiReviewDialog,
+  type NodeReviewScope,
+  type PropertyPatchItem,
+  type ReviewableNode,
+} from './NodeAiReview';
+import {
+  buildEditableRelationFields,
   CUSTOM_RELATION,
   DEFAULT_FILTERS,
   errorText,
   relationPropertyValues,
-  riskRank,
+  storedScore,
   type MergeNodeRow,
 } from './graph/constants';
 import { FilterToolbar } from './graph/FilterToolbar';
 import { EditRelationModal, MergeNodesModal, NewRelationPropertiesModal, SyncResultModal } from './graph/GraphModals';
-import { NodeReviewDrawer } from './graph/NodeReviewDrawer';
+import { NodeReviewDrawer, type DrawerHistoryItem, type NodeDrawerTab } from './graph/NodeReviewDrawer';
 import { SourceViewModal, useSourceView } from './graph/SourceViewModal';
 import { buildNodeTableColumns, type NodeTableRow } from './graph/nodeTableColumns';
+import { buildRelatedNodeEntries, toRelatedReviewableNodes } from './graph/relatedNodes';
 import { toolbarSyncConfirm } from './graph/toolbarSyncConfirm';
 import { useGraphMeta } from './graph/useGraphMeta';
 
 /**
- * 图谱节点实例：单页全宽统一列表（无「图谱资产 / 待审核 / 专病发布」多 Tab 割裂）。
- * - 抽取出的正常节点（active）与被质检闸门拦截的待处理节点（pending）在同一张表中按状态筛选与维护；
- * - 点开「详情」抽屉可改属性/补标准码、核对原文（AI 核对原文）、管理/放行关系，或直接保存并放行；
- * - 「同步到 CDSS」作为唯一业务库同步出口，自动跳过待处理项并明确提示。
+ * 图谱节点实例：单页全宽统一列表。
+ * - 抽取出的全部节点与被质检标记的问题节点在同一张表中维护，问题原因以中文标签明确标注（如「缺字典码」「原句未提该病名」等）；
+ * - 点开「审核」抽屉可改属性/补标准码、核对原文、管理关系，保存即确认；
+ * - 点「同步」即自动确认并直接推送节点、关系及对应病种的依据标准与组合规则到 CDSS 业务库。
  */
 export function GraphData() {
   const [searchParams] = useSearchParams();
@@ -85,16 +90,18 @@ export function GraphData() {
   const [reconcileSummary, setReconcileSummary] = useState<SyncReconcileSummary | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // 筛选条件（即时生效，默认展示全部状态与全部类型）
+  // 筛选条件（即时生效，默认查询疾病类型，URL 显式带 pending 时放开类型以便查看全部待核对项）
   const [filters, setFilters] = useState<typeof DEFAULT_FILTERS>(() => ({
     ...DEFAULT_FILTERS,
     docId: linkedDocId,
+    nodeType: linkedStatus === 'pending' ? undefined : DEFAULT_FILTERS.nodeType,
     status: linkedStatus === 'pending' || linkedStatus === 'synced' || linkedStatus === 'unsynced' ? linkedStatus : 'all',
   }));
   useEffect(() => {
     setFilters({
       ...DEFAULT_FILTERS,
       docId: linkedDocId,
+      nodeType: linkedStatus === 'pending' ? undefined : DEFAULT_FILTERS.nodeType,
       status: linkedStatus === 'pending' || linkedStatus === 'synced' || linkedStatus === 'unsynced' ? linkedStatus : 'all',
     });
     setSelectedRowKeys([]);
@@ -103,13 +110,15 @@ export function GraphData() {
   // 勾选
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
 
-  // 详情 / 编辑抽屉
+  // 详情 / 编辑抽屉（支持从关联节点钻取审核与返回上一节点）
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [selectedNode, setSelectedNode] = useState<NodeTableRow | null>(null);
-  const [drawerTab, setDrawerTab] = useState<'info' | 'relations' | DiseaseKnowledgeSection>('info');
+  const [drawerTab, setDrawerTab] = useState<NodeDrawerTab>('info');
+  const [drawerHistory, setDrawerHistory] = useState<DrawerHistoryItem[]>([]);
   const [diseaseKnowledge, setDiseaseKnowledge] = useState<DiseaseKnowledge | null>(null);
   const [diseaseKnowledgeError, setDiseaseKnowledgeError] = useState<string | null>(null);
   const [savingDrawer, setSavingDrawer] = useState(false);
+  const [adoptingConflictKey, setAdoptingConflictKey] = useState<string | null>(null);
 
   // 关系弹窗
   const [editingRelId, setEditingRelId] = useState<string | null>(null);
@@ -149,7 +158,7 @@ export function GraphData() {
   const newRelTargetId = Form.useWatch('target_node_id', newRelForm);
   const newRelType = Form.useWatch('relation_type', newRelForm);
 
-  const fetchData = useCallback(async () => {
+  const fetchData = useCallback(async (): Promise<NodeTableRow[] | undefined> => {
     setLoading(true);
     try {
       const [generated, docList, tpls, reconcile] = await Promise.all([
@@ -165,8 +174,10 @@ export function GraphData() {
       setTemplates(tpls);
       setReconcileSummary(reconcile);
       setSelectedNode((prev) => (prev ? loadedNodes.find((n) => n.id === prev.id) || null : null));
+      return loadedNodes;
     } catch {
       message.error('加载图谱数据失败');
+      return undefined;
     } finally {
       setLoading(false);
     }
@@ -197,24 +208,34 @@ export function GraphData() {
     return () => request.abort();
   }, [diseaseNodeId, relations]);
 
-  // 全部节点（去重 + 排序：疾病置前，同级按风险优先级与时间倒序）
+  // 全部节点（去重 + 默认排序：有标准编码优先，再按可信度由高到低，同级字典码与疾病优先、时间倒序）
   const allNodes = useMemo(() => {
     const map = new Map<string, NodeTableRow>();
     nodes.forEach((n) => { if (n?.id) map.set(n.id, n); });
+    const hasDictCode = (n: NodeTableRow) =>
+      typeof n.dict_term_code === 'string' && n.dict_term_code.trim().length > 0;
+    const hasStandardCode = (n: NodeTableRow) => {
+      if (hasDictCode(n)) return true;
+      const propCode = typeof n.properties?.code === 'string' ? n.properties.code.trim() : '';
+      const propIcd = typeof n.properties?.icd10 === 'string' ? n.properties.icd10.trim() : '';
+      return Boolean(propCode || propIcd);
+    };
     return [...map.values()].sort((a, b) => {
+      const codedDiff = Number(hasStandardCode(b)) - Number(hasStandardCode(a));
+      if (codedDiff !== 0) return codedDiff;
+      const scoreDiff = storedScore(b) - storedScore(a);
+      if (scoreDiff !== 0) return scoreDiff;
+      const dictDiff = Number(hasDictCode(b)) - Number(hasDictCode(a));
+      if (dictDiff !== 0) return dictDiff;
       const diseaseFirst =
         (String(a?.label || '').toLowerCase() === 'disease' ? 0 : 1) -
         (String(b?.label || '').toLowerCase() === 'disease' ? 0 : 1);
       if (diseaseFirst !== 0) return diseaseFirst;
-      const pendingFirst = (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1);
-      if (pendingFirst !== 0) return pendingFirst;
-      const risk = riskRank(a) - riskRank(b);
-      if (risk !== 0) return risk;
       return String(b.created_at || '').localeCompare(String(a.created_at || ''));
     });
   }, [nodes]);
 
-  const { relationOptionsFor, labelToNameMap, nodeTypeOptions } = useGraphMeta(templates, allNodes);
+  const { relationOptionsFor, labelToNameMap, nodeTypeOptions, propLabelMap } = useGraphMeta(templates, allNodes);
 
   const relationsByNodeId = useMemo(() => {
     const map: Record<string, any[]> = {};
@@ -231,23 +252,18 @@ export function GraphData() {
     let unsynced = 0;
     for (const n of allNodes) {
       if (n.status === 'pending') pending += 1;
-      else if (n.is_synced) synced += 1;
+      if (n.is_synced) synced += 1;
       else unsynced += 1;
     }
     return { all: allNodes.length, active: allNodes.length - pending, pending, synced, unsynced };
   }, [allNodes]);
 
-  const activeRelsCount = useMemo(
-    () => relations.filter((r) => r.status !== 'pending').length,
-    [relations],
-  );
-
   const filteredNodes = useMemo(() => {
     const kw = filters.keyword.trim().toLowerCase();
     return allNodes.filter((n) => {
       if (filters.status === 'pending' && n.status !== 'pending') return false;
-      if (filters.status === 'synced' && (n.status === 'pending' || !n.is_synced)) return false;
-      if (filters.status === 'unsynced' && (n.status === 'pending' || n.is_synced)) return false;
+      if (filters.status === 'synced' && !n.is_synced) return false;
+      if (filters.status === 'unsynced' && n.is_synced) return false;
       if (filters.docId) {
         const srcIds: string[] = Array.isArray(n.source_doc_ids) && n.source_doc_ids.length > 0
           ? n.source_doc_ids
@@ -270,21 +286,14 @@ export function GraphData() {
     () => allNodes.filter((n) => selectedRowKeys.includes(n.id)),
     [allNodes, selectedRowKeys],
   );
-  const selectedPendingNodes = useMemo(
-    () => selectedNodes.filter((n) => n.status === 'pending'),
-    [selectedNodes],
-  );
-  const selectedActiveNodes = useMemo(
-    () => selectedNodes.filter((n) => n.status !== 'pending'),
-    [selectedNodes],
-  );
 
-  // ── 详情抽屉 & 保存/放行 ────────────────────────────────────────────────
+  // ── 审核抽屉、钻取导航 & 保存即确认 ─────────────────────────────────────
 
-  const openNodeDrawer = (record: NodeTableRow) => {
-    setSelectedNode(record);
-    setDrawerTab('info');
-    const propsList = Object.entries(record.properties || {}).map(([key, value]) => ({ key, value: String(value) }));
+  const populateDrawerForm = (record: NodeTableRow) => {
+    const propsList = Object.entries(record.properties || {}).map(([key, value]) => ({
+      key,
+      value: String(value ?? ''),
+    }));
     drawerForm.setFieldsValue({
       name: record.name || '',
       label: record.label || '',
@@ -293,10 +302,67 @@ export function GraphData() {
     });
     newRelForm.resetFields();
     setEditingRelId(null);
+  };
+
+  const openNodeDrawer = (record: NodeTableRow) => {
+    setDrawerHistory([]);
+    setSelectedNode(record);
+    setDrawerTab('info');
+    populateDrawerForm(record);
     setDrawerOpen(true);
   };
 
-  const saveDrawerNode = async (activate = false) => {
+  const closeNodeDrawer = () => {
+    setDrawerOpen(false);
+    setDrawerHistory([]);
+  };
+
+  const navigateDrawerBack = (targetIndex?: number) => {
+    if (!drawerHistory.length) return;
+    const idx = targetIndex === undefined ? drawerHistory.length - 1 : targetIndex;
+    if (idx < 0 || idx >= drawerHistory.length) return;
+    const targetItem = drawerHistory[idx];
+    const nextHistory = drawerHistory.slice(0, idx);
+    const prevNode = allNodes.find((n) => n.id === targetItem.nodeId);
+    setDrawerHistory(nextHistory);
+    if (!prevNode) {
+      message.warning(`节点「${targetItem.nodeName}」已不存在`);
+      return;
+    }
+    setSelectedNode(prevNode);
+    setDrawerTab(targetItem.tab);
+    populateDrawerForm(prevNode);
+  };
+
+  const drillToNode = (target: NodeTableRow) => {
+    if (!target) return;
+    if (selectedNode?.id === target.id) {
+      setDrawerTab('info');
+      setDrawerOpen(true);
+      return;
+    }
+    const existingIdx = drawerHistory.findIndex((item) => item.nodeId === target.id);
+    if (existingIdx >= 0) {
+      const nextHistory = drawerHistory.slice(0, existingIdx);
+      setDrawerHistory(nextHistory);
+    } else if (drawerOpen && selectedNode) {
+      setDrawerHistory((prev) => [
+        ...prev,
+        {
+          nodeId: selectedNode.id,
+          nodeName: selectedNode.name,
+          nodeLabel: selectedNode.label,
+          tab: drawerTab,
+        },
+      ]);
+    }
+    setSelectedNode(target);
+    setDrawerTab('info');
+    populateDrawerForm(target);
+    setDrawerOpen(true);
+  };
+
+  const saveDrawerNode = async () => {
     if (!selectedNode) return;
     try {
       setSavingDrawer(true);
@@ -307,16 +373,37 @@ export function GraphData() {
           propsMap[p.key.trim()] = p.value || '';
         }
       });
+      const wasPending = selectedNode.status === 'pending';
+      const parentEntry = drawerHistory.length > 0 ? drawerHistory[drawerHistory.length - 1] : null;
+      const nextHistory = parentEntry ? drawerHistory.slice(0, -1) : [];
+
       await updateKgNode(selectedNode.id, {
         name: values.name,
         label: values.label,
         code: values.code,
         properties: propsMap,
-        ...(activate ? { status: 'active' } : {}),
+        ...(wasPending ? { status: 'active' } : {}),
       });
-      message.success(activate ? '已保存并放行，可同步到 CDSS' : '保存成功');
-      setDrawerOpen(false);
-      await fetchData();
+
+      const baseMsg = wasPending ? '已保存并确认' : '保存成功';
+      if (parentEntry) {
+        const freshNodes = await fetchData();
+        const parentNode = (freshNodes || allNodes).find((n) => n.id === parentEntry.nodeId);
+        setDrawerHistory(nextHistory);
+        if (parentNode) {
+          setSelectedNode(parentNode);
+          setDrawerTab(parentEntry.tab);
+          populateDrawerForm(parentNode);
+          message.success(`${baseMsg}，已返回「${parentNode.name}」`);
+        } else {
+          message.success(baseMsg);
+          closeNodeDrawer();
+        }
+      } else {
+        message.success(baseMsg);
+        closeNodeDrawer();
+        await fetchData();
+      }
     } catch (err: any) {
       if (!err?.errorFields) message.error(`保存失败：${errorText(err)}`);
     } finally {
@@ -324,15 +411,57 @@ export function GraphData() {
     }
   };
 
-  const approveNodes = async (nodeIds: string[]) => {
-    if (!nodeIds.length) return;
+  const handleAdoptConflict = async (
+    propKey: string,
+    val: string,
+    sourceDocId: string,
+    sourceLabel: string,
+  ) => {
+    if (!selectedNode || adoptingConflictKey) return;
+    const actionKey = `${propKey}::${sourceDocId}`;
+    setAdoptingConflictKey(actionKey);
     try {
-      const res = await kgReviewBatch({ action: 'approve', node_ids: nodeIds });
-      message.success(`已放行 ${res.nodes} 个节点`);
-      setSelectedRowKeys((prev) => prev.filter((k) => !nodeIds.includes(String(k))));
+      const formVals = drawerForm.getFieldsValue();
+      const currPropsList: { key?: string; value?: string }[] = Array.isArray(formVals.properties)
+        ? formVals.properties
+        : Object.entries(selectedNode.properties || {}).map(([key, value]) => ({ key, value: String(value ?? '') }));
+      const nextList = [...currPropsList];
+      const idx = nextList.findIndex((item) => item?.key === propKey);
+      if (idx >= 0) {
+        nextList[idx] = { ...nextList[idx], value: val };
+      } else {
+        nextList.push({ key: propKey, value: val });
+      }
+
+      const propsMap: Record<string, string> = {};
+      nextList.forEach((p) => {
+        if (p && p.key && p.key.trim()) {
+          propsMap[p.key.trim()] = p.value ?? '';
+        }
+      });
+      const resolvedName = String(formVals.name ?? selectedNode.name ?? '').trim() || selectedNode.name;
+      const resolvedLabel = String(formVals.label ?? selectedNode.label ?? '').trim() || selectedNode.label;
+      const resolvedCode =
+        formVals.code !== undefined
+          ? formVals.code
+          : (String(selectedNode.dict_term_code || '').trim() || String(selectedNode.properties?.code || '') || '');
+
+      await updateKgNode(selectedNode.id, {
+        name: resolvedName,
+        label: resolvedLabel,
+        code: resolvedCode,
+        properties: propsMap,
+        resolved_conflict_keys: [propKey],
+        ...(sourceDocId ? { adopted_property_sources: { [propKey]: sourceDocId } } : {}),
+      });
+      drawerForm.setFieldsValue({ properties: nextList });
+      const displayProp = propLabelMap[propKey] || propKey;
+      message.success(`已采纳「${sourceLabel}」的「${displayProp}」并保存`);
       await fetchData();
     } catch (err) {
-      message.error(`放行失败：${errorText(err)}`);
+      message.error(`采纳失败：${errorText(err)}`);
+    } finally {
+      setAdoptingConflictKey(null);
     }
   };
 
@@ -347,13 +476,19 @@ export function GraphData() {
     : [];
   const newRelDefinition = newRelOptions.find((relation) => relation.code === newRelType);
   const currentRelations = selectedNode ? (relationsByNodeId[selectedNode.id] || []) : [];
+  const relatedNodeEntries = useMemo(
+    () => (selectedNode ? buildRelatedNodeEntries(selectedNode.id, currentRelations, allNodes) : []),
+    [selectedNode, currentRelations, allNodes],
+  );
   const definitionForRelation = (relation: { start_node_id: string; end_node_id: string; relation_type: string }) => {
     const source = allNodes.find((node) => node.id === relation.start_node_id)?.label || '';
     const target = allNodes.find((node) => node.id === relation.end_node_id)?.label || '';
     return relationOptionsFor(source, target).find((definition) => definition.code === relation.relation_type);
   };
   const editingRelation = editingRelId ? currentRelations.find((relation) => relation.id === editingRelId) : undefined;
-  const editingRelationFields = editingRelation ? definitionForRelation(editingRelation)?.properties || [] : [];
+  const editingRelationFields = editingRelation
+    ? buildEditableRelationFields(editingRelation, definitionForRelation(editingRelation)?.properties || [])
+    : [];
 
   const handleAddRelationship = async () => {
     if (!selectedNode || savingRelationship) return;
@@ -404,24 +539,15 @@ export function GraphData() {
       await updateKgRelationship(relation.id, {
         relation_name: values.relation_name.trim(),
         ...(fields.length && { properties: relationPropertyValues(fields, values.properties, relation.properties) }),
+        status: 'active',
       });
-      message.success('关联关系已更新');
+      message.success('关联关系已保存');
       setEditingRelId(null);
       await fetchData();
     } catch (err) {
       if (!(err && typeof err === 'object' && 'errorFields' in err)) message.error(`更新关系失败：${errorText(err)}`);
     } finally {
       setSavingRelationship(false);
-    }
-  };
-
-  const handleApproveRelationship = async (rel: { id: string }) => {
-    try {
-      await updateKgRelationship(rel.id, { status: 'active' });
-      message.success('关联关系已放行');
-      await fetchData();
-    } catch (err) {
-      message.error(`放行失败：${errorText(err)}`);
     }
   };
 
@@ -472,11 +598,15 @@ export function GraphData() {
         activate: values.activate !== false,
       });
       message.success(
-        `已补入本地词典「${res.term.name}」：挂码 ${res.matched_nodes} 节点（放行 ${res.activated_nodes}），依据边放行 ${res.activated_relationships}/${res.updated_relationships}`,
+        `已补入本地词典「${res.term.name}」：挂码 ${res.matched_nodes} 节点（确认 ${res.activated_nodes}），依据边确认 ${res.activated_relationships}/${res.updated_relationships}`,
       );
+      const resolvedId = resolveNode.id;
       setResolveNode(null);
-      setDrawerOpen(false);
-      await fetchData();
+      const freshNodes = await fetchData();
+      if (drawerOpen && selectedNode?.id === resolvedId) {
+        const refreshed = (freshNodes || []).find((n) => n.id === resolvedId);
+        if (refreshed) populateDrawerForm(refreshed);
+      }
     } catch (err) {
       if (err && typeof err === 'object' && 'errorFields' in err) return;
       message.error(`补字典失败：${errorText(err)}`);
@@ -485,17 +615,122 @@ export function GraphData() {
     }
   };
 
-  // ── AI 核对原文 & 待处理项批量 AI 预审 ──────────────────────────────────
+  // ── AI 审核（属性 + 关联节点 + 关系）& 待处理项批量 AI 预审 ────────────────
 
-  const showAiScope = (nodesToReview: ReviewableNode[], title?: string) => {
+  const buildSingleNodeAiMeta = (node: NodeTableRow) => {
+    const nodeRels = relationsByNodeId[node.id] || [];
+    const relTypeMap = new Map<string, string>();
+    nodeRels.forEach((r: any) => {
+      const code = String(r.relation_type || '').trim();
+      const name = String(r.relation_name || code).trim();
+      if (code && !relTypeMap.has(code)) relTypeMap.set(code, name);
+    });
+    const relEntries = buildRelatedNodeEntries(node.id, nodeRels, allNodes);
+    return {
+      relationTypeOptions: [...relTypeMap.entries()].map(([value, label]) => ({ value, label })),
+      relatedNodes: toRelatedReviewableNodes(relEntries, docMap, labelToNameMap),
+    };
+  };
+
+  const showAiScope = (
+    nodesToReview: ReviewableNode[],
+    title?: string,
+    extra?: Omit<NodeReviewScope, 'title' | 'nodes'>,
+  ) => {
     if (!nodesToReview.length) return;
     setAiReviewScope({
       title,
+      ...extra,
       nodes: nodesToReview.map((node) => ({
         ...node,
         documentName: node.doc_id ? docMap[node.doc_id]?.filename : undefined,
       })),
     });
+  };
+
+  const handleInspectNodeFromAi = (node: ReviewableNode) => {
+    const target = allNodes.find((n) => n.id === node.id);
+    setAiReviewScope(undefined);
+    if (!target) {
+      message.warning('未找到该节点，请刷新列表后重试');
+      return;
+    }
+    if (drawerOpen) {
+      drillToNode(target);
+    } else {
+      openNodeDrawer(target);
+    }
+  };
+
+  const handleFillFormProperties = (node: ReviewableNode, patches: PropertyPatchItem[]) => {
+    if (!patches.length) return;
+    const target = allNodes.find((n) => n.id === node.id) || (selectedNode?.id === node.id ? selectedNode : null);
+    if (!target) return;
+
+    const isCurrentOpenNode = drawerOpen && selectedNode && selectedNode.id === target.id;
+    const baseProps: { key?: string; value?: string }[] = isCurrentOpenNode
+      ? (drawerForm.getFieldValue('properties') || [])
+      : Object.entries(target.properties || {}).map(([key, value]) => ({ key, value: String(value ?? '') }));
+    const next = [...baseProps];
+    for (const p of patches) {
+      const idx = next.findIndex((item) => item?.key === p.key);
+      if (p.action === 'clear') {
+        if (idx >= 0) next.splice(idx, 1);
+      } else if (idx >= 0) {
+        next[idx] = { ...next[idx], value: p.value };
+      } else {
+        next.push({ key: p.key, value: p.value });
+      }
+    }
+
+    if (isCurrentOpenNode) {
+      drawerForm.setFieldsValue({ properties: next });
+      setDrawerTab('info');
+    } else {
+      if (drawerOpen) {
+        drillToNode(target);
+      } else {
+        openNodeDrawer(target);
+      }
+      drawerForm.setFieldsValue({ properties: next });
+    }
+    setAiReviewScope(undefined);
+    message.success(`已回填 ${patches.length} 项属性到「${target.name}」表单，核对后请点「保存」`);
+  };
+
+  const handleSaveNodeProperties = async (node: ReviewableNode, patches: PropertyPatchItem[]) => {
+    if (!patches.length) return;
+    const target = allNodes.find((n) => n.id === node.id) || (selectedNode?.id === node.id ? selectedNode : null);
+    if (!target) return;
+    const mergedProps: Record<string, string> = {};
+    Object.entries(target.properties || {}).forEach(([k, v]) => {
+      if (k.trim()) mergedProps[k.trim()] = String(v ?? '');
+    });
+    for (const p of patches) {
+      if (p.action === 'clear') {
+        delete mergedProps[p.key];
+      } else {
+        mergedProps[p.key] = p.value;
+      }
+    }
+    try {
+      await updateKgNode(target.id, {
+        name: target.name,
+        label: target.label,
+        code: String(target.dict_term_code || '').trim() || String(target.properties?.code || '') || '',
+        properties: mergedProps,
+        ...(target.status === 'pending' ? { status: 'active' } : {}),
+      });
+      if (selectedNode && selectedNode.id === target.id) {
+        drawerForm.setFieldsValue({
+          properties: Object.entries(mergedProps).map(([key, value]) => ({ key, value })),
+        });
+      }
+      message.success(`已采纳并保存 ${patches.length} 项属性修改`);
+      await fetchData();
+    } catch (err) {
+      message.error(`保存属性失败：${errorText(err)}`);
+    }
   };
 
   const runPendingAiPrecheck = async () => {
@@ -522,10 +757,10 @@ export function GraphData() {
       message.warning('请先选择「来源文档」后再批量采纳 AI 建议');
       return;
     }
-    const verb = action === 'approve' ? '放行' : '拒绝';
+    const verb = action === 'approve' ? '确认' : '拒绝';
     Modal.confirm({
       title: `确认按 AI 预审建议批量${verb}？`,
-      content: `将处理所选文档中 AI 建议${verb}的待处理节点与关系。`,
+      content: `将处理所选文档中 AI 建议${verb}的问题节点与关系。`,
       okText: `确认${verb}`,
       okButtonProps: action === 'reject' ? { danger: true } : undefined,
       onOk: async () => {
@@ -559,13 +794,25 @@ export function GraphData() {
   const executeSync = async (nodeIds?: string[]) => {
     setBizSyncing(true);
     try {
-      message.loading({ content: '正在同步图谱节点与关系到 CDSS 业务库…', key: 'kg_biz_sync', duration: 0 });
-      const res = await syncGraphToBusiness(nodeIds ? { node_ids: nodeIds } : {});
+      message.loading({ content: '正在同步图谱节点、关系及依据标准/规则到 CDSS 业务库…', key: 'kg_biz_sync', duration: 0 });
+      const res = await syncGraphToBusiness(
+        nodeIds
+          ? { node_ids: nodeIds, include_pending: true, include_rules: true }
+          : { include_pending: true, include_rules: true },
+      );
       setBizSyncResult(res);
       message.destroy('kg_biz_sync');
-      message.success(
-        `同步完成：节点新增 ${res.inserted_nodes} / 更新 ${res.updated_nodes}，关系新增 ${res.inserted_relationships} / 更新 ${res.updated_relationships}`,
-      );
+      const parts = [
+        `节点 +${res.inserted_nodes}/${res.updated_nodes}`,
+        `关系 +${res.inserted_relationships}/${res.updated_relationships}`,
+      ];
+      if (res.standards_sync && res.standards_sync.total > 0) {
+        parts.push(`标准 ${res.standards_sync.total}`);
+      }
+      if (res.rules_sync && res.rules_sync.total > 0) {
+        parts.push(`规则 ${res.rules_sync.total}`);
+      }
+      message.success(`同步完成：${parts.join('，')}`);
       setSelectedRowKeys([]);
       await fetchData();
     } catch (err) {
@@ -639,7 +886,6 @@ export function GraphData() {
     openSourceView,
     openNodeDrawer,
     openResolveExamBasis,
-    approveNode: (row) => void approveNodes([row.id]),
     executeSync,
     handleDeleteNode,
   });
@@ -654,21 +900,25 @@ export function GraphData() {
           <div style={{ minWidth: 0 }}>
             <h2 className="tpl-main-title">图谱节点实例</h2>
             <div className="tpl-meta-row">
-              <span>可同步节点 {counts.active} · 关系 {activeRelsCount}</span>
+              <span>节点 {counts.all} · 关系 {relations.length}</span>
               {counts.pending > 0 && (
-                <Tooltip title="抽取时因缺标准字典码等原因被拦下的条目；点击筛选查看并补码放行">
+                <Tooltip title="抽取时标记了缺字典码、缺原文等问题的条目；点击筛选查看，点「同步」可直接确认推送">
                   <span
                     className="tpl-meta-item"
                     style={{ color: '#b45309', cursor: 'pointer', fontWeight: 500 }}
                     onClick={() =>
-                      setFilters((prev) => ({
-                        ...prev,
-                        status: prev.status === 'pending' ? 'all' : 'pending',
-                      }))
+                      setFilters((prev) => {
+                        const enteringPending = prev.status !== 'pending';
+                        return {
+                          ...prev,
+                          status: enteringPending ? 'pending' : 'all',
+                          nodeType: enteringPending ? undefined : DEFAULT_FILTERS.nodeType,
+                        };
+                      })
                     }
                   >
                     <span className="tpl-dot tpl-dot-warn" />
-                    <span>待处理 {counts.pending}</span>
+                    <span>有问题 {counts.pending}</span>
                   </span>
                 </Tooltip>
               )}
@@ -701,29 +951,25 @@ export function GraphData() {
             {selectedNodes.length > 0 && (
               <Button
                 icon={<RobotOutlined />}
-                onClick={() => showAiScope(selectedNodes, '已选图谱节点')}
+                onClick={() =>
+                  selectedNodes.length === 1
+                    ? showAiScope(selectedNodes, undefined, buildSingleNodeAiMeta(selectedNodes[0]))
+                    : showAiScope(selectedNodes, '已选图谱节点')
+                }
               >
                 AI 核对 ({selectedNodes.length})
               </Button>
             )}
-            {selectedPendingNodes.length > 0 && (
-              <Button
-                icon={<CheckOutlined />}
-                onClick={() => void approveNodes(selectedPendingNodes.map((n) => n.id))}
-              >
-                批量放行 ({selectedPendingNodes.length})
-              </Button>
-            )}
-            <Tooltip title="仅同步已放行节点；勾选同步已选，未勾选按当前筛选或全量同步到 CDSS 业务库">
+            <Tooltip title="同步即确认：直接同步节点、关系以及对应病种的依据标准与组合规则到 CDSS 业务库">
               <Button
                 type="primary"
                 icon={<CloudUploadOutlined />}
                 loading={bizSyncing}
-                disabled={counts.active === 0}
+                disabled={counts.all === 0}
                 onClick={handleToolbarSync}
               >
-                {selectedActiveNodes.length > 0
-                  ? `同步已选 (${selectedActiveNodes.length})`
+                {selectedNodes.length > 0
+                  ? `同步已选 (${selectedNodes.length})`
                   : '同步到 CDSS'}
               </Button>
             </Tooltip>
@@ -749,7 +995,7 @@ export function GraphData() {
                 menu={{
                   items: [
                     { key: 'run', label: '按所选文档 AI 批量预审', onClick: () => void runPendingAiPrecheck() },
-                    { key: 'approve', label: '采纳 AI 建议放行', onClick: () => applyPendingAiVerdict('approve') },
+                    { key: 'approve', label: '采纳 AI 建议确认', onClick: () => applyPendingAiVerdict('approve') },
                     { key: 'reject', label: '采纳 AI 建议拒绝', danger: true, onClick: () => applyPendingAiVerdict('reject') },
                     { type: 'divider' },
                     { key: 'rollback', label: '回滚 AI 批量采纳', danger: true, onClick: rollbackAiAdopted },
@@ -802,19 +1048,70 @@ export function GraphData() {
         </div>
       </div>
 
-      {/* 统一节点详情 / 编辑 / 放行抽屉 */}
+      {/* 统一节点审核 / 编辑 / 同步抽屉 */}
       <NodeReviewDrawer
         drawerOpen={drawerOpen}
-        setDrawerOpen={setDrawerOpen}
+        onCloseDrawer={closeNodeDrawer}
         selectedNode={selectedNode}
         overviewOnly={false}
         drawerTab={drawerTab}
         setDrawerTab={setDrawerTab}
+        drawerHistory={drawerHistory}
+        onNavigateBack={navigateDrawerBack}
+        onDrillNode={drillToNode}
+        relatedNodeEntries={relatedNodeEntries}
         diseaseNodeId={diseaseNodeId}
         savingDrawer={savingDrawer}
-        handleSaveOnly={() => void saveDrawerNode(false)}
-        handleSaveAndApprove={() => void saveDrawerNode(true)}
-        onAiVerify={(node) => showAiScope([node])}
+        handleSave={() => void saveDrawerNode()}
+        onSyncNode={(nodeId) => void executeSync([nodeId])}
+        syncingNode={bizSyncing}
+        onAiVerify={(node, tab, autoStart) => {
+          showAiScope([node], undefined, {
+            ...buildSingleNodeAiMeta(node as NodeTableRow),
+            initialTab: tab || 'properties',
+            autoStart: Boolean(autoStart),
+          });
+        }}
+        onAiReviewRelatedNodes={(node, opts) => {
+          showAiScope([node], undefined, {
+            ...buildSingleNodeAiMeta(node as NodeTableRow),
+            initialTab: 'related_nodes',
+            initialRelatedScope: opts.scope,
+            initialRelatedLabel: opts.labelFilter,
+            targetRelatedNodeIds: opts.targetNodeIds,
+            relatedScopeLabel: opts.scopeLabel,
+            autoStart: true,
+          });
+        }}
+        onAiReviewSingleRelatedNode={(node) => {
+          showAiScope([node], undefined, {
+            ...buildSingleNodeAiMeta(node),
+            initialTab: 'properties',
+            autoStart: true,
+          });
+        }}
+        onAiReviewRelations={(node, opts) => {
+          showAiScope([node], undefined, {
+            ...buildSingleNodeAiMeta(node as NodeTableRow),
+            initialTab: 'relations',
+            initialRelScope: opts.scope,
+            targetRelIds: opts.targetRelIds,
+            relScopeLabel: opts.relScopeLabel,
+            relationTypeOptions: opts.relationTypeOptions,
+            autoStart: true,
+          });
+        }}
+        onAiReviewSingleRelation={(node, rel) => {
+          const other = rel.start_node_id === node.id ? rel.end_node_name : rel.start_node_name;
+          showAiScope([node], undefined, {
+            ...buildSingleNodeAiMeta(node as NodeTableRow),
+            initialTab: 'relations',
+            initialRelScope: 'selected',
+            targetRelIds: [rel.id],
+            relScopeLabel: `单条关系：${other || rel.relation_name}`,
+            autoStart: true,
+          });
+        }}
         onResolveExamBasis={openResolveExamBasis}
         docMap={docMap}
         drawerForm={drawerForm}
@@ -834,38 +1131,50 @@ export function GraphData() {
         newRelDirection={newRelDirection}
         editRelForm={editRelForm}
         setEditingRelId={setEditingRelId}
-        handleApproveRelationship={(rel) => void handleApproveRelationship(rel)}
         handleDeleteRelationship={(rel) => void handleDeleteRelationship(rel)}
         savingRelationship={savingRelationship}
         handleAddRelationship={() => void handleAddRelationship()}
         diseaseKnowledge={diseaseKnowledge}
         diseaseKnowledgeError={diseaseKnowledgeError}
+        propLabelMap={propLabelMap}
+        onAdoptConflict={handleAdoptConflict}
+        adoptingConflictKey={adoptingConflictKey}
       />
 
-      {/* AI 核对原文弹窗 */}
+      {/* 统一 AI 审核弹窗（属性修订对照 + 关联节点批量审核 + 关系批量/单条审核） */}
       <NodeAiReviewDialog
         scope={aiReviewScope}
         onClose={() => setAiReviewScope(undefined)}
         onOpenSource={(node, source) => {
-          if (!node.doc_id) return;
+          const docId = source.doc_id || node.doc_id;
+          if (!docId) return;
           void openSourceView(
-            node.doc_id,
+            docId,
             source.chunk_index,
             source.quote,
             source.page_no ?? undefined,
             source.section_title ?? undefined,
           );
         }}
+        onOpenRelSource={(args) => {
+          if (!args.docId) return;
+          void openSourceView(args.docId, args.chunkIndex, args.quote, args.page, args.section);
+        }}
+        onFillFormProperties={handleFillFormProperties}
+        onSaveNodeProperties={handleSaveNodeProperties}
+        onRelationsApplied={() => void fetchData()}
+        onInspectNode={handleInspectNodeFromAi}
       />
 
       {/* ExamBasis 一键补本地所见字典弹窗 */}
       <Modal
         title={`补入检查所见本地词典 · ${resolveNode?.name || ''}`}
         open={Boolean(resolveNode)}
+        zIndex={1200}
         onCancel={() => setResolveNode(null)}
         onOk={() => void submitResolveExamBasis()}
         confirmLoading={resolveSubmitting}
-        okText="写入字典并放行"
+        okText="写入字典并确认"
         cancelText="取消"
         destroyOnClose
       >
@@ -910,7 +1219,7 @@ export function GraphData() {
               />
             </Form.Item>
           )}
-          <Form.Item label="挂码后自动放行该节点及关联依据边" name="activate" valuePropName="checked">
+          <Form.Item label="挂码后自动确认该节点及关联依据边" name="activate" valuePropName="checked">
             <Switch />
           </Form.Item>
         </Form>

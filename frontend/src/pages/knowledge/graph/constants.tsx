@@ -106,6 +106,35 @@ export const DEFAULT_LABEL_MAP: Record<string, string> = {
   Other: '其他',
 };
 
+export const COMMON_PROP_LABELS: Record<string, string> = {
+  aliasSynonym: '别名 / 同义词',
+  aliases: '别名',
+  diagnosticCriteria: '诊断标准',
+  symptoms: '临床表现 / 症状',
+  symptom: '症状',
+  definition: '疾病定义',
+  overview: '概述',
+  etiology: '病因',
+  pathogenesis: '发病机制',
+  complications: '并发症',
+  differentialDiagnosis: '鉴别诊断',
+  treatment: '治疗原则 / 方案',
+  treatmentPrinciple: '治疗原则',
+  medication: '用药方案',
+  examination: '检查项目',
+  laboratory: '检验项目',
+  prognosis: '预后',
+  prevention: '预防',
+  epidemiology: '流行病学',
+  classification: '分型 / 分级',
+  department: '就诊科室',
+  population: '好发人群',
+  code: '标准编码',
+  icd10: 'ICD-10 编码',
+  engName: '英文名称',
+  evidence_text: '原文依据',
+};
+
 export const getCatColor = (cat: string) => {
   if (!cat) return PALETTE[0];
   let hash = 0;
@@ -119,8 +148,22 @@ export const formatTime = (v?: string) => (v ? String(v).replace('T', ' ').slice
 // 只表示“这几项没拿到”）
 export const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
   no_code: '没有标准编码',
-  basis_no_dict_code: '缺少标准字典编码（被码域闸门拦截）',
+  non_codable: '该类别无标准编码体系（无需编码）',
+  dict_conflict: '名称匹配到多个不同字典码，需人工指定标准编码',
+  invalid_entity_name: '实体名称格式异常或为泛化短语',
+  basis_no_dict_code: '缺少标准字典编码（需补字典码或补充同义词）',
+  basis_endpoint_no_code: '关联依据节点缺少标准字典编码',
+  basis_no_direction: '缺少升高/降低或阳性/阴性方向',
+  basis_direction_contradicts_quote: '抽取方向与原文符号/表述矛盾',
+  basis_evidence_mismatch: '原文引句未直接出现当前病种名（可能为上位词或跨章节归属）',
+  basis_negation_context: '原文包含否定/排除/鉴别语境',
+  basis_no_evidence: '缺少原文引句依据',
+  basis_evidence_unaligned: '引句未精确对齐到原文切片',
   no_evidence: '没有原文出处（AI 归纳，非照抄）',
+  no_relation_evidence: '该关系缺少原文引句出处',
+  endpoint_missing: '关系的起点或终点节点缺失',
+  direction_mismatch: '关系两端实体类型与模板方向不匹配',
+  unknown_relation_type: '关系类型不在图谱模板声明中',
   props_empty: '模板必填属性全部为空',
   low_fill: '属性填充率过低',
   name_only_class: '该类模板只声明名称/编码，内容维度不适用',
@@ -129,8 +172,83 @@ export const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
   orphan_alias: '孤立别名（别名必须挂在实体上）',
   weak_quality: '抽取可信度很低',
   low_quality: '抽取可信度偏低',
-  multi_doc_conflict: '多篇文档的属性值存在差异，建议点开详情确认采纳版本',
+  unattached: '未挂接到主病种',
+  multi_doc_conflict: '多篇文档的属性值存在差异，建议点开审核确认采纳版本',
 };
+
+export interface IssueTagInfo {
+  key: string;
+  label: string;
+  desc: string;
+  severity: 'error' | 'warn';
+}
+
+const SHORT_ISSUE_META: Record<string, { label: string; severity: 'error' | 'warn' }> = {
+  basis_no_dict_code: { label: '缺字典码', severity: 'error' },
+  basis_endpoint_no_code: { label: '缺字典码', severity: 'error' },
+  dict_conflict: { label: '字典多码冲突', severity: 'error' },
+  invalid_entity_name: { label: '名称异常', severity: 'error' },
+  no_code: { label: '缺标准码', severity: 'warn' },
+  basis_no_direction: { label: '缺方向/极性', severity: 'error' },
+  basis_direction_contradicts_quote: { label: '方向冲突', severity: 'error' },
+  basis_evidence_mismatch: { label: '原句未提该病名', severity: 'warn' },
+  basis_negation_context: { label: '含否定语境', severity: 'warn' },
+  basis_no_evidence: { label: '缺原文依据', severity: 'warn' },
+  basis_evidence_unaligned: { label: '原文未对齐', severity: 'warn' },
+  no_evidence: { label: '缺原文依据', severity: 'warn' },
+  no_relation_evidence: { label: '缺关系原文', severity: 'warn' },
+  endpoint_missing: { label: '端点缺失', severity: 'error' },
+  direction_mismatch: { label: '方向错配', severity: 'error' },
+  unknown_relation_type: { label: '未声明关系', severity: 'error' },
+  props_empty: { label: '属性为空', severity: 'warn' },
+  low_fill: { label: '属性偏少', severity: 'warn' },
+  unknown_type: { label: '类别未声明', severity: 'error' },
+  empty_shell: { label: '空壳节点', severity: 'error' },
+  orphan_alias: { label: '孤立别名', severity: 'warn' },
+  weak_quality: { label: '可信度偏低', severity: 'warn' },
+  low_quality: { label: '可信度偏低', severity: 'warn' },
+  unattached: { label: '未挂接主病种', severity: 'warn' },
+};
+
+const IGNORED_INFO_FLAGS = new Set(['name_only_class', 'non_codable', 'multi_doc_conflict']);
+
+export function parseQualityFlags(raw?: unknown): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map(String).filter(Boolean);
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+/** 将节点或关系的 quality_flags 转为去重、短标签可读的问题清单，直接展示具体缺什么。 */
+export function extractIssueTags(rawFlags?: unknown): IssueTagInfo[] {
+  const flags = parseQualityFlags(rawFlags);
+  const out: IssueTagInfo[] = [];
+  const seenLabels = new Set<string>();
+  // 缺字典码同时带 no_code 时，保留更明确的「缺字典码」避免重复刷屏
+  const hasStrictNoCode = flags.includes('basis_no_dict_code') || flags.includes('basis_endpoint_no_code');
+  for (const f of flags) {
+    if (IGNORED_INFO_FLAGS.has(f)) continue;
+    if (hasStrictNoCode && f === 'no_code') continue;
+    const meta = SHORT_ISSUE_META[f];
+    const label = meta?.label || GRAPH_QUALITY_FLAG_LABELS[f] || f;
+    if (seenLabels.has(label)) continue;
+    seenLabels.add(label);
+    out.push({
+      key: f,
+      label,
+      desc: GRAPH_QUALITY_FLAG_LABELS[f] || label,
+      severity: meta?.severity || 'warn',
+    });
+  }
+  return out;
+}
 
 /** 审核优先级：数值越小越可疑（与后端 list_generated 的排序口径一致）。 */
 export function riskRank(row: { quality_flags?: unknown }): number {
@@ -157,7 +275,7 @@ export function CatPill({ value, labelMap }: { value: string; labelMap?: Record<
 
 export const DEFAULT_FILTERS = {
   keyword: '',
-  nodeType: undefined as string | undefined,
+  nodeType: 'Disease' as string | undefined,
   status: 'all' as 'all' | 'pending' | 'unsynced' | 'synced',
   docId: undefined as string | undefined,
 };
@@ -183,6 +301,68 @@ export const scoreDetail = (node: { score_detail?: unknown } | null | undefined)
   return typeof detail.score === 'number' ? detail : null;
 };
 
+const RELATION_PROP_OPTION_LABELS: Record<string, string> = {
+  HIGH: 'HIGH（升高 / 增高）',
+  LOW: 'LOW（降低 / 下降）',
+  POS: 'POS（阳性 / 存在）',
+  NEG: 'NEG（阴性 / 无）',
+  ABNORMAL: 'ABNORMAL（异常）',
+  DIAGNOSTIC: 'DIAGNOSTIC（诊断依据）',
+  SUPPORT: 'SUPPORT（支持依据）',
+  MONITOR: 'MONITOR（监测指标）',
+};
+
+const KNOWN_RELATION_PROP_SCHEMAS: Record<string, RelationPropertyDefinition> = {
+  direction: { code: 'direction', name: '变化方向 (direction)', type: 'select', options: ['HIGH', 'LOW', 'POS', 'NEG', 'ABNORMAL'] },
+  polarity: { code: 'polarity', name: '检查极性 (polarity)', type: 'select', options: ['POS', 'NEG'] },
+  role: { code: 'role', name: '依据角色 (role)', type: 'select', options: ['DIAGNOSTIC', 'SUPPORT', 'MONITOR'] },
+  strength: { code: 'strength', name: '强度权重 (strength)', type: 'number' },
+  reference_range: { code: 'reference_range', name: '参考范围 (reference_range)', type: 'string' },
+  evidence_text: { code: 'evidence_text', name: '依据原文 (evidence_text)', type: 'textarea' },
+  source_name: { code: 'source_name', name: '出处章节 (source_name)', type: 'string' },
+};
+
+const BUILTIN_RELATION_PROPERTIES: Record<string, string[]> = {
+  DISEASE_HAS_LAB_BASIS: ['direction', 'role', 'strength', 'reference_range', 'evidence_text', 'source_name'],
+  DISEASE_HAS_EXAM_BASIS: ['polarity', 'role', 'strength', 'evidence_text', 'source_name'],
+};
+
+/** 合并模板属性 + 依据关系内置契约属性 + 当前关系已有的扩展属性，确保编辑关系弹窗永不空壳。 */
+export function buildEditableRelationFields(
+  relation: { relation_type?: string; properties?: Record<string, unknown> } | undefined,
+  templateFields: RelationPropertyDefinition[] = [],
+): RelationPropertyDefinition[] {
+  if (!relation) return templateFields;
+  const byCode = new Map<string, RelationPropertyDefinition>();
+  for (const field of templateFields) {
+    if (field.code) byCode.set(field.code, field);
+  }
+  const relType = String(relation.relation_type || '').trim();
+  for (const code of BUILTIN_RELATION_PROPERTIES[relType] || []) {
+    if (!byCode.has(code) && KNOWN_RELATION_PROP_SCHEMAS[code]) {
+      byCode.set(code, KNOWN_RELATION_PROP_SCHEMAS[code]);
+    }
+  }
+  for (const [key, val] of Object.entries(relation.properties || {})) {
+    const code = String(key || '').trim();
+    if (!code || byCode.has(code)) continue;
+    if (KNOWN_RELATION_PROP_SCHEMAS[code]) {
+      byCode.set(code, KNOWN_RELATION_PROP_SCHEMAS[code]);
+    } else {
+      const inferredType =
+        typeof val === 'number'
+          ? 'number'
+          : typeof val === 'boolean'
+            ? 'boolean'
+            : String(val ?? '').length > 40
+              ? 'textarea'
+              : 'string';
+      byCode.set(code, { code, name: code, type: inferredType });
+    }
+  }
+  return [...byCode.values()];
+}
+
 export function RelationPropertyFields({ fields }: { fields: RelationPropertyDefinition[] }) {
   return fields.map(field => (
     <Form.Item key={field.code} label={field.name} name={['properties', field.code]}>
@@ -191,7 +371,10 @@ export function RelationPropertyFields({ fields }: { fields: RelationPropertyDef
       ) : field.type === 'boolean' ? (
         <Select allowClear options={[{ value: true, label: '是' }, { value: false, label: '否' }]} />
       ) : field.type === 'select' && field.options?.length ? (
-        <Select allowClear options={field.options.map(value => ({ value, label: value }))} />
+        <Select
+          allowClear
+          options={field.options.map(value => ({ value, label: RELATION_PROP_OPTION_LABELS[value] || value }))}
+        />
       ) : field.type === 'textarea' ? (
         <Input.TextArea autoSize={{ minRows: 2, maxRows: 6 }} />
       ) : (

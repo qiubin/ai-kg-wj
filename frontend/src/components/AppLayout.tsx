@@ -85,8 +85,8 @@ export function AppLayout() {
               icon: <BookOutlined />,
               label: '字典管理',
               children: [
-                { key: 'dict/bindings', icon: <DatabaseOutlined />, label: <Link to="/dict/bindings">字典绑定</Link> },
-                { key: 'dict/synonyms', icon: <SwapOutlined />, label: <Link to="/dict/synonyms">同义词管理</Link> },
+                { key: 'dict/bindings', icon: <DatabaseOutlined />, label: <Link to="/dict/bindings">实体字典</Link> },
+                { key: 'dict/synonyms', icon: <SwapOutlined />, label: <Link to="/dict/synonyms">同义词字典</Link> },
               ]
             },
 
@@ -95,11 +95,11 @@ export function AppLayout() {
               icon: <DatabaseOutlined />,
               label: '知识资产库',
               children: [
-                { key: 'knowledge-data/graph', icon: <NodeIndexOutlined />, label: <Link to="/knowledge-data/graph">图谱节点实例</Link> }
+                { key: 'knowledge-data/graph', icon: <NodeIndexOutlined />, label: <Link to="/knowledge-data/graph">图谱节点实例</Link> },
+                { key: 'rules', icon: <ThunderboltOutlined />, label: <Link to="/rules">规则中心</Link> },
               ]
             },
             { key: 'extraction-history', icon: <HistoryOutlined />, label: <Link to="/extraction-history">抽取记录</Link> },
-            /*{ key: 'rules', icon: <ThunderboltOutlined />, label: <Link to="/rules">规则中心</Link> },*/
             {
               key: 'settings', 
               icon: <SettingOutlined />, 

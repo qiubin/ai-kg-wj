@@ -1,24 +1,45 @@
-import { BookOutlined, CheckOutlined, DeleteOutlined, ExclamationCircleOutlined, FileTextOutlined, NodeIndexOutlined, PlusOutlined, RobotOutlined, SaveOutlined } from '@ant-design/icons';
-import { Button, Col, Descriptions, Divider, Drawer, Form, Input, Row, Select, Space, Tabs, Tag, Tooltip, Typography } from 'antd';
+import { ArrowLeftOutlined, BookOutlined, CheckCircleOutlined, CloudUploadOutlined, DeleteOutlined, ExclamationCircleOutlined, FileTextOutlined, NodeIndexOutlined, PlusOutlined, RobotOutlined, SaveOutlined } from '@ant-design/icons';
+import { Button, Col, Descriptions, Divider, Drawer, Form, Input, Popconfirm, Row, Select, Space, Tabs, Tag, Tooltip, Typography, message } from 'antd';
 import type { FormInstance } from 'antd';
 import type { DiseaseKnowledge } from '../../../api/knowledge';
 import type { DocumentItem } from '../../../types';
-import { DiseaseKnowledgePanel, type DiseaseKnowledgeSection } from '../DiseaseKnowledgePanel';
-import { formatTime, GRAPH_QUALITY_FLAG_LABELS, scoreDetail, storedScore, type MergeNodeRow } from './constants';
-import { RelationsTab } from './RelationsTab';
+import { DiseaseKnowledgePanel } from '../DiseaseKnowledgePanel';
+import { extractIssueTags, formatTime, scoreDetail, storedScore, type MergeNodeRow } from './constants';
+import type { NodeTableRow } from './nodeTableColumns';
+import { RelatedNodesTab, type RelatedNodesAiTriggerOptions } from './RelatedNodesTab';
+import type { RelatedNodeEntry } from './relatedNodes';
+import { RelationsTab, type RelationsAiTriggerOptions } from './RelationsTab';
+
+export type NodeDrawerTab = 'info' | 'related_nodes' | 'relations' | 'standards' | 'rules';
+
+export interface DrawerHistoryItem {
+  nodeId: string;
+  nodeName: string;
+  nodeLabel?: string;
+  tab: NodeDrawerTab;
+}
 
 export function NodeReviewDrawer({
   drawerOpen,
-  setDrawerOpen,
+  onCloseDrawer,
   selectedNode,
   overviewOnly,
   drawerTab,
   setDrawerTab,
+  drawerHistory,
+  onNavigateBack,
+  onDrillNode,
+  relatedNodeEntries,
   diseaseNodeId,
   savingDrawer,
-  handleSaveOnly,
-  handleSaveAndApprove,
+  handleSave,
+  onSyncNode,
+  syncingNode,
   onAiVerify,
+  onAiReviewRelatedNodes,
+  onAiReviewSingleRelatedNode,
+  onAiReviewRelations,
+  onAiReviewSingleRelation,
   onResolveExamBasis,
   docMap,
   drawerForm,
@@ -38,31 +59,42 @@ export function NodeReviewDrawer({
   newRelDirection,
   editRelForm,
   setEditingRelId,
-  handleApproveRelationship,
   handleDeleteRelationship,
   savingRelationship,
   handleAddRelationship,
   diseaseKnowledge,
   diseaseKnowledgeError,
+  propLabelMap,
+  onAdoptConflict,
+  adoptingConflictKey,
 }: {
   drawerOpen: boolean;
-  setDrawerOpen: (open: boolean) => void;
+  onCloseDrawer: () => void;
   selectedNode: (MergeNodeRow & Record<string, any>) | null;
   overviewOnly: boolean;
-  drawerTab: 'info' | 'relations' | DiseaseKnowledgeSection;
-  setDrawerTab: (tab: 'info' | 'relations' | DiseaseKnowledgeSection) => void;
+  drawerTab: NodeDrawerTab;
+  setDrawerTab: (tab: NodeDrawerTab) => void;
+  drawerHistory: DrawerHistoryItem[];
+  onNavigateBack: (targetIndex?: number) => void;
+  onDrillNode: (node: NodeTableRow) => void;
+  relatedNodeEntries: RelatedNodeEntry[];
   diseaseNodeId: string | undefined;
   savingDrawer: boolean;
-  handleSaveOnly: () => void;
-  handleSaveAndApprove: () => void;
-  onAiVerify: (node: MergeNodeRow & Record<string, any>) => void;
+  handleSave: () => void;
+  onSyncNode: (nodeId: string) => void;
+  syncingNode: boolean;
+  onAiVerify: (node: MergeNodeRow & Record<string, any>, tab?: 'properties' | 'relations' | 'related_nodes', autoStart?: boolean) => void;
+  onAiReviewRelatedNodes?: (node: MergeNodeRow & Record<string, any>, opts: RelatedNodesAiTriggerOptions) => void;
+  onAiReviewSingleRelatedNode?: (node: NodeTableRow) => void;
+  onAiReviewRelations?: (node: MergeNodeRow & Record<string, any>, opts: RelationsAiTriggerOptions) => void;
+  onAiReviewSingleRelation?: (node: MergeNodeRow & Record<string, any>, rel: any) => void;
   onResolveExamBasis: (node: MergeNodeRow & Record<string, any>) => void;
   docMap: Record<string, DocumentItem>;
   drawerForm: FormInstance;
   nodeTypeOptions: { value: string; label: string }[];
   openSourceView: (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => void;
   currentRelations: any[];
-  allNodes: any[];
+  allNodes: NodeTableRow[];
   labelToNameMap: Record<string, string>;
   definitionForRelation: (relation: { start_node_id: string; end_node_id: string; relation_type: string }) => any;
   newRelForm: FormInstance;
@@ -75,90 +107,168 @@ export function NodeReviewDrawer({
   newRelDirection: string;
   editRelForm: FormInstance;
   setEditingRelId: (id: string) => void;
-  handleApproveRelationship: (rel: any) => void;
   handleDeleteRelationship: (rel: any) => void;
   savingRelationship: boolean;
   handleAddRelationship: () => void;
   diseaseKnowledge: DiseaseKnowledge | null;
   diseaseKnowledgeError: string | null;
+  propLabelMap?: Record<string, string>;
+  onAdoptConflict?: (propKey: string, value: string, sourceDocId: string, sourceLabel: string) => Promise<void> | void;
+  adoptingConflictKey?: string | null;
 }) {
   const isPending = selectedNode?.status === 'pending';
-  const canResolveExamBasis = isPending && selectedNode?.label === 'ExamBasis' && !selectedNode?.dict_term_code;
-  const pendingFlags: string[] = (() => {
-    const raw = selectedNode?.quality_flags;
-    if (!raw) return [];
-    if (Array.isArray(raw)) return raw.map(String);
-    try {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.map(String) : [];
-    } catch {
-      return [];
-    }
-  })();
+  const canResolveExamBasis = selectedNode?.label === 'ExamBasis' && !selectedNode?.dict_term_code;
+  const issueTags = extractIssueTags(selectedNode?.quality_flags);
+  const issueRelCount = currentRelations.filter(
+    (r) => r.status === 'pending' || extractIssueTags(r.quality_flags).length > 0,
+  ).length;
+  const relatedIssueCount = relatedNodeEntries.filter((entry) => entry.hasAnyIssue).length;
+  const isDrilledIn = drawerHistory.length > 0;
+  const previousItem = isDrilledIn ? drawerHistory[drawerHistory.length - 1] : null;
+  const watchedProperties = Form.useWatch('properties', drawerForm) as { key?: string; value?: string }[] | undefined;
+  const filledPropCount = Array.isArray(watchedProperties)
+    ? watchedProperties.filter((p) => String(p?.key ?? '').trim() && String(p?.value ?? '').trim()).length
+    : Object.values(selectedNode?.properties || {}).filter((v) => String(v ?? '').trim()).length;
 
   return (
     <Drawer
       title={
-        <Space size={8}>
+        <Space size={8} wrap>
+          {previousItem && (
+            <Tooltip title={`返回「${previousItem.nodeName}」`}>
+              <Button
+                size="small"
+                icon={<ArrowLeftOutlined />}
+                onClick={() => onNavigateBack()}
+              >
+                返回
+              </Button>
+            </Tooltip>
+          )}
           <NodeIndexOutlined style={{ color: '#0E7490' }} />
           <Typography.Text strong style={{ fontSize: 16 }}>
-            {selectedNode?.name ? `${selectedNode.name}${diseaseNodeId ? ' · 病种详情' : ''}` : '节点详情'}
+            {selectedNode?.name ? `${selectedNode.name}${diseaseNodeId ? ' · 病种审核' : ' · 节点审核'}` : '节点审核'}
           </Typography.Text>
           {overviewOnly ? (
             <span className="tpl-pill">{selectedNode?.dict_term_code}</span>
-          ) : isPending ? (
-            <span className="tpl-pill tpl-pill-warn">待处理</span>
           ) : selectedNode?.is_synced ? (
             <span className="tpl-pill tpl-pill-teal">已同步</span>
           ) : (
-            <span className="tpl-pill">未同步</span>
+            <span className="tpl-pill">待同步</span>
           )}
+          {!overviewOnly && issueTags.slice(0, 3).map((tag) => (
+            <Tooltip key={tag.key} title={tag.desc}>
+              <Tag color={tag.severity === 'error' ? 'error' : 'warning'} bordered={false} style={{ borderRadius: 99, marginInlineEnd: 0 }}>
+                {tag.label}
+              </Tag>
+            </Tooltip>
+          ))}
         </Space>
       }
-      width={diseaseNodeId ? 'min(980px, 100vw)' : 800}
+      width={diseaseNodeId ? 'min(980px, 100vw)' : 'min(880px, 100vw)'}
       placement="right"
-      onClose={() => setDrawerOpen(false)}
+      onClose={onCloseDrawer}
       open={drawerOpen}
       extra={!overviewOnly && selectedNode && (
         <Space size={8}>
-          <Button icon={<RobotOutlined />} onClick={() => onAiVerify(selectedNode)}>
-            AI 核对原文
+          <Button
+            icon={<RobotOutlined />}
+            onClick={() =>
+              onAiVerify(
+                selectedNode,
+                drawerTab === 'relations'
+                  ? 'relations'
+                  : drawerTab === 'related_nodes'
+                    ? 'related_nodes'
+                    : 'properties',
+                false,
+              )
+            }
+          >
+            AI 审核
           </Button>
           {canResolveExamBasis && (
             <Button icon={<BookOutlined />} onClick={() => onResolveExamBasis(selectedNode)}>
               补字典
             </Button>
           )}
-          {drawerTab === 'info' && isPending && (
-            <>
-              <Button loading={savingDrawer} onClick={handleSaveOnly}>
-                仅保存
-              </Button>
-              <Button
-                type="primary"
-                icon={<CheckOutlined />}
-                loading={savingDrawer}
-                onClick={handleSaveAndApprove}
-              >
-                保存并放行
-              </Button>
-            </>
-          )}
-          {drawerTab === 'info' && !isPending && (
+          {drawerTab === 'info' && (
             <Button
               type="primary"
               icon={<SaveOutlined />}
               loading={savingDrawer}
-              onClick={handleSaveOnly}
+              onClick={handleSave}
             >
-              保存
+              {isDrilledIn ? '保存并返回' : '保存'}
             </Button>
           )}
+          <Popconfirm
+            title={`同步「${selectedNode.name}」到 CDSS？`}
+            description="将直接确认并同步该节点、关联关系，以及对应病种的依据标准与组合规则"
+            okText="确认同步"
+            cancelText="取消"
+            onConfirm={() => onSyncNode(selectedNode.id)}
+          >
+            <Button
+              type={drawerTab === 'info' ? 'default' : 'primary'}
+              icon={<CloudUploadOutlined />}
+              loading={syncingNode}
+            >
+              同步
+            </Button>
+          </Popconfirm>
         </Space>
       )}
     >
       {selectedNode && (
-        <Tabs
+        <>
+          {isDrilledIn && (
+            <div
+              style={{
+                marginBottom: 12,
+                padding: '7px 12px',
+                borderRadius: 8,
+                background: '#F0FDFA',
+                border: '1px solid #CCFBF1',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                fontSize: 12.5,
+              }}
+            >
+              <Space size={6} wrap>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>钻取路径：</Typography.Text>
+                {drawerHistory.map((item, idx) => (
+                  <Space key={`${item.nodeId}-${idx}`} size={6}>
+                    <Typography.Link
+                      style={{ fontSize: 12.5, color: '#0E7490' }}
+                      onClick={() => onNavigateBack(idx)}
+                    >
+                      {item.nodeName}
+                    </Typography.Link>
+                    <Typography.Text type="secondary">/</Typography.Text>
+                  </Space>
+                ))}
+                <Typography.Text strong style={{ fontSize: 12.5, color: '#0F172A' }}>
+                  {selectedNode.name}
+                </Typography.Text>
+              </Space>
+              {previousItem && (
+                <Button
+                  type="link"
+                  size="small"
+                  icon={<ArrowLeftOutlined />}
+                  style={{ padding: 0, height: 'auto', fontSize: 12.5 }}
+                  onClick={() => onNavigateBack()}
+                >
+                  返回「{previousItem.nodeName}」
+                </Button>
+              )}
+            </div>
+          )}
+          <Tabs
           activeKey={drawerTab}
           onChange={key => setDrawerTab(key as typeof drawerTab)}
           items={[
@@ -167,7 +277,7 @@ export function NodeReviewDrawer({
               label: '基本信息与属性',
               children: (
                 <div style={{ paddingBottom: 24 }}>
-                  {isPending && (
+                  {(isPending || issueTags.length > 0) && (
                     <div
                       style={{
                         marginBottom: 14,
@@ -179,14 +289,20 @@ export function NodeReviewDrawer({
                         color: '#92400e',
                       }}
                     >
-                      <div style={{ fontWeight: 600, marginBottom: 2 }}>
-                        当前节点处于「待处理」状态，暂不参与同步到 CDSS
+                      <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                        标记问题提醒（保存即确认，点「同步」可直接一并推送至 CDSS）
                       </div>
-                      <div>
-                        原因：{pendingFlags.length > 0
-                          ? pendingFlags.map((f) => GRAPH_QUALITY_FLAG_LABELS[f] || f).join('；')
-                          : '待人工核对后放行'}
-                        {selectedNode.ai_reason ? `（AI 预审说明：${selectedNode.ai_reason}）` : ''}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        {issueTags.length > 0 ? (
+                          issueTags.map((tag) => (
+                            <div key={tag.key}>• <b>{tag.label}</b>：{tag.desc}</div>
+                          ))
+                        ) : (
+                          <div>• 抽取时被标记为需核对项，核对无误后可直接保存或同步</div>
+                        )}
+                        {selectedNode.ai_reason && (
+                          <div style={{ marginTop: 2 }}>• AI 预审说明：{selectedNode.ai_reason}</div>
+                        )}
                       </div>
                     </div>
                   )}
@@ -289,9 +405,18 @@ export function NodeReviewDrawer({
                       <Typography.Title level={5} style={{ margin: 0, color: '#0F172A' }}>
                         节点属性键值对
                         <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400, marginLeft: 8 }}>
-                          （已填充 {Object.values(selectedNode.properties || {}).filter(v => String(v ?? '').trim()).length} 项）
+                          （已填充 {filledPropCount} 项）
                         </Typography.Text>
                       </Typography.Title>
+                      {!overviewOnly && (
+                        <Button
+                          size="small"
+                          icon={<RobotOutlined />}
+                          onClick={() => onAiVerify(selectedNode, 'properties', true)}
+                        >
+                          AI 审核属性
+                        </Button>
+                      )}
                     </div>
 
                     {(() => {
@@ -312,7 +437,22 @@ export function NodeReviewDrawer({
                       const docMentions = Array.isArray(evDoc.doc_mentions) ? evDoc.doc_mentions : [];
                       const conflicts = selectedNode.conflicts && typeof selectedNode.conflicts === 'object' ? selectedNode.conflicts : {};
                       const conflictEntries = Object.entries(conflicts).filter(([, opts]) => Array.isArray(opts) && opts.length >= 2);
-                      const applyConflictValue = (propKey: string, val: string) => {
+                      const currentPropValue = (propKey: string): string => {
+                        if (Array.isArray(watchedProperties)) {
+                          const hit = watchedProperties.find((item) => item?.key === propKey);
+                          if (hit !== undefined) return String(hit?.value ?? '');
+                        }
+                        return String(selectedNode.properties?.[propKey] ?? '');
+                      };
+                      const propDisplayName = (propKey: string): string => {
+                        const cn = propLabelMap?.[propKey];
+                        return cn && cn !== propKey ? `${cn} (${propKey})` : propKey;
+                      };
+                      const applyConflictValue = (propKey: string, val: string, sourceDocId: string, sourceLabel: string) => {
+                        if (onAdoptConflict) {
+                          void onAdoptConflict(propKey, val, sourceDocId, sourceLabel);
+                          return;
+                        }
                         const curr: { key?: string; value?: string }[] = drawerForm.getFieldValue('properties') || [];
                         const idx = curr.findIndex(item => item?.key === propKey);
                         const next = [...curr];
@@ -322,6 +462,7 @@ export function NodeReviewDrawer({
                           next.push({ key: propKey, value: val });
                         }
                         drawerForm.setFieldsValue({ properties: next });
+                        message.success(`已采纳「${sourceLabel}」的「${propLabelMap?.[propKey] || propKey}」，请点击右上角「保存」生效`);
                       };
                       const spanQuote = (s: EvidenceSpan | undefined): string => (typeof s?.quote === 'string' ? s.quote : '');
                       const spanPage = (s: EvidenceSpan | undefined): number | undefined => (typeof s?.page_no === 'number' ? s.page_no : undefined);
@@ -334,31 +475,60 @@ export function NodeReviewDrawer({
                           {conflictEntries.length > 0 && (
                             <div style={{ background: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: 10, padding: '12px 14px', marginBottom: 14 }}>
                               <Typography.Text strong style={{ color: '#B45309', fontSize: 13 }}>
-                                多文档属性差异（共 {conflictEntries.length} 项，默认按最新指南优先，可点选采纳其他版本后点击右上角保存）
+                                多文档属性差异（共 {conflictEntries.length} 项，默认按最新指南优先；点击「确认采纳 / 采纳此值」即保存并消除此项差异）
                               </Typography.Text>
                               <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
                                 {conflictEntries.map(([propKey, options]) => (
-                                  <div key={propKey} style={{ background: '#FFFFFF', borderRadius: 8, padding: '8px 12px', border: '1px solid #FDE68A' }}>
-                                    <Typography.Text strong style={{ fontSize: 12, color: '#0F172A' }}>{propKey}</Typography.Text>
-                                    <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                      {options.map((opt, oi) => (
-                                        <div key={`${propKey}-${opt.doc_id}-${oi}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, fontSize: 12 }}>
-                                          <div style={{ flex: 1 }}>
-                                            <Tag color={oi === 0 ? 'cyan' : 'default'} bordered={false} style={{ borderRadius: 99, fontSize: 11 }}>
-                                              {opt.doc_year ? `${opt.doc_year} · ` : ''}{docMap[opt.doc_id]?.filename || opt.doc_title || opt.doc_id}
-                                            </Tag>
-                                            <div style={{ color: '#334155', marginTop: 3, whiteSpace: 'pre-wrap' }}>{opt.value}</div>
-                                          </div>
-                                          <Button
-                                            size="small"
-                                            type="link"
-                                            style={{ padding: 0, flexShrink: 0 }}
-                                            onClick={() => applyConflictValue(propKey, opt.value)}
+                                  <div key={propKey} style={{ background: '#FFFFFF', borderRadius: 8, padding: '10px 12px', border: '1px solid #FDE68A' }}>
+                                    <Typography.Text strong style={{ fontSize: 12.5, color: '#0F172A' }}>{propDisplayName(propKey)}</Typography.Text>
+                                    <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                      {options.map((opt, oi) => {
+                                        const docLabel = `${opt.doc_year ? `${opt.doc_year} · ` : ''}${docMap[opt.doc_id]?.filename || opt.doc_title || opt.doc_id}`;
+                                        const isCurrent = String(opt.value || '').trim() === currentPropValue(propKey).trim();
+                                        const actionKey = `${propKey}::${opt.doc_id || ''}`;
+                                        const isAdopting = adoptingConflictKey === actionKey;
+                                        return (
+                                          <div
+                                            key={`${propKey}-${opt.doc_id}-${oi}`}
+                                            style={{
+                                              display: 'flex',
+                                              justifyContent: 'space-between',
+                                              alignItems: 'flex-start',
+                                              gap: 10,
+                                              fontSize: 12,
+                                              padding: '8px 10px',
+                                              borderRadius: 6,
+                                              background: isCurrent ? '#F0FDF4' : '#F8FAFC',
+                                              border: isCurrent ? '1px solid #BBF7D0' : '1px solid #E2E8F0',
+                                            }}
                                           >
-                                            采纳此值
-                                          </Button>
-                                        </div>
-                                      ))}
+                                            <div style={{ flex: 1, minWidth: 0 }}>
+                                              <Space size={6} wrap>
+                                                <Tag color={oi === 0 ? 'cyan' : 'default'} bordered={false} style={{ borderRadius: 99, fontSize: 11, marginInlineEnd: 0 }}>
+                                                  {docLabel}
+                                                </Tag>
+                                                {isCurrent && (
+                                                  <Tag color="success" icon={<CheckCircleOutlined />} bordered={false} style={{ borderRadius: 99, fontSize: 11, marginInlineEnd: 0 }}>
+                                                    当前默认
+                                                  </Tag>
+                                                )}
+                                              </Space>
+                                              <div style={{ color: '#334155', marginTop: 4, whiteSpace: 'pre-wrap' }}>{opt.value}</div>
+                                            </div>
+                                            <Button
+                                              size="small"
+                                              type={isCurrent ? 'default' : 'primary'}
+                                              ghost={!isCurrent}
+                                              loading={isAdopting}
+                                              disabled={Boolean(adoptingConflictKey && !isAdopting)}
+                                              style={{ flexShrink: 0 }}
+                                              onClick={() => applyConflictValue(propKey, opt.value, opt.doc_id || '', docLabel)}
+                                            >
+                                              {isCurrent ? '确认采纳' : '采纳此值'}
+                                            </Button>
+                                          </div>
+                                        );
+                                      })}
                                     </div>
                                   </div>
                                 ))}
@@ -422,7 +592,8 @@ export function NodeReviewDrawer({
                             {(fields, { add, remove }) => (
                               <>
                                 {fields.map(({ key, name, ...restField }) => {
-                                  const propKey = drawerForm.getFieldValue(['properties', name, 'key']);
+                                  const propKey = watchedProperties?.[name]?.key ?? drawerForm.getFieldValue(['properties', name, 'key']);
+                                  const propVal = watchedProperties?.[name]?.value ?? drawerForm.getFieldValue(['properties', name, 'value']);
                                   const span = propSpans[propKey];
                                   return (
                                     <div
@@ -453,7 +624,7 @@ export function NodeReviewDrawer({
                                       >
                                         <Input.TextArea autoSize={{ minRows: 1, maxRows: 3 }} placeholder="属性值 (Value)" style={{ borderRadius: 6, fontSize: 13 }} />
                                       </Form.Item>
-                                      {String(drawerForm.getFieldValue(['properties', name, 'value']) ?? '').trim() ? (
+                                      {String(propVal ?? '').trim() ? (
                                         span ? (
                                           <Tooltip title={
                                             <div>
@@ -512,10 +683,42 @@ export function NodeReviewDrawer({
               ),
             },
             {
+              key: 'related_nodes',
+              label: relatedIssueCount > 0
+                ? `关联节点 (${relatedNodeEntries.length} · ${relatedIssueCount}问题)`
+                : `关联节点 (${relatedNodeEntries.length})`,
+              children: (
+                <RelatedNodesTab
+                  key={selectedNode.id}
+                  selectedNodeName={selectedNode.name || ''}
+                  entries={relatedNodeEntries}
+                  docMap={docMap}
+                  labelToNameMap={labelToNameMap}
+                  overviewOnly={overviewOnly}
+                  openSourceView={openSourceView}
+                  onDrillNode={onDrillNode}
+                  onResolveExamBasis={onResolveExamBasis}
+                  onAiReviewRelatedNodes={
+                    !overviewOnly && onAiReviewRelatedNodes
+                      ? (opts) => onAiReviewRelatedNodes(selectedNode, opts)
+                      : undefined
+                  }
+                  onAiReviewSingleNode={
+                    !overviewOnly && onAiReviewSingleRelatedNode
+                      ? (node) => onAiReviewSingleRelatedNode(node)
+                      : undefined
+                  }
+                />
+              ),
+            },
+            {
               key: 'relations',
-              label: `关联关系维护 (${currentRelations.length})`,
+              label: issueRelCount > 0
+                ? `关联关系维护 (${currentRelations.length} · ${issueRelCount}问题)`
+                : `关联关系维护 (${currentRelations.length})`,
               children: (
                 <RelationsTab
+                  key={selectedNode.id}
                   selectedNode={selectedNode}
                   currentRelations={currentRelations}
                   allNodes={allNodes}
@@ -531,15 +734,24 @@ export function NodeReviewDrawer({
                   newRelDirection={newRelDirection}
                   editRelForm={editRelForm}
                   setEditingRelId={setEditingRelId}
-                  handleApproveRelationship={handleApproveRelationship}
                   handleDeleteRelationship={handleDeleteRelationship}
                   savingRelationship={savingRelationship}
                   handleAddRelationship={handleAddRelationship}
+                  onDrillNode={onDrillNode}
+                  onAiReviewRelations={
+                    !overviewOnly && onAiReviewRelations
+                      ? (opts) => onAiReviewRelations(selectedNode, opts)
+                      : undefined
+                  }
+                  onAiReviewSingleRelation={
+                    !overviewOnly && onAiReviewSingleRelation
+                      ? (rel) => onAiReviewSingleRelation(selectedNode, rel)
+                      : undefined
+                  }
                 />
               ),
             },
             ...(diseaseNodeId ? ([
-              ['related', '关联实例', diseaseKnowledge?.related.length],
               ['standards', '单项标准', diseaseKnowledge?.standards.length],
               ['rules', '组合规则', diseaseKnowledge?.rules.length],
             ] as const).map(([section, label, count]) => ({
@@ -558,6 +770,7 @@ export function NodeReviewDrawer({
             })) : []),
           ].filter(item => !overviewOnly || (item.key !== 'info' && item.key !== 'relations'))}
         />
+        </>
       )}
     </Drawer>
   );

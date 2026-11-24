@@ -1,7 +1,16 @@
-import { PlusOutlined } from '@ant-design/icons';
-import { Button, Card, Col, Descriptions, Form, Input, Popconfirm, Row, Select, Space, Tag, Tooltip, Typography } from 'antd';
+import { PlusOutlined, RobotOutlined, SearchOutlined } from '@ant-design/icons';
+import { Button, Card, Col, Descriptions, Form, Input, Popconfirm, Row, Segmented, Select, Space, Tag, Tooltip, Typography } from 'antd';
 import type { FormInstance } from 'antd';
-import { CatPill, CUSTOM_RELATION, relationPropertyValues, type GraphRelationDefinition, type MergeNodeRow } from './constants';
+import { useMemo, useState } from 'react';
+import { buildEditableRelationFields, CatPill, CUSTOM_RELATION, extractIssueTags, type GraphRelationDefinition, type MergeNodeRow } from './constants';
+import type { NodeTableRow } from './nodeTableColumns';
+
+export interface RelationsAiTriggerOptions {
+  scope: 'issues' | 'all' | 'selected';
+  targetRelIds?: string[];
+  relScopeLabel?: string;
+  relationTypeOptions?: { value: string; label: string }[];
+}
 
 export function RelationsTab({
   selectedNode,
@@ -19,14 +28,16 @@ export function RelationsTab({
   newRelDirection,
   editRelForm,
   setEditingRelId,
-  handleApproveRelationship,
   handleDeleteRelationship,
   savingRelationship,
   handleAddRelationship,
+  onDrillNode,
+  onAiReviewRelations,
+  onAiReviewSingleRelation,
 }: {
   selectedNode: MergeNodeRow & Record<string, any>;
   currentRelations: any[];
-  allNodes: any[];
+  allNodes: NodeTableRow[];
   labelToNameMap: Record<string, string>;
   definitionForRelation: (relation: { start_node_id: string; end_node_id: string; relation_type: string }) => GraphRelationDefinition | undefined;
   newRelForm: FormInstance;
@@ -39,24 +50,140 @@ export function RelationsTab({
   newRelDirection: string;
   editRelForm: FormInstance;
   setEditingRelId: (id: string) => void;
-  handleApproveRelationship: (rel: any) => void;
   handleDeleteRelationship: (rel: any) => void;
   savingRelationship: boolean;
   handleAddRelationship: () => void;
+  onDrillNode?: (node: NodeTableRow) => void;
+  onAiReviewRelations?: (opts: RelationsAiTriggerOptions) => void;
+  onAiReviewSingleRelation?: (rel: any) => void;
 }) {
+  const [scopeFilter, setScopeFilter] = useState<'all' | 'issues'>('all');
+  const [relTypeFilter, setRelTypeFilter] = useState<string | undefined>(undefined);
+  const [keyword, setKeyword] = useState('');
+
+  const relTypeOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of currentRelations) {
+      const code = String(r.relation_type || '').trim();
+      const name = String(r.relation_name || code).trim();
+      if (code && !map.has(code)) map.set(code, name);
+    }
+    return [...map.entries()].map(([value, label]) => ({ value, label }));
+  }, [currentRelations]);
+
+  const enrichedRelations = useMemo(() => {
+    return currentRelations
+      .map((r) => {
+        const issues = extractIssueTags(r.quality_flags);
+        const hasIssue = r.status === 'pending' || issues.length > 0;
+        return { rel: r, issues, hasIssue };
+      })
+      .sort((a, b) => Number(b.hasIssue) - Number(a.hasIssue));
+  }, [currentRelations]);
+
+  const issueTotal = useMemo(
+    () => enrichedRelations.filter((x) => x.hasIssue).length,
+    [enrichedRelations],
+  );
+
+  const visibleRelations = useMemo(() => {
+    const kw = keyword.trim().toLowerCase();
+    return enrichedRelations.filter(({ rel, issues, hasIssue }) => {
+      if (scopeFilter === 'issues' && !hasIssue) return false;
+      if (relTypeFilter && rel.relation_type !== relTypeFilter) return false;
+      if (kw) {
+        const hay = [
+          rel.start_node_name,
+          rel.end_node_name,
+          rel.relation_name,
+          rel.relation_type,
+          rel.evidence_json,
+          ...issues.map((i) => i.label),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+  }, [enrichedRelations, scopeFilter, relTypeFilter, keyword]);
+
   return (
     <div style={{ paddingBottom: 24 }}>
-      <Typography.Title level={5} style={{ margin: '0 0 14px', color: '#0F172A' }}>
-        已挂载关联关系
-      </Typography.Title>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+        <Typography.Title level={5} style={{ margin: 0, color: '#0F172A' }}>
+          已挂载关联关系（{visibleRelations.length}/{currentRelations.length}）
+        </Typography.Title>
+        {currentRelations.length > 0 && (
+          <Space size={8} wrap>
+            <Segmented
+              size="small"
+              value={scopeFilter}
+              onChange={(val) => setScopeFilter(val as 'all' | 'issues')}
+              options={[
+                { value: 'all', label: `全部 (${currentRelations.length})` },
+                { value: 'issues', label: `仅看有问题 (${issueTotal})` },
+              ]}
+            />
+            <Select
+              size="small"
+              allowClear
+              placeholder="按关系类型"
+              style={{ width: 150 }}
+              value={relTypeFilter}
+              onChange={setRelTypeFilter}
+              options={relTypeOptions}
+            />
+            <Input
+              size="small"
+              allowClear
+              prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
+              placeholder="搜索节点或问题"
+              style={{ width: 170 }}
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
+            />
+            {onAiReviewRelations && (
+              <Button
+                size="small"
+                icon={<RobotOutlined />}
+                onClick={() => {
+                  const hasCustomFilter = Boolean(relTypeFilter || keyword.trim());
+                  if (hasCustomFilter && visibleRelations.length > 0 && visibleRelations.length <= 25) {
+                    onAiReviewRelations({
+                      scope: 'selected',
+                      targetRelIds: visibleRelations.map((x) => x.rel.id),
+                      relScopeLabel: `当前筛选 (${visibleRelations.length} 条)`,
+                      relationTypeOptions: relTypeOptions,
+                    });
+                  } else if (scopeFilter === 'issues' || issueTotal > 0) {
+                    onAiReviewRelations({
+                      scope: 'issues',
+                      relationTypeOptions: relTypeOptions,
+                    });
+                  } else {
+                    onAiReviewRelations({
+                      scope: 'all',
+                      relationTypeOptions: relTypeOptions,
+                    });
+                  }
+                }}
+              >
+                AI 审核关系
+              </Button>
+            )}
+          </Space>
+        )}
+      </div>
 
-      {currentRelations.length === 0 ? (
-        <div style={{ background: '#F8FAFC', padding: 28, borderRadius: 10, border: '1px solid #E2E8F0', textAlign: 'center', color: '#94A3B8', fontSize: 13, marginBottom: 20 }}>
-          此节点暂无挂载关联关系
+      {visibleRelations.length === 0 ? (
+        <div style={{ background: '#F8FAFC', padding: 28, borderRadius: 10, border: '1px solid #E2E8F0', textAlign: 'center', color: '#94a3b8', fontSize: 13, marginBottom: 20 }}>
+          {currentRelations.length === 0 ? '此节点暂无挂载关联关系' : '当前筛选条件下没有匹配的关联关系'}
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 24 }}>
-          {currentRelations.map((r: any, i: number) => {
+          {visibleRelations.map(({ rel: r, issues, hasIssue }, i: number) => {
             // 端点一律按节点 id 取类：同名异类节点（头痛=Symptom+Alias
             // 两个实例）按名字查会显示错误副本的类别。
             const otherId = r.direction === 'outbound' ? r.end_node_id : r.start_node_id;
@@ -65,7 +192,8 @@ export function RelationsTab({
               || (r.direction === 'outbound' ? r.end_node_name : r.start_node_name);
             const otherCat = otherNode?.label || '';
             const currentNodeName = selectedNode?.name || '';
-            const propertyNames = new Map(definitionForRelation(r)?.properties.map(field => [field.code, field.name]));
+            const editableFields = buildEditableRelationFields(r, definitionForRelation(r)?.properties || []);
+            const propertyNames = new Map(editableFields.map(field => [field.code, field.name]));
             const propertyEntries = Object.entries(r.properties || {});
             // 关系证据：新格式 dict {quote,page_no,section_title}，
             // 旧格式 list [quote]。显示在关系行下方。
@@ -102,15 +230,26 @@ export function RelationsTab({
                   <Space size={8} wrap style={{ flex: 1 }}>
                     {r.direction === 'inbound' && (
                       <>
-                        <Typography.Text strong style={{ fontSize: 14 }}>
-                          {otherName}
-                        </Typography.Text>
+                        {otherNode && onDrillNode ? (
+                          <Tooltip title={`点击进入「${otherName}」节点审核`}>
+                            <Typography.Link strong style={{ fontSize: 14, color: '#0E7490' }} onClick={() => onDrillNode(otherNode)}>
+                              {otherName}
+                            </Typography.Link>
+                          </Tooltip>
+                        ) : (
+                          <Typography.Text strong style={{ fontSize: 14 }}>
+                            {otherName}
+                          </Typography.Text>
+                        )}
                         {otherCat && <CatPill value={otherCat} labelMap={labelToNameMap} />}
+                        {otherNode?.dict_term_code && (
+                          <span className="tpl-code" style={{ color: '#0e7490' }}>{otherNode.dict_term_code}</span>
+                        )}
                       </>
                     )}
                     {r.direction === 'outbound' && (
                       <Tooltip title="当前审核节点">
-                        <Typography.Text strong style={{ fontSize: 14, color: '#0E7490' }}>
+                        <Typography.Text strong style={{ fontSize: 14, color: '#0F172A' }}>
                           {currentNodeName}
                         </Typography.Text>
                       </Tooltip>
@@ -122,45 +261,76 @@ export function RelationsTab({
                     </Tooltip>
                     {r.direction === 'inbound' && (
                       <Tooltip title="当前审核节点">
-                        <Typography.Text strong style={{ fontSize: 14, color: '#0E7490' }}>
+                        <Typography.Text strong style={{ fontSize: 14, color: '#0F172A' }}>
                           {currentNodeName}
                         </Typography.Text>
                       </Tooltip>
                     )}
                     {r.direction === 'outbound' && (
                       <>
-                        <Typography.Text strong style={{ fontSize: 14 }}>
-                          {otherName}
-                        </Typography.Text>
+                        {otherNode && onDrillNode ? (
+                          <Tooltip title={`点击进入「${otherName}」节点审核`}>
+                            <Typography.Link strong style={{ fontSize: 14, color: '#0E7490' }} onClick={() => onDrillNode(otherNode)}>
+                              {otherName}
+                            </Typography.Link>
+                          </Tooltip>
+                        ) : (
+                          <Typography.Text strong style={{ fontSize: 14 }}>
+                            {otherName}
+                          </Typography.Text>
+                        )}
                         {otherCat && <CatPill value={otherCat} labelMap={labelToNameMap} />}
+                        {otherNode?.dict_term_code && (
+                          <span className="tpl-code" style={{ color: '#0e7490' }}>{otherNode.dict_term_code}</span>
+                        )}
                       </>
                     )}
-                    {r.status === 'pending' && <span className="tpl-pill tpl-pill-warn">待放行</span>}
+                    {hasIssue && (issues.length > 0 ? (
+                      issues.map((tag) => (
+                        <Tooltip key={tag.key} title={tag.desc}>
+                          <Tag
+                            color={tag.severity === 'error' ? 'error' : 'warning'}
+                            bordered={false}
+                            style={{ borderRadius: 99, marginInlineEnd: 0, fontSize: 11.5 }}
+                          >
+                            {tag.label}
+                          </Tag>
+                        </Tooltip>
+                      ))
+                    ) : (
+                      <Tooltip title="该关系尚未确认，点「同步」时会自动一并确认并推送">
+                        <Tag color="warning" bordered={false} style={{ borderRadius: 99, marginInlineEnd: 0, fontSize: 11.5 }}>
+                          需核对
+                        </Tag>
+                      </Tooltip>
+                    ))}
                   </Space>
 
                   <Space size={4}>
-                    {r.status === 'pending' && (
+                    {otherNode && onDrillNode && (
                       <Button
                         type="link"
                         size="small"
-                        onClick={() => handleApproveRelationship(r)}
+                        onClick={() => onDrillNode(otherNode)}
                       >
-                        放行
+                        审核节点
+                      </Button>
+                    )}
+                    {onAiReviewSingleRelation && (
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() => onAiReviewSingleRelation(r)}
+                      >
+                        AI 核对
                       </Button>
                     )}
                     <Button
                       type="link"
                       size="small"
-                      onClick={() => {
-                        editRelForm.resetFields();
-                        editRelForm.setFieldsValue({
-                          relation_name: r.relation_name,
-                          properties: relationPropertyValues(definitionForRelation(r)?.properties || [], r.properties),
-                        });
-                        setEditingRelId(r.id);
-                      }}
+                      onClick={() => setEditingRelId(r.id)}
                     >
-                      {propertyNames.size > 0 ? '关系属性' : '编辑关系'}
+                      编辑关系
                     </Button>
                     <Popconfirm
                       title="删除此关联关系?"

@@ -195,9 +195,18 @@ export function ExtractionHistory() {
             { title: '抽取模板', render: (_, job) => {
               const id = job.graph_template_id || job.knowledge_template_id;
               const label = (id && (templateNames[id] || id)) || (job.pack_id && (packNames[job.pack_id] || job.pack_id)) || '—';
+              const focusList = job.focus_diseases || [];
               return (
                 <Space size={4} wrap>
                   <span>{label}</span>
+                  {focusList.slice(0, 2).map(disease => (
+                    <Tag key={disease} color="purple" bordered={false}>病种：{disease}</Tag>
+                  ))}
+                  {focusList.length > 2 && (
+                    <Tooltip title={focusList.join('、')}>
+                      <Tag color="purple" bordered={false}>+{focusList.length - 2} 病种</Tag>
+                    </Tooltip>
+                  )}
                   {job.template_status === 'deleted' ? (
                     <Tooltip title="该任务使用的模板已被删除">
                       <Tag color="default" bordered={false}>模板已删除</Tag>
@@ -239,10 +248,21 @@ export function ExtractionHistory() {
                 <Alert showIcon type={result.kind === 'snapshot' ? 'info' : 'warning'} title={result.kind === 'snapshot'
                   ? '以下是这次抽取结束时保存的结果。'
                   : '这条历史记录没有保存当时的结果。以下展示该文档的当前数据。'} />
-                {resultDocId && <Link to={{
-                  pathname: '/knowledge-data/graph',
-                  search: new URLSearchParams({ doc_id: resultDocId }).toString(),
-                }}>前往图谱节点实例查看该文档数据</Link>}
+                <Space wrap size={12}>
+                  {resultDocId && <Link to={{
+                    pathname: '/knowledge-data/graph',
+                    search: new URLSearchParams({ doc_id: resultDocId }).toString(),
+                  }}>前往图谱节点实例查看该文档数据</Link>}
+                  <Link to="/rules">前往规则中心审核与试算</Link>
+                  {selectedJob.focus_diseases?.length ? (
+                    <Space size={4} wrap>
+                      <Typography.Text type="secondary">聚焦病种：</Typography.Text>
+                      {selectedJob.focus_diseases.map(disease => (
+                        <Tag key={disease} color="purple" bordered={false}>{disease}</Tag>
+                      ))}
+                    </Space>
+                  ) : null}
+                </Space>
                 <ResultTabs key={resultDocId} data={result} />
               </>
             ) : <Spin />}
