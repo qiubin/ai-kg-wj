@@ -19,6 +19,7 @@ export function RelationsTab({
   newRelDirection,
   editRelForm,
   setEditingRelId,
+  handleApproveRelationship,
   handleDeleteRelationship,
   savingRelationship,
   handleAddRelationship,
@@ -38,6 +39,7 @@ export function RelationsTab({
   newRelDirection: string;
   editRelForm: FormInstance;
   setEditingRelId: (id: string) => void;
+  handleApproveRelationship: (rel: any) => void;
   handleDeleteRelationship: (rel: any) => void;
   savingRelationship: boolean;
   handleAddRelationship: () => void;
@@ -133,9 +135,19 @@ export function RelationsTab({
                         {otherCat && <CatPill value={otherCat} labelMap={labelToNameMap} />}
                       </>
                     )}
+                    {r.status === 'pending' && <span className="tpl-pill tpl-pill-warn">待放行</span>}
                   </Space>
 
                   <Space size={4}>
+                    {r.status === 'pending' && (
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() => handleApproveRelationship(r)}
+                      >
+                        放行
+                      </Button>
+                    )}
                     <Button
                       type="link"
                       size="small"

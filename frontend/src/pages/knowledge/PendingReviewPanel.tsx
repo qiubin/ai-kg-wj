@@ -1,7 +1,36 @@
-import { DownOutlined, ReloadOutlined } from '@ant-design/icons';
-import { Badge, Button, Card, Dropdown, Modal, Segmented, Select, Space, Table, Tag, Tooltip, Typography, message } from 'antd';
+import { BookOutlined, DownOutlined, ReloadOutlined } from '@ant-design/icons';
+import {
+  Badge,
+  Button,
+  Card,
+  Dropdown,
+  Form,
+  Input,
+  Modal,
+  Radio,
+  Segmented,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+  message,
+} from 'antd';
 import { useCallback, useEffect, useState } from 'react';
-import { aiReviewPending, kgAiAdoptRollback, kgReviewBatch, listKgPending, type AiVerdictRow } from '../../api/knowledge';
+import {
+  aiReviewPending,
+  getAiReviewStats,
+  kgAiAdoptRollback,
+  kgReviewBatch,
+  listExamBasisTerms,
+  listKgPending,
+  resolveExamBasisNode,
+  type AiReviewStats,
+  type AiVerdictRow,
+  type ExamBasisTerm,
+} from '../../api/knowledge';
 import { tableDetailColumn } from '../../components/TableDetails';
 import { NodeAiReviewDialog } from './NodeAiReview';
 
@@ -22,7 +51,18 @@ function verdictTag(row: AiVerdictRow) {
   );
 }
 
-/** 图谱待审核区：pending 节点/关系 + AI 预审建议 + 一键采纳。 */
+function parseQualityFlags(raw: AiVerdictRow['quality_flags']): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map(String);
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 图谱待审核区：pending 节点/关系 + AI 预审建议 + 一键采纳 + 检查依据一键补字典。 */
 export function PendingReviewPanel({
   docs,
   initialDocId,
@@ -34,17 +74,30 @@ export function PendingReviewPanel({
 }) {
   const [data, setData] = useState<{ nodes: AiVerdictRow[]; relationships: AiVerdictRow[] }>({ nodes: [], relationships: [] });
   const [pendingMeta, setPendingMeta] = useState<{ hasMore?: boolean; total?: number }>({});
+  const [stats, setStats] = useState<AiReviewStats | null>(null);
   const [docId, setDocId] = useState(initialDocId);
   const [verdictFilter, setVerdictFilter] = useState<string>('all');
   const [loading, setLoading] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [reviewedNode, setReviewedNode] = useState<AiVerdictRow>();
 
+  // 一键补 ExamBasis 字典弹窗状态
+  const [resolveNode, setResolveNode] = useState<AiVerdictRow>();
+  const [resolveMode, setResolveMode] = useState<'new' | 'alias'>('new');
+  const [resolveSubmitting, setResolveSubmitting] = useState(false);
+  const [examTerms, setExamTerms] = useState<ExamBasisTerm[]>([]);
+  const [examTermsLoading, setExamTermsLoading] = useState(false);
+  const [resolveForm] = Form.useForm();
+
   const load = useCallback(() => {
     setLoading(true);
-    listKgPending(docId)
-      .then((res) => {
+    Promise.all([
+      listKgPending(docId),
+      getAiReviewStats(docId).catch(() => null),
+    ])
+      .then(([res, reviewStats]) => {
         setData(res);
+        setStats(reviewStats);
         // 防御式读取：后端截断返回 has_more/total_nodes/total_rels 时提示，字段缺失则不显示（兼容旧响应）
         const hasMore = Boolean(res.has_more);
         const totalNodes = Number(res.total_nodes);
@@ -63,12 +116,17 @@ export function PendingReviewPanel({
   const filterRows = (rows: AiVerdictRow[]) =>
     verdictFilter === 'all' ? rows : rows.filter((r) => (r.ai_verdict || 'none') === verdictFilter);
 
-  const runAiReview = async () => {
+  const runAiReview = async (reviewAll = true) => {
     if (!docId) { message.warning('AI 预审按文档执行，请先选择源文档'); return; }
     setReviewing(true);
     try {
-      const stats = await aiReviewPending(docId);
-      message.success(`AI 预审完成：节点 ${stats.reviewed_nodes}/${stats.pending_nodes}，关系 ${stats.reviewed_relationships}/${stats.pending_relationships}`);
+      const res = await aiReviewPending(docId, { reviewAll, onlyUnreviewed: reviewAll });
+      const remTotal = (res.remaining_nodes ?? 0) + (res.remaining_relationships ?? 0);
+      const roundText = res.rounds && res.rounds > 1 ? `（共 ${res.rounds} 轮）` : '';
+      const remText = remTotal > 0 ? `，剩余未预审 ${remTotal} 条` : '';
+      message.success(
+        `AI 预审完成${roundText}：节点 ${res.reviewed_nodes}/${res.pending_nodes}，关系 ${res.reviewed_relationships}/${res.pending_relationships}${remText}`,
+      );
       load();
     } catch (err) {
       message.error(err instanceof Error ? err.message : 'AI 预审失败');
@@ -119,6 +177,76 @@ export function PendingReviewPanel({
     });
   };
 
+  // 单条人工审核：按关系 ID 通过/拒绝
+  const reviewSingleRel = (row: AiVerdictRow, action: 'approve' | 'reject') => {
+    const verb = action === 'approve' ? '通过' : '拒绝';
+    Modal.confirm({
+      title: `确认${verb}关系「${row.start_node_name || ''} → ${row.end_node_name || ''}」？`,
+      content: `关系类型：${row.relation_type || '-'}，仅处理该待审关系。`,
+      okText: verb,
+      okButtonProps: action === 'reject' ? { danger: true } : undefined,
+      onOk: async () => {
+        try {
+          const result = await kgReviewBatch({ action, rel_ids: [row.id] });
+          message.success(`已${verb} ${result.relationships} 条关系`);
+          load();
+          onChanged();
+        } catch (err) {
+          message.error(err instanceof Error ? err.message : `${verb}失败`);
+          throw err;
+        }
+      },
+    });
+  };
+
+  const openResolveModal = (row: AiVerdictRow) => {
+    setResolveNode(row);
+    setResolveMode('new');
+    resolveForm.setFieldsValue({
+      canonical_name: row.name || '',
+      canonical_code: '',
+      aliases: '',
+      target_term_id: undefined,
+      activate: true,
+    });
+    setExamTermsLoading(true);
+    listExamBasisTerms()
+      .then((res) => setExamTerms(res.items || []))
+      .catch(() => setExamTerms([]))
+      .finally(() => setExamTermsLoading(false));
+  };
+
+  const submitResolveExamBasis = async () => {
+    if (!resolveNode) return;
+    try {
+      const values = await resolveForm.validateFields();
+      setResolveSubmitting(true);
+      const rawAliases = String(values.aliases || '')
+        .split(/[,，;；|]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await resolveExamBasisNode(resolveNode.id, {
+        mode: resolveMode,
+        canonical_name: resolveMode === 'new' ? values.canonical_name : undefined,
+        canonical_code: resolveMode === 'new' ? values.canonical_code || undefined : undefined,
+        aliases: rawAliases,
+        target_term_id: resolveMode === 'alias' ? values.target_term_id : undefined,
+        activate: values.activate !== false,
+      });
+      message.success(
+        `已补入字典「${res.term.name} (${res.term.code})」：挂码 ${res.matched_nodes} 节点（激活 ${res.activated_nodes}），关联依据边激活 ${res.activated_relationships}/${res.updated_relationships}`,
+      );
+      setResolveNode(undefined);
+      load();
+      onChanged();
+    } catch (err) {
+      if (err && typeof err === 'object' && 'errorFields' in err) return;
+      message.error(err instanceof Error ? err.message : '补字典挂码失败');
+    } finally {
+      setResolveSubmitting(false);
+    }
+  };
+
   // 回归：一键采纳 AI 建议没有撤销手段，这里按血缘整批回滚（仅
   // reviewed_by='ai' 且 active 的行退回 pending，人审结果不受影响）。
   const rollbackAiAdopted = () => {
@@ -147,9 +275,30 @@ export function PendingReviewPanel({
   };
 
   const nodeColumns = [
-    { title: '实体', dataIndex: 'name', ellipsis: true, render: (v: string, r: AiVerdictRow) => <Typography.Text strong>{v}</Typography.Text> },
+    {
+      title: '实体',
+      dataIndex: 'name',
+      ellipsis: true,
+      render: (v: string, r: AiVerdictRow) => {
+        const flags = parseQualityFlags(r.quality_flags);
+        const noCode = flags.includes('basis_no_dict_code');
+        return (
+          <Space size={4}>
+            <Typography.Text strong>{v}</Typography.Text>
+            {noCode && <Tag color="gold" bordered={false}>缺所见码</Tag>}
+          </Space>
+        );
+      },
+    },
     { title: '类别', dataIndex: 'label', width: 110 },
-    { title: '字典码', dataIndex: 'dict_term_code', width: 130, ellipsis: true, render: (v: string | null) => v ? <Typography.Text code style={{ fontSize: 12 }}>{v}</Typography.Text> : <Typography.Text type="secondary">无</Typography.Text> },
+    {
+      title: '字典码',
+      dataIndex: 'dict_term_code',
+      width: 130,
+      ellipsis: true,
+      render: (v: string | null) =>
+        v ? <Typography.Text code style={{ fontSize: 12 }}>{v}</Typography.Text> : <Typography.Text type="secondary">无</Typography.Text>,
+    },
     { title: 'AI 建议', width: 140, render: (_: unknown, r: AiVerdictRow) => verdictTag(r) },
   ];
 
@@ -158,6 +307,16 @@ export function PendingReviewPanel({
     { title: '起点', dataIndex: 'start_node_name', width: 140, ellipsis: true },
     { title: '终点', dataIndex: 'end_node_name', ellipsis: true },
     { title: 'AI 建议', width: 140, render: (_: unknown, r: AiVerdictRow) => verdictTag(r) },
+    {
+      title: '操作',
+      width: 110,
+      render: (_: unknown, row: AiVerdictRow) => (
+        <Space size={0}>
+          <Button type="link" size="small" onClick={() => reviewSingleRel(row, 'approve')}>通过</Button>
+          <Button type="link" size="small" danger onClick={() => reviewSingleRel(row, 'reject')}>拒绝</Button>
+        </Space>
+      ),
+    },
   ];
 
   return (
@@ -188,7 +347,21 @@ export function PendingReviewPanel({
         </Space>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>刷新</Button>
-          <Button type="primary" disabled={!docId} loading={reviewing} onClick={runAiReview}>按文档 AI 预审</Button>
+          <Dropdown.Button
+            type="primary"
+            disabled={!docId}
+            loading={reviewing}
+            onClick={() => runAiReview(true)}
+            menu={{
+              items: [
+                { key: 'all', label: '全量自动分批预审（跳过已预审）' },
+                { key: 'single', label: '单批重审（最多 50 节点 + 50 关系）' },
+              ],
+              onClick: ({ key }) => runAiReview(key === 'all'),
+            }}
+          >
+            按文档 AI 预审
+          </Dropdown.Button>
           <Dropdown menu={{
             items: [
               { key: 'approve', label: '采纳建议通过' },
@@ -201,14 +374,31 @@ export function PendingReviewPanel({
           <Button danger disabled={reviewing || loading} onClick={rollbackAiAdopted}>回滚 AI 采纳</Button>
         </Space>
       </div>
-      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-        待审节点 <Badge count={data.nodes.length} color="#0E7490" overflowCount={9999} /> · 待审关系 <Badge count={data.relationships.length} color="#6366F1" overflowCount={9999} />
+      <Space wrap size={12} style={{ fontSize: 12 }}>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          待审节点 <Badge count={data.nodes.length} color="#0E7490" overflowCount={9999} /> · 待审关系 <Badge count={data.relationships.length} color="#6366F1" overflowCount={9999} />
+        </Typography.Text>
+        {stats && stats.pending.total > 0 && (
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            预审覆盖 {stats.pending.reviewed}/{stats.pending.total}
+            {stats.pending.unreviewed > 0
+              ? `（待预审 ${stats.pending.unreviewed}${stats.pending.stale ? `，含 ${stats.pending.stale} 条已修改待重审` : ''}）`
+              : '（已全覆盖）'}
+          </Typography.Text>
+        )}
+        {stats && stats.calibration.human_total > 0 && stats.calibration.agreement_rate != null && (
+          <Tooltip title={`人工一致 ${stats.calibration.human_agreed} 条 / 推翻 ${stats.calibration.human_overridden} 条；AI 采纳 ${stats.calibration.ai_adopted} 条`}>
+            <Tag color={stats.calibration.agreement_rate >= 0.8 ? 'green' : 'orange'} bordered={false} style={{ marginInlineEnd: 0 }}>
+              人机一致率 {(stats.calibration.agreement_rate * 100).toFixed(0)}%（{stats.calibration.human_total} 条人审）
+            </Tag>
+          </Tooltip>
+        )}
         {pendingMeta.hasMore && pendingMeta.total != null && (
-          <Typography.Text type="warning" style={{ marginLeft: 12 }}>
+          <Typography.Text type="warning" style={{ fontSize: 12 }}>
             仅显示前 {data.nodes.length + data.relationships.length} 条，共 {pendingMeta.total} 条，请先批量处理或按文档筛选
           </Typography.Text>
         )}
-      </Typography.Text>
+      </Space>
       <Table
         size="small"
         rowKey="id"
@@ -230,14 +420,22 @@ export function PendingReviewPanel({
           ),
         }), {
           title: '操作',
-          width: 148,
-          render: (_, row) => (
-            <Space size={0}>
-              <Button type="link" size="small" onClick={() => reviewSingleNode(row, 'approve')}>通过</Button>
-              <Button type="link" size="small" danger onClick={() => reviewSingleNode(row, 'reject')}>拒绝</Button>
-              <Button type="link" size="small" onClick={() => setReviewedNode(row)}>AI 审核</Button>
-            </Space>
-          ),
+          width: 210,
+          render: (_, row) => {
+            const canResolveBasis = row.label === 'ExamBasis' && !row.dict_term_code;
+            return (
+              <Space size={0} wrap>
+                <Button type="link" size="small" onClick={() => reviewSingleNode(row, 'approve')}>通过</Button>
+                <Button type="link" size="small" danger onClick={() => reviewSingleNode(row, 'reject')}>拒绝</Button>
+                <Button type="link" size="small" onClick={() => setReviewedNode(row)}>AI 审核</Button>
+                {canResolveBasis && (
+                  <Button type="link" size="small" icon={<BookOutlined />} onClick={() => openResolveModal(row)}>
+                    补字典
+                  </Button>
+                )}
+              </Space>
+            );
+          },
         }]}
       />
       <Typography.Text strong style={{ display: 'block', margin: '12px 0 8px' }}>待审关系</Typography.Text>
@@ -250,6 +448,69 @@ export function PendingReviewPanel({
         pagination={{ pageSize: 10, showSizeChanger: false }}
       />
       <NodeAiReviewDialog scope={reviewedNode ? { nodes: [reviewedNode] } : undefined} onClose={() => setReviewedNode(undefined)} />
+      <Modal
+        title={`一键补检查所见字典 · ${resolveNode?.name || ''}`}
+        open={Boolean(resolveNode)}
+        onCancel={() => setResolveNode(undefined)}
+        onOk={submitResolveExamBasis}
+        confirmLoading={resolveSubmitting}
+        okText="写入字典并重挂码"
+        cancelText="取消"
+        destroyOnClose
+      >
+        <Form form={resolveForm} layout="vertical" size="small">
+          <Form.Item label="收录方式">
+            <Radio.Group value={resolveMode} onChange={(e) => setResolveMode(e.target.value)}>
+              <Radio value="new">新增标准词</Radio>
+              <Radio value="alias">归入已有词条别名</Radio>
+            </Radio.Group>
+          </Form.Item>
+          {resolveMode === 'new' ? (
+            <>
+              <Form.Item
+                label="规范所见名 (canonical_name)"
+                name="canonical_name"
+                rules={[{ required: true, message: '请输入规范所见名' }]}
+              >
+                <Input placeholder="例如：ST段弓背向上型抬高" />
+              </Form.Item>
+              <Form.Item
+                label="标准编码 (canonical_code，留空自动按规范名归一)"
+                name="canonical_code"
+              >
+                <Input placeholder="留空自动生成，如 st段弓背向上型抬高" />
+              </Form.Item>
+              <Form.Item label="附加别名（可选，逗号/竖线分隔）" name="aliases">
+                <Input placeholder="例如：ST段抬高, 弓背抬高" />
+              </Form.Item>
+            </>
+          ) : (
+            <Form.Item
+              label="归入目标标准词"
+              name="target_term_id"
+              rules={[{ required: true, message: '请选择已有标准词' }]}
+            >
+              <Select
+                showSearch
+                loading={examTermsLoading}
+                optionFilterProp="label"
+                placeholder="搜索并选择已有 ExamBasis 标准词"
+                options={examTerms.map((t) => ({
+                  value: t.id,
+                  label: `${t.name} (${t.code})${t.aliases.length ? ` · 别名: ${t.aliases.slice(0, 3).join(' / ')}` : ''}`,
+                }))}
+              />
+            </Form.Item>
+          )}
+          <Form.Item
+            label="挂码后自动激活该节点及无其他告警的关联依据边"
+            name="activate"
+            valuePropName="checked"
+          >
+            <Switch />
+          </Form.Item>
+        </Form>
+      </Modal>
     </Card>
   );
 }

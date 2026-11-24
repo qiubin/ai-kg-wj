@@ -57,18 +57,58 @@ describe('toPayload 防整体覆盖清空', () => {
     expect(next.relation_templates).toHaveLength(0);
   });
 
-  it('正常编辑：按模型内容覆盖且不残留旧字段', () => {
+  it('正常编辑：按模型内容覆盖、同步双键且不残留旧字段', () => {
     const edited = model({
-      properties: [{ name: '新属性', code: 'new_prop', order: 1, field_type: 'number' }],
+      properties: [{ name: '新属性', code: 'new_prop', order: 1, field_type: 'number', required: false }],
       relations: [],
     });
     const next = toPayload(basePayload, edited, true);
     expect(next.node_classes[0].properties).toEqual([
-      expect.objectContaining({ id: 'new_prop', label: '新属性', type: 'number' }),
+      expect.objectContaining({
+        id: 'new_prop',
+        code: 'new_prop',
+        label: '新属性',
+        name: '新属性',
+        type: 'number',
+        field_type: 'number',
+        required: false,
+      }),
     ]);
     expect(next.node_classes[0].properties[0]).not.toHaveProperty('display');
     expect(next.relation_templates).toHaveLength(0);
     expect(next).not.toHaveProperty('node_label');
+  });
+
+  it('编辑同步模板属性名时同步覆盖 name/label 与 type/field_type，不产生双键分裂', () => {
+    const syncedPayload = {
+      node_classes: [
+        {
+          classCode: 'Disease',
+          className: '疾病',
+          properties: [
+            { id: 'icd10', code: 'icd10', label: '旧名称', name: '旧名称', type: 'string', field_type: 'string', order: 1 },
+          ],
+        },
+        { classCode: 'ExtraClass', className: '保留类', properties: [] },
+      ],
+      relation_templates: [],
+    };
+    const edited = model({
+      properties: [{ name: '新名称', code: 'icd10', order: 1, field_type: 'textarea', required: true }],
+      relations: [],
+    });
+    const next = toPayload(syncedPayload, edited, true);
+    expect(next.node_classes).toHaveLength(2);
+    expect(next.node_classes[1].classCode).toBe('ExtraClass');
+    expect(next.node_classes[0].properties[0]).toMatchObject({
+      id: 'icd10',
+      code: 'icd10',
+      label: '新名称',
+      name: '新名称',
+      type: 'textarea',
+      field_type: 'textarea',
+    });
+    expect(next.node_classes[0].properties[0]).not.toHaveProperty('required');
   });
 });
 

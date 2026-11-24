@@ -1,16 +1,14 @@
 import {
-  DeleteOutlined,
-  EditOutlined,
+  CloudDownloadOutlined,
   LinkOutlined,
   PlusOutlined,
-  QuestionCircleOutlined,
   ReloadOutlined,
+  SettingOutlined,
 } from '@ant-design/icons';
 import {
-  Alert,
   AutoComplete,
   Button,
-  Card,
+  Empty,
   Form,
   Input,
   Modal,
@@ -19,62 +17,104 @@ import {
   Space,
   Switch,
   Table,
-  Tag,
   Tooltip,
   Typography,
   message,
 } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { api } from '../../api/client';
 import {
   deleteDictBinding,
   listDictBindings,
   saveDictBinding,
+  updateDictCategory,
+  type DictBindingCategory,
   type DictBindingRow,
   type DictBindingsPayload,
   type DictIdentity,
 } from '../../api/knowledge';
-import { tableDetailColumn } from '../../components/TableDetails';
+import { CategoryTermSearch } from '../settings/DictManager';
 
 /**
- * 字典绑定（类 → 字典）。
- *
- * 这里是「哪个类去哪个字典里找码」的唯一配置面：表里没有的类不挂码
- * （治疗方案、评估表单这类本来就没有字典）。同一 category 下的类共用一本
- * 字典，改字典会一起变更——页面上会提示受影响的类。
+ * 字典绑定：全宽主列表 + 弹窗查看/维护词条（无 Tab、无次级左侧栏）。
+ * - 列表仅展示当前图谱元模型真实存在的类（以及用户自建行），不展示 V3 历史别名；
+ * - 点击「词条」/词条数或携带 ?category=xxx 跳转时，以弹窗形式查看词条、刷新镜像或更换字典。
  */
-const CATEGORY_LABEL: Record<string, string> = {
-  disease: '疾病',
-  drug: '药品',
-  symptom: '症状',
-  lab: '检验项目',
-  lab_subitem: '检验子项',
-  exam: '检查项目',
-  exam_basis: '检查所见（本地）',
-  treatment: '治疗',
-  procedure: '手术操作',
-  tcm: '中医',
+
+const SOURCE_KIND_META: Record<string, { label: string; pill: string }> = {
+  oracle_dict: { label: '业务码表', pill: 'tpl-pill' },
+  oracle_knowledge: { label: '业务知识表', pill: 'tpl-pill tpl-pill-teal' },
+  local_dict: { label: '本地词典', pill: 'tpl-pill tpl-pill-teal' },
+  unconfigured: { label: '未配置', pill: 'tpl-pill tpl-pill-warn' },
 };
 
-function categoryText(category: string) {
-  const label = CATEGORY_LABEL[category];
-  return label ? `${label}（${category}）` : category;
+const SYNC_MODE_META: Record<string, { label: string; dot: string; tip: string }> = {
+  strict: {
+    label: '强锚定写 DICT_ID',
+    dot: 'tpl-dot-err',
+    tip: '同步业务库时必须查到有效 DICT_ID，缺码或查无此码会阻断同步',
+  },
+  best_effort: {
+    label: '有码写 DICT_ID',
+    dot: 'tpl-dot-ok',
+    tip: '同步业务库时，只要节点挂上了 dict_term_code 就按绑定表查回并写入 DICT_ID / DICT_NAME',
+  },
+  local_alias: {
+    label: '回写别名表',
+    dot: 'tpl-dot-info',
+    tip: '本地检查所见词典：不写 neo4j_node.DICT_ID，同步 commit 后自动将别名回写 K_DICT_MAPPING_WORDS',
+  },
+  none: {
+    label: '不写 DICT_ID',
+    dot: 'tpl-dot-muted',
+    tip: '未启用或未配置业务字典源，同步时不写 DICT_ID',
+  },
+};
+
+function formatTime(value?: string): string {
+  if (!value) return '—';
+  return value.replace('T', ' ').replace('Z', '').slice(0, 16);
 }
 
-interface BindingFormValues {
+function extractErrDetail(err: unknown, fallback: string): string {
+  const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+  return detail || fallback;
+}
+
+interface ClassBindingFormValues {
   class_code: string;
   category: string;
-  dict_code?: string;
   enabled: boolean;
 }
 
+interface CategoryIdentityFormValues {
+  dict_code?: string;
+}
+
 export function DictBindings() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [payload, setPayload] = useState<DictBindingsPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  // 词条弹窗对应的 category（支持 URL ?category=xxx 自动打开）
+  const [termModalCategoryCode, setTermModalCategoryCode] = useState<string>(() => searchParams.get('category') || '');
   const [keyword, setKeyword] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string | undefined>(undefined);
-  const [editing, setEditing] = useState<{ mode: 'create' | 'edit'; row?: DictBindingRow } | null>(null);
-  const [form] = Form.useForm<BindingFormValues>();
+
+  // Layer B：新增 / 编辑类绑定弹窗
+  const [editingClass, setEditingClass] = useState<{ mode: 'create' | 'edit'; row?: DictBindingRow } | null>(null);
+  const [classForm] = Form.useForm<ClassBindingFormValues>();
+  const watchedCategory = Form.useWatch('category', classForm);
+
+  // Layer A：更换整本字典身份弹窗
+  const [editingCategory, setEditingCategory] = useState<DictBindingCategory | null>(null);
+  const [categoryForm] = Form.useForm<CategoryIdentityFormValues>();
+
+  // 业务库导入进度
+  const [importingCode, setImportingCode] = useState<string | null>(null);
+  const [importingAll, setImportingAll] = useState(false);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -91,30 +131,53 @@ export function DictBindings() {
     void reload();
   }, [reload]);
 
-  const rows = payload?.bindings ?? [];
+  // 同步外部 URL ?category=xxx 变化（如从图谱模板直达或重新点左侧菜单）
+  const urlCategory = searchParams.get('category') || '';
+  useEffect(() => {
+    setTermModalCategoryCode(urlCategory);
+  }, [urlCategory]);
 
-  const filtered = useMemo(() => {
-    const q = keyword.trim().toLowerCase();
-    return rows.filter((row) => {
-      if (categoryFilter && row.category !== categoryFilter) return false;
-      if (!q) return true;
-      return (
-        row.class_code.toLowerCase().includes(q) ||
-        row.class_name.toLowerCase().includes(q) ||
-        row.dict_code.toLowerCase().includes(q) ||
-        row.dict_name.toLowerCase().includes(q) ||
-        row.category.toLowerCase().includes(q)
-      );
-    });
-  }, [rows, keyword, categoryFilter]);
+  // 仅保留当前图谱元模型中真实存在的类（以及用户自建行），屏蔽内置 V3 历史别名
+  const graphRows = useMemo(
+    () => (payload?.bindings ?? []).filter((r) => r.in_graph || r.source === 'user'),
+    [payload],
+  );
+  const categories = payload?.categories ?? [];
+  const unbound = payload?.unbound ?? [];
+  const stats = payload?.stats;
+  const categoryLabels = payload?.options?.category_labels ?? {};
 
-  // 编辑某行时，同 category 的兄弟类会被连带改字典——先在弹窗里说清。
-  const siblings = useMemo(() => {
-    if (!editing?.row) return [];
-    return rows.filter(
-      (row) => row.category === editing.row!.category && row.class_code !== editing.row!.class_code,
-    );
-  }, [rows, editing]);
+  const categoryByCode = useMemo(
+    () => Object.fromEntries(categories.map((c) => [c.category, c])),
+    [categories],
+  );
+
+  // URL 传入不存在的 category 时自动清理
+  useEffect(() => {
+    if (payload && termModalCategoryCode && !categoryByCode[termModalCategoryCode]) {
+      setTermModalCategoryCode('');
+      if (searchParams.has('category')) setSearchParams({}, { replace: true });
+    }
+  }, [payload, termModalCategoryCode, categoryByCode, searchParams, setSearchParams]);
+
+  const openTermsModal = (catCode: string) => {
+    setTermModalCategoryCode(catCode);
+    setSearchParams({ category: catCode }, { replace: true });
+  };
+
+  const closeTermsModal = () => {
+    setTermModalCategoryCode('');
+    if (searchParams.has('category')) {
+      setSearchParams({}, { replace: true });
+    }
+  };
+
+  const dictDisplayName = useCallback(
+    (category: string, fallback?: string) => categoryLabels[category] || fallback || category,
+    [categoryLabels],
+  );
+
+  const activeTermCategory = termModalCategoryCode ? categoryByCode[termModalCategoryCode] || null : null;
 
   const identityOf = useCallback(
     (dictCode: string): DictIdentity | undefined =>
@@ -122,43 +185,88 @@ export function DictBindings() {
     [payload],
   );
 
-  const openCreate = (classCode = '') => {
-    form.setFieldsValue({ class_code: classCode, category: undefined, dict_code: '', enabled: true });
-    setEditing({ mode: 'create' });
+  const filteredRows = useMemo(() => {
+    const q = keyword.trim().toLowerCase();
+    return graphRows.filter((row) => {
+      if (categoryFilter && row.category !== categoryFilter) return false;
+      if (!q) return true;
+      const dictLabel = dictDisplayName(row.category, row.dict_name || row.dict_code).toLowerCase();
+      return (
+        row.class_code.toLowerCase().includes(q) ||
+        row.class_name.toLowerCase().includes(q) ||
+        row.dict_code.toLowerCase().includes(q) ||
+        row.dict_table.toLowerCase().includes(q) ||
+        dictLabel.includes(q)
+      );
+    });
+  }, [graphRows, categoryFilter, keyword, dictDisplayName]);
+
+  const categoryFilterOptions = useMemo(() => {
+    const usedCats = Array.from(new Set(graphRows.map((r) => r.category)));
+    return usedCats.map((c) => ({ value: c, label: dictDisplayName(c) }));
+  }, [graphRows, dictDisplayName]);
+
+  const previewCategoryInfo = useMemo(() => {
+    const cat = String(watchedCategory || '').trim();
+    if (!cat) return null;
+    const existing = categoryByCode[cat];
+    if (existing) {
+      return {
+        label: dictDisplayName(cat, existing.dict_name || existing.dict_code),
+        table: existing.display_table || existing.dict_table || '本地权威词典',
+        dict_code: existing.dict_code,
+      };
+    }
+    const matched = (payload?.options.identities ?? []).find((i) => i.category === cat);
+    if (matched) {
+      return {
+        label: dictDisplayName(cat, matched.dict_name || matched.dict_code),
+        table: matched.type_filter ? `${matched.dict_table} (TYPE=${matched.type_filter})` : matched.dict_table,
+        dict_code: matched.dict_code,
+      };
+    }
+    return null;
+  }, [watchedCategory, categoryByCode, payload?.options.identities, dictDisplayName]);
+
+  const affectedGraphClassesForEdit = useMemo(() => {
+    if (!editingCategory) return [];
+    return graphRows
+      .filter((r) => r.category === editingCategory.category)
+      .map((r) => (r.class_name ? `${r.class_name}（${r.class_code}）` : r.class_code));
+  }, [editingCategory, graphRows]);
+
+  // ── Layer B：类绑定操作 ─────────────────────────────────────────────────
+
+  const openCreateClass = (classCode = '') => {
+    classForm.resetFields();
+    classForm.setFieldsValue({ class_code: classCode, category: undefined, enabled: true });
+    setEditingClass({ mode: 'create' });
   };
 
-  const openEdit = (row: DictBindingRow) => {
-    form.setFieldsValue({
+  const openEditClass = (row: DictBindingRow) => {
+    classForm.resetFields();
+    classForm.setFieldsValue({
       class_code: row.class_code,
       category: row.category,
-      dict_code: row.dict_code,
       enabled: row.enabled,
     });
-    setEditing({ mode: 'edit', row });
+    setEditingClass({ mode: 'edit', row });
   };
 
-  const submit = async () => {
-    const values = await form.validateFields();
-    const identity = identityOf(values.dict_code || '');
-    setSaving(true);
+  const submitClassBinding = async () => {
     try {
+      const values = await classForm.validateFields();
+      setSaving(true);
       const saved = await saveDictBinding(values.class_code.trim(), {
         category: values.category.trim(),
-        dict_code: values.dict_code || '',
-        dict_table: identity?.dict_table || '',
-        dict_name: identity?.dict_name || '',
-        dict_seq: identity?.dict_seq || '',
         enabled: values.enabled,
       });
-      const siblingNote = saved.affected_siblings
-        ? `，同类别 ${saved.affected_siblings} 个类一并更新`
-        : '';
-      message.success(`已保存「${saved.class_code}」${siblingNote}`);
-      setEditing(null);
+      message.success(`已保存「${saved.class_code}」→ ${dictDisplayName(saved.category)}`);
+      setEditingClass(null);
       await reload();
-    } catch (err) {
-      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      message.error(detail || '保存失败');
+    } catch (err: unknown) {
+      if (err && typeof err === 'object' && 'errorFields' in err) return;
+      message.error(extractErrDetail(err, '保存失败'));
     } finally {
       setSaving(false);
     }
@@ -166,352 +274,511 @@ export function DictBindings() {
 
   const toggleEnabled = async (row: DictBindingRow, enabled: boolean) => {
     try {
-      await saveDictBinding(row.class_code, {
-        category: row.category,
-        dict_code: row.dict_code,
-        dict_table: row.dict_table,
-        dict_name: row.dict_name,
-        dict_seq: row.dict_seq,
-        enabled,
-      });
+      await saveDictBinding(row.class_code, { category: row.category, enabled });
       await reload();
-    } catch {
-      message.error('更新失败');
+    } catch (err) {
+      message.error(extractErrDetail(err, '更新失败'));
     }
   };
 
-  const remove = async (row: DictBindingRow) => {
+  const removeBinding = async (row: DictBindingRow) => {
     try {
       await deleteDictBinding(row.class_code);
       message.success(`已删除「${row.class_code}」的绑定`);
       await reload();
     } catch (err) {
-      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      message.error(detail || '删除失败');
+      message.error(extractErrDetail(err, '删除失败'));
     }
   };
 
-  const stats = payload?.stats;
+  // ── Layer A：更换字典身份 & 业务导入 ────────────────────────────────────
+
+  const openEditCategory = (cat: DictBindingCategory) => {
+    categoryForm.resetFields();
+    categoryForm.setFieldsValue({ dict_code: cat.dict_code || '' });
+    setEditingCategory(cat);
+  };
+
+  const submitCategoryIdentity = async () => {
+    if (!editingCategory) return;
+    try {
+      const values = await categoryForm.validateFields();
+      const dictCode = String(values.dict_code || '').trim();
+      const identity = identityOf(dictCode);
+      setSaving(true);
+      await updateDictCategory(editingCategory.category, {
+        dict_code: dictCode,
+        dict_table: identity?.dict_table || '',
+        dict_name: identity?.dict_name || '',
+        dict_seq: identity?.dict_seq || '',
+      });
+      message.success(`已更新「${dictDisplayName(editingCategory.category)}」的字典源`);
+      setEditingCategory(null);
+      await reload();
+    } catch (err: unknown) {
+      if (err && typeof err === 'object' && 'errorFields' in err) return;
+      message.error(extractErrDetail(err, '保存失败'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const importSource = async (sourceCode: string, label: string) => {
+    setImportingCode(sourceCode);
+    try {
+      const res = await api.post('/dict/import-oracle', null, { params: { dict_code: sourceCode } });
+      message.success(
+        `「${label}」导入完成：拉取 ${res.data.pulled}，新增 ${res.data.inserted}，更新 ${res.data.updated}`,
+      );
+      await reload();
+    } catch (err) {
+      message.error(`「${label}」导入失败：${extractErrDetail(err, '未知错误')}`);
+    } finally {
+      setImportingCode(null);
+    }
+  };
+
+  const importAllSources = async () => {
+    const sources = payload?.options?.sources ?? [];
+    if (!sources.length) return;
+    setImportingAll(true);
+    let failed = 0;
+    for (const src of sources) {
+      try {
+        setImportingCode(src.code);
+        await api.post('/dict/import-oracle', null, { params: { dict_code: src.code } });
+      } catch (err) {
+        failed += 1;
+        message.error(`「${src.label}」导入失败：${extractErrDetail(err, '未知错误')}`);
+      }
+    }
+    setImportingCode(null);
+    setImportingAll(false);
+    await reload();
+    if (failed === 0) {
+      message.success('全部业务字典导入完成');
+    } else {
+      message.warning(`导入完成，其中 ${failed} 个源失败`);
+    }
+  };
+
+  // ── 表格列定义 ──────────────────────────────────────────────────────────
 
   const columns = [
     {
-      title: '类',
+      title: '图谱类',
       dataIndex: 'class_code',
-      width: 190,
       render: (_: unknown, row: DictBindingRow) => (
-        <Space size={4} wrap>
-          <Typography.Text strong>{row.class_code}</Typography.Text>
-          {row.class_name && (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>{row.class_name}</Typography.Text>
-          )}
-          {!row.in_graph && (
-            <Tooltip title="图谱元模型里没有这个类，是历史 label 别名；保留只为兼容旧数据">
-              <Tag bordered={false} color="default">历史别名</Tag>
-            </Tooltip>
-          )}
-        </Space>
+        <div>
+          <div style={{ fontWeight: 500, color: '#0f172a' }}>{row.class_name || row.class_code}</div>
+          <div className="tpl-code" style={{ marginTop: 2 }}>{row.class_code}</div>
+        </div>
       ),
     },
     {
-      title: '字典类别',
-      dataIndex: 'category',
-      width: 170,
-      render: (value: string) => <Tag bordered={false} color="blue">{categoryText(value)}</Tag>,
+      title: '挂接字典',
+      width: 280,
+      render: (_: unknown, row: DictBindingRow) => {
+        const cat = categoryByCode[row.category];
+        const isLocal = row.source_kind === 'local_dict';
+        const dotClass = !row.enabled
+          ? 'tpl-dot-muted'
+          : isLocal
+            ? 'tpl-dot-info'
+            : row.terms > 0
+              ? 'tpl-dot-ok'
+              : 'tpl-dot-warn';
+        const title = dictDisplayName(row.category, row.dict_name || row.dict_code || '未配置');
+        const tableSub = isLocal
+          ? 'ExamBasisDict · 本地维护'
+          : (cat?.display_table || row.dict_table || '未配置业务源');
+        return (
+          <div>
+            <div className="tpl-meta-item" style={{ color: '#0f172a', fontSize: 13.5, fontWeight: 500 }}>
+              <span className={`tpl-dot ${dotClass}`} />
+              <span>{title}</span>
+            </div>
+            <div className="tpl-code" style={{ marginTop: 2 }}>{tableSub}</div>
+          </div>
+        );
+      },
     },
     {
-      title: '挂的字典',
-      width: 260,
-      render: (_: unknown, row: DictBindingRow) =>
-        row.dict_code ? (
-          <Space direction="vertical" size={0}>
-            <Typography.Text>{row.dict_name || row.dict_code}</Typography.Text>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {row.dict_code} · {row.dict_table || '—'}
-            </Typography.Text>
-          </Space>
-        ) : (
-          <Space direction="vertical" size={0}>
-            <Typography.Text type="warning">不挂码</Typography.Text>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              该类别没有业务字典（本地字典 / 未接入）
-            </Typography.Text>
-          </Space>
-        ),
-    },
-    {
-      title: '字典词条',
+      title: '词条数',
       dataIndex: 'terms',
-      width: 100,
+      width: 110,
       align: 'right' as const,
-      render: (value: number) =>
-        value ? <Typography.Text>{value.toLocaleString()}</Typography.Text>
-          : <Typography.Text type="secondary">0</Typography.Text>,
+      render: (value: number, row: DictBindingRow) => (
+        <Button
+          type="link"
+          size="small"
+          style={{
+            padding: 0,
+            fontVariantNumeric: 'tabular-nums',
+            color: value > 0 ? '#0e7490' : '#d97706',
+          }}
+          onClick={() => openTermsModal(row.category)}
+        >
+          {value.toLocaleString()}
+        </Button>
+      ),
     },
     {
-      title: '参与匹配',
-      width: 100,
-      align: 'center' as const,
-      render: (_: unknown, row: DictBindingRow) =>
-        row.matchable ? (
-          <Tag bordered={false} color="green">参与</Tag>
-        ) : (
-          <Tooltip title="dict_code 为空：该 category 的词条不进自动机，节点不会自动挂码">
-            <Tag bordered={false}>不参与</Tag>
+      title: '业务库同步',
+      dataIndex: 'sync_mode',
+      width: 175,
+      render: (mode: string) => {
+        const meta = SYNC_MODE_META[mode || 'none'] || SYNC_MODE_META.none;
+        return (
+          <Tooltip title={meta.tip}>
+            <span className="tpl-meta-item" style={{ fontSize: 13, color: '#475569' }}>
+              <span className={`tpl-dot ${meta.dot}`} />
+              <span>{meta.label}</span>
+            </span>
           </Tooltip>
-        ),
+        );
+      },
     },
     {
       title: '启用',
-      width: 80,
+      width: 76,
       align: 'center' as const,
       render: (_: unknown, row: DictBindingRow) => (
-        <Switch
-          size="small"
-          checked={row.enabled}
-          onChange={(checked) => void toggleEnabled(row, checked)}
-        />
+        <Switch size="small" checked={row.enabled} onChange={(checked) => void toggleEnabled(row, checked)} />
       ),
-    },
-    {
-      title: '来源',
-      dataIndex: 'source',
-      width: 80,
-      align: 'center' as const,
-      render: (value: string) =>
-        value === 'builtin'
-          ? <Typography.Text type="secondary">内置</Typography.Text>
-          : <Typography.Text>自建</Typography.Text>,
     },
     {
       title: '操作',
-      width: 150,
-      align: 'center' as const,
-      render: (_: unknown, row: DictBindingRow) => (
-        <Space size={2}>
-          <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
-            编辑
-          </Button>
-          {row.source === 'user' ? (
-            <Popconfirm
-              title={`删除「${row.class_code}」的绑定？`}
-              description="删除后这个类不再挂码（内置绑定只能停用）"
-              okText="删除"
-              okType="danger"
-              cancelText="取消"
-              onConfirm={() => void remove(row)}
-            >
-              <Button type="link" size="small" danger icon={<DeleteOutlined />}>删除</Button>
-            </Popconfirm>
-          ) : null}
-        </Space>
-      ),
+      width: 240,
+      align: 'right' as const,
+      render: (_: unknown, row: DictBindingRow) => {
+        const cat = categoryByCode[row.category];
+        const sourceCode = cat?.oracle_source_code;
+        const label = dictDisplayName(row.category);
+        return (
+          <Space size={2}>
+            <Button type="link" size="small" onClick={() => openTermsModal(row.category)}>
+              {cat?.editable ? '维护词条' : '词条'}
+            </Button>
+            {sourceCode && (
+              <Button
+                type="link"
+                size="small"
+                loading={importingCode === sourceCode}
+                disabled={importingAll && importingCode !== sourceCode}
+                onClick={() => void importSource(sourceCode, label)}
+              >
+                导入
+              </Button>
+            )}
+            <Button type="link" size="small" onClick={() => openEditClass(row)}>
+              编辑
+            </Button>
+            {row.source === 'user' && (
+              <Popconfirm
+                title={`删除「${row.class_code}」的绑定？`}
+                description="删除后该类不再挂码（内置绑定仅支持停用）"
+                okText="删除"
+                okType="danger"
+                cancelText="取消"
+                onConfirm={() => void removeBinding(row)}
+              >
+                <Button type="link" size="small" danger>删除</Button>
+              </Popconfirm>
+            )}
+          </Space>
+        );
+      },
     },
   ];
 
+  const activeTermLabel = activeTermCategory
+    ? dictDisplayName(activeTermCategory.category, activeTermCategory.dict_name || activeTermCategory.dict_code)
+    : '';
+  const activeKindMeta = activeTermCategory
+    ? (SOURCE_KIND_META[activeTermCategory.source_kind || 'unconfigured'] || SOURCE_KIND_META.unconfigured)
+    : SOURCE_KIND_META.unconfigured;
+  const activeBoundRows = activeTermCategory
+    ? graphRows.filter((r) => r.category === activeTermCategory.category)
+    : [];
+
   return (
     <>
-      <Card size="small">
-        <div style={{ marginBottom: 12 }}>
-          <Space size={6}>
-            <Typography.Title level={5} style={{ margin: 0 }}>字典绑定</Typography.Title>
-            <Tooltip title="类 → 字典：抽取时节点名只在这个类对应的字典词条里找码。没绑定的类不挂码（缺码属设计如此，不是缺陷）。同一字典类别下的类共用一本字典，改会一起改。">
-              <QuestionCircleOutlined style={{ color: '#94A3B8', cursor: 'help' }} />
-            </Tooltip>
+      <div className="tpl-main">
+        <div className="tpl-main-header">
+          <div>
+            <h2 className="tpl-main-title">字典绑定</h2>
+            <div className="tpl-meta-row">
+              <span>已绑定 {stats?.bound_classes ?? graphRows.length} 类</span>
+              <span>已启用 {stats?.enabled_bound_classes ?? graphRows.filter((r) => r.enabled).length} 类</span>
+              <span>未绑定 {stats?.unbound_classes ?? unbound.length} 类</span>
+              <span>镜像 {(stats?.terms ?? 0).toLocaleString()} 词条</span>
+            </div>
+          </div>
+
+          <Space size={8} wrap>
+            <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void reload()}>
+              刷新
+            </Button>
+            <Button
+              icon={<CloudDownloadOutlined />}
+              loading={importingAll}
+              onClick={() => void importAllSources()}
+            >
+              全量导入
+            </Button>
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => openCreateClass()}>
+              新增绑定
+            </Button>
           </Space>
         </div>
 
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message={
-            <Space size={16} wrap>
-              <span>元模型类 <b>{stats?.graph_classes ?? '—'}</b></span>
-              <span>已绑定 <b>{stats?.bound_classes ?? '—'}</b></span>
-              <span>参与匹配 <b>{stats?.matchable_classes ?? '—'}</b></span>
-              <span>未绑定 <b>{stats?.unbound_classes ?? '—'}</b></span>
-              <span>字典词条 <b>{(stats?.terms ?? 0).toLocaleString()}</b></span>
-              <span>历史别名行 <b>{stats?.alias_rows ?? '—'}</b></span>
-            </Space>
-          }
-        />
-
-        <div style={{ marginBottom: 12 }}>
-          <Space wrap size={[6, 6]}>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>类别汇总：</Typography.Text>
-            {(payload?.categories ?? []).map((category) => (
-              <Tag
-                key={category.category}
-                bordered={false}
-                color={category.matchable ? 'geekblue' : 'default'}
-                style={{ cursor: 'pointer' }}
-                onClick={() => setCategoryFilter(
-                  categoryFilter === category.category ? undefined : category.category,
-                )}
-              >
-                {categoryText(category.category)} → {category.dict_code || '不挂码'}
-                （{category.terms.toLocaleString()} 词条 / {category.classes.length} 类）
-              </Tag>
-            ))}
-          </Space>
-        </div>
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 12 }}>
-          <Space>
+        <div className="tpl-toolbar">
+          <Space size={10} wrap>
             <Input.Search
               allowClear
-              placeholder="搜索类 / 字典"
-              style={{ width: 220 }}
+              placeholder="搜索图谱类、类编码或字典"
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
               onSearch={setKeyword}
-              onChange={(e) => !e.target.value && setKeyword('')}
+              style={{ width: 280 }}
             />
             <Select
               allowClear
-              placeholder="按字典类别筛选"
-              style={{ width: 190 }}
+              placeholder="按字典筛选"
+              style={{ width: 180 }}
               value={categoryFilter}
               onChange={setCategoryFilter}
-              options={(payload?.options.categories ?? []).map((c) => ({
-                value: c,
-                label: categoryText(c),
-              }))}
+              options={categoryFilterOptions}
             />
           </Space>
-          <Space>
-            <Button icon={<ReloadOutlined />} onClick={() => void reload()}>刷新</Button>
-            <Button type="primary" icon={<PlusOutlined />} onClick={() => openCreate()}>新增绑定</Button>
-          </Space>
+          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+            共 {filteredRows.length} 条绑定（点击「词条」弹窗查看词条数据）
+          </Typography.Text>
         </div>
 
-        <Table
-          size="small"
-          rowKey="class_code"
-          loading={loading}
-          dataSource={filtered}
-          pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (t) => `共 ${t} 个类` }}
-          columns={[...columns, tableDetailColumn<DictBindingRow>({
-            label: '说明',
-            title: row => `绑定说明 · ${row.class_name || row.class_code}`,
-            content: row => (
-              <Space orientation="vertical" size={8}>
-                <Typography.Text type="secondary">
-                  抽取时，label = {row.class_code} 的节点只会在 category = {row.category} 的词条里找码
-                  {row.dict_code ? `；命中后写 kg_nodes.dict_code = ${row.dict_code}` : '；当前不写字典身份'}
-                </Typography.Text>
-                {row.dict_table ? (
-                  <Typography.Text type="secondary">
-                    同步回业务库时按 {row.dict_table} 查 DICT_ID（{row.dict_code} / seq {row.dict_seq || '—'}）
-                  </Typography.Text>
-                ) : null}
-              </Space>
-            ),
-          })]}
-        />
+        <div className="tpl-table-wrap">
+          <Table<DictBindingRow>
+            className="borderless-table"
+            size="middle"
+            rowKey="class_code"
+            loading={loading}
+            dataSource={filteredRows}
+            columns={columns}
+            pagination={false}
+            onRow={(row) => ({ onDoubleClick: () => openTermsModal(row.category), style: { cursor: 'pointer' } })}
+            locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无匹配的字典绑定" /> }}
+          />
 
-        {(payload?.unbound.length ?? 0) > 0 && (
-          <div style={{ marginTop: 16 }}>
-            <Space size={6} style={{ marginBottom: 8 }}>
-              <Typography.Text strong>未绑定的类</Typography.Text>
-              <Tooltip title="这些类在图谱元模型里，但没有字典。多数是自由文本节点（治疗方案、评估表单…），缺码是正常的；中药成分这类确实需要挂码的，点「新增绑定」补上。">
-                <QuestionCircleOutlined style={{ color: '#94A3B8', cursor: 'help' }} />
-              </Tooltip>
+          {unbound.length > 0 && (
+            <div style={{ marginTop: 20, paddingTop: 16, borderTop: '1px solid #f1f5f9' }}>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginBottom: 10, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 13.5, fontWeight: 600, color: '#334155' }}>
+                  未绑定的图谱类（{unbound.length}）
+                </span>
+                <span style={{ fontSize: 12, color: '#94a3b8' }}>
+                  自由文本类（治疗方案、评估表单等）无需标准字典可保持未绑定；需要挂码点击快速绑定
+                </span>
+              </div>
+              <Space wrap size={[8, 8]}>
+                {unbound.map((item) => (
+                  <Button
+                    key={item.class_code}
+                    size="small"
+                    icon={<LinkOutlined />}
+                    onClick={() => openCreateClass(item.class_code)}
+                  >
+                    {item.class_name ? `${item.class_name}（${item.class_code}）` : item.class_code}
+                  </Button>
+                ))}
+              </Space>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 单本字典词条查看 / 本地维护弹窗 */}
+      <Modal
+        open={activeTermCategory !== null}
+        onCancel={closeTermsModal}
+        footer={null}
+        width={940}
+        destroyOnClose
+        title={
+          activeTermCategory ? (
+            <Space size={8} wrap>
+              <span>{activeTermLabel}</span>
+              <span className={activeKindMeta.pill}>{activeKindMeta.label}</span>
+              <span className="tpl-code" style={{ fontWeight: 400 }}>
+                {activeTermCategory.display_table || activeTermCategory.dict_table || '本地权威词典'}
+              </span>
             </Space>
-            <Space wrap size={[6, 6]}>
-              {payload?.unbound.map((item) => (
-                <Button
-                  key={item.class_code}
-                  size="small"
-                  icon={<LinkOutlined />}
-                  onClick={() => openCreate(item.class_code)}
-                >
-                  {item.class_code}
-                  {item.class_name ? `（${item.class_name}）` : ''}
-                </Button>
-              ))}
-            </Space>
+          ) : ''
+        }
+      >
+        {activeTermCategory && (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 10, flexWrap: 'wrap' }}>
+              <div className="tpl-meta-row" style={{ marginTop: 0 }}>
+                <span>
+                  共 <strong style={{ color: '#0f172a' }}>{activeTermCategory.terms.toLocaleString()}</strong> 条
+                  {activeTermCategory.last_import ? ` · 导入于 ${formatTime(activeTermCategory.last_import)}` : ''}
+                </span>
+                {activeBoundRows.length > 0 && (
+                  <span>挂载类：{activeBoundRows.map((r) => r.class_name || r.class_code).join('、')}</span>
+                )}
+              </div>
+              <Space size={8}>
+                {activeTermCategory.oracle_source_code && (
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<CloudDownloadOutlined />}
+                    loading={importingCode === activeTermCategory.oracle_source_code}
+                    disabled={importingAll && importingCode !== activeTermCategory.oracle_source_code}
+                    onClick={() => void importSource(activeTermCategory.oracle_source_code!, activeTermLabel)}
+                  >
+                    刷新镜像
+                  </Button>
+                )}
+                {!activeTermCategory.editable && (
+                  <Button size="small" icon={<SettingOutlined />} onClick={() => openEditCategory(activeTermCategory)}>
+                    更换字典
+                  </Button>
+                )}
+              </Space>
+            </div>
+
+            <CategoryTermSearch
+              key={activeTermCategory.category}
+              category={activeTermCategory.category}
+              label={activeTermLabel}
+              editable={Boolean(activeTermCategory.editable)}
+              onMutated={() => void reload()}
+            />
           </div>
         )}
-      </Card>
+      </Modal>
 
+      {/* 新增 / 编辑类绑定弹窗 */}
       <Modal
-        open={editing !== null}
-        title={editing?.mode === 'create' ? '新增字典绑定' : `编辑字典绑定 · ${editing?.row?.class_code ?? ''}`}
-        onCancel={() => setEditing(null)}
-        onOk={() => void submit()}
+        open={editingClass !== null}
+        title={editingClass?.mode === 'create' ? '新增类字典绑定' : `编辑类绑定 · ${editingClass?.row?.class_name || editingClass?.row?.class_code || ''}`}
+        onCancel={() => setEditingClass(null)}
+        onOk={() => void submitClassBinding()}
         okText="保存"
         cancelText="取消"
         confirmLoading={saving}
         destroyOnClose
-        width={560}
+        width={480}
       >
-        <Form form={form} layout="vertical" initialValues={{ enabled: true }}>
+        <Form form={classForm} layout="vertical" initialValues={{ enabled: true }}>
           <Form.Item
             name="class_code"
-            label="类编码"
-            rules={[{ required: true, message: '请输入类编码，如 Component' }]}
-            extra="图谱元模型里的类编码（kg_node_classes.class_code）；历史别名也可以填"
+            label="图谱类编码"
+            rules={[{ required: true, message: '请输入类编码，如 TcmPrescription' }]}
+            extra="对应图谱元模型中的 classCode"
           >
-            <Input placeholder="如 Component / TcmPrescription" disabled={editing?.mode === 'edit'} />
+            <Input placeholder="如 TcmPrescription / Component" disabled={editingClass?.mode === 'edit'} />
           </Form.Item>
 
           <Form.Item
             name="category"
-            label="字典类别"
-            rules={[{ required: true, message: '请选择或输入字典类别' }]}
-            extra="决定去哪个词条池里找码（nlp_lexicon_terms.category）"
+            label="归属字典"
+            rules={[{ required: true, message: '请选择字典类别' }]}
+            extra="自动继承该字典配置，不会影响同字典下的其他类"
           >
             <AutoComplete
-              placeholder="选择或输入，如 disease / tcm"
+              placeholder="选择字典，如 disease / tcm / drug"
               options={(payload?.options.categories ?? []).map((c) => ({
                 value: c,
-                label: categoryText(c),
+                label: `${dictDisplayName(c)}（${c}）`,
               }))}
               filterOption={(input, option) =>
-                String(option?.value ?? '').toLowerCase().includes(input.toLowerCase())}
-            />
-          </Form.Item>
-
-          <Form.Item
-            name="dict_code"
-            label="挂的字典"
-            extra="留空 = 不挂业务码（本地字典或未接入的字典，如 exam_basis / tcm）"
-          >
-            <AutoComplete
-              allowClear
-              placeholder="选择字典，如 ICD10_DICT"
-              options={(payload?.options.identities ?? []).map((identity) => ({
-                value: identity.dict_code,
-                label: `${identity.dict_name}（${identity.dict_code} · ${identity.dict_table}）`,
-              }))}
-              filterOption={(input, option) =>
-                String(option?.value ?? '').toLowerCase().includes(input.toLowerCase())
-                || String(option?.label ?? '').includes(input)}
-            />
-          </Form.Item>
-
-          <Form.Item name="enabled" label="启用" valuePropName="checked">
-            <Switch />
-          </Form.Item>
-
-          {editing?.mode === 'edit' && siblings.length > 0 && (
-            <Alert
-              type="warning"
-              showIcon
-              message={`同类别还有 ${siblings.length} 个类共用这本字典`}
-              description={
-                <>
-                  <div>
-                    该类别下的类：{siblings.map((s) => s.class_code).join('、')}。
-                    改「挂的字典」会一起变更（同一类别只能有一本字典）；只改「启用」不影响它们。
-                  </div>
-                  <div style={{ marginTop: 4 }}>
-                    想给个别类单独换字典，先把它改成别的「字典类别」。
-                  </div>
-                </>
+                String(option?.value ?? '').toLowerCase().includes(input.toLowerCase()) ||
+                String(option?.label ?? '').includes(input)
               }
             />
+          </Form.Item>
+
+          {previewCategoryInfo && (
+            <div
+              style={{
+                marginBottom: 16,
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: '#f8fafc',
+                border: '1px solid #e2e8f0',
+                fontSize: 12.5,
+                color: '#475569',
+              }}
+            >
+              <div style={{ fontWeight: 500, color: '#0f172a', marginBottom: 2 }}>
+                关联字典：{previewCategoryInfo.label}
+              </div>
+              <div className="tpl-code">
+                {previewCategoryInfo.dict_code ? `${previewCategoryInfo.dict_code} · ` : ''}
+                {previewCategoryInfo.table}
+              </div>
+            </div>
           )}
+
+          <Form.Item name="enabled" label="启用挂码与业务库同步" valuePropName="checked">
+            <Switch />
+          </Form.Item>
         </Form>
+      </Modal>
+
+      {/* 更换整本字典身份弹窗 */}
+      <Modal
+        open={editingCategory !== null}
+        title={editingCategory ? `更换字典源 · ${dictDisplayName(editingCategory.category)}` : ''}
+        onCancel={() => setEditingCategory(null)}
+        onOk={() => void submitCategoryIdentity()}
+        okText="确认更换"
+        cancelText="取消"
+        confirmLoading={saving}
+        destroyOnClose
+        width={520}
+      >
+        {editingCategory && (
+          <Form form={categoryForm} layout="vertical">
+            {affectedGraphClassesForEdit.length > 0 && (
+              <div
+                style={{
+                  marginBottom: 16,
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  background: '#fffbeb',
+                  border: '1px solid #fde68a',
+                  fontSize: 12.5,
+                  color: '#92400e',
+                }}
+              >
+                将同步更新挂载在此字典的 {affectedGraphClassesForEdit.length} 个图谱类：
+                <strong>{affectedGraphClassesForEdit.join('、')}</strong>。清空字典编码会使这些类停止挂码与写 DICT_ID。
+              </div>
+            )}
+            <Form.Item
+              name="dict_code"
+              label="业务字典身份"
+              extra="留空表示暂不挂业务字典码"
+            >
+              <AutoComplete
+                allowClear
+                placeholder="选择或输入字典编码，如 ICD10_DICT / TCM_KNOWLEDGE"
+                options={(payload?.options.identities ?? []).map((identity) => ({
+                  value: identity.dict_code,
+                  label: `${identity.dict_name}（${identity.dict_code} · ${identity.dict_table}${identity.type_filter ? ` TYPE=${identity.type_filter}` : ''}）`,
+                }))}
+                filterOption={(input, option) =>
+                  String(option?.value ?? '').toLowerCase().includes(input.toLowerCase()) ||
+                  String(option?.label ?? '').includes(input)
+                }
+              />
+            </Form.Item>
+          </Form>
+        )}
       </Modal>
     </>
   );

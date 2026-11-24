@@ -19,6 +19,7 @@ export interface GraphTemplateGroup {
   /** 抽取入口选包时的默认图谱模板；空则要求显式选模板 */
   default_template_id: string;
   description: string;
+  is_builtin?: boolean;
 }
 
 export interface PackReadiness {
@@ -26,7 +27,40 @@ export interface PackReadiness {
   name: string;
   categories: { category: string; rows: number; ready: boolean }[];
   sources: { code: string; label: string; category: string; imported: boolean }[];
+  warnings?: string[];
   default_template_id: string;
+}
+
+export interface TemplateClosureClass {
+  class_code: string;
+  class_name: string;
+  is_root: boolean;
+  property_count: number;
+  category: string;
+  dict_code: string;
+  dict_name: string;
+  source_kind: 'oracle_dict' | 'oracle_knowledge' | 'local_dict' | 'unconfigured';
+  sync_mode: 'strict' | 'best_effort' | 'local_alias' | 'none';
+  terms: number;
+}
+
+export interface TemplateClosurePreview {
+  template_id: string;
+  template_name: string;
+  class_count: number;
+  relation_count: number;
+  classes: TemplateClosureClass[];
+  relations: {
+    relation_code: string;
+    relation_name: string;
+    source_class_code: string;
+    target_class_code: string;
+  }[];
+}
+
+export async function getTemplateClosure(templateId: string): Promise<TemplateClosurePreview> {
+  const { data } = await api.get(`/knowledge/templates/${encodeURIComponent(templateId)}/closure`);
+  return data;
 }
 
 export async function listTemplateGroups(): Promise<GraphTemplateGroup[]> {
@@ -111,6 +145,9 @@ export interface ExtractJob {
   knowledge_template_id?: string | null;
   graph_template_id?: string | null;
   pack_id?: string | null;
+  template_schema_hash?: string | null;
+  template_status?: 'current' | 'outdated' | 'deleted' | 'unknown';
+  template_outdated?: boolean;
   status: 'running' | 'parsing' | 'extracting' | 'success' | 'failed';
   message?: string | null;
   progress?: number;
@@ -154,8 +191,10 @@ export async function getExtractionResult(jobId: string, docId: string, signal?:
   return data as ExtractionResult;
 }
 
-export async function getGeneratedKnowledge(pageSize = 2000) {
-  const { data } = await api.get('/knowledge/generated', { params: { page_size: pageSize } });
+export async function getGeneratedKnowledge(pageSize = 2000, includePending = false) {
+  const { data } = await api.get('/knowledge/generated', {
+    params: { page_size: pageSize, ...(includePending ? { include_pending: true } : {}) },
+  });
   return data as GeneratedData;
 }
 
@@ -274,6 +313,34 @@ export interface GraphSyncResult {
   updated_relationships: number;
   failed: { id: string; name?: string; reason: string }[];
   preview: { nodes?: any[]; relationships?: any[] };
+  term_center_refreshed?: boolean | null;
+}
+
+export interface SyncReconcileEntityStats {
+  active: number;
+  synced: number;
+  pending_sync: number;
+  outdated_sync: number;
+  orphan_mappings: number;
+}
+
+export interface SyncReconcileSummary {
+  doc_id?: string | null;
+  nodes: SyncReconcileEntityStats;
+  relationships: SyncReconcileEntityStats;
+  dict_coverage: {
+    active_nodes: number;
+    coded_nodes: number;
+    uncoded_nodes: number;
+    coded_rate: number | null;
+  };
+}
+
+export async function getSyncReconcileSummary(docId?: string) {
+  const { data } = await api.get('/knowledge/sync-business/reconcile-summary', {
+    params: docId ? { doc_id: docId } : {},
+  });
+  return data as SyncReconcileSummary;
 }
 
 /** 需求2：知识数据同步 -- 结构化知识条目 -> zycdss.k_knowledge */
@@ -655,6 +722,7 @@ export interface AiVerdictRow {
   properties_json?: string;
   status: string;
   dict_term_code?: string | null;
+  quality_flags?: string | string[] | null;
   ai_verdict?: string | null;
   ai_reason?: string | null;
   ai_confidence?: number | null;
@@ -673,13 +741,84 @@ export async function listKgPending(docId?: string): Promise<{
   return data;
 }
 
-export async function aiReviewPending(docId: string): Promise<{
+export async function aiReviewPending(
+  docId: string,
+  options?: { reviewAll?: boolean; onlyUnreviewed?: boolean; maxRounds?: number },
+): Promise<{
   pending_nodes: number;
   pending_relationships: number;
   reviewed_nodes: number;
   reviewed_relationships: number;
+  rounds?: number;
+  remaining_nodes?: number;
+  remaining_relationships?: number;
 }> {
-  const { data } = await api.post('/knowledge/ai-review', { doc_id: docId });
+  const { data } = await api.post('/knowledge/ai-review', {
+    doc_id: docId,
+    review_all: options?.reviewAll ?? false,
+    only_unreviewed: options?.onlyUnreviewed ?? false,
+    ...(options?.maxRounds ? { max_rounds: options.maxRounds } : {}),
+  });
+  return data;
+}
+
+export interface AiReviewStats {
+  doc_id?: string | null;
+  pending: {
+    total: number;
+    reviewed: number;
+    unreviewed: number;
+    stale?: number;
+    verdicts: { approve: number; reject: number; uncertain: number };
+  };
+  calibration: {
+    ai_adopted: number;
+    human_agreed: number;
+    human_overridden: number;
+    human_total: number;
+    agreement_rate: number | null;
+  };
+}
+
+export async function getAiReviewStats(docId?: string): Promise<AiReviewStats> {
+  const { data } = await api.get('/knowledge/ai-review/stats', { params: docId ? { doc_id: docId } : {} });
+  return data;
+}
+
+export interface ExamBasisTerm {
+  id: string;
+  code: string;
+  name: string;
+  aliases: string[];
+  updated_at?: string;
+}
+
+export async function listExamBasisTerms(): Promise<{ items: ExamBasisTerm[] }> {
+  const { data } = await api.get('/knowledge/exam-basis/terms');
+  return data;
+}
+
+export async function resolveExamBasisNode(
+  nodeId: string,
+  payload: {
+    mode: 'new' | 'alias';
+    canonical_name?: string;
+    canonical_code?: string;
+    aliases?: string[];
+    target_term_id?: string;
+    activate?: boolean;
+  },
+): Promise<{
+  term: ExamBasisTerm & { created?: boolean };
+  matched_nodes: number;
+  activated_nodes: number;
+  updated_relationships: number;
+  activated_relationships: number;
+}> {
+  const { data } = await api.post(
+    `/knowledge/kg/nodes/${encodeURIComponent(nodeId)}/resolve-exam-basis`,
+    payload,
+  );
   return data;
 }
 
@@ -725,24 +864,43 @@ export async function deleteTemplateGroup(groupId: string): Promise<{ deleted: s
 // ── 字典绑定（类 → 字典）──────────────────────────────────────────────
 // 表驱动配置：加一个类只加一行数据。没绑定的类 = 不挂码（设计如此）。
 
+export interface DictSourceMeta {
+  code: string;
+  table: string;
+  display_table: string;
+  category: string;
+  label: string;
+  dict_name: string;
+  dict_seq: string;
+  type_filter?: string;
+  source_kind: 'oracle_dict' | 'oracle_knowledge';
+  editable: boolean;
+}
+
 export interface DictIdentity {
   dict_code: string;
   dict_table: string;
   dict_name: string;
   dict_seq: string;
+  category?: string;
+  source_kind?: string;
+  type_filter?: string;
 }
 
 export interface DictBindingRow {
   class_code: string;
   class_name: string;
   category: string;
+  category_label?: string;
   dict_code: string;
   dict_table: string;
   dict_name: string;
   dict_seq: string;
   source: 'builtin' | 'user';
+  source_kind?: 'oracle_dict' | 'oracle_knowledge' | 'local_dict' | 'unconfigured';
+  sync_mode?: 'strict' | 'best_effort' | 'local_alias' | 'none';
   enabled: boolean;
-  /** dict_code 非空 = 该类词条参与 AC 匹配 */
+  /** dict_code 非空且启用 = 该类词条参与 AC 匹配 */
   matchable: boolean;
   terms: number;
   /** 图谱元模型里有没有这个类（false = 历史别名） */
@@ -751,25 +909,42 @@ export interface DictBindingRow {
 
 export interface DictBindingCategory {
   category: string;
+  label?: string;
   dict_code: string;
   dict_name: string;
   dict_table: string;
   dict_seq: string;
+  source_kind?: 'oracle_dict' | 'oracle_knowledge' | 'local_dict' | 'unconfigured';
+  oracle_source_code?: string;
+  display_table?: string;
+  editable?: boolean;
   terms: number;
+  last_import?: string;
   classes: string[];
+  enabled_classes?: string[];
+  disabled_classes?: string[];
   matchable: boolean;
+  local_matchable?: boolean;
+  sync_modes?: string[];
 }
 
 export interface DictBindingsPayload {
   bindings: DictBindingRow[];
   categories: DictBindingCategory[];
   unbound: { class_code: string; class_name: string }[];
-  options: { categories: string[]; identities: DictIdentity[] };
+  options: {
+    categories: string[];
+    category_labels?: Record<string, string>;
+    identities: DictIdentity[];
+    sources?: DictSourceMeta[];
+  };
   stats: {
     graph_classes: number;
     bound_classes: number;
+    enabled_bound_classes?: number;
     alias_rows: number;
     matchable_classes: number;
+    local_dict_classes?: number;
     unbound_classes: number;
     terms: number;
   };
@@ -782,13 +957,155 @@ export async function listDictBindings(): Promise<DictBindingsPayload> {
 
 export async function saveDictBinding(
   classCode: string,
-  payload: { category: string } & Partial<DictIdentity> & { enabled?: boolean },
+  payload: { category: string } & Partial<DictIdentity> & { enabled?: boolean; propagate_category?: boolean },
 ): Promise<DictBindingRow & { affected_siblings: number }> {
   const { data } = await api.put(`/knowledge/dict-bindings/${encodeURIComponent(classCode)}`, payload);
   return data;
 }
 
+export async function updateDictCategory(
+  category: string,
+  payload: Partial<DictIdentity>,
+): Promise<{
+  category: string;
+  dict_code: string;
+  dict_table: string;
+  dict_name: string;
+  dict_seq: string;
+  affected_classes: string[];
+  affected: number;
+}> {
+  const { data } = await api.put(`/knowledge/dict-bindings/categories/${encodeURIComponent(category)}`, payload);
+  return data;
+}
+
 export async function deleteDictBinding(classCode: string): Promise<{ deleted: string }> {
   const { data } = await api.delete(`/knowledge/dict-bindings/${encodeURIComponent(classCode)}`);
+  return data;
+}
+
+// ── 专病发布批次（预检 → Oracle 写入 → CDSS 消费验证 → 安全撤回）──────
+
+export interface PublishPrecheckIssue {
+  code: string;
+  entity_type?: string;
+  local_id?: string;
+  name?: string;
+  message: string;
+  detail?: Record<string, unknown>;
+}
+
+export interface PublishPrecheckResult {
+  passed: boolean;
+  disease_codes: string[];
+  doc_id?: string | null;
+  stages: {
+    review: string;
+    precheck: string;
+    oracle_sync: string;
+    cdss_verify: string;
+  };
+  counts: {
+    active_diseases: number;
+    active_nodes: number;
+    active_relationships: number;
+    active_standards: number;
+    active_rules: number;
+    pending_nodes: number;
+    pending_relationships: number;
+    pending_standards: number;
+    pending_rules: number;
+  };
+  matchable_coding: {
+    total: number;
+    coded: number;
+    uncoded: number;
+    coded_rate: number | null;
+    uncoded_samples: { id: string; label: string; name: string }[];
+  };
+  blockers: PublishPrecheckIssue[];
+  warnings: PublishPrecheckIssue[];
+  dry_run: Record<string, unknown>;
+}
+
+export interface PublishBatchSummary {
+  id: string;
+  name: string;
+  disease_codes: string[];
+  doc_id?: string | null;
+  pack_id?: string | null;
+  status: 'prechecked' | 'publishing' | 'synced_pending_verify' | 'verified' | 'partial_failed' | 'rolled_back';
+  stages: Record<string, string>;
+  item_counts?: Record<string, number>;
+  verify_result?: Record<string, unknown>;
+  operator: string;
+  created_at: string;
+  updated_at: string;
+  items?: {
+    entity_type: string;
+    local_id: string;
+    disease_code: string;
+    label_or_kind: string;
+    name: string;
+    std_code: string;
+    status: string;
+    business_id: string;
+    error_message: string;
+  }[];
+}
+
+export async function publishPrecheck(payload: {
+  disease_codes: string[];
+  doc_id?: string;
+  include_dry_run?: boolean;
+}): Promise<PublishPrecheckResult> {
+  const { data } = await api.post('/knowledge/publish/precheck', payload);
+  return data;
+}
+
+export async function createPublishBatch(payload: {
+  disease_codes: string[];
+  name?: string;
+  doc_id?: string;
+  dry_run?: boolean;
+}): Promise<PublishBatchSummary> {
+  const { data } = await api.post('/knowledge/publish/batches', payload);
+  return data;
+}
+
+export async function listPublishBatches(limit = 30): Promise<{ items: PublishBatchSummary[] }> {
+  const { data } = await api.get('/knowledge/publish/batches', { params: { limit } });
+  return data;
+}
+
+export async function getPublishBatch(batchId: string): Promise<PublishBatchSummary> {
+  const { data } = await api.get(`/knowledge/publish/batches/${encodeURIComponent(batchId)}`);
+  return data;
+}
+
+export async function retryPublishBatch(batchId: string): Promise<PublishBatchSummary> {
+  const { data } = await api.post(`/knowledge/publish/batches/${encodeURIComponent(batchId)}/retry`);
+  return data;
+}
+
+export async function verifyPublishBatch(
+  batchId: string,
+  payload?: { verify_url?: string; sample_patient?: Record<string, unknown> },
+): Promise<{ verified: boolean; status: string; message: string; batch?: PublishBatchSummary }> {
+  const { data } = await api.post(`/knowledge/publish/batches/${encodeURIComponent(batchId)}/verify`, payload || {});
+  return data;
+}
+
+export async function rollbackPublishBatch(
+  batchId: string,
+  force = false,
+): Promise<{
+  batch_id: string;
+  invalidated: number;
+  invalidation_failed?: boolean;
+  invalidation_detail?: string;
+  skipped_shared_nodes: { local_id: string; label: string; name: string; reason: string }[];
+}> {
+  const { data } = await api.post(`/knowledge/publish/batches/${encodeURIComponent(batchId)}/rollback`, { force });
   return data;
 }

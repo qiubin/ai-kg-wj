@@ -100,9 +100,21 @@ export function SyncResultModal({ bizSyncResult, setBizSyncResult }: {
                   关系 {bizSyncResult.total_relationships}（新增 {bizSyncResult.inserted_relationships} / 更新 {bizSyncResult.updated_relationships}）｜
                   失败 {bizSyncResult.failed.length}
                 </div>
+                {bizSyncResult.term_center_refreshed === true && (
+                  <div style={{ marginTop: 4 }}>CDSS 术语中心快照：已自动刷新</div>
+                )}
               </div>
             }
           />
+          {bizSyncResult.term_center_refreshed === false && (
+            <Alert
+              style={{ marginTop: 10 }}
+              type="warning"
+              showIcon
+              message="CDSS 术语中心快照自动刷新失败"
+              description="图谱数据已写入业务库，但自动触发术语快照刷新失败，请稍后在 CDSS 侧手动刷新快照。"
+            />
+          )}
           {bizSyncResult.failed.length > 0 && (
             <div style={{ marginTop: 12, maxHeight: 200, overflowY: 'auto' }}>
               {bizSyncResult.failed.map((f, i) => (

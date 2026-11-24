@@ -1,5 +1,6 @@
 import {
   AppstoreOutlined,
+  BookOutlined,
   DashboardOutlined,
   HistoryOutlined,
   SettingOutlined,
@@ -7,7 +8,8 @@ import {
   NodeIndexOutlined,
   ThunderboltOutlined,
   CloudUploadOutlined,
-  ShareAltOutlined
+  ShareAltOutlined,
+  SwapOutlined,
 } from '@ant-design/icons';
 import { Layout, Menu } from 'antd';
 import { Link, Outlet, useLocation } from 'react-router-dom';
@@ -51,7 +53,7 @@ export function AppLayout() {
   const selectedKey = pathParts.join('/');
 
   // 默认展开全部分组；只想展开当前路由时改成 [baseKey]。
-  const defaultOpenKeys = ['templates', 'knowledge-data', 'settings'];
+  const defaultOpenKeys = ['templates', 'dict', 'knowledge-data', 'settings'];
 
   return (
     <Layout className="app-shell">
@@ -76,7 +78,15 @@ export function AppLayout() {
               label: '模板管理',
               children: [
                 { key: 'templates/graph', icon: <ShareAltOutlined />, label: <Link to="/templates/graph">图谱模板</Link> },
-                { key: 'templates/dict-bindings', icon: <DatabaseOutlined />, label: <Link to="/templates/dict-bindings">字典绑定</Link> }
+              ]
+            },
+            {
+              key: 'dict',
+              icon: <BookOutlined />,
+              label: '字典管理',
+              children: [
+                { key: 'dict/bindings', icon: <DatabaseOutlined />, label: <Link to="/dict/bindings">字典绑定</Link> },
+                { key: 'dict/synonyms', icon: <SwapOutlined />, label: <Link to="/dict/synonyms">同义词管理</Link> },
               ]
             },
 

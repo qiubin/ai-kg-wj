@@ -5,6 +5,8 @@ export interface PropertyItem {
   code: string;
   order: number;
   field_type: string;
+  /** 是否计入节点质量分的内容分母（默认 true；治理/可选字段设为 false）。 */
+  required?: boolean;
   display?: string;
   targetClassCode?: string;
   rel_properties?: RelationPropertyDefinition[];
@@ -106,10 +108,11 @@ export function toPageModel(payload: any): PageModel {
   if (nc) {
     const properties: PropertyItem[] = sortByOrder(
       (nc.properties || []).map((p: any) => ({
-        name: p.label || p.name || p.id || '',
-        code: p.id || p.code || '',
+        name: p.label || p.name || p.code || p.id || '',
+        code: p.code || p.id || '',
         order: Number(p.order) || 0,
-        field_type: p.type || 'string',
+        field_type: p.type || p.field_type || 'string',
+        required: p.required !== false,
       })),
     );
     const relations: PropertyItem[] = sortByOrder(
@@ -161,14 +164,16 @@ export function toPayload(payload: any, model: PageModel, allowEmpty = false): a
   // 曾两次把疾病模板的 7 属性/14 关系存成空——保存必须是有意的编辑，
   // 而不是"顺手抹掉没加载出来的内容"。
   // allowEmpty：表单已完整加载（用户在列表里明确删光）时，允许保存空列表。
-  const nc = Array.isArray(payload?.node_classes) ? payload.node_classes[0] : null;
+  const existingClasses = Array.isArray(payload?.node_classes) ? payload.node_classes : [];
+  const nc = existingClasses[0] || null;
   const next: any = { ...payload };
   const modelProps = (allowEmpty || model.properties?.length) ? model.properties
     : (nc?.properties || []).map((p: any) => ({
-        name: p.label || p.name || p.id || '',
-        code: p.id || p.code || '',
+        name: p.label || p.name || p.code || p.id || '',
+        code: p.code || p.id || '',
         order: Number(p.order) || 0,
-        field_type: p.type || 'string',
+        field_type: p.type || p.field_type || 'string',
+        required: p.required !== false,
       }));
   const modelRels = (allowEmpty || model.relations?.length) ? model.relations
     : (payload?.relation_templates || []).map((r: any) => ({
@@ -188,16 +193,27 @@ export function toPayload(payload: any, model: PageModel, allowEmpty = false): a
       parentClassCode: model.parentCode || 'NODE',
       parentClassName: model.parentName || '图谱节点标签',
       properties: modelProps.map((p: PropertyItem) => {
-        const old = (nc?.properties || []).find((x: any) => (x.id || x.code) === p.code);
-        return withoutDisplay({
+        const old = (nc?.properties || []).find((x: any) => (x.code || x.id) === p.code);
+        const typeVal = p.field_type || 'string';
+        const out: any = withoutDisplay({
           ...(old || {}),
           id: p.code,
+          code: p.code,
           label: p.name,
+          name: p.name,
           order: p.order,
-          type: p.field_type || 'string',
+          type: typeVal,
+          field_type: typeVal,
         });
+        if (p.required === false) {
+          out.required = false;
+        } else {
+          delete out.required;
+        }
+        return out;
       }),
     },
+    ...existingClasses.slice(1),
   ];
   const remark = String(model.remark || '').trim();
   if (remark) {
@@ -206,8 +222,11 @@ export function toPayload(payload: any, model: PageModel, allowEmpty = false): a
     delete next.node_classes[0].remark;
   }
   next.relation_templates = modelRels.map((r: PropertyItem) => {
-    const old = (payload?.relation_templates || []).find((x: any) => (x.relationCode || x.relation_code) === r.code);
-    return withoutDisplay({
+    const old = (payload?.relation_templates || []).find((x: any) =>
+      (x.relationCode || x.relation_code) === r.code
+      && (!r.targetClassCode || (x.targetClassCode || x.target_class_code || '') === r.targetClassCode),
+    ) || (payload?.relation_templates || []).find((x: any) => (x.relationCode || x.relation_code) === r.code);
+    const merged: any = withoutDisplay({
       ...(old || {}),
       relationCode: r.code,
       relationName: r.name,
@@ -224,6 +243,11 @@ export function toPayload(payload: any, model: PageModel, allowEmpty = false): a
         })),
       }),
     });
+    delete merged.relation_code;
+    delete merged.relation_name;
+    delete merged.source_class_code;
+    delete merged.target_class_code;
+    return merged;
   });
   delete next.node_label;
   delete next.node_name;

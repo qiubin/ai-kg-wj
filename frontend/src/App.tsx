@@ -8,6 +8,7 @@ import { ExtractionHistory } from './pages/ExtractionHistory';
 import { GraphData } from './pages/knowledge/GraphData';
 import { GraphTemplates } from './pages/knowledge/GraphTemplates';
 import { DictBindings } from './pages/knowledge/DictBindings';
+import { DictSynonyms } from './pages/knowledge/DictSynonyms';
 import RuleWorkbench from './pages/knowledge/RuleWorkbench';
 
 import { SystemSettings } from './pages/settings/SystemSettings';
@@ -28,8 +29,16 @@ export default function App() {
           <Route index element={<Navigate to="graph" replace />} />
           <Route path="knowledge" element={<Navigate to="/templates/graph" replace />} />
           <Route path="graph" element={<GraphTemplates />} />
-          {/* 字典绑定：类 → 字典，表驱动（没绑定的类不挂码） */}
-          <Route path="dict-bindings" element={<DictBindings />} />
+          {/* 旧路由兼容重定向到字典管理 */}
+          <Route path="dict-bindings" element={<Navigate to="/dict/bindings" replace />} />
+          <Route path="synonyms" element={<Navigate to="/dict/synonyms" replace />} />
+        </Route>
+
+        {/* 字典管理：字典绑定与独立本地同义词管理 */}
+        <Route path="dict">
+          <Route index element={<Navigate to="bindings" replace />} />
+          <Route path="bindings" element={<DictBindings />} />
+          <Route path="synonyms" element={<DictSynonyms />} />
         </Route>
 
         {/* 图谱数据：结构化知识已隐藏 */}

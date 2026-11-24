@@ -1,5 +1,5 @@
 import { ReloadOutlined } from '@ant-design/icons';
-import { Alert, Button, Card, Descriptions, Drawer, Select, Space, Spin, Table, Tabs, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Descriptions, Drawer, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { listDocuments } from '../api/documents';
@@ -194,7 +194,21 @@ export function ExtractionHistory() {
             { title: '文档', render: (_, job) => (job.doc_ids?.length ? job.doc_ids : [job.doc_id]).map(id => docNames[id] || id).join('、') },
             { title: '抽取模板', render: (_, job) => {
               const id = job.graph_template_id || job.knowledge_template_id;
-              return (id && (templateNames[id] || id)) || (job.pack_id && (packNames[job.pack_id] || job.pack_id)) || '—';
+              const label = (id && (templateNames[id] || id)) || (job.pack_id && (packNames[job.pack_id] || job.pack_id)) || '—';
+              return (
+                <Space size={4} wrap>
+                  <span>{label}</span>
+                  {job.template_status === 'deleted' ? (
+                    <Tooltip title="该任务使用的模板已被删除">
+                      <Tag color="default" bordered={false}>模板已删除</Tag>
+                    </Tooltip>
+                  ) : job.template_outdated ? (
+                    <Tooltip title="该任务执行后模板结构已更新，建议按最新模板重新抽取">
+                      <Tag color="orange" bordered={false}>模板已变更</Tag>
+                    </Tooltip>
+                  ) : null}
+                </Space>
+              );
             } },
             { title: '开始时间', dataIndex: 'created_at', render: (value: string) => new Date(value).toLocaleString() },
             { title: '状态', render: (_, job) => (
@@ -227,8 +241,8 @@ export function ExtractionHistory() {
                   : '这条历史记录没有保存当时的结果。以下展示该文档的当前数据。'} />
                 {resultDocId && <Link to={{
                   pathname: '/knowledge-data/graph',
-                  search: new URLSearchParams({ view: 'pending', doc_id: resultDocId }).toString(),
-                }}>前往审核该文档的当前数据</Link>}
+                  search: new URLSearchParams({ doc_id: resultDocId }).toString(),
+                }}>前往图谱节点实例查看该文档数据</Link>}
                 <ResultTabs key={resultDocId} data={result} />
               </>
             ) : <Spin />}

@@ -1,5 +1,5 @@
 import { PlusOutlined, DeleteOutlined } from '@ant-design/icons';
-import { Button, Col, Collapse, Divider, Form, Input, InputNumber, Modal, Row, Select, Space, Typography } from 'antd';
+import { Button, Col, Collapse, Divider, Form, Input, InputNumber, Modal, Row, Select, Space, Switch, Tooltip, Typography } from 'antd';
 import type { FormInstance } from 'antd';
 import { RelationPropertyEditor } from './RelationPropertyEditor';
 
@@ -70,18 +70,21 @@ export function ItemModal({
             <Collapse defaultActiveKey={[]} ghost style={{ marginTop: 16 }}>
               <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#1677ff' }}>节点属性</Typography.Text>} key="1" style={{ border: '1px solid #e8e8e8', borderRadius: 8, marginBottom: 16, background: '#fafafa' }}>
                 <Row gutter={8} style={{ paddingBottom: 8, marginBottom: 8, borderBottom: '1px solid #f0f0f0', fontWeight: 500, color: '#666' }}>
-                  <Col span={6}>名称</Col>
+                  <Col span={5}>名称</Col>
                   <Col span={6}>字段编号 (Code)</Col>
                   <Col span={3}>顺序</Col>
-                  <Col span={6}>类型</Col>
-                  <Col span={1}></Col>
+                  <Col span={5}>类型</Col>
+                  <Col span={3} style={{ textAlign: 'center' }}>
+                    <Tooltip title="开启后计入节点质量分的内容分母；字典/治理等可选字段可关闭">必填</Tooltip>
+                  </Col>
+                  <Col span={2}></Col>
                 </Row>
                 <Form.List name="node_properties">
                   {(fields, { remove }) => (
                     <>
                       {fields.map(({ key, name, ...restField }) => (
                         <Row key={key} gutter={8} style={{ marginBottom: 12 }} align="middle">
-                          <Col span={6}>
+                          <Col span={5}>
                             <Form.Item {...restField} name={[name, 'name']} rules={[{ required: true, message: '必填' }]} style={{ marginBottom: 0 }}>
                               <Input placeholder="属性名称" />
                             </Form.Item>
@@ -96,7 +99,7 @@ export function ItemModal({
                               <InputNumber min={1} placeholder="序号" style={{ width: '100%' }} />
                             </Form.Item>
                           </Col>
-                          <Col span={6}>
+                          <Col span={5}>
                             <Form.Item {...restField} name={[name, 'field_type']} initialValue="string" style={{ marginBottom: 0 }}>
                               <Select style={{ width: '100%' }}>
                                 <Select.Option value="string">文本</Select.Option>
@@ -106,7 +109,12 @@ export function ItemModal({
                               </Select>
                             </Form.Item>
                           </Col>
-                          <Col span={1} style={{ textAlign: 'center' }}>
+                          <Col span={3} style={{ textAlign: 'center' }}>
+                            <Form.Item {...restField} name={[name, 'required']} valuePropName="checked" initialValue={true} style={{ marginBottom: 0 }}>
+                              <Switch size="small" />
+                            </Form.Item>
+                          </Col>
+                          <Col span={2} style={{ textAlign: 'center' }}>
                             <DeleteOutlined onClick={() => remove(name)} style={{ color: '#ff4d4f', cursor: 'pointer', fontSize: 16 }} title="删除" />
                           </Col>
                         </Row>
@@ -262,14 +270,23 @@ export function ItemModal({
                     />
                   </Form.Item>
                 ) : (
-                  <Form.Item name="field_type" label="类型">
-                    <Select>
-                      <Select.Option value="string">文本</Select.Option>
-                      <Select.Option value="textarea">文本域</Select.Option>
-                      <Select.Option value="select">下拉单选</Select.Option>
-                      <Select.Option value="number">数字</Select.Option>
-                    </Select>
-                  </Form.Item>
+                  <Row gutter={12}>
+                    <Col span={16}>
+                      <Form.Item name="field_type" label="类型">
+                        <Select>
+                          <Select.Option value="string">文本</Select.Option>
+                          <Select.Option value="textarea">文本域</Select.Option>
+                          <Select.Option value="select">下拉单选</Select.Option>
+                          <Select.Option value="number">数字</Select.Option>
+                        </Select>
+                      </Form.Item>
+                    </Col>
+                    <Col span={8}>
+                      <Form.Item name="required" label="必填" valuePropName="checked" tooltip="计入节点质量分内容分母">
+                        <Switch />
+                      </Form.Item>
+                    </Col>
+                  </Row>
                 )}
               </Col>
             </Row>

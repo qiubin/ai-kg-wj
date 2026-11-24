@@ -305,6 +305,7 @@ export function Documents() {
   function openExtractModal(record: DocumentItem) {
     setExtractDocs([record]);
     form.resetFields();
+    void fetchTemplates();
     setExtractModalOpen(true);
   }
 
@@ -316,6 +317,7 @@ export function Documents() {
     }
     setExtractDocs(selectedDocs);
     form.resetFields();
+    void fetchTemplates();
     setExtractModalOpen(true);
   }
 
@@ -325,7 +327,7 @@ export function Documents() {
       const values = await form.validateFields();
       const pack = packs.find((p) => p.id === values.pack_id);
       if (!pack?.default_template_id) {
-        message.error(`类型「${pack?.name}」未配置默认抽取模板，请到「模板管理 → 模板配置」选择默认模板`);
+        message.error(`知识包「${pack?.name}」未配置默认抽取模型，请到「模板管理 → 图谱模板 → 配置」中选择`);
         return;
       }
       setLoading(true);
@@ -565,8 +567,8 @@ export function Documents() {
             <Alert
               type="error"
               showIcon
-              message="该类型未配置默认抽取模板"
-              description="抽取只按包进行：请到「模板管理 → 左侧选中该类型 → 模板配置」选择默认模板后再来抽取。"
+              message="该知识包未配置默认抽取模型"
+              description="请到「模板管理 → 图谱模板 → 配置」中指定默认抽取入口模型后再来抽取。"
             />
           )}
         </Form>

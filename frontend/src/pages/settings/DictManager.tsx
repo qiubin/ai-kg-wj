@@ -1,27 +1,27 @@
-import { CloudDownloadOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
-import { Alert, Badge, Button, Card, Input, Space, Table, Tooltip, Typography, message } from 'antd';
-import { useCallback, useEffect, useState } from 'react';
+import { CloudDownloadOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
+import { Button, Form, Input, Modal, Popconfirm, Space, Table, Tooltip, Typography, message } from 'antd';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../../api/client';
+import type { DictSourceMeta } from '../../api/knowledge';
 import { tableDetailColumn } from '../../components/TableDetails';
 
-/** Oracle 字典/知识源（与后端 dict_sources.py 一致；表名从 /dict/status 下发对齐） */
+/** 兜底源列表（/dict/status 返回后端权威 sources 前使用） */
 export const DICT_SOURCES: { code: string; table: string; label: string; category: string; local?: boolean }[] = [
   { code: 'ICD10_DICT', table: 'K_ICD10_DICT', label: 'ICD10 疾病', category: 'disease' },
   { code: 'KNOWLEDGE_DRUG', table: 'K_DRUG_DICT', label: '药品', category: 'drug' },
   { code: 'KNOWLEDGE_SYMPTOM', table: 'K_SYMPTOM_DICT', label: '症状', category: 'symptom' },
-  { code: 'KNOWLEDGE_LAB_ITEM', table: 'K_LAB_ITEM_DICT', label: '检验', category: 'lab' },
+  { code: 'KNOWLEDGE_LAB_ITEM', table: 'K_LAB_ITEM_DICT', label: '检验项目', category: 'lab' },
   { code: 'KNOWLEDGE_LAB_SUBITEM', table: 'K_LAB_SUBITEM_DICT', label: '检验项目指标', category: 'lab_subitem' },
-  { code: 'KNOWLEDGE_EXAM', table: 'K_EXAM_ITEM_DICT', label: '检查', category: 'exam' },
+  { code: 'KNOWLEDGE_EXAM', table: 'K_EXAM_ITEM_DICT', label: '检查项目', category: 'exam' },
   { code: 'KNOWLEDGE_TREATMENT', table: 'K_TREATMENT_DICT', label: '治疗', category: 'treatment' },
   { code: 'KNOWLEDGE_OPERATION', table: 'K_OPERATION_HANDLE_DICT', label: '手术/操作', category: 'procedure' },
-  // 中医知识（业务库 K_KNOWLEDGE TYPE=24，方剂/中成药；无标准码列，code=业务库 ID）
   { code: 'TCM_KNOWLEDGE', table: 'K_KNOWLEDGE (TYPE=24)', label: '中医方剂/中成药', category: 'tcm' },
 ];
 
-const CATEGORY_LABEL: Record<string, string> = {
-  disease: '疾病(ICD10)', drug: '药品', symptom: '症状', lab: '检验',
-  lab_subitem: '检验项目指标', exam: '检查', exam_basis: '检查所见(本地)',
-  treatment: '治疗', procedure: '手术/操作', tcm: '中医',
+const DEFAULT_CATEGORY_LABEL: Record<string, string> = {
+  disease: 'ICD10 疾病', drug: '药品', symptom: '症状', lab: '检验项目',
+  lab_subitem: '检验项目指标', exam: '检查项目', exam_basis: '检查所见（本地词典）',
+  treatment: '治疗', procedure: '手术/操作', tcm: '中医方剂/中成药',
 };
 
 interface DictStatus {
@@ -31,6 +31,8 @@ interface DictStatus {
   matcher_terms: number;
   matcher_built: boolean;
   synonym_terms?: number;
+  sources?: DictSourceMeta[];
+  category_labels?: Record<string, string>;
 }
 
 interface ImportResult {
@@ -54,7 +56,6 @@ function formatTime(value?: string): string {
   return value.replace('T', ' ').replace('Z', '').slice(0, 16);
 }
 
-/** axios 错误按形状收窄读取 detail，失败回退 Error.message。 */
 function errDetail(err: unknown): string {
   if (err && typeof err === 'object' && 'response' in err) {
     const resp = err.response;
@@ -69,79 +70,246 @@ function errDetail(err: unknown): string {
   return err instanceof Error && err.message ? err.message : '未知错误';
 }
 
-/** 单个字典类别的词条检索：作为对应字典行的展开内容，天然只查本类别。 */
-function CategoryTermSearch({ category }: { category: string }) {
+/** 单个字典类别的词条检索：支持服务端分页（offset/limit），本地类别支持增删词条。 */
+export function CategoryTermSearch({
+  category,
+  label,
+  editable = false,
+  onMutated,
+}: {
+  category: string;
+  label?: string;
+  editable?: boolean;
+  onMutated?: () => void;
+}) {
   const [rows, setRows] = useState<DictTermRow[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [addOpen, setAddOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [addForm] = Form.useForm();
 
-  const search = useCallback((q: string) => {
+  const fetchPage = useCallback((q: string, nextPage: number, nextSize: number) => {
     setLoading(true);
     api.get<{ total: number; items: DictTermRow[] }>('/dict/terms', {
-      params: { q: q || undefined, category, limit: 20 },
+      params: {
+        q: q || undefined,
+        category,
+        limit: nextSize,
+        offset: (nextPage - 1) * nextSize,
+      },
     })
-      .then((res) => { setRows(res.data.items); setTotal(res.data.total); })
+      .then((res) => {
+        setRows(res.data.items);
+        setTotal(res.data.total);
+      })
       .catch(() => message.error('词条查询失败'))
       .finally(() => setLoading(false));
   }, [category]);
 
-  // 展开即加载前 20 条，省得用户先敲关键词才知道这里有什么。
-  useEffect(() => { search(''); }, [search]);
+  useEffect(() => {
+    setPage(1);
+    fetchPage(query, 1, pageSize);
+  }, [category, query, pageSize, fetchPage]);
 
-  const columns = [
-    { title: '词条', dataIndex: 'term', ellipsis: true },
+  const handleAddTerm = async () => {
+    try {
+      const values = await addForm.validateFields();
+      setSaving(true);
+      const synonyms = String(values.synonyms || '')
+        .split(/[,，;；|、\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await api.post('/dict/terms', {
+        category,
+        code: String(values.code || '').trim(),
+        term: String(values.term || '').trim(),
+        synonyms,
+      });
+      message.success('词条已新增');
+      setAddOpen(false);
+      addForm.resetFields();
+      fetchPage(query, 1, pageSize);
+      onMutated?.();
+    } catch (err: unknown) {
+      if (err && typeof err === 'object' && 'errorFields' in err) return;
+      message.error(`新增失败：${errDetail(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteTerm = async (row: DictTermRow) => {
+    try {
+      await api.delete(`/dict/terms/${encodeURIComponent(row.id)}`);
+      message.success(`已删除「${row.term}」`);
+      fetchPage(query, page, pageSize);
+      onMutated?.();
+    } catch (err: unknown) {
+      message.error(`删除失败：${errDetail(err)}`);
+    }
+  };
+
+  const displayLabel = label || DEFAULT_CATEGORY_LABEL[category] || category;
+
+  const columns: any[] = [
+    { title: '标准词条', dataIndex: 'term', ellipsis: true },
     {
-      title: '编码', dataIndex: 'code', width: 160, ellipsis: true,
-      render: (v: string) => <Typography.Text code style={{ fontSize: 12 }}>{v || '—'}</Typography.Text>,
+      title: '编码',
+      dataIndex: 'code',
+      width: 170,
+      ellipsis: true,
+      render: (v: string) => <span className="tpl-code">{v || '—'}</span>,
     },
     {
-      title: '别名', dataIndex: 'synonyms', ellipsis: true,
+      title: '别名 / 同义词',
+      dataIndex: 'synonyms',
+      ellipsis: true,
       render: (v: string[]) => (v?.length
         ? <Tooltip title={v.join('、')}><span>{v.slice(0, 3).join('、')}{v.length > 3 ? ` 等${v.length}个` : ''}</span></Tooltip>
-        : <Typography.Text type="secondary">—</Typography.Text>),
+        : <span style={{ color: '#94a3b8' }}>—</span>),
     },
     {
-      title: '更新时间', dataIndex: 'updated_at', width: 150,
-      render: (v: string) => <Typography.Text type="secondary" style={{ fontSize: 12 }}>{formatTime(v)}</Typography.Text>,
+      title: '更新时间',
+      dataIndex: 'updated_at',
+      width: 145,
+      render: (v: string) => <span style={{ color: '#64748b', fontSize: 12 }}>{formatTime(v)}</span>,
     },
   ];
 
+  if (editable) {
+    columns.push({
+      title: '操作',
+      width: 80,
+      align: 'right' as const,
+      render: (_: unknown, row: DictTermRow) => (
+        <Popconfirm
+          title={`删除词条「${row.term}」？`}
+          okText="删除"
+          okType="danger"
+          cancelText="取消"
+          onConfirm={() => void handleDeleteTerm(row)}
+        >
+          <Button type="link" size="small" danger icon={<DeleteOutlined />}>删除</Button>
+        </Popconfirm>
+      ),
+    });
+  }
+
   return (
-    <div style={{ padding: '4px 0 8px 32px' }}>
-      <Input.Search
-        allowClear
-        enterButton
-        prefix={<SearchOutlined />}
-        placeholder={`在「${CATEGORY_LABEL[category] || category}」里搜词条 / 编码 / 别名`}
-        onSearch={search}
-        style={{ maxWidth: 480, marginBottom: 8 }}
-      />
+    <div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+        <Input.Search
+          allowClear
+          prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
+          placeholder={`在「${displayLabel}」中搜索词条、编码或别名`}
+          onSearch={(val) => {
+            setQuery(val.trim());
+            setPage(1);
+          }}
+          onChange={(e) => {
+            if (!e.target.value) {
+              setQuery('');
+              setPage(1);
+            }
+          }}
+          style={{ width: 340 }}
+        />
+        {editable && (
+          <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => setAddOpen(true)}>
+            新增本地词条
+          </Button>
+        )}
+      </div>
       <Table
+        className="borderless-table"
         size="small"
         rowKey="id"
         columns={columns}
         dataSource={rows}
         loading={loading}
-        pagination={{ pageSize: 20, total, showTotal: (t) => `共 ${t} 条` }}
+        pagination={{
+          current: page,
+          pageSize,
+          total,
+          showSizeChanger: true,
+          pageSizeOptions: [20, 50, 100],
+          showTotal: (t) => `共 ${t.toLocaleString()} 条`,
+          onChange: (nextPage, nextSize) => {
+            const sizeChanged = nextSize !== pageSize;
+            const targetPage = sizeChanged ? 1 : nextPage;
+            setPageSize(nextSize);
+            setPage(targetPage);
+            fetchPage(query, targetPage, nextSize);
+          },
+        }}
       />
+      {editable && (
+        <Modal
+          title={`新增「${displayLabel}」词条`}
+          open={addOpen}
+          onOk={() => void handleAddTerm()}
+          onCancel={() => setAddOpen(false)}
+          confirmLoading={saving}
+          okText="保存"
+          cancelText="取消"
+          destroyOnClose
+        >
+          <Form form={addForm} layout="vertical">
+            <Form.Item name="term" label="标准词条" rules={[{ required: true, whitespace: true, message: '请输入标准词条' }]}>
+              <Input placeholder="如：ST段抬高" />
+            </Form.Item>
+            <Form.Item name="code" label="标准编码" rules={[{ required: true, whitespace: true, message: '请输入标准编码' }]}>
+              <Input placeholder="如：st段抬高" />
+            </Form.Item>
+            <Form.Item name="synonyms" label="别名 / 同义写法（逗号或换行分隔）">
+              <Input.TextArea rows={3} placeholder="如：ST段弓背向上抬高, ST抬高" />
+            </Form.Item>
+          </Form>
+        </Modal>
+      )}
     </div>
   );
 }
 
 /**
- * 字典镜像面板：业务库源导入（只读权威）+ 词条浏览（排查「为什么没挂码」）。
- * 传入 sourceCodes 时按知识包过滤（包内字典 tab）；不传显示全部源。
- * 词条搜索放在每一行字典的展开区里，按该行类别过滤。
+ * 字典镜像面板（在知识包「字典数据」弹窗内展示）：支持按知识包过滤导入与分页查词。
  */
-export function DictManager({ sourceCodes }: { sourceCodes?: string[] }) {
+export function DictManager({
+  sourceCodes,
+  onImported,
+}: {
+  sourceCodes?: string[];
+  onImported?: () => void;
+}) {
   const [status, setStatus] = useState<DictStatus | null>(null);
   const [importing, setImporting] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, ImportResult | 'failed'>>({});
   const [importingAll, setImportingAll] = useState(false);
 
-  const visibleSources = sourceCodes
-    ? DICT_SOURCES.filter((s) => sourceCodes.includes(s.code))
-    : DICT_SOURCES;
+  const allSources = useMemo(() => {
+    if (status?.sources?.length) {
+      return status.sources.map((s) => ({
+        code: s.code,
+        table: s.display_table || s.table,
+        label: s.label,
+        category: s.category,
+        source_kind: s.source_kind,
+      }));
+    }
+    return DICT_SOURCES.map((s) => ({
+      ...s,
+      source_kind: s.code === 'TCM_KNOWLEDGE' ? 'oracle_knowledge' : 'oracle_dict',
+    }));
+  }, [status?.sources]);
+
+  const visibleSources = useMemo(
+    () => (sourceCodes ? allSources.filter((s) => sourceCodes.includes(s.code)) : allSources),
+    [allSources, sourceCodes],
+  );
 
   const refreshStatus = useCallback(() => {
     api.get<DictStatus>('/dict/status')
@@ -154,9 +322,11 @@ export function DictManager({ sourceCodes }: { sourceCodes?: string[] }) {
   const importOne = async (code: string) => {
     setImporting(code);
     try {
-      const res = await api.post<ImportResult>(`/dict/import-oracle`, null, { params: { dict_code: code } });
+      const res = await api.post<ImportResult>('/dict/import-oracle', null, { params: { dict_code: code } });
       setResults((prev) => ({ ...prev, [code]: res.data }));
-      message.success(`「${DICT_SOURCES.find((s) => s.code === code)?.label}」导入完成：拉取 ${res.data.pulled}，新增 ${res.data.inserted}，更新 ${res.data.updated}`);
+      const label = allSources.find((s) => s.code === code)?.label || code;
+      message.success(`「${label}」导入完成：拉取 ${res.data.pulled}，新增 ${res.data.inserted}，更新 ${res.data.updated}`);
+      onImported?.();
     } catch (err: unknown) {
       setResults((prev) => ({ ...prev, [code]: 'failed' }));
       message.error(`导入失败：${errDetail(err)}`);
@@ -168,62 +338,91 @@ export function DictManager({ sourceCodes }: { sourceCodes?: string[] }) {
 
   const importAll = async () => {
     setImportingAll(true);
+    let failed = 0;
     for (const src of visibleSources) {
-      // 串行执行：Oracle 连接是独占的，并发导入会互相挤连接池。
-      await importOne(src.code);
+      try {
+        setImporting(src.code);
+        const res = await api.post<ImportResult>('/dict/import-oracle', null, { params: { dict_code: src.code } });
+        setResults((prev) => ({ ...prev, [src.code]: res.data }));
+      } catch (err: unknown) {
+        failed += 1;
+        setResults((prev) => ({ ...prev, [src.code]: 'failed' }));
+        message.error(`「${src.label}」导入失败：${errDetail(err)}`);
+      }
     }
+    setImporting(null);
     setImportingAll(false);
-    message.success('全部源导入完成（停用词条已在镜像中清理）');
+    refreshStatus();
+    onImported?.();
+    if (failed === 0) {
+      message.success('全部源导入完成（停用词条已在镜像中清理）');
+    } else {
+      message.warning(`导入完成，其中 ${failed} 个源失败`);
+    }
   };
 
   const columns = [
     {
-      title: '字典',
+      title: '字典源',
       dataIndex: 'label',
-      width: 150,
-      render: (v: string) => <Typography.Text strong>{v}</Typography.Text>,
+      width: 190,
+      render: (v: string, r: (typeof allSources)[number]) => (
+        <Space size={6} wrap>
+          <span style={{ fontWeight: 500, color: '#0f172a' }}>{v}</span>
+          {r.source_kind === 'oracle_knowledge' && <span className="tpl-pill tpl-pill-teal">知识表</span>}
+        </Space>
+      ),
     },
     {
-      title: '业务库源表',
+      title: '业务源表',
       dataIndex: 'table',
       width: 220,
-      render: (v: string) => <Typography.Text code style={{ fontSize: 12 }}>{v}</Typography.Text>,
+      render: (v: string) => <span className="tpl-code">{v}</span>,
     },
     {
-      title: '镜像词条数',
-      width: 120,
-      render: (_: unknown, r: (typeof DICT_SOURCES)[number]) => {
-        const n = status?.mirror_rows?.[r.category];
-        return n === undefined ? <Typography.Text type="secondary">—</Typography.Text> : <Badge count={n} overflowCount={99999} color="#0E7490" />;
+      title: '镜像词条',
+      width: 105,
+      align: 'right' as const,
+      render: (_: unknown, r: (typeof allSources)[number]) => {
+        const n = status?.mirror_rows?.[r.category] ?? 0;
+        return (
+          <span style={{ fontVariantNumeric: 'tabular-nums', color: n > 0 ? '#0f172a' : '#d97706' }}>
+            {n.toLocaleString()}
+          </span>
+        );
       },
     },
     {
       title: '最近导入',
-      width: 260,
-      render: (_: unknown, r: (typeof DICT_SOURCES)[number]) => {
+      width: 220,
+      render: (_: unknown, r: (typeof allSources)[number]) => {
         const res = results[r.code];
-        if (res === 'failed') return <Typography.Text type="danger" style={{ fontSize: 12 }}>失败</Typography.Text>;
-        if (res) return (
-          <Typography.Text style={{ fontSize: 12, color: '#059669' }}>
-            本次 · 拉取 {res.pulled} / 新增 {res.inserted} / 更新 {res.updated}
-          </Typography.Text>
-        );
+        if (res === 'failed') return <span style={{ fontSize: 12, color: '#ef4444' }}>导入失败</span>;
+        if (res) {
+          return (
+            <span style={{ fontSize: 12, color: '#059669' }}>
+              拉取 {res.pulled} / 新增 {res.inserted} / 更新 {res.updated}
+            </span>
+          );
+        }
         const lastAt = status?.last_import?.[r.category];
-        if (lastAt) return <Typography.Text type="secondary" style={{ fontSize: 12 }}>{formatTime(lastAt)}</Typography.Text>;
+        if (lastAt) return <span style={{ fontSize: 12, color: '#64748b' }}>{formatTime(lastAt)}</span>;
         const n = status?.mirror_rows?.[r.category] ?? 0;
-        return <Typography.Text type="secondary" style={{ fontSize: 12 }}>{n > 0 ? '已导入' : '未导入'}</Typography.Text>;
+        return <span style={{ fontSize: 12, color: '#94a3b8' }}>{n > 0 ? '已导入' : '未导入'}</span>;
       },
     },
     {
-      title: '',
-      width: 110,
-      render: (_: unknown, r: (typeof DICT_SOURCES)[number]) => (
+      title: '操作',
+      width: 90,
+      align: 'right' as const,
+      render: (_: unknown, r: (typeof allSources)[number]) => (
         <Button
           size="small"
+          type="link"
           icon={<CloudDownloadOutlined />}
           loading={importing === r.code}
           disabled={importingAll && importing !== r.code}
-          onClick={() => importOne(r.code)}
+          onClick={() => void importOne(r.code)}
         >
           导入
         </Button>
@@ -232,39 +431,43 @@ export function DictManager({ sourceCodes }: { sourceCodes?: string[] }) {
   ];
 
   return (
-    <Card size="small">
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginBottom: 12 }}
-        message="业务库字典为唯一权威：本地只读，词条增改请在 CDSS 系统维护后点击「导入」刷新镜像。点击「查看词条」可搜索字典内容。"
-      />
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-        <Space direction="vertical" size={2}>
-          <Typography.Text strong>字典镜像 · 共 {status?.total ?? '—'} 词条</Typography.Text>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            AC 匹配器 {status?.matcher_built ? `已构建（${status.matcher_terms} 词条）` : '未构建'}；带别名词条 {status?.synonym_terms ?? 0}
-          </Typography.Text>
-        </Space>
-        <Space>
-          <Button icon={<ReloadOutlined />} onClick={refreshStatus}>刷新</Button>
-          <Button type="primary" icon={<CloudDownloadOutlined />} loading={importingAll} onClick={importAll}>
+    <div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 12, flexWrap: 'wrap' }}>
+        <div className="tpl-meta-row" style={{ marginTop: 0 }}>
+          <span>本地镜像 <strong style={{ color: '#0f172a' }}>{(status?.total ?? 0).toLocaleString()}</strong> 词条</span>
+          <span>
+            AC 自动机 {status?.matcher_built ? `已就绪（${status.matcher_terms.toLocaleString()}）` : '将在抽取时构建'}
+          </span>
+          <span>带别名 {(status?.synonym_terms ?? 0).toLocaleString()}</span>
+        </div>
+        <Space size={8}>
+          <Button size="small" icon={<ReloadOutlined />} onClick={refreshStatus}>刷新</Button>
+          <Button
+            size="small"
+            type="primary"
+            icon={<CloudDownloadOutlined />}
+            loading={importingAll}
+            disabled={visibleSources.length === 0}
+            onClick={() => void importAll()}
+          >
             一键导入{sourceCodes ? '本包' : '全部'}字典
           </Button>
         </Space>
       </div>
       <Table
+        className="borderless-table"
         size="small"
         rowKey="code"
-        columns={[...columns, tableDetailColumn<(typeof DICT_SOURCES)[number]>({
+        columns={[...columns, tableDetailColumn<(typeof allSources)[number]>({
           label: '词条',
           title: row => `${row.label} · 词条查询`,
-          content: row => <CategoryTermSearch category={row.category} />,
-          width: 820,
+          content: row => <CategoryTermSearch category={row.category} label={row.label} />,
+          width: 860,
         })]}
         dataSource={visibleSources}
         pagination={false}
+        locale={{ emptyText: <Typography.Text type="secondary">该知识包尚未绑定业务字典源</Typography.Text> }}
       />
-    </Card>
+    </div>
   );
 }

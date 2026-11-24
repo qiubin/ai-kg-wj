@@ -1,6 +1,26 @@
 import { Form, Input, InputNumber, Select } from 'antd';
 import type { RelationPropertyDefinition } from '../../../utils/graphRelationProperties';
 
+export interface NodeConflictOption {
+  doc_id: string;
+  doc_title: string;
+  doc_year?: number;
+  value: string;
+}
+
+export interface NodeSourceSnapshot {
+  doc_id: string;
+  doc_title: string;
+  doc_year?: number;
+  name?: string;
+  dict_term_code?: string;
+  properties?: Record<string, unknown>;
+  evidence?: Record<string, unknown>;
+  quality_score?: number;
+  source_section?: string;
+  updated_at?: string;
+}
+
 /** 合并交互消费的节点行最小形状（表格行来自宽松列表，按此断言）。 */
 export interface MergeNodeRow {
   id: string;
@@ -15,6 +35,11 @@ export interface MergeNodeRow {
   /** 质量分与分项（kg_nodes.quality_score / score_detail_json），审查抽屉展示用 */
   quality_score?: number | null;
   score_detail?: unknown;
+  /** 全局唯一节点的多文档来源与属性冲突信息 */
+  source_doc_ids?: string[];
+  source_count?: number;
+  conflicts?: Record<string, NodeConflictOption[]>;
+  sources?: NodeSourceSnapshot[];
 }
 
 export interface GraphRelationDefinition {
@@ -94,6 +119,7 @@ export const formatTime = (v?: string) => (v ? String(v).replace('T', ' ').slice
 // 只表示“这几项没拿到”）
 export const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
   no_code: '没有标准编码',
+  basis_no_dict_code: '缺少标准字典编码（被码域闸门拦截）',
   no_evidence: '没有原文出处（AI 归纳，非照抄）',
   props_empty: '模板必填属性全部为空',
   low_fill: '属性填充率过低',
@@ -103,6 +129,7 @@ export const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
   orphan_alias: '孤立别名（别名必须挂在实体上）',
   weak_quality: '抽取可信度很低',
   low_quality: '抽取可信度偏低',
+  multi_doc_conflict: '多篇文档的属性值存在差异，建议点开详情确认采纳版本',
 };
 
 /** 审核优先级：数值越小越可疑（与后端 list_generated 的排序口径一致）。 */
@@ -128,7 +155,12 @@ export function CatPill({ value, labelMap }: { value: string; labelMap?: Record<
   );
 }
 
-export const DEFAULT_FILTERS = { keyword: '', nodeType: 'Disease' as string | undefined, status: 'all', docId: undefined as string | undefined };
+export const DEFAULT_FILTERS = {
+  keyword: '',
+  nodeType: undefined as string | undefined,
+  status: 'all' as 'all' | 'pending' | 'unsynced' | 'synced',
+  docId: undefined as string | undefined,
+};
 // 质量分单一事实来源：后端 _graph_node_quality 落库时算好的存储分
 // （0~1，身份/内容/证据加权；边数不参与）。展示/排序/均值全部读它。
 export const storedScore = (node: { quality_score?: number | null } | null | undefined) =>
