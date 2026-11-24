@@ -80,7 +80,10 @@ def test_list_payload_shape(env):
     categories = {c["category"]: c for c in data["categories"]}
     assert set(categories["disease"]["classes"]) == {"Disease", "StandardDiagnosis", "Complication"}
     assert categories["exam_basis"]["matchable"] is False
-    assert categories["tcm"]["matchable"] is False
+    assert categories["exam_basis"]["local_matchable"] is True
+    assert categories["tcm"]["matchable"] is True
+    assert categories["tcm"]["dict_code"] == "TCM_KNOWLEDGE"
+    assert categories["tcm"]["source_kind"] == "oracle_knowledge"
 
     # 元模型里有、绑定表里没有的类 = 不挂码（缺码属正常）
     unbound_codes = {u["class_code"] for u in data["unbound"]}
@@ -89,6 +92,7 @@ def test_list_payload_shape(env):
 
     assert data["options"]["categories"], "类别下拉不能为空"
     assert any(i["dict_code"] == "ICD10_DICT" for i in data["options"]["identities"])
+    assert any(i["dict_code"] == "TCM_KNOWLEDGE" for i in data["options"]["identities"])
     # 统计口径自洽（干净库会自带内置依据类，不写死绝对数量）
     assert data["stats"]["graph_classes"] == len(unbound_codes) + data["stats"]["bound_classes"]
     assert data["stats"]["unbound_classes"] == len(unbound_codes)
@@ -104,7 +108,9 @@ def test_upsert_new_class_and_delete(env):
         assert created.status_code == 200, created.text
         row = created.json()
         assert row["source"] == "user" and row["category"] == "tcm"
-        assert row["dict_code"] == "" and row["matchable"] is False
+        # 未显式传 dict_code 时自动继承 tcm 类别的 TCM_KNOWLEDGE（K_KNOWLEDGE TYPE=24）
+        assert row["dict_code"] == "TCM_KNOWLEDGE" and row["matchable"] is True
+        assert row["affected_siblings"] == 0
 
         listing = client.get("/api/knowledge/dict-bindings").json()
         assert "Component" in {b["class_code"] for b in listing["bindings"]}
@@ -114,6 +120,27 @@ def test_upsert_new_class_and_delete(env):
         assert client.delete("/api/knowledge/dict-bindings/Disease").status_code == 400
         assert client.delete("/api/knowledge/dict-bindings/Component").status_code == 200
         assert client.delete("/api/knowledge/dict-bindings/Component").status_code == 404
+
+
+def test_update_category_identity_endpoint_and_disabled_category_stats(env):
+    _db, service = env
+    with _client(service) as client:
+        res = client.put(
+            "/api/knowledge/dict-bindings/categories/disease",
+            json={"dict_code": "KNOWLEDGE_DISEASE"},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["dict_table"] == "K_DISEASE_DICT"
+        assert set(body["affected_classes"]) == {"Disease", "StandardDiagnosis", "Complication"}
+
+        # 停用 symptom 类别下唯一类后，categories 汇总中 matchable 必须变为 False
+        client.put("/api/knowledge/dict-bindings/Symptom", json={"category": "symptom", "enabled": False})
+        listing = client.get("/api/knowledge/dict-bindings").json()
+        symptom_cat = next(c for c in listing["categories"] if c["category"] == "symptom")
+        assert symptom_cat["matchable"] is False
+        assert symptom_cat["enabled_classes"] == []
+        assert symptom_cat["disabled_classes"] == ["Symptom"]
 
 
 def test_invalid_category_rejected(env):

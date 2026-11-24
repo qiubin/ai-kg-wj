@@ -48,6 +48,9 @@ class JobOut(BaseModel):
     knowledge_template_id: str | None = None
     graph_template_id: str | None = None
     pack_id: str | None = None
+    template_schema_hash: str | None = None
+    template_status: str | None = None
+    template_outdated: bool = False
     status: str
     message: str | None = None
     progress: int = 0
@@ -137,6 +140,7 @@ class GraphSyncResponse(BaseModel):
     updated_relationships: int
     failed: list[dict[str, Any]] = Field(default_factory=list)
     preview: dict[str, Any] = Field(default_factory=dict)
+    term_center_refreshed: bool | None = None
 
 
 class KnowledgeItemUpdate(BaseModel):
@@ -175,6 +179,21 @@ class AiReviewRequest(BaseModel):
     doc_id: str
     node_limit: int = 50
     rel_limit: int = 50
+    # True 时自动按批循环预审完该文档所有尚未预审（或陈旧）的 pending 条目
+    review_all: bool = False
+    only_unreviewed: bool = False
+    max_rounds: int = 20
+
+
+class ResolveExamBasisRequest(BaseModel):
+    """审核页一键补 ExamBasis 本地所见字典并触发当前文档重挂码激活。"""
+
+    mode: str = "new"  # new | alias
+    canonical_name: str | None = None
+    canonical_code: str | None = None
+    aliases: list[str] = Field(default_factory=list)
+    target_term_id: str | None = None
+    activate: bool = True
 
 
 class KgReviewBatchRequest(BaseModel):

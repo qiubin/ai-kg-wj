@@ -397,15 +397,30 @@ class GraphSchemaMixin:
     ) -> set[str]:
         """纯计算：该文档内已挂靠根类的节点 id 集合（不写库）。
 
-        `roots` 缺省时取库里全部图谱模板的根类并集（人工编辑/删除后重算）；
-        抽取落库时由调用方传入本次模板推导出的根类，保证"选哪个模板就按
-        哪个模板的树来挂"。
+        兼容全局唯一主表：通过 kg_node_sources / kg_rel_sources 识别属于
+        doc_id 的节点与边，老库无 sources 表时退回按 doc_id 列查询。
         """
-        node_rows = conn.execute(
-            "SELECT id, label, name FROM kg_nodes WHERE doc_id = ? "
-            "AND status IN ('active', 'pending')",
-            (doc_id,),
-        ).fetchall()
+        has_sources = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kg_node_sources'"
+            ).fetchone()
+        )
+        if has_sources:
+            node_rows = conn.execute(
+                "SELECT DISTINCT n.id, n.label, n.name FROM kg_nodes n "
+                "WHERE n.status IN ('active', 'pending') AND COALESCE(n.merged_into, '') = '' "
+                "AND (n.doc_id = ? OR EXISTS ("
+                "  SELECT 1 FROM kg_node_sources s "
+                "  WHERE s.node_id = n.id AND s.doc_id = ? AND s.status IN ('active', 'pending')"
+                "))",
+                (doc_id, doc_id),
+            ).fetchall()
+        else:
+            node_rows = conn.execute(
+                "SELECT id, label, name FROM kg_nodes WHERE doc_id = ? "
+                "AND status IN ('active', 'pending')",
+                (doc_id,),
+            ).fetchall()
         if not node_rows:
             return set()
         ids = {row["id"] for row in node_rows}
@@ -413,11 +428,23 @@ class GraphSchemaMixin:
         for row in node_rows:
             name_to_id.setdefault(str(row["name"] or ""), row["id"])
         edges: list[tuple[str, str]] = []
-        for rel in conn.execute(
-            "SELECT start_node_id, start_node_name, end_node_id, end_node_name "
-            "FROM kg_relationships WHERE doc_id = ? AND status = 'active'",
-            (doc_id,),
-        ).fetchall():
+        if has_sources:
+            rel_rows = conn.execute(
+                "SELECT DISTINCT r.start_node_id, r.start_node_name, r.end_node_id, r.end_node_name "
+                "FROM kg_relationships r WHERE r.status = 'active' "
+                "AND (r.doc_id = ? OR EXISTS ("
+                "  SELECT 1 FROM kg_rel_sources s "
+                "  WHERE s.rel_id = r.id AND s.doc_id = ? AND s.status = 'active'"
+                "))",
+                (doc_id, doc_id),
+            ).fetchall()
+        else:
+            rel_rows = conn.execute(
+                "SELECT start_node_id, start_node_name, end_node_id, end_node_name "
+                "FROM kg_relationships WHERE doc_id = ? AND status = 'active'",
+                (doc_id,),
+            ).fetchall()
+        for rel in rel_rows:
             start = rel["start_node_id"] or name_to_id.get(str(rel["start_node_name"] or ""))
             end = rel["end_node_id"] or name_to_id.get(str(rel["end_node_name"] or ""))
             if start in ids and end in ids:
@@ -483,12 +510,35 @@ class GraphSchemaMixin:
             elif row["id"] not in (keep_ids or set()):
                 demoted.append(row["id"])
         if demoted:
+            # 全局唯一主表保护：若某节点在其它文档仍有 active 边挂接，不能因本篇
+            # 断边而误删主节点。
+            globally_connected: set[str] = set()
+            placeholders = ",".join("?" * len(demoted))
+            for rel in conn.execute(
+                f"SELECT start_node_id, end_node_id FROM kg_relationships "
+                f"WHERE status = 'active' AND (start_node_id IN ({placeholders}) OR end_node_id IN ({placeholders}))",
+                (*demoted, *demoted),
+            ).fetchall():
+                globally_connected.add(str(rel["start_node_id"]))
+                globally_connected.add(str(rel["end_node_id"]))
+            demoted = [nid for nid in demoted if nid not in globally_connected]
+        if demoted:
             placeholders = ",".join("?" * len(demoted))
             conn.execute(
-                f"DELETE FROM kg_relationships WHERE doc_id = ? AND "
-                f"(start_node_id IN ({placeholders}) OR end_node_id IN ({placeholders}))",
-                (doc_id, *demoted, *demoted),
+                f"DELETE FROM kg_relationships WHERE "
+                f"start_node_id IN ({placeholders}) OR end_node_id IN ({placeholders})",
+                (*demoted, *demoted),
             )
+            has_sources = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kg_node_sources'"
+                ).fetchone()
+            )
+            if has_sources:
+                conn.execute(
+                    f"DELETE FROM kg_node_sources WHERE node_id IN ({placeholders})",
+                    tuple(demoted),
+                )
             conn.execute(
                 f"DELETE FROM kg_nodes WHERE id IN ({placeholders})", tuple(demoted)
             )

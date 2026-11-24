@@ -25,9 +25,10 @@ router = APIRouter()
 def generated(
     page: int = 1,
     page_size: int = 50,
+    include_pending: bool = False,
     service: KnowledgeCenterService = Depends(get_knowledge_center_service),
 ):
-    return service.list_generated(page=page, page_size=page_size)
+    return service.list_generated(page=page, page_size=page_size, include_pending=include_pending)
 
 
 @router.post("/graph/merge")

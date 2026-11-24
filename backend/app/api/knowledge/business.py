@@ -128,3 +128,12 @@ def sync_graph_to_business(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/sync-business/reconcile-summary")
+def sync_reconcile_summary(
+    doc_id: str | None = None,
+    service: BusinessSyncService = Depends(get_business_sync_service),
+):
+    """图谱同步对账摘要：待同步、变更待重推、孤立映射与 active 节点字典挂码率。"""
+    return service.reconcile_summary(doc_id=doc_id)

@@ -298,23 +298,65 @@ class AiReviewService:
 
     # ── 预审 ──
 
-    def _load_pending(self, doc_id: str, node_limit: int, rel_limit: int) -> tuple[list[dict], list[dict]]:
+    _UNREVIEWED_CLAUSE = "(ai_verdict IS NULL OR (ai_reviewed_at IS NOT NULL AND ai_reviewed_at < updated_at))"
+
+    def _load_pending(
+        self,
+        doc_id: str,
+        node_limit: int,
+        rel_limit: int,
+        *,
+        only_unreviewed: bool = False,
+        exclude_node_ids: set[str] | None = None,
+        exclude_rel_ids: set[str] | None = None,
+    ) -> tuple[list[dict], list[dict]]:
         with self.db.connect() as conn:
+            node_clauses = ["doc_id = ?", "status = 'pending'"]
+            node_params: list[Any] = [doc_id]
+            if only_unreviewed:
+                node_clauses.append(self._UNREVIEWED_CLAUSE)
+            if exclude_node_ids:
+                placeholders = ",".join("?" * len(exclude_node_ids))
+                node_clauses.append(f"id NOT IN ({placeholders})")
+                node_params.extend(sorted(exclude_node_ids))
+            node_params.append(node_limit)
             nodes = [
                 dict(r) for r in conn.execute(
-                    "SELECT id, label, name, properties_json, dict_code, dict_term_code "
-                    "FROM kg_nodes WHERE doc_id = ? AND status = 'pending' LIMIT ?",
-                    (doc_id, node_limit),
+                    "SELECT id, label, name, properties_json, dict_code, dict_term_code, updated_at "
+                    f"FROM kg_nodes WHERE {' AND '.join(node_clauses)} LIMIT ?",
+                    node_params,
                 )
             ]
+
+            rel_clauses = ["doc_id = ?", "status = 'pending'"]
+            rel_params: list[Any] = [doc_id]
+            if only_unreviewed:
+                rel_clauses.append(self._UNREVIEWED_CLAUSE)
+            if exclude_rel_ids:
+                placeholders = ",".join("?" * len(exclude_rel_ids))
+                rel_clauses.append(f"id NOT IN ({placeholders})")
+                rel_params.extend(sorted(exclude_rel_ids))
+            rel_params.append(rel_limit)
             rels = [
                 dict(r) for r in conn.execute(
-                    "SELECT id, relation_type, start_node_name, end_node_name, properties_json "
-                    "FROM kg_relationships WHERE doc_id = ? AND status = 'pending' LIMIT ?",
-                    (doc_id, rel_limit),
+                    "SELECT id, relation_type, start_node_name, end_node_name, properties_json, updated_at "
+                    f"FROM kg_relationships WHERE {' AND '.join(rel_clauses)} LIMIT ?",
+                    rel_params,
                 )
             ]
         return nodes, rels
+
+    def _count_unreviewed(self, doc_id: str) -> tuple[int, int]:
+        with self.db.connect() as conn:
+            rem_nodes = conn.execute(
+                f"SELECT COUNT(*) AS c FROM kg_nodes WHERE doc_id = ? AND status = 'pending' AND {self._UNREVIEWED_CLAUSE}",
+                (doc_id,),
+            ).fetchone()["c"]
+            rem_rels = conn.execute(
+                f"SELECT COUNT(*) AS c FROM kg_relationships WHERE doc_id = ? AND status = 'pending' AND {self._UNREVIEWED_CLAUSE}",
+                (doc_id,),
+            ).fetchone()["c"]
+        return int(rem_nodes or 0), int(rem_rels or 0)
 
     def list_pending(
         self, doc_id: str | None = None, limit: int = 200,
@@ -327,12 +369,12 @@ class AiReviewService:
         """
         node_sql = (
             "SELECT id, doc_id, label, name, code, properties_json, status, "
-            "dict_term_code, ai_verdict, ai_reason, ai_confidence, ai_reviewed_at "
+            "dict_term_code, quality_flags, ai_verdict, ai_reason, ai_confidence, ai_reviewed_at "
             "FROM kg_nodes WHERE status = 'pending'"
         )
         rel_sql = (
             "SELECT id, doc_id, relation_type, start_node_name, end_node_name, "
-            "properties_json, status, ai_verdict, ai_reason, ai_confidence, ai_reviewed_at "
+            "properties_json, status, quality_flags, ai_verdict, ai_reason, ai_confidence, ai_reviewed_at "
             "FROM kg_relationships WHERE status = 'pending'"
         )
         count_node_sql = "SELECT COUNT(*) AS c FROM kg_nodes WHERE status = 'pending'"
@@ -391,12 +433,12 @@ class AiReviewService:
                 logger.warning("ai review batch failed (%s #%d): %s", kind, start, str(exc)[:160])
                 continue
 
-            valid_ids = {item["id"] for item in batch}
+            valid_versions = {item["id"]: item.get("updated_at") for item in batch}
             for row in reviews:
                 if not isinstance(row, dict):
                     continue
                 rid, verdict = str(row.get("id") or ""), str(row.get("verdict") or "")
-                if rid not in valid_ids or verdict not in _VERDICTS:
+                if rid not in valid_versions or verdict not in _VERDICTS:
                     continue
                 # 回归：confidence=0 是有效值，用 `or` 兜底会把它吞成 0.5；
                 # 只有缺字段/非法值才回退默认。
@@ -413,46 +455,341 @@ class AiReviewService:
                     "verdict": verdict,
                     "reason": str(row.get("reason") or "")[:500],
                     "confidence": confidence,
+                    "expected_updated_at": valid_versions[rid],
                 })
         return accepted
 
     def _write_reviews(self, table: str, reviews: list[dict[str, Any]]) -> int:
+        """写回 AI 建议（乐观锁：送审后内容被修改的行直接丢弃旧建议）。
+
+        复查背景：LLM 处理期间若人工修改了条目，updated_at 会前进；若写回不
+        校验送审时的 updated_at 快照，旧建议会写上更新的 ai_reviewed_at 从而
+        伪装成针对新内容的有效建议，被一键采纳错误放行。
+        """
         if not reviews:
             return 0
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        written = 0
         with self.db.connect() as conn:
-            written = conn.executemany(
-                f"UPDATE {table} SET ai_verdict = ?, ai_reason = ?, ai_confidence = ?, "
-                "ai_reviewed_at = ? WHERE id = ? AND status = 'pending'",
-                [
-                    (r["verdict"], r["reason"], r["confidence"], now, r["id"])
-                    for r in reviews
-                ],
-            ).rowcount
-        return written or 0
+            for r in reviews:
+                expected = r.get("expected_updated_at")
+                if expected is not None:
+                    cur = conn.execute(
+                        f"UPDATE {table} SET ai_verdict = ?, ai_reason = ?, ai_confidence = ?, "
+                        "ai_reviewed_at = ? WHERE id = ? AND status = 'pending' AND updated_at = ?",
+                        (r["verdict"], r["reason"], r["confidence"], now, r["id"], expected),
+                    )
+                else:
+                    cur = conn.execute(
+                        f"UPDATE {table} SET ai_verdict = ?, ai_reason = ?, ai_confidence = ?, "
+                        "ai_reviewed_at = ? WHERE id = ? AND status = 'pending'",
+                        (r["verdict"], r["reason"], r["confidence"], now, r["id"]),
+                    )
+                written += cur.rowcount or 0
+        return written
 
-    async def review_pending(self, doc_id: str, node_limit: int = 50, rel_limit: int = 50) -> dict[str, Any]:
-        nodes, rels = self._load_pending(doc_id, node_limit, rel_limit)
-        node_reviews = await self._review_items("node", nodes)
-        rel_reviews = await self._review_items("rel", rels)
-        written_nodes = self._write_reviews("kg_nodes", node_reviews)
-        written_rels = self._write_reviews("kg_relationships", rel_reviews)
+    async def review_pending(
+        self,
+        doc_id: str,
+        node_limit: int = 50,
+        rel_limit: int = 50,
+        *,
+        review_all: bool = False,
+        only_unreviewed: bool = False,
+        max_rounds: int = 20,
+    ) -> dict[str, Any]:
+        """批量 AI 预审 pending 节点与关系。
+
+        - review_all=False：单轮拉取（兼容旧调用），可配合 only_unreviewed 跳过已预审行；
+        - review_all=True：自动多轮分批扫完该文档所有尚未预审（或已过期）的 pending 条目，
+          每批仍保持 _BATCH_SIZE=20 防注意力稀释，同时记录 seen_ids 防止 LLM 丢条时死循环。
+        """
+        effective_only_unreviewed = True if review_all else bool(only_unreviewed)
+        round_cap = max(1, min(int(max_rounds or 20), 50)) if review_all else 1
+
+        total_pending_nodes = 0
+        total_pending_rels = 0
+        total_written_nodes = 0
+        total_written_rels = 0
+        all_node_reviews: list[dict[str, Any]] = []
+        all_rel_reviews: list[dict[str, Any]] = []
+        seen_node_ids: set[str] = set()
+        seen_rel_ids: set[str] = set()
+        rounds = 0
+
+        for _ in range(round_cap):
+            nodes, rels = self._load_pending(
+                doc_id,
+                node_limit,
+                rel_limit,
+                only_unreviewed=effective_only_unreviewed,
+                exclude_node_ids=seen_node_ids if review_all else None,
+                exclude_rel_ids=seen_rel_ids if review_all else None,
+            )
+            if not nodes and not rels:
+                break
+            rounds += 1
+            total_pending_nodes += len(nodes)
+            total_pending_rels += len(rels)
+            seen_node_ids.update(str(n["id"]) for n in nodes)
+            seen_rel_ids.update(str(r["id"]) for r in rels)
+
+            node_reviews = await self._review_items("node", nodes)
+            rel_reviews = await self._review_items("rel", rels)
+            total_written_nodes += self._write_reviews("kg_nodes", node_reviews)
+            total_written_rels += self._write_reviews("kg_relationships", rel_reviews)
+            all_node_reviews.extend(node_reviews)
+            all_rel_reviews.extend(rel_reviews)
+            if not review_all:
+                break
+
+        rem_nodes, rem_rels = self._count_unreviewed(doc_id)
         stats = {
             "doc_id": doc_id,
-            "pending_nodes": len(nodes),
-            "pending_relationships": len(rels),
-            "reviewed_nodes": written_nodes,
-            "reviewed_relationships": written_rels,
+            "pending_nodes": total_pending_nodes,
+            "pending_relationships": total_pending_rels,
+            "reviewed_nodes": total_written_nodes,
+            "reviewed_relationships": total_written_rels,
+            "rounds": rounds,
+            "remaining_nodes": rem_nodes,
+            "remaining_relationships": rem_rels,
             "verdicts": {
                 table: {
                     verdict: sum(1 for r in reviews if r["verdict"] == verdict)
                     for verdict in _VERDICTS
                 }
-                for table, reviews in (("nodes", node_reviews), ("relationships", rel_reviews))
+                for table, reviews in (("nodes", all_node_reviews), ("relationships", all_rel_reviews))
             },
         }
-        logger.info("ai review doc=%s nodes=%d rels=%d", doc_id, written_nodes, written_rels)
+        logger.info(
+            "ai review doc=%s rounds=%d nodes=%d rels=%d rem=(%d,%d)",
+            doc_id, rounds, total_written_nodes, total_written_rels, rem_nodes, rem_rels,
+        )
         return stats
+
+    def review_stats(self, doc_id: str | None = None) -> dict[str, Any]:
+        """AI 预审覆盖率 + 人机一致率统计（与服务端 _UNREVIEWED_CLAUSE 新鲜度同口径）。"""
+        where = "WHERE doc_id = ?" if doc_id else ""
+        params = [doc_id] if doc_id else []
+        pending_total = 0
+        pending_reviewed = 0
+        pending_stale = 0
+        verdict_counts = {"approve": 0, "reject": 0, "uncertain": 0}
+        ai_adopted = 0
+        human_agreed = 0
+        human_overridden = 0
+
+        with self.db.connect() as conn:
+            for table in ("kg_nodes", "kg_relationships"):
+                rows = conn.execute(
+                    f"SELECT status, ai_verdict, ai_reviewed_at, updated_at, reviewed_by FROM {table} {where}",
+                    params,
+                ).fetchall()
+                for row in rows:
+                    status = str(row["status"] or "")
+                    verdict = str(row["ai_verdict"] or "")
+                    ai_reviewed_at = str(row["ai_reviewed_at"] or "")
+                    updated_at = str(row["updated_at"] or "")
+                    reviewed_by = str(row["reviewed_by"] or "")
+                    if status == "pending":
+                        pending_total += 1
+                        if verdict in verdict_counts:
+                            # 与 _UNREVIEWED_CLAUSE 严格一致：ai_reviewed_at < updated_at 属陈旧，不计入已覆盖
+                            if ai_reviewed_at and updated_at and ai_reviewed_at < updated_at:
+                                pending_stale += 1
+                            else:
+                                pending_reviewed += 1
+                                verdict_counts[verdict] += 1
+                    elif status in ("active", "rejected") and verdict in ("approve", "reject"):
+                        if reviewed_by == "ai":
+                            ai_adopted += 1
+                        elif reviewed_by == "human":
+                            agreed = (
+                                (verdict == "approve" and status == "active")
+                                or (verdict == "reject" and status == "rejected")
+                            )
+                            if agreed:
+                                human_agreed += 1
+                            else:
+                                human_overridden += 1
+
+        human_total = human_agreed + human_overridden
+        agreement_rate = round(human_agreed / human_total, 4) if human_total > 0 else None
+        return {
+            "doc_id": doc_id,
+            "pending": {
+                "total": pending_total,
+                "reviewed": pending_reviewed,
+                "unreviewed": max(0, pending_total - pending_reviewed),
+                "stale": pending_stale,
+                "verdicts": verdict_counts,
+            },
+            "calibration": {
+                "ai_adopted": ai_adopted,
+                "human_agreed": human_agreed,
+                "human_overridden": human_overridden,
+                "human_total": human_total,
+                "agreement_rate": agreement_rate,
+            },
+        }
+
+    def resolve_exam_basis_node(
+        self,
+        node_id: str,
+        *,
+        mode: str = "new",
+        canonical_name: str | None = None,
+        canonical_code: str | None = None,
+        aliases: list[str] | None = None,
+        target_term_id: str | None = None,
+        activate: bool = True,
+    ) -> dict[str, Any]:
+        """审核页一键补 ExamBasis 本地字典 → 单事务原子重挂码并按唯一阻断原则激活。
+
+        闭环与安全纪律：
+        1. 字典写入（含归一化别名唯一归属校验）与图谱挂码/激活在同一个 SQLite 事务内完成，
+           事务提交后再失效 ExamBasisDict 进程缓存，绝不留下“字典改了但图谱失败”的半态；
+        2. 节点挂码同步更新 dict_code / dict_term_code / code（及 properties_json.code，若存在），
+           避免业务同步载荷发出旧码；
+        3. 仅自动放行**唯一阻断原因是 basis_endpoint_no_code** 的依据边（移除后 quality_flags
+           必须为空，凡带 no_relation_evidence 或其他门禁标记的边一律保持 pending 留待人工）。
+        """
+        from app.services.exam_basis_dict import DICT_TYPE, ExamBasisDict, _norm, upsert_exam_basis_term
+
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        matched_node_ids: list[str] = []
+        updated_rel_count = 0
+        activated_rel_ids: list[str] = []
+        activated_node_ids: list[str] = []
+
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, doc_id, label, name, status, dict_code, dict_term_code, quality_flags "
+                "FROM kg_nodes WHERE id = ?",
+                (node_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(node_id)
+            if str(row["label"] or "").strip() != "ExamBasis":
+                raise ValueError("仅支持对 ExamBasis（检查依据）节点执行一键补字典")
+
+            node_name = str(row["name"] or "").strip()
+            doc_id = str(row["doc_id"] or "")
+            effective_name = str(canonical_name or "").strip() or node_name
+            alias_list = [str(a).strip() for a in (aliases or []) if str(a).strip()]
+            term = upsert_exam_basis_term(
+                self.db,
+                mode=mode,
+                canonical_name=effective_name if mode == "new" else None,
+                canonical_code=canonical_code if mode == "new" else None,
+                aliases=alias_list,
+                target_term_id=target_term_id if mode == "alias" else None,
+                alias_to_add=node_name,
+                conn=conn,
+            )
+
+            match_norms = {_norm(node_name), _norm(term["name"])}
+            for alias in term.get("aliases") or []:
+                if str(alias).strip():
+                    match_norms.add(_norm(str(alias)))
+            match_norms.discard("")
+
+            candidates = conn.execute(
+                "SELECT id, name, status, dict_term_code, properties_json, quality_flags "
+                "FROM kg_nodes WHERE doc_id = ? AND label = 'ExamBasis' AND status IN ('pending', 'active')",
+                (doc_id,),
+            ).fetchall()
+            for cand in candidates:
+                cid = str(cand["id"])
+                cname = str(cand["name"] or "")
+                existing_code = str(cand["dict_term_code"] or "").strip()
+                if cid != node_id and (existing_code or _norm(cname) not in match_norms):
+                    continue
+                flags = self.db.json_loads(cand["quality_flags"], [])
+                if not isinstance(flags, list):
+                    flags = []
+                new_flags = [f for f in flags if f != "basis_no_dict_code"]
+                props = self.db.json_loads(cand["properties_json"], {})
+                if isinstance(props, dict) and "code" in props:
+                    props["code"] = term["code"]
+                    props_json = self.db.json_dumps(props)
+                else:
+                    props_json = cand["properties_json"]
+                conn.execute(
+                    "UPDATE kg_nodes SET code = ?, dict_code = ?, dict_term_code = ?, "
+                    "properties_json = ?, quality_flags = ?, updated_at = ? WHERE id = ?",
+                    (term["code"], DICT_TYPE, term["code"], props_json, self.db.json_dumps(new_flags), now, cid),
+                )
+                matched_node_ids.append(cid)
+
+            if matched_node_ids:
+                placeholders = ",".join("?" * len(matched_node_ids))
+                rel_rows = conn.execute(
+                    "SELECT r.id, r.start_node_id, r.end_node_id, r.status, r.quality_flags, "
+                    "       s.status AS start_status "
+                    "FROM kg_relationships r "
+                    "LEFT JOIN kg_nodes s ON s.id = r.start_node_id "
+                    f"WHERE r.doc_id = ? AND r.end_node_id IN ({placeholders}) "
+                    "AND r.relation_type = 'DISEASE_HAS_EXAM_BASIS' AND r.status = 'pending'",
+                    [doc_id, *matched_node_ids],
+                ).fetchall()
+                for rel in rel_rows:
+                    rid = str(rel["id"])
+                    rflags = self.db.json_loads(rel["quality_flags"], [])
+                    if not isinstance(rflags, list):
+                        rflags = []
+                    new_rflags = [f for f in rflags if f != "basis_endpoint_no_code"]
+                    # 严格唯一阻断原则：移除 basis_endpoint_no_code 后不能残留任何其他告警
+                    # （如 no_relation_evidence、basis_negation_context 等），否则绝不自动激活。
+                    can_activate = (
+                        activate
+                        and not new_rflags
+                        and str(rel["start_status"] or "") == "active"
+                    )
+                    if can_activate:
+                        conn.execute(
+                            "UPDATE kg_relationships SET status = 'active', reviewed_by = 'human', "
+                            "quality_flags = ?, updated_at = ? WHERE id = ?",
+                            (self.db.json_dumps(new_rflags), now, rid),
+                        )
+                        activated_rel_ids.append(rid)
+                    else:
+                        conn.execute(
+                            "UPDATE kg_relationships SET quality_flags = ?, updated_at = ? WHERE id = ?",
+                            (self.db.json_dumps(new_rflags), now, rid),
+                        )
+                    updated_rel_count += 1
+
+                if activate:
+                    active_end_rows = conn.execute(
+                        "SELECT DISTINCT r.end_node_id AS nid FROM kg_relationships r "
+                        "JOIN kg_nodes s ON s.id = r.start_node_id "
+                        f"WHERE r.doc_id = ? AND r.end_node_id IN ({placeholders}) "
+                        "AND r.status = 'active' AND s.status = 'active'",
+                        [doc_id, *matched_node_ids],
+                    ).fetchall()
+                    active_targets = {str(r["nid"]) for r in active_end_rows}
+                    for cid in matched_node_ids:
+                        if cid not in active_targets:
+                            continue
+                        changed = conn.execute(
+                            "UPDATE kg_nodes SET status = 'active', reviewed_by = 'human', "
+                            "updated_at = ? WHERE id = ? AND status = 'pending'",
+                            (now, cid),
+                        ).rowcount
+                        if changed:
+                            activated_node_ids.append(cid)
+
+        # 仅在 SQLite 事务成功提交后失效进程内词典缓存
+        ExamBasisDict.invalidate()
+
+        return {
+            "term": term,
+            "matched_nodes": len(matched_node_ids),
+            "activated_nodes": len(activated_node_ids),
+            "updated_relationships": updated_rel_count,
+            "activated_relationships": len(activated_rel_ids),
+        }
 
     # ── 采纳 / 批量人审 ──
 
@@ -519,6 +856,21 @@ class AiReviewService:
                     (status, reviewed_by, now, *params),
                 ).rowcount
                 result["nodes" if table == "kg_nodes" else "relationships"] = updated
+            if action == "reject" and (result["nodes"] or result["relationships"]):
+                from app.services.basis_standard_service import BasisStandardService
+
+                # 拒绝节点或关系后，联动将依赖它们的 active 标准/规则置为 stale
+                rejected_nodes = [
+                    r["id"] for r in conn.execute(
+                        "SELECT id FROM kg_nodes WHERE status = 'rejected' AND updated_at = ?", (now,)
+                    ).fetchall()
+                ] if result["nodes"] else []
+                rejected_rels = [
+                    r["id"] for r in conn.execute(
+                        "SELECT id FROM kg_relationships WHERE status = 'rejected' AND updated_at = ?", (now,)
+                    ).fetchall()
+                ] if result["relationships"] else []
+                BasisStandardService.invalidate_for_graph_entities(conn, rejected_nodes, rejected_rels)
         return result
 
     def rollback_ai_adopted(
@@ -611,6 +963,15 @@ class AiReviewService:
                     [now, *rows],
                 ).rowcount
                 result["nodes" if table == "kg_nodes" else "relationships"] = updated or 0
+            # 上游退回待审后，熔断依赖它们的下游 active 标准与组合规则
+            from app.services.basis_standard_service import BasisStandardService
+
+            cascaded = BasisStandardService.invalidate_for_graph_entities(
+                conn, scoped.get("kg_nodes") or [], scoped.get("kg_relationships") or []
+            )
+            if cascaded["staled_standards"] or cascaded["staled_rules"]:
+                result["staled_standards"] = cascaded["staled_standards"]
+                result["staled_rules"] = cascaded["staled_rules"]
         logger.info("ai adopt rollback: %s", result)
         return result
 

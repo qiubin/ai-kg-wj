@@ -11,6 +11,7 @@ from app.api.knowledge.providers import (
     get_basis_standard_service,
     get_business_sync_service,
     get_knowledge_center_service,
+    get_publish_service,
     get_rule_source_service,
     get_template_group_service,
 )
@@ -19,6 +20,7 @@ from app.api.deps import get_rule_generation_service  # noqa: F401  既有调用
 from app.api.knowledge.assets import router as assets_router
 from app.api.knowledge.business import router as business_router
 from app.api.knowledge.extraction import router as extraction_router
+from app.api.knowledge.publish import router as publish_router
 from app.api.knowledge.review import router as review_router
 from app.api.knowledge.rules import router as rules_router
 from app.api.knowledge.template_admin import router as template_admin_router
@@ -28,6 +30,7 @@ router.include_router(template_admin_router)
 router.include_router(extraction_router)
 router.include_router(assets_router)
 router.include_router(business_router)
+router.include_router(publish_router)
 router.include_router(rules_router)
 router.include_router(review_router)
 
@@ -36,6 +39,7 @@ __all__ = [
     "get_knowledge_center_service",
     "get_rule_source_service",
     "get_business_sync_service",
+    "get_publish_service",
     "get_basis_standard_service",
     "get_template_group_service",
     "get_ai_review_service",

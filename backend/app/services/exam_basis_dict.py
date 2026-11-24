@@ -138,16 +138,22 @@ class ExamBasisDict:
     """
 
     _cache: dict[str, tuple[str, str]] | None = None   # norm(name/alias) -> (code, canonical_name)
+    _cache_key: tuple[str, tuple[int, int, str, int]] | None = None
 
     @classmethod
     def invalidate(cls) -> None:
         cls._cache = None
+        cls._cache_key = None
 
     @classmethod
     def _ensure(cls, db: Any) -> dict[str, tuple[str, str]]:
-        if cls._cache is not None:
+        from app.services import dict_local_synonyms
+
+        cache_key = (str(getattr(db, "path", "")), dict_local_synonyms.fingerprint(db))
+        if cls._cache is not None and cls._cache_key == cache_key:
             return cls._cache
         mapping: dict[str, tuple[str, str]] = {}
+        code_to_canonical: dict[str, tuple[str, str]] = {}
         import json as _json
 
         try:
@@ -160,6 +166,7 @@ class ExamBasisDict:
         except Exception as exc:  # 表未建/库不可用：返回空表，闸门按"无字典"降级放行
             logger.warning("exam basis dict load failed (degraded): %s", exc)
             cls._cache = mapping
+            cls._cache_key = cache_key
             return mapping
         for code, term, synonyms_json in rows:
             code = str(code or "").strip()
@@ -167,6 +174,7 @@ class ExamBasisDict:
             if not code or not name:
                 continue
             canonical = (code, name)
+            code_to_canonical.setdefault(code, canonical)
             mapping.setdefault(_norm(name), canonical)
             try:
                 aliases = _json.loads(synonyms_json or "[]")
@@ -176,9 +184,18 @@ class ExamBasisDict:
                 alias = str(alias or "").strip()
                 if alias:
                     mapping.setdefault(_norm(alias), canonical)
+        # 叠加独立本地同义词表 dict_synonyms（category='exam_basis'）
+        for syn_row in dict_local_synonyms.load_enabled_rows(db, category=CATEGORY):
+            tcode = syn_row["target_code"]
+            tterm = syn_row["target_term"]
+            syn = syn_row["synonym"]
+            canonical = code_to_canonical.get(tcode) or (tcode, tterm or syn)
+            if canonical[0] and syn:
+                mapping[_norm(syn)] = canonical
         if not mapping:
             logger.warning("exam basis dict empty — EXAM basis gate will pass-through")
         cls._cache = mapping
+        cls._cache_key = cache_key
         return mapping
 
     @classmethod
@@ -190,3 +207,221 @@ class ExamBasisDict:
     @classmethod
     def all_codes(cls, db: Any) -> set[str]:
         return {code for code, _name in cls._ensure(db).values()}
+
+
+def _ensure_lexicon_table(conn: Any) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS nlp_lexicon_terms ("
+        "id TEXT PRIMARY KEY, code TEXT NOT NULL DEFAULT '', "
+        "term TEXT NOT NULL, synonyms_json TEXT NOT NULL DEFAULT '[]', "
+        "category TEXT NOT NULL, icd_category TEXT NOT NULL DEFAULT '', "
+        "is_core INTEGER NOT NULL DEFAULT 0, "
+        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+
+
+def list_exam_basis_terms(db: Any) -> list[dict[str, Any]]:
+    """列出本地 ExamBasis 所见字典的全部标准词条（供审核页补词/挂别名选择）。"""
+    import json as _json
+
+    with db.connect() as conn:
+        _ensure_lexicon_table(conn)
+        rows = conn.execute(
+            "SELECT id, code, term, synonyms_json, updated_at FROM nlp_lexicon_terms "
+            "WHERE category = ? ORDER BY term ASC",
+            (CATEGORY,),
+        ).fetchall()
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            aliases = _json.loads(row["synonyms_json"] or "[]")
+            if not isinstance(aliases, list):
+                aliases = []
+        except (TypeError, ValueError):
+            aliases = []
+        items.append({
+            "id": str(row["id"]),
+            "code": str(row["code"] or ""),
+            "name": str(row["term"] or ""),
+            "aliases": [str(a) for a in aliases if str(a).strip()],
+            "updated_at": str(row["updated_at"] or ""),
+        })
+    return items
+
+
+def _collect_alias_owners(conn: Any) -> dict[str, tuple[str, str, str]]:
+    """收集 exam_basis 全部词条的归一名/别名归属：norm -> (id, code, term)。"""
+    import json as _json
+
+    owners: dict[str, tuple[str, str, str]] = {}
+    rows = conn.execute(
+        "SELECT id, code, term, synonyms_json FROM nlp_lexicon_terms WHERE category = ?",
+        (CATEGORY,),
+    ).fetchall()
+    for r in rows:
+        info = (str(r["id"]), str(r["code"] or ""), str(r["term"] or ""))
+        tn = _norm(info[2])
+        if tn:
+            owners.setdefault(tn, info)
+        try:
+            syns = _json.loads(r["synonyms_json"] or "[]")
+            if not isinstance(syns, list):
+                syns = []
+        except (TypeError, ValueError):
+            syns = []
+        for s in syns:
+            sn = _norm(str(s or ""))
+            if sn:
+                owners.setdefault(sn, info)
+    return owners
+
+
+def upsert_exam_basis_term(
+    db: Any,
+    *,
+    mode: str,
+    canonical_name: str | None = None,
+    canonical_code: str | None = None,
+    aliases: list[str] | None = None,
+    target_term_id: str | None = None,
+    alias_to_add: str | None = None,
+    conn: Any | None = None,
+) -> dict[str, Any]:
+    """写入本地 ExamBasis 所见字典并校验归一化别名唯一归属。
+
+    - mode='new'：新增（或按同名/同码幂等合并）一条 canonical 词条；
+    - mode='alias'：把 alias_to_add 追加进指定 target_term_id 的 synonyms_json；
+    - 同一归一化名/别名禁止同时归属两个不同标准词（冲突直接抛 ValueError）；
+    - 若外层传入 conn，则复用外层事务并由外层在 commit 后调用 ExamBasisDict.invalidate()。
+    """
+    import json as _json
+    import uuid as _uuid
+
+    from app.db.database import utc_now
+
+    if mode not in ("new", "alias"):
+        raise ValueError("mode 必须是 new 或 alias")
+    now = utc_now()
+
+    def _run(active_conn: Any) -> dict[str, Any]:
+        _ensure_lexicon_table(active_conn)
+        owners = _collect_alias_owners(active_conn)
+
+        def _assert_no_conflict(surfaces: list[str], self_id: str | None) -> None:
+            for surface in surfaces:
+                text = str(surface or "").strip()
+                normed = _norm(text)
+                if not normed:
+                    continue
+                owner = owners.get(normed)
+                if owner is not None and owner[0] != self_id:
+                    raise ValueError(
+                        f"术语或别名「{text}」已归属于标准词「{owner[2]} ({owner[1]})」，不能重复归属"
+                    )
+
+        if mode == "alias":
+            if not target_term_id:
+                raise ValueError("归入已有词条时必须提供 target_term_id")
+            row = active_conn.execute(
+                "SELECT id, code, term, synonyms_json FROM nlp_lexicon_terms "
+                "WHERE id = ? AND category = ?",
+                (target_term_id, CATEGORY),
+            ).fetchone()
+            if row is None:
+                raise KeyError(target_term_id)
+            row_id = str(row["id"])
+            canonical_term = str(row["term"])
+            extras = [str(c).strip() for c in [*(aliases or []), *([alias_to_add] if alias_to_add else [])] if str(c or "").strip()]
+            _assert_no_conflict(extras, row_id)
+            try:
+                existing_aliases = _json.loads(row["synonyms_json"] or "[]")
+                if not isinstance(existing_aliases, list):
+                    existing_aliases = []
+            except (TypeError, ValueError):
+                existing_aliases = []
+            merged = list(existing_aliases)
+            merged_norms = {_norm(canonical_term), *(_norm(a) for a in merged)}
+            for text in extras:
+                normed = _norm(text)
+                if normed and normed not in merged_norms:
+                    merged.append(text)
+                    merged_norms.add(normed)
+            active_conn.execute(
+                "UPDATE nlp_lexicon_terms SET synonyms_json = ?, updated_at = ? WHERE id = ?",
+                (_json.dumps(merged, ensure_ascii=False), now, row_id),
+            )
+            return {
+                "id": row_id,
+                "code": str(row["code"]),
+                "name": canonical_term,
+                "aliases": merged,
+                "created": False,
+            }
+
+        name = str(canonical_name or "").strip()
+        if not name:
+            raise ValueError("新增标准词时 canonical_name 不能为空")
+        code = str(canonical_code or "").strip() or _norm(name)
+        if not code:
+            raise ValueError("canonical_code 不能为空")
+        cleaned_aliases: list[str] = []
+        seen_norms = {_norm(name)}
+        for candidate in [*(aliases or []), *([alias_to_add] if alias_to_add else [])]:
+            text = str(candidate or "").strip()
+            normed = _norm(text)
+            if text and normed and normed not in seen_norms:
+                cleaned_aliases.append(text)
+                seen_norms.add(normed)
+        existing = active_conn.execute(
+            "SELECT id, code, term, synonyms_json FROM nlp_lexicon_terms "
+            "WHERE category = ? AND (term = ? OR code = ?) LIMIT 1",
+            (CATEGORY, name, code),
+        ).fetchone()
+        self_id = str(existing["id"]) if existing is not None else None
+        _assert_no_conflict([name, *cleaned_aliases], self_id)
+        if existing is not None:
+            try:
+                prev_aliases = _json.loads(existing["synonyms_json"] or "[]")
+                if not isinstance(prev_aliases, list):
+                    prev_aliases = []
+            except (TypeError, ValueError):
+                prev_aliases = []
+            merged = list(prev_aliases)
+            merged_norms = {_norm(str(existing["term"])), *(_norm(a) for a in merged)}
+            for a in cleaned_aliases:
+                normed = _norm(a)
+                if normed and normed not in merged_norms:
+                    merged.append(a)
+                    merged_norms.add(normed)
+            active_conn.execute(
+                "UPDATE nlp_lexicon_terms SET synonyms_json = ?, updated_at = ? WHERE id = ?",
+                (_json.dumps(merged, ensure_ascii=False), now, existing["id"]),
+            )
+            return {
+                "id": str(existing["id"]),
+                "code": str(existing["code"]),
+                "name": str(existing["term"]),
+                "aliases": merged,
+                "created": False,
+            }
+        new_id = f"exam_basis_{_uuid.uuid4().hex[:12]}"
+        active_conn.execute(
+            "INSERT INTO nlp_lexicon_terms"
+            "(id, code, term, synonyms_json, category, icd_category, is_core, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, '', 1, ?, ?)",
+            (new_id, code, name, _json.dumps(cleaned_aliases, ensure_ascii=False), CATEGORY, now, now),
+        )
+        return {
+            "id": new_id,
+            "code": code,
+            "name": name,
+            "aliases": cleaned_aliases,
+            "created": True,
+        }
+
+    if conn is not None:
+        return _run(conn)
+    with db.connect() as local_conn:
+        result = _run(local_conn)
+    ExamBasisDict.invalidate()
+    return result

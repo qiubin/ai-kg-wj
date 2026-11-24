@@ -17,17 +17,19 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app.core.config import get_settings
 from app.db.database import Database, get_db
 from app.db.oracle import config_from_mapping, connect as oracle_connect
-from app.services import dict_sources
-from app.services.dict_matcher import DictMatcher
+from app.services import dict_local_synonyms, dict_sources
+from app.services.dict_matcher import DictMatcher, get_dict_matcher
 from app.services.dict_synonyms import plan_updates
 from app.services.exam_basis_dict import CATEGORY as EXAM_BASIS_CATEGORY, ExamBasisDict
+from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -106,12 +108,20 @@ def _apply_mapping_synonyms(
     return stats
 
 
+def _ensure_lexicon_table(conn: Any) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS nlp_lexicon_terms ("
+        "id TEXT PRIMARY KEY, code TEXT NOT NULL DEFAULT '', "
+        "term TEXT NOT NULL, synonyms_json TEXT NOT NULL DEFAULT '[]', "
+        "category TEXT NOT NULL, icd_category TEXT NOT NULL DEFAULT '', "
+        "is_core INTEGER NOT NULL DEFAULT 0, "
+        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+
+
 def _get_matcher(db: Database) -> DictMatcher:
-    """Process-wide matcher so the automaton is built once, not per request."""
-    global _matcher
-    if _matcher is None or _matcher._db is not db:
-        _matcher = DictMatcher(db)
-    return _matcher
+    """Process-wide matcher shared with extraction so the automaton is built once."""
+    return get_dict_matcher(db)
 
 
 class TermIn(BaseModel):
@@ -143,6 +153,7 @@ def list_terms(
         params.extend([f"%{q}%"] * 3)
     clause = f"WHERE {' AND '.join(where)}" if where else ""
     with db.connect() as conn:
+        _ensure_lexicon_table(conn)
         total = conn.execute(
             f"SELECT COUNT(*) FROM nlp_lexicon_terms {clause}", params
         ).fetchone()[0]
@@ -172,6 +183,7 @@ def list_terms(
 def dict_status(db: Database = Depends(get_db)) -> dict[str, Any]:
     matcher = _get_matcher(db)
     with db.connect() as conn:
+        _ensure_lexicon_table(conn)
         rows = conn.execute(
             "SELECT category, COUNT(*) AS n FROM nlp_lexicon_terms GROUP BY category"
         ).fetchall()
@@ -192,6 +204,8 @@ def dict_status(db: Database = Depends(get_db)) -> dict[str, Any]:
             code: source.table
             for code, source in {**dict_sources.DICT_TABLE_SOURCES, **dict_sources.KNOWLEDGE_TABLE_SOURCES}.items()
         },
+        "sources": dict_sources.source_list(),
+        "category_labels": dict_sources.category_labels(),
     }
 
 
@@ -260,6 +274,7 @@ def import_from_oracle(
     # 同名知识条目（不同出处）会撞 (term, category) 幂等键：名称是 AC
     # 匹配的键，同名的两条本来就分不开，后到的 code 覆盖前一条。
     with db.connect() as conn:
+        _ensure_lexicon_table(conn)
         existing_ids: dict[tuple[str, str], str] = {
             (r["term"], r["category"]): r["id"]
             for r in conn.execute(
@@ -351,8 +366,7 @@ def import_from_oracle(
     mapping_stats = _apply_mapping_synonyms(db, category, mapping_rows, now)
 
     # 字典变更后强制下一次匹配时重建自动机。
-    matcher = _get_matcher(db)
-    matcher._built_rows = -1
+    _get_matcher(db).invalidate()
     return {
         "dict_code": dict_code, "table": source.table, "pulled": len(rows),
         "inserted": inserted, "updated": updated, "synonyms_merged": synonyms_merged,
@@ -393,7 +407,7 @@ def create_term(payload: TermIn, db: Database = Depends(get_db)) -> dict[str, An
     # 后闸门/归名要等进程重启才生效。terms 写路径在此显式失效，立即生效。
     if payload.category == EXAM_BASIS_CATEGORY:
         ExamBasisDict.invalidate()
-    _get_matcher(db)._built_rows = -1
+    _get_matcher(db).invalidate()
     return {"id": tid}
 
 
@@ -417,7 +431,7 @@ def update_term(term_id: str, payload: TermIn, db: Database = Depends(get_db)) -
     # 回归 2026-11：同 create_term——exam_basis 类别变更后失效类级缓存。
     if payload.category == EXAM_BASIS_CATEGORY or row["category"] == EXAM_BASIS_CATEGORY:
         ExamBasisDict.invalidate()
-    _get_matcher(db)._built_rows = -1
+    _get_matcher(db).invalidate()
     return {"id": term_id}
 
 
@@ -434,5 +448,220 @@ def delete_term(term_id: str, db: Database = Depends(get_db)) -> dict[str, Any]:
     # 回归 2026-11：同 create_term——exam_basis 类别删除后失效类级缓存。
     if row["category"] == EXAM_BASIS_CATEGORY:
         ExamBasisDict.invalidate()
-    _get_matcher(db)._built_rows = -1
+    _get_matcher(db).invalidate()
     return {"deleted": term_id}
+
+
+# ── Knowledge 本地同义词管理（独立表 dict_synonyms，与字典镜像表解耦）──
+
+
+class LocalSynonymCreate(BaseModel):
+    category: str = Field(..., min_length=1)
+    target_code: str = Field(..., min_length=1)
+    target_term: str = Field(..., min_length=1)
+    synonyms: list[str] | str
+    source: str = "manual"
+    enabled: bool = True
+
+
+class LocalSynonymBatchItem(BaseModel):
+    category: str = Field(..., min_length=1)
+    target_code: str = Field(..., min_length=1)
+    target_term: str = Field(..., min_length=1)
+    synonym: str = Field(..., min_length=1)
+    source: str = "ai"
+    is_new_term: bool = False
+
+
+class LocalSynonymBatchCreate(BaseModel):
+    items: list[LocalSynonymBatchItem] = Field(default_factory=list)
+
+
+class LocalSynonymUpdate(BaseModel):
+    synonym: str | None = None
+    enabled: bool | None = None
+
+
+class LocalSynonymAiSuggestRequest(BaseModel):
+    mode: Literal["disease", "pending", "category"] | None = None
+    disease_name: str | None = None
+    include_lab: bool = True
+    include_exam: bool = True
+    category: str | None = None
+    query: str | None = None
+    term_codes: list[str] | None = None
+    limit: int = Field(20, ge=1, le=40)
+
+
+def _invalidate_all_matchers(db: Database) -> None:
+    ExamBasisDict.invalidate()
+    _get_matcher(db).invalidate()
+
+
+@router.get("/synonyms")
+def list_local_synonyms(
+    category: str | None = Query(None),
+    source: str | None = Query(None),
+    enabled: bool | None = Query(None),
+    q: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: Database = Depends(get_db),
+) -> dict[str, Any]:
+    return dict_local_synonyms.list_synonyms(
+        db,
+        category=category,
+        source=source,
+        enabled=enabled,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/synonyms")
+def create_local_synonyms(
+    payload: LocalSynonymCreate,
+    db: Database = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        res = dict_local_synonyms.add_synonyms(
+            db,
+            category=payload.category,
+            target_code=payload.target_code,
+            target_term=payload.target_term,
+            synonyms=payload.synonyms,
+            source=payload.source,
+            enabled=payload.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if res["added"] > 0:
+        _invalidate_all_matchers(db)
+    return res
+
+
+@router.post("/synonyms/batch")
+def batch_create_local_synonyms(
+    payload: LocalSynonymBatchCreate,
+    db: Database = Depends(get_db),
+) -> dict[str, Any]:
+    total_added = 0
+    new_terms_created = 0
+    all_skipped: list[str] = []
+    all_conflicts: list[dict[str, str]] = []
+    for item in payload.items:
+        created_term = False
+        if item.is_new_term and item.category == EXAM_BASIS_CATEGORY:
+            created_term = dict_local_synonyms.ensure_local_exam_basis_term(
+                db, item.target_code, item.target_term
+            )
+            if created_term:
+                new_terms_created += 1
+            if dict_local_synonyms.normalize_synonym(item.synonym) == dict_local_synonyms.normalize_synonym(
+                item.target_term
+            ):
+                continue
+        try:
+            res = dict_local_synonyms.add_synonyms(
+                db,
+                category=item.category,
+                target_code=item.target_code,
+                target_term=item.target_term,
+                synonyms=[item.synonym],
+                source=item.source,
+                enabled=True,
+            )
+            total_added += res["added"]
+            all_skipped.extend(res["skipped"])
+            all_conflicts.extend(res["conflicts"])
+        except ValueError:
+            if not created_term:
+                all_skipped.append(item.synonym)
+    if total_added > 0 or new_terms_created > 0:
+        _invalidate_all_matchers(db)
+    return {
+        "added": total_added,
+        "new_terms": new_terms_created,
+        "skipped": all_skipped,
+        "conflicts": all_conflicts,
+    }
+
+
+@router.post("/synonyms/ai-suggest")
+async def ai_suggest_local_synonyms(
+    payload: LocalSynonymAiSuggestRequest,
+    db: Database = Depends(get_db),
+) -> dict[str, Any]:
+    from app.clients.llm_client import LLMClient
+
+    llm = LLMClient(get_settings(), SysConfigService(db))
+    mode = payload.mode
+    if mode is None:
+        if payload.disease_name:
+            mode = "disease"
+        elif payload.category:
+            mode = "category"
+        else:
+            mode = "disease"
+
+    try:
+        if mode == "disease":
+            return await dict_local_synonyms.ai_suggest_by_disease(
+                db,
+                llm,
+                disease_name=payload.disease_name or "",
+                include_lab=payload.include_lab,
+                include_exam=payload.include_exam,
+            )
+        if mode == "pending":
+            return await dict_local_synonyms.ai_suggest_from_pending(
+                db,
+                llm,
+                category=payload.category,
+                limit=payload.limit,
+            )
+        return await dict_local_synonyms.ai_suggest_synonyms(
+            db,
+            llm,
+            category=payload.category or "",
+            query=payload.query,
+            term_codes=payload.term_codes,
+            limit=payload.limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        logger.warning("ai suggest synonyms failed: %s", exc)
+        raise HTTPException(502, f"AI 生成同义词失败：{exc}") from exc
+
+
+@router.put("/synonyms/{syn_id}")
+def update_local_synonym(
+    syn_id: str,
+    payload: LocalSynonymUpdate,
+    db: Database = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        updated = dict_local_synonyms.update_synonym(
+            db, syn_id, synonym=payload.synonym, enabled=payload.enabled
+        )
+    except KeyError as exc:
+        raise HTTPException(404, "同义词不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _invalidate_all_matchers(db)
+    return updated
+
+
+@router.delete("/synonyms/{syn_id}")
+def delete_local_synonym(
+    syn_id: str,
+    db: Database = Depends(get_db),
+) -> dict[str, str]:
+    try:
+        res = dict_local_synonyms.delete_synonym(db, syn_id)
+    except KeyError as exc:
+        raise HTTPException(404, "同义词不存在") from exc
+    _invalidate_all_matchers(db)
+    return res

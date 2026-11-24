@@ -112,6 +112,8 @@ class TaskService:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
             if "pack_id" not in job_cols:
                 conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN pack_id TEXT")
+            if "template_schema_hash" not in job_cols:
+                conn.execute("ALTER TABLE knowledge_extraction_jobs ADD COLUMN template_schema_hash TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_extraction_jobs_status ON knowledge_extraction_jobs(status, updated_at)")
             conn.execute(
                 """
@@ -218,10 +220,11 @@ class TaskService:
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         now = utc_now()
         with self.db.connect() as conn:
+            schema_hash = self._compute_template_schema_hash(conn, knowledge_template_id, graph_template_id)
             conn.execute(
-                "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, pack_id, knowledge_type, status, message, progress, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (job_id, doc_ids[0], self.db.json_dumps(doc_ids), knowledge_template_id, graph_template_id, pack_id, knowledge_type, JOB_RUNNING, "", 0, now, now),
+                "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, pack_id, knowledge_type, template_schema_hash, status, message, progress, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, doc_ids[0], self.db.json_dumps(doc_ids), knowledge_template_id, graph_template_id, pack_id, knowledge_type, schema_hash, JOB_RUNNING, "", 0, now, now),
             )
 
         from app.core.notifier import notifier
@@ -253,9 +256,13 @@ class TaskService:
             # 双份心跳、进度互相覆盖、LLM 成本翻倍。
             raise ValueError(f"仅失败任务可重试（当前状态: {job['status']}）")
         with self.db.connect() as conn:
+            schema_hash = self._compute_template_schema_hash(
+                conn, job.get("knowledge_template_id"), job.get("graph_template_id")
+            )
             conn.execute(
-                "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, progress = ?, updated_at = ? WHERE id = ?",
-                (JOB_RUNNING, "", 0, utc_now(), job_id),
+                "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, progress = ?, "
+                "template_schema_hash = ?, updated_at = ? WHERE id = ?",
+                (JOB_RUNNING, "", 0, schema_hash, utc_now(), job_id),
             )
 
         from app.core.notifier import notifier
@@ -299,6 +306,16 @@ class TaskService:
                 self._set_status(job_id, JOB_PARSING, f"parsing {index + 1}/{len(doc_ids)}", parse_progress)
 
             # Step 2: extract every document, bounded by the process job gate.
+            # 执行抽取前刷新一次模板指纹，确保记录的 template_schema_hash 严格对齐
+            # 实际执行抽取时读取的模板版本（而非排队提交前的旧版本）。
+            with self.db.connect() as conn:
+                exec_hash = self._compute_template_schema_hash(
+                    conn, job.get("knowledge_template_id"), job.get("graph_template_id")
+                )
+                conn.execute(
+                    "UPDATE knowledge_extraction_jobs SET template_schema_hash = ? WHERE id = ?",
+                    (exec_hash, job_id),
+                )
             self._set_status(job_id, JOB_EXTRACTING, "waiting for LLM scheduler", 15)
 
             async def extract_one(doc_ref: str) -> dict[str, Any]:
@@ -431,16 +448,139 @@ class TaskService:
 
     # ── queries ──
 
+    @staticmethod
+    def _compute_template_schema_hash(
+        conn: Any,
+        knowledge_template_id: str | None,
+        graph_template_id: str | None,
+    ) -> str:
+        """对当前任务所绑定的模板结构内容计算确定性指纹（SHA-256 前 16 位）。
+
+        图谱模板一类一模板，抽取期会按关系引用闭包展开兄弟类模板，因此指纹同步纳入
+        闭包内可达的所有兄弟类模板，确保修改关联类（如 Drug/LabBasis）也能准确检出漂移。
+        """
+        import hashlib
+        import json as _json
+
+        template_ids = [tid for tid in (knowledge_template_id, graph_template_id) if tid]
+        if not template_ids:
+            return ""
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_templates'"
+        ).fetchone()
+        if not has_table:
+            return ""
+        placeholders = ",".join("?" * len(template_ids))
+        rows = conn.execute(
+            f"SELECT id, template_type, payload_json FROM knowledge_templates WHERE id IN ({placeholders})",
+            template_ids,
+        ).fetchall()
+        by_id = {str(r["id"]): (str(r["template_type"] or ""), str(r["payload_json"] or "")) for r in rows}
+
+        # 若包含图谱模板且其声明了关系目标，将闭包可达的兄弟模板一并纳入指纹
+        closure_extra: list[tuple[str, str, str]] = []
+        if graph_template_id and graph_template_id in by_id:
+            all_graph_rows = conn.execute(
+                "SELECT id, payload_json FROM knowledge_templates WHERE template_type = 'graph'"
+            ).fetchall()
+            class_to_rows: dict[str, list[tuple[str, dict[str, Any], str]]] = {}
+            root_payload: dict[str, Any] = {}
+            for gr in all_graph_rows:
+                gid = str(gr["id"])
+                raw_p = str(gr["payload_json"] or "")
+                try:
+                    parsed_p = _json.loads(raw_p)
+                except (TypeError, ValueError):
+                    parsed_p = {}
+                if not isinstance(parsed_p, dict):
+                    parsed_p = {}
+                if gid == graph_template_id:
+                    root_payload = parsed_p
+                for nc in parsed_p.get("node_classes") or parsed_p.get("nodeClasses") or []:
+                    if not isinstance(nc, dict):
+                        continue
+                    code = str(nc.get("classCode") or nc.get("class_code") or nc.get("code") or "").strip()
+                    if code:
+                        class_to_rows.setdefault(code, []).append((gid, parsed_p, raw_p))
+
+            visited_ids: set[str] = {graph_template_id}
+            queue: list[dict[str, Any]] = [root_payload]
+            while queue:
+                cur = queue.pop(0)
+                for rt in cur.get("relation_templates") or cur.get("relationTemplates") or []:
+                    if not isinstance(rt, dict):
+                        continue
+                    for key in ("sourceClassCode", "source_class_code", "targetClassCode", "target_class_code"):
+                        ref = str(rt.get(key) or "").strip()
+                        if not ref:
+                            continue
+                        for gid, parsed_p, raw_p in class_to_rows.get(ref, ()):
+                            if gid not in visited_ids:
+                                visited_ids.add(gid)
+                                closure_extra.append((gid, "graph", raw_p))
+                                queue.append(parsed_p)
+            closure_extra.sort(key=lambda item: item[0])
+
+        parts: list[str] = []
+        for tid in template_ids:
+            if tid not in by_id:
+                continue
+            t_type, raw_payload = by_id[tid]
+            try:
+                normalized = _json.dumps(_json.loads(raw_payload), sort_keys=True, ensure_ascii=False)
+            except (TypeError, ValueError):
+                normalized = raw_payload
+            parts.append(f"{tid}:{t_type}:{normalized}")
+        for gid, t_type, raw_payload in closure_extra:
+            try:
+                normalized = _json.dumps(_json.loads(raw_payload), sort_keys=True, ensure_ascii=False)
+            except (TypeError, ValueError):
+                normalized = raw_payload
+            parts.append(f"closure:{gid}:{t_type}:{normalized}")
+        if not parts:
+            return ""
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+    def _annotate_template_drift(self, conn: Any, jobs: list[dict[str, Any]]) -> None:
+        """为任务标注 template_status 与 template_outdated：
+
+        - unknown：历史任务未记录指纹；
+        - deleted：任务记录了指纹但模板已被删除；
+        - outdated：当前模板指纹与执行时指纹不同；
+        - current：模板与执行时一致。
+        """
+        cache: dict[tuple[str | None, str | None], str] = {}
+        for job in jobs:
+            recorded = str(job.get("template_schema_hash") or "").strip()
+            if not recorded:
+                job["template_status"] = "unknown"
+                job["template_outdated"] = False
+                continue
+            key = (job.get("knowledge_template_id"), job.get("graph_template_id"))
+            if key not in cache:
+                cache[key] = self._compute_template_schema_hash(conn, key[0], key[1])
+            current = cache[key]
+            if not current:
+                job["template_status"] = "deleted"
+                job["template_outdated"] = False
+            elif current != recorded:
+                job["template_status"] = "outdated"
+                job["template_outdated"] = True
+            else:
+                job["template_status"] = "current"
+                job["template_outdated"] = False
+
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         self._sweep_stale_jobs()
         with self.db.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM knowledge_extraction_jobs WHERE id = ?", (job_id,)
             ).fetchone()
-        if not row:
-            return None
-        job = dict(row)
-        job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json", "[]"), [])
+            if not row:
+                return None
+            job = dict(row)
+            job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json", "[]"), [])
+            self._annotate_template_drift(conn, [job])
         return job
 
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -450,11 +590,12 @@ class TaskService:
                 "SELECT * FROM knowledge_extraction_jobs ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        jobs = []
-        for row in rows:
-            job = dict(row)
-            job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json", "[]"), [])
-            jobs.append(job)
+            jobs = []
+            for row in rows:
+                job = dict(row)
+                job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json", "[]"), [])
+                jobs.append(job)
+            self._annotate_template_drift(conn, jobs)
         return jobs
 
     def list_history(self, page: int, page_size: int, doc_id: str | None, status: str | None) -> dict[str, Any]:
@@ -480,11 +621,12 @@ class TaskService:
                 "ORDER BY j.created_at DESC, j.id DESC LIMIT ? OFFSET ?",
                 (*params, page_size, (page - 1) * page_size),
             ).fetchall()
-        items = []
-        for row in rows:
-            job = dict(row)
-            job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json"), []) or [job["doc_id"]]
-            items.append(job)
+            items = []
+            for row in rows:
+                job = dict(row)
+                job["doc_ids"] = self.db.json_loads(job.pop("doc_ids_json"), []) or [job["doc_id"]]
+                items.append(job)
+            self._annotate_template_drift(conn, items)
         return {"items": items, "total": total}
 
     def get_document_result(self, job_id: str, doc_id: str) -> dict[str, Any]:

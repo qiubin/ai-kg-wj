@@ -965,12 +965,9 @@ class BusinessSyncService:
                         bid = int(known)
                         self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
                         updated_nodes += 1
-                    elif str(node.get("label") or "").strip() in self._DICT_ID_TABLES:
-                        # 2026-11 图谱单源：Disease/LabBasis 必须锚到标准码
-                        # （ICD10 / K_LAB_SUBITEM_DICT），锚不上不同步——
-                        # DICT_ID 空的 Disease 在 CDSS 融合按 dictId 合并会失败，
-                        # LabBasis 无标准码则码域闸不过。宁缺毋错。
-                        # identity 解析一次并复用（insert/update 不再重复查字典）。
+                    elif str(node.get("label") or "").strip() in self._STRICT_ANCHOR_LABELS:
+                        # 临床强契约类（Disease / LabBasis）：必须成功锚定到标准字典 DICT_ID，
+                        # 锚不上不同步（宁缺毋错）。
                         identity = self._resolve_dict_identity(cur, node)
                         if not identity or not identity[0]:
                             raise ValueError(
@@ -986,28 +983,28 @@ class BusinessSyncService:
                             self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles, identity)
                             inserted_nodes += 1
                     else:
-                        # 字典锚定优先：dict_term_code 命中标准编码的节点用
-                        # 字典身份查重（一次带索引的等值查询），查不到直接
-                        # 插入——不再按 LABEL+NAME 全表扫描兜底，避免把
-                        # 同一标准实体因名称变体重复建节点。
+                        # 其余已绑定类（药品/症状/检查/检验/手术/治疗/中医方剂…）：
+                        # 只要挂上了 dict_term_code，就按 dict_bindings 查业务字典/知识表
+                        # 回填 DICT_ID / DICT_NAME（查不到时不阻断同步，保留名称/属性更新）。
                         dict_term_code = str(node.get("dict_term_code") or "").strip()
                         if dict_term_code:
+                            resolved_id = self._resolve_dict_identity(cur, node) or (None, None)
                             bid = self._find_neo_node_by_dict(cur, node, dict_term_code)
                             if bid is not None:
-                                self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
+                                self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles, resolved_id)
                                 updated_nodes += 1
                             else:
                                 bid = _snowflake.next_id()
-                                self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles)
+                                self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles, resolved_id)
                                 inserted_nodes += 1
                         else:
                             bid = self._find_neo_node(cur, node)
                             if bid is not None:
-                                self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
+                                self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles, (None, None))
                                 updated_nodes += 1
                             else:
                                 bid = _snowflake.next_id()
-                                self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles)
+                                self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles, (None, None))
                                 inserted_nodes += 1
                     id_map[node["id"]] = bid
                     node_log_entries.append((node["id"], "zycdss.neo4j_node", str(bid)))
@@ -1059,11 +1056,160 @@ class BusinessSyncService:
             conn.close()
         self._record_sync_log("kg_node", node_log_entries, batch_id)
         self._record_sync_log("kg_relationship", rel_log_entries, batch_id)
+        term_center_refreshed: bool | None = None
+        if inserted_nodes or updated_nodes:
+            term_center_refreshed = self._refresh_term_center_snapshot()
         return self._graph_result(
             total_nodes=len(nodes), inserted_nodes=inserted_nodes, updated_nodes=updated_nodes,
             total_rels=len(rels), inserted_rels=inserted_rels, updated_rels=updated_rels,
             failed=failed, batch_id=batch_id,
+            term_center_refreshed=term_center_refreshed,
         )
+
+    def _refresh_term_center_snapshot(self) -> bool | None:
+        """同步成功后按配置联动刷新 CDSS 术语中心快照（非致命）。"""
+        cfg = self.sys_config.get_all_configs() or {}
+        url = str(
+            cfg.get("cdss_term_center_refresh_url")
+            or getattr(self.settings, "cdss_term_center_refresh_url", "")
+            or ""
+        ).strip()
+        if not url:
+            return None
+        try:
+            import httpx
+
+            resp = httpx.post(url, timeout=5.0)
+            ok = 200 <= resp.status_code < 300
+            if ok:
+                logger.info("CDSS term-center snapshot refreshed: %s -> %d", url, resp.status_code)
+            else:
+                logger.warning("CDSS term-center snapshot refresh HTTP %d: %s", resp.status_code, url)
+            return ok
+        except Exception as exc:
+            logger.warning("CDSS term-center snapshot refresh failed (non-fatal): %s", exc)
+            return False
+
+    def reconcile_summary(self, doc_id: str | None = None) -> dict[str, Any]:
+        """本地 SQLite ↔ business_sync_log 同步对账摘要 + 字典挂码率统计。
+
+        纯本地只读查询（不依赖 Oracle 在线），用于图谱资产页实时提示：
+        - pending_sync：本地 active 但尚未同步到业务库；
+        - outdated_sync：本地 active 且已同步，但本地 updated_at 晚于 synced_at；
+        - orphan_mappings：同步日志里仍记录着映射，但本地节点/关系已删除或已非 active；
+        - dict_coverage：active 节点的标准字典挂码覆盖率。
+        """
+        with self.db.connect() as conn:
+            has_nodes = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_nodes'"
+            ).fetchone()
+            has_rels = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_relationships'"
+            ).fetchone()
+            if not has_nodes or not has_rels:
+                empty = {"active": 0, "synced": 0, "pending_sync": 0, "outdated_sync": 0, "orphan_mappings": 0}
+                return {
+                    "doc_id": doc_id,
+                    "nodes": dict(empty),
+                    "relationships": dict(empty),
+                    "dict_coverage": {"active_nodes": 0, "coded_nodes": 0, "uncoded_nodes": 0, "coded_rate": None},
+                    "codable_coverage": {"codable_nodes": 0, "coded_nodes": 0, "uncoded_nodes": 0, "coded_rate": None},
+                }
+
+            sync_map: dict[tuple[str, str], str] = {}
+            for row in conn.execute(
+                "SELECT entity_type, local_id, synced_at FROM business_sync_log "
+                "WHERE entity_type IN ('kg_node', 'kg_relationship')"
+            ).fetchall():
+                sync_map[(str(row["entity_type"]), str(row["local_id"]))] = str(row["synced_at"] or "")
+
+            def _summarize(table: str, entity_type: str) -> tuple[dict[str, int], int, int, int]:
+                where = "WHERE doc_id = ?" if doc_id else ""
+                params = [doc_id] if doc_id else []
+                extra_cols = ", label, dict_term_code" if table == "kg_nodes" else ""
+                rows = conn.execute(
+                    f"SELECT id, status, updated_at{extra_cols} FROM {table} {where}",
+                    params,
+                ).fetchall()
+                codable_labels: set[str] = set()
+                if table == "kg_nodes":
+                    try:
+                        from app.services import dict_bindings
+
+                        codable_labels = set(dict_bindings.category_map(self.db).keys())
+                    except Exception:
+                        codable_labels = set()
+                active_ids: set[str] = set()
+                non_active_ids: set[str] = set()
+                synced = pending_sync = outdated_sync = coded_nodes = 0
+                codable_nodes = codable_coded = 0
+                for r in rows:
+                    rid = str(r["id"])
+                    status = str(r["status"] or "")
+                    if status == "active":
+                        active_ids.add(rid)
+                        if table == "kg_nodes":
+                            has_code = bool(str(r["dict_term_code"] or "").strip())
+                            if has_code:
+                                coded_nodes += 1
+                            if str(r["label"] or "").strip() in codable_labels:
+                                codable_nodes += 1
+                                if has_code:
+                                    codable_coded += 1
+                        synced_at = sync_map.get((entity_type, rid))
+                        if synced_at is None:
+                            pending_sync += 1
+                        else:
+                            synced += 1
+                            updated_at = str(r["updated_at"] or "")
+                            if updated_at and synced_at and updated_at > synced_at:
+                                outdated_sync += 1
+                    else:
+                        non_active_ids.add(rid)
+
+                if doc_id:
+                    # 指定文档时，统计该文档内已非 active 但仍残留同步映射的条目
+                    orphan_mappings = sum(
+                        1 for rid in non_active_ids if (entity_type, rid) in sync_map
+                    )
+                else:
+                    # 全库视角：所有在 sync_log 里但本地非 active（含已物理删除）的映射
+                    orphan_mappings = sum(
+                        1 for (etype, rid) in sync_map
+                        if etype == entity_type and rid not in active_ids
+                    )
+
+                return {
+                    "active": len(active_ids),
+                    "synced": synced,
+                    "pending_sync": pending_sync,
+                    "outdated_sync": outdated_sync,
+                    "orphan_mappings": orphan_mappings,
+                }, coded_nodes, codable_nodes, codable_coded
+
+            node_summary, coded_nodes, codable_nodes, codable_coded = _summarize("kg_nodes", "kg_node")
+            rel_summary, _, _, _ = _summarize("kg_relationships", "kg_relationship")
+
+        active_nodes = node_summary["active"]
+        coded_rate = round(coded_nodes / active_nodes, 4) if active_nodes > 0 else None
+        codable_rate = round(codable_coded / codable_nodes, 4) if codable_nodes > 0 else None
+        return {
+            "doc_id": doc_id,
+            "nodes": node_summary,
+            "relationships": rel_summary,
+            "dict_coverage": {
+                "active_nodes": active_nodes,
+                "coded_nodes": coded_nodes,
+                "uncoded_nodes": max(0, active_nodes - coded_nodes),
+                "coded_rate": coded_rate,
+            },
+            "codable_coverage": {
+                "codable_nodes": codable_nodes,
+                "coded_nodes": codable_coded,
+                "uncoded_nodes": max(0, codable_nodes - codable_coded),
+                "coded_rate": codable_rate,
+            },
+        }
 
     def _sync_exam_basis_aliases(self, cur: Any, nodes: list[dict[str, Any]]) -> dict[str, int]:
         """ExamBasis code→aliases → K_DICT_MAPPING_WORDS(DICT_TYPE='EXAM_BASIS')。
@@ -1159,6 +1305,7 @@ class BusinessSyncService:
         total_rels: int, inserted_rels: int, updated_rels: int,
         failed: list[dict[str, str]], message: str = "图谱同步完成",
         batch_id: str | None = None, preview: dict[str, Any] | None = None,
+        term_center_refreshed: bool | None = None,
     ) -> dict[str, Any]:
         return {
             "target": "zycdss.neo4j_node / zycdss.neo4j_relationship",
@@ -1170,6 +1317,7 @@ class BusinessSyncService:
             "inserted_relationships": inserted_rels, "updated_relationships": updated_rels,
             "failed": failed,
             "preview": preview or {},
+            "term_center_refreshed": term_center_refreshed,
         }
 
     def _load_graph_data(
@@ -1274,14 +1422,35 @@ class BusinessSyncService:
                 return nodes, synced_rels
 
             elif doc_id:
-                node_rows = conn.execute(
-                    "SELECT * FROM kg_nodes WHERE status = 'active' AND doc_id = ?", (doc_id,)
-                ).fetchall()
+                has_sources = bool(
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kg_node_sources'"
+                    ).fetchone()
+                )
+                if has_sources:
+                    node_rows = conn.execute(
+                        "SELECT DISTINCT n.* FROM kg_nodes n WHERE n.status = 'active' "
+                        "AND (n.doc_id = ? OR EXISTS ("
+                        "  SELECT 1 FROM kg_node_sources s WHERE s.node_id = n.id AND s.doc_id = ?"
+                        "))",
+                        (doc_id, doc_id),
+                    ).fetchall()
+                    rel_rows = conn.execute(
+                        "SELECT DISTINCT r.* FROM kg_relationships r WHERE r.status = 'active' "
+                        "AND (r.doc_id = ? OR EXISTS ("
+                        "  SELECT 1 FROM kg_rel_sources s WHERE s.rel_id = r.id AND s.doc_id = ?"
+                        "))",
+                        (doc_id, doc_id),
+                    ).fetchall()
+                else:
+                    node_rows = conn.execute(
+                        "SELECT * FROM kg_nodes WHERE status = 'active' AND doc_id = ?", (doc_id,)
+                    ).fetchall()
+                    rel_rows = conn.execute(
+                        "SELECT * FROM kg_relationships WHERE status = 'active' AND doc_id = ?", (doc_id,)
+                    ).fetchall()
                 nodes = [dict(r) for r in node_rows]
                 node_by_id = {n["id"]: n for n in nodes}
-                rel_rows = conn.execute(
-                    "SELECT * FROM kg_relationships WHERE status = 'active' AND doc_id = ?", (doc_id,)
-                ).fetchall()
                 rels = []
                 for r in rel_rows:
                     rel = dict(r)
@@ -1421,17 +1590,32 @@ class BusinessSyncService:
             short = spell_code(node.get("name") or "")
             if short:
                 props["spellShort"] = short
-        if node.get("code") and not props.get("code"):
-            props["code"] = node["code"]
-        # 标准编码：字典锚定（kg_nodes.dict_term_code 列，AC 匹配产物）写入
-        # 模板的 code 字段——业务侧节点身份与属性页展示都认 code。
+        # 标准编码：字典锚定（kg_nodes.dict_term_code 列，AC 匹配 / 审核一键补码产物）
+        # 为业务载荷 code 的权威来源——必须覆盖旧属性或旧 kg_nodes.code，避免本地挂了
+        # 新码但业务同步载荷继续发出旧码（ExamBasis/LabBasis 尤其关键，CDSS 侧按 code 匹配）。
         dict_term_code = str(node.get("dict_term_code") or "").strip()
-        if dict_term_code and not props.get("code"):
+        if dict_term_code:
             props["code"] = dict_term_code
-        # 溯源脱水：文档标题进 source（字符串），引句进 evidence（字符串）。
+        elif node.get("code") and not props.get("code"):
+            props["code"] = node["code"]
+        # 溯源脱水：多文档合并节点输出纯字符串文献汇总（遵守 CDSS 字符串契约），引句进 evidence。
         doc_titles = doc_titles or {}
-        doc_title = doc_titles.get(str(node.get("doc_id") or "")) or ""
-        if doc_title:
+        src_doc_ids = self.db.json_loads(node.get("source_doc_ids_json"), []) or []
+        if not isinstance(src_doc_ids, list) or not src_doc_ids:
+            primary_did = str(node.get("doc_id") or "").strip()
+            src_doc_ids = [primary_did] if primary_did else []
+        ordered_titles: list[str] = []
+        for did in src_doc_ids:
+            t = str(doc_titles.get(str(did)) or "").strip()
+            if t and t not in ordered_titles:
+                ordered_titles.append(t)
+        doc_title = ordered_titles[0] if ordered_titles else (doc_titles.get(str(node.get("doc_id") or "")) or "")
+        if len(ordered_titles) > 1:
+            joined_sources = "；".join(ordered_titles[:3])
+            if len(ordered_titles) > 3:
+                joined_sources += f" 等{len(ordered_titles)}篇"
+            props["source"] = joined_sources[:200]
+        elif doc_title:
             props["source"] = doc_title
         _source, evidence_ev = self._node_source_evidence(node, doc_title)
         mention = evidence_ev.get("_mention") if isinstance(evidence_ev, dict) else None
@@ -1448,9 +1632,10 @@ class BusinessSyncService:
         return self.db.json_dumps(props)
 
 
-    # 字典身份表（label → 字典表），同步 DICT_ID/DICT_NAME 用。
-    # 2026-11 图谱单源：Disease 取 ICD10 域（CDSS 融合按 dictId 合并），
-    # LabBasis 取检验子项字典；ExamBasis 无外部字典，不参与。
+    # 临床强契约类：必须成功查到业务表 DICT_ID，锚不上则拒推（宁缺毋错）。
+    _STRICT_ANCHOR_LABELS: set[str] = {"Disease", "LabBasis"}
+
+    # 兼容兜底表（运行时优先从 dict_bindings + dict_sources 动态解析全部绑定类）。
     _DICT_ID_TABLES: dict[str, tuple[str, str]] = {
         "Disease": ("K_ICD10_DICT", "CODE"),
         "LabBasis": ("K_LAB_SUBITEM_DICT", "CODE"),
@@ -1459,26 +1644,61 @@ class BusinessSyncService:
     def _resolve_dict_identity(
         self, cur: Any, node: dict[str, Any]
     ) -> tuple[str | None, str | None] | None:
-        """节点 → (DICT_ID, DICT_NAME)：按标准码查字典表。
+        """节点 → (DICT_ID, DICT_NAME)：按 dict_bindings + dict_sources 查业务字典/知识表。
 
-        无字典身份的 label 返回 None（不写 DICT_ID 列，维持现状）；
-        有身份但锚不上码（dict_term_code 为空/查无此码）→ ("", "")，
-        调用方对 Disease/LabBasis 拒绝同步（宁缺毋错，方案"锚不上不建节点"）。
+        覆盖全部已启用绑定类（疾病/检验依据/药品/症状/检验项目/检查项目/治疗/手术/中医方剂 K_KNOWLEDGE TYPE=24 及用户自建绑定）：
+        - 强契约类（Disease / LabBasis）：缺码或查无此码返回 ("", "")，由 sync_graph 拒推；
+        - 其余已绑定类：有 dict_term_code 时查业务表回填 (DICT_ID, DICT_NAME)，无码或未查到返回 None（不阻断同步）；
+        - 未绑定 / 本地所见字典（ExamBasis）：返回 None（不写 DICT_ID 列）。
         """
-        table_info = self._DICT_ID_TABLES.get(str(node.get("label") or "").strip())
-        if table_info is None:
+        from app.services import dict_bindings, dict_sources
+
+        label = str(node.get("label") or "").strip()
+        if not label:
             return None
-        table, code_col = table_info
+        strict = label in self._STRICT_ANCHOR_LABELS
+
+        target = None
+        try:
+            binding = dict_bindings.binding_for(self.db, label)
+            if binding is not None and binding.enabled and (binding.dict_code or binding.dict_table):
+                target = dict_sources.resolve_sync_table(binding.dict_code, binding.dict_table)
+        except Exception as exc:
+            logger.warning("dict_bindings lookup failed during sync (%s): %s", label, exc)
+
+        if target is None and strict:
+            fallback = self._DICT_ID_TABLES.get(label)
+            if fallback is not None:
+                target = dict_sources.SyncDictTarget(fallback[0], fallback[1], None, "oracle_dict")
+
+        if target is None:
+            return None
+
         dict_term_code = str(node.get("dict_term_code") or "").strip()
         if not dict_term_code:
-            return ("", "")
-        cur.execute(
-            f"SELECT ID, NAME FROM zycdss.{table} WHERE {code_col} = :1 AND VALID_FLAG = 1 AND ROWNUM = 1",
-            (dict_term_code,),
-        )
+            return ("", "") if strict else None
+
+        if target.type_filter is not None:
+            cur.execute(
+                f"SELECT ID, NAME FROM zycdss.{target.table} "
+                f"WHERE {target.code_col} = :1 AND TYPE = :2 AND VALID_FLAG = 1 AND ROWNUM = 1",
+                (dict_term_code, target.type_filter),
+            )
+        else:
+            cur.execute(
+                f"SELECT ID, NAME FROM zycdss.{target.table} "
+                f"WHERE {target.code_col} = :1 AND VALID_FLAG = 1 AND ROWNUM = 1",
+                (dict_term_code,),
+            )
         found = cur.fetchone()
         if not found:
-            return ("", "")
+            if strict:
+                return ("", "")
+            logger.warning(
+                "sync dict lookup missed: label=%s table=%s code=%s",
+                label, target.table, dict_term_code,
+            )
+            return None
         return (str(found[0]), str(found[1] or ""))
 
     def _find_neo_node(self, cur: Any, node: dict[str, Any]) -> int | None:

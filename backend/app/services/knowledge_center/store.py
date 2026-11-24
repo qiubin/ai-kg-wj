@@ -278,6 +278,61 @@ class StoreMixin:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN confidence REAL NOT NULL DEFAULT 0")
                 if "source_section" not in cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN source_section TEXT NOT NULL DEFAULT ''")
+                if "source_doc_ids_json" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN source_doc_ids_json TEXT NOT NULL DEFAULT '[]'")
+                if "source_count" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN source_count INTEGER NOT NULL DEFAULT 1")
+            node_cols_after = {row["name"] for row in conn.execute("PRAGMA table_info(kg_nodes)").fetchall()}
+            if "conflicts_json" not in node_cols_after:
+                conn.execute("ALTER TABLE kg_nodes ADD COLUMN conflicts_json TEXT NOT NULL DEFAULT '{}'")
+
+            # 全局唯一图谱 + 文档来源快照表：
+            # kg_nodes / kg_relationships 存全局唯一主实体/主边，
+            # kg_node_sources / kg_rel_sources 存每篇文档的原始贡献快照；
+            # 单篇重抽或删除文档时只更新/删除对应 source 行并重算主表，100% 可逆。
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS kg_node_sources (
+                    node_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    code TEXT NOT NULL DEFAULT '',
+                    dict_code TEXT NOT NULL DEFAULT '',
+                    dict_name TEXT NOT NULL DEFAULT '',
+                    dict_term_code TEXT NOT NULL DEFAULT '',
+                    properties_json TEXT NOT NULL DEFAULT '{}',
+                    evidence_json TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    quality_score REAL NOT NULL DEFAULT 1.0,
+                    quality_flags TEXT NOT NULL DEFAULT '[]',
+                    score_detail_json TEXT NOT NULL DEFAULT '{}',
+                    confidence REAL NOT NULL DEFAULT 0,
+                    source_section TEXT NOT NULL DEFAULT '',
+                    doc_year INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (node_id, doc_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_kg_node_sources_doc ON kg_node_sources(doc_id);
+
+                CREATE TABLE IF NOT EXISTS kg_rel_sources (
+                    rel_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    relation_name TEXT NOT NULL DEFAULT '',
+                    properties_json TEXT NOT NULL DEFAULT '{}',
+                    evidence_json TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    quality_score REAL NOT NULL DEFAULT 1.0,
+                    quality_flags TEXT NOT NULL DEFAULT '[]',
+                    confidence REAL NOT NULL DEFAULT 0,
+                    source_section TEXT NOT NULL DEFAULT '',
+                    doc_year INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (rel_id, doc_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_kg_rel_sources_doc ON kg_rel_sources(doc_id);
+                """
+            )
 
             # AI 预审列：graph_persist 重抽时会重置这些列（陈旧建议作废），
             # 因此不能等 AiReviewService 首次构造才迁移——纯抽取部署也会
@@ -654,10 +709,81 @@ class StoreMixin:
                 )
     # ── template CRUD ──
 
+    @staticmethod
+    def _normalize_graph_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        """规范化图谱模板载荷，消除属性/关系中历史遗留的双键分裂（id/code、label/name、type/field_type）。"""
+        if not isinstance(payload, dict):
+            return payload
+        normalized = dict(payload)
+        raw_classes = normalized.get("node_classes") or normalized.get("nodeClasses")
+        if isinstance(raw_classes, list):
+            clean_classes: list[dict[str, Any]] = []
+            for nc in raw_classes:
+                if not isinstance(nc, dict):
+                    continue
+                item = dict(nc)
+                class_code = str(item.get("classCode") or item.get("class_code") or item.get("code") or "").strip()
+                class_name = str(item.get("className") or item.get("class_name") or item.get("name") or class_code).strip()
+                if class_code:
+                    item["classCode"] = class_code
+                if class_name:
+                    item["className"] = class_name
+                if isinstance(item.get("properties"), list):
+                    clean_props: list[dict[str, Any]] = []
+                    for prop in item["properties"]:
+                        if not isinstance(prop, dict):
+                            continue
+                        p = dict(prop)
+                        p_code = str(p.get("code") or p.get("id") or "").strip()
+                        p_name = str(p.get("label") or p.get("name") or p_code).strip()
+                        p_type = str(p.get("type") or p.get("field_type") or "string").strip() or "string"
+                        if p_code:
+                            p["id"] = p_code
+                            p["code"] = p_code
+                        if p_name:
+                            p["label"] = p_name
+                            p["name"] = p_name
+                        p["type"] = p_type
+                        p["field_type"] = p_type
+                        clean_props.append(p)
+                    item["properties"] = clean_props
+                clean_classes.append(item)
+            normalized["node_classes"] = clean_classes
+            normalized.pop("nodeClasses", None)
+
+        raw_rels = normalized.get("relation_templates") or normalized.get("relationTemplates")
+        if isinstance(raw_rels, list):
+            clean_rels: list[dict[str, Any]] = []
+            for rt in raw_rels:
+                if not isinstance(rt, dict):
+                    continue
+                r = dict(rt)
+                r_code = str(r.get("relationCode") or r.get("relation_code") or r.get("code") or "").strip()
+                r_name = str(r.get("relationName") or r.get("relation_name") or r.get("name") or r_code).strip()
+                src = str(r.get("sourceClassCode") or r.get("source_class_code") or "").strip()
+                tgt = str(r.get("targetClassCode") or r.get("target_class_code") or "").strip()
+                if r_code:
+                    r["relationCode"] = r_code
+                    r.pop("relation_code", None)
+                if r_name:
+                    r["relationName"] = r_name
+                    r.pop("relation_name", None)
+                if src:
+                    r["sourceClassCode"] = src
+                    r.pop("source_class_code", None)
+                if tgt:
+                    r["targetClassCode"] = tgt
+                    r.pop("target_class_code", None)
+                clean_rels.append(r)
+            normalized["relation_templates"] = clean_rels
+            normalized.pop("relationTemplates", None)
+        return normalized
+
     def save_template(self, name: str, template_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         if template_type not in {"knowledge", "graph"}:
             raise ValueError("template_type must be knowledge or graph")
         if template_type == "graph":
+            payload = self._normalize_graph_payload(payload)
             self._validate_graph_template_closure(payload)
         template_id = f"tpl_{uuid.uuid4().hex[:12]}"
         now = utc_now()
@@ -667,8 +793,8 @@ class StoreMixin:
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (template_id, name, template_type, self.db.json_dumps(payload), now, now),
             )
-        if template_type == "graph":
-            self._store_graph_template(template_id, payload)
+            if template_type == "graph":
+                self._store_graph_template(template_id, payload, conn=conn)
         return self.get_template(template_id)
 
     def list_templates(self, template_type: str | None = None) -> list[dict[str, Any]]:
@@ -692,6 +818,7 @@ class StoreMixin:
     def update_template(self, template_id: str, name: str, payload: dict[str, Any]) -> dict[str, Any]:
         existing = self.get_template(template_id)
         if existing["template_type"] == "graph":
+            payload = self._normalize_graph_payload(payload)
             self._validate_graph_template_closure(payload)
         now = utc_now()
         with self.db.connect() as conn:
@@ -699,10 +826,9 @@ class StoreMixin:
                 "UPDATE knowledge_templates SET name = ?, payload_json = ?, updated_at = ? WHERE id = ?",
                 (name, self.db.json_dumps(payload), now, template_id),
             )
-        template = self.get_template(template_id)
-        if template["template_type"] == "graph":
-            self._store_graph_template(template_id, payload)
-        return template
+            if existing["template_type"] == "graph":
+                self._store_graph_template(template_id, payload, conn=conn)
+        return self.get_template(template_id)
 
     def delete_template(self, template_id: str) -> None:
         with self.db.connect() as conn:
@@ -775,17 +901,18 @@ class StoreMixin:
                 + "\n- ".join(violations[:10])
                 + (f"\n…共 {len(violations)} 处" if len(violations) > 10 else "")
             )
-    def _store_graph_template(self, template_id: str, payload: dict[str, Any]) -> None:
+    def _store_graph_template(self, template_id: str, payload: dict[str, Any], conn: Any | None = None) -> None:
         now = utc_now()
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
-        with self.db.connect() as conn:
-            conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (template_id,))
-            conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (template_id,))
+
+        def _write(active_conn: Any) -> None:
+            active_conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (template_id,))
+            active_conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (template_id,))
             for item in node_classes:
                 class_code = item.get("classCode") or item.get("class_code") or item.get("code") or item.get("label") or ""
                 class_name = item.get("className") or item.get("class_name") or item.get("name") or class_code
-                conn.execute(
+                active_conn.execute(
                     "INSERT INTO kg_node_classes(id, template_id, class_code, class_name, payload_json, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (f"node_class_{uuid.uuid4().hex[:12]}", template_id, class_code, class_name, self.db.json_dumps(item), now),
@@ -793,7 +920,7 @@ class StoreMixin:
             for item in relation_templates:
                 relation_code = item.get("relationCode") or item.get("relation_code") or item.get("code") or item.get("type") or ""
                 relation_name = item.get("relationName") or item.get("relation_name") or item.get("name") or relation_code
-                conn.execute(
+                active_conn.execute(
                     "INSERT INTO kg_relation_templates(id, template_id, source_class_code, target_class_code, relation_code, relation_name, payload_json, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (f"rel_tpl_{uuid.uuid4().hex[:12]}", template_id,
@@ -801,6 +928,12 @@ class StoreMixin:
                      item.get("targetClassCode") or item.get("target_class_code") or "",
                      relation_code, relation_name, self.db.json_dumps(item), now),
                 )
+
+        if conn is not None:
+            _write(conn)
+            return
+        with self.db.connect() as own_conn:
+            _write(own_conn)
     # ── internal helpers ──
 
     def _document_text(self, doc_id: str) -> tuple[str, str]:

@@ -203,8 +203,10 @@ class RuleGenerationService:
         statuses = "('active', 'pending', 'stale')" if include_pending_standards else "('active')"
         sql = (
             "SELECT r.id AS edge_id, r.doc_id, r.relation_type, r.properties_json, "
-            "       s.name AS disease_name, s.code AS disease_code, s.properties_json AS sprops, "
-            "       e.name AS lab_name, e.code AS lab_code, e.properties_json AS eprops, "
+            "       s.name AS disease_name, s.code AS disease_code, s.dict_term_code AS disease_dict_code, "
+            "       s.properties_json AS sprops, "
+            "       e.name AS lab_name, e.code AS lab_code, e.dict_term_code AS lab_dict_code, "
+            "       e.properties_json AS eprops, "
             "       b.id AS standard_id, b.item_kind AS item_kind, b.status AS standard_status, "
             "       b.judgment_json AS standard_judgment, "
             "       b.evidence_text AS standard_evidence, b.source_name AS standard_source "
@@ -216,12 +218,21 @@ class RuleGenerationService:
             "AND r.relation_type IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS')"
         )
         params: list[Any] = []
-        if doc_id:
-            sql += " AND r.doc_id = ?"
-            params.append(doc_id)
         rows: list[dict[str, Any]] = []
         diseases_with_basis: set[str] = set()
         with self.db.connect() as conn:
+            has_rel_sources = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kg_rel_sources'"
+                ).fetchone()
+            )
+            if doc_id:
+                if has_rel_sources:
+                    sql += " AND (r.doc_id = ? OR EXISTS (SELECT 1 FROM kg_rel_sources s WHERE s.rel_id = r.id AND s.doc_id = ?))"
+                    params.extend([doc_id, doc_id])
+                else:
+                    sql += " AND r.doc_id = ?"
+                    params.append(doc_id)
             for r in conn.execute(sql, params).fetchall():
                 rel = dict(r)
                 props = json.loads(rel.get("properties_json") or "{}")
@@ -235,7 +246,8 @@ class RuleGenerationService:
                 sprops = json.loads(rel.get("sprops") or "{}")
                 eprops = json.loads(rel.get("eprops") or "{}")
                 disease_code = str(
-                    rel.get("disease_code")
+                    rel.get("disease_dict_code")
+                    or rel.get("disease_code")
                     or sprops.get("code")
                     or sprops.get("dictTermCode")
                     or sprops.get("icd10")
@@ -244,7 +256,8 @@ class RuleGenerationService:
                 if disease_code_filter and disease_code != disease_code_filter:
                     continue
                 lab_code = str(
-                    rel.get("lab_code")
+                    rel.get("lab_dict_code")
+                    or rel.get("lab_code")
                     or eprops.get("code")
                     or eprops.get("dictTermCode")
                     or _normalize_term_code(str(rel.get("lab_name") or ""))
@@ -279,7 +292,8 @@ class RuleGenerationService:
             if include_symptoms and (diseases_with_basis or disease_code_filter):
                 sym_sql = (
                     "SELECT r.id AS edge_id, r.doc_id, r.properties_json, r.evidence_json, "
-                    "       s.name AS disease_name, s.code AS disease_code, s.properties_json AS sprops, "
+                    "       s.name AS disease_name, s.code AS disease_code, s.dict_term_code AS disease_dict_code, "
+                    "       s.properties_json AS sprops, "
                     "       e.name AS sym_name, e.code AS sym_code, e.dict_term_code AS sym_dict_code, "
                     "       e.properties_json AS eprops "
                     "FROM kg_relationships r "
@@ -289,14 +303,19 @@ class RuleGenerationService:
                 )
                 sym_params: list[Any] = []
                 if doc_id:
-                    sym_sql += " AND r.doc_id = ?"
-                    sym_params.append(doc_id)
+                    if has_rel_sources:
+                        sym_sql += " AND (r.doc_id = ? OR EXISTS (SELECT 1 FROM kg_rel_sources s WHERE s.rel_id = r.id AND s.doc_id = ?))"
+                        sym_params.extend([doc_id, doc_id])
+                    else:
+                        sym_sql += " AND r.doc_id = ?"
+                        sym_params.append(doc_id)
                 per_disease_sym: dict[str, int] = {}
                 for sr in conn.execute(sym_sql, sym_params).fetchall():
                     srel = dict(sr)
                     sprops = json.loads(srel.get("sprops") or "{}")
                     d_code = str(
-                        srel.get("disease_code")
+                        srel.get("disease_dict_code")
+                        or srel.get("disease_code")
                         or sprops.get("code")
                         or sprops.get("dictTermCode")
                         or sprops.get("icd10")
@@ -1070,6 +1089,26 @@ class RuleGenerationService:
                 return {"ok": False, "error": "rule not found"}
             if row["status"] not in ("pending", "stale"):
                 return {"ok": False, "error": f"status {row['status']} not approvable"}
+            # 强依赖门禁：引用了依据边的规则启用前，上游依据边必须全部存在且处于 active
+            src_edges = [str(eid) for eid in json.loads(row["source_edge_ids"] or "[]") if str(eid or "").strip()]
+            if src_edges:
+                has_rel_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_relationships'"
+                ).fetchone()
+                if has_rel_tbl:
+                    ph = ",".join("?" * len(src_edges))
+                    edge_rows = {
+                        str(r["id"]): str(r["status"] or "")
+                        for r in conn.execute(
+                            f"SELECT id, status FROM kg_relationships WHERE id IN ({ph})", src_edges
+                        ).fetchall()
+                    }
+                    bad_edges = [eid for eid in src_edges if edge_rows.get(eid) != "active"]
+                    if bad_edges:
+                        return {
+                            "ok": False,
+                            "error": f"上游依据边缺失或未审核通过（{', '.join(bad_edges[:3])}），不能启用该规则",
+                        }
             condition = json.loads(row["condition_json"] or "{}")
             leaves = condition.get("leaves") or []
             edited = False

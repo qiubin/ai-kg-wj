@@ -133,6 +133,77 @@ class TemplateChainFixesTest(unittest.TestCase):
         }
         tpl = self.knowledge.save_template("好属性模板", "graph", payload)
         self.assertTrue(tpl["id"].startswith("tpl_"))
+        # 规范化双键同步：code == id、name == label
+        props = tpl["payload"]["node_classes"][0]["properties"]
+        self.assertEqual(props[0]["id"], "aliases")
+        self.assertEqual(props[0]["code"], "aliases")
+        self.assertEqual(props[0]["label"], "别名")
+        self.assertEqual(props[0]["name"], "别名")
+
+    def test_partial_update_group_sets_default_without_name_and_preserves_config(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.api.knowledge import get_knowledge_center_service, get_template_group_service, router
+
+        graph_tpl = self.knowledge.save_template("中药处方", "graph", {
+            "node_classes": [{"classCode": "TcmPrescription", "className": "中药处方", "properties": []}],
+            "relation_templates": [],
+        })
+        app = FastAPI()
+        app.include_router(router, prefix="/api")
+        app.dependency_overrides[get_template_group_service] = lambda: self.groups
+        app.dependency_overrides[get_knowledge_center_service] = lambda: self.knowledge
+
+        with TestClient(app) as client:
+            # 1) 仅传 default_template_id（不传 name）：此前必报 422，现在应 200 且保留 dict_sources
+            r1 = client.put(
+                "/api/knowledge/template-groups/tcm",
+                json={"default_template_id": graph_tpl["id"]},
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            body1 = r1.json()
+            self.assertEqual(body1["default_template_id"], graph_tpl["id"])
+            self.assertEqual(body1["dict_sources"], ["TCM_KNOWLEDGE"])
+            self.assertEqual(body1["categories"], ["tcm"])
+
+            # 2) 仅改名：不得清空 default_template_id 与 dict_sources
+            r2 = client.put(
+                "/api/knowledge/template-groups/tcm",
+                json={"name": "中医方剂知识包"},
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+            body2 = r2.json()
+            self.assertEqual(body2["name"], "中医方剂知识包")
+            self.assertEqual(body2["default_template_id"], graph_tpl["id"])
+            self.assertEqual(body2["dict_sources"], ["TCM_KNOWLEDGE"])
+
+            # 3) 闭包预览接口返回节点类与字典绑定信息
+            r3 = client.get(f"/api/knowledge/templates/{graph_tpl['id']}/closure")
+            self.assertEqual(r3.status_code, 200, r3.text)
+            closure = r3.json()
+            self.assertEqual(closure["class_count"], 1)
+            self.assertEqual(closure["classes"][0]["class_code"], "TcmPrescription")
+            self.assertEqual(closure["classes"][0]["dict_code"], "TCM_KNOWLEDGE")
+
+    def test_job_out_preserves_template_drift_fields(self):
+        from app.schemas.knowledge import JobOut
+
+        job = JobOut.model_validate({
+            "id": "job1", "doc_id": "d1", "doc_ids": ["d1"],
+            "graph_template_id": "tpl1", "status": "success",
+            "template_schema_hash": "0123456789abcdef",
+            "template_status": "outdated",
+            "template_outdated": True,
+            "created_at": "2026-11-23T00:00:00Z", "updated_at": "2026-11-23T00:00:00Z",
+        })
+        self.assertEqual(job.template_schema_hash, "0123456789abcdef")
+        self.assertEqual(job.template_status, "outdated")
+        self.assertTrue(job.template_outdated)
+
+    def test_dict_api_imports_sys_config_service(self):
+        from app.api import dict as dict_api
+
+        self.assertTrue(hasattr(dict_api, "SysConfigService"))
 
 
 if __name__ == "__main__":

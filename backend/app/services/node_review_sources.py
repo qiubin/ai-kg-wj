@@ -66,11 +66,11 @@ def review_lookup_terms(
         FROM kg_relationships r JOIN kg_nodes d
           ON d.id = CASE WHEN r.start_node_id = ? THEN r.end_node_id ELSE r.start_node_id END
         WHERE (r.start_node_id = ? OR r.end_node_id = ?)
-          AND r.doc_id = ? AND d.doc_id = ? AND lower(d.label) = 'disease'
+          AND lower(d.label) = 'disease'
           AND r.status IN ('active', 'pending') AND d.status IN ('active', 'pending')
         ORDER BY d.name, d.id LIMIT 4
         """,
-        (node["id"], node["id"], node["id"], node["doc_id"], node["doc_id"]),
+        (node["id"], node["id"], node["id"]),
     ).fetchall()
     diseases = _terms([
         name for row in linked

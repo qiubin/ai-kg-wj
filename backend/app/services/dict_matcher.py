@@ -19,7 +19,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.services import dict_bindings
+from app.services import dict_bindings, dict_local_synonyms
 
 # 查询键里视为噪声的字符：空白、连字符、下划线、间隔号、引号。
 # 字典词条写 "D-二聚体"，临床写 "D二聚体"；"β 受体阻滞剂" 也多带空格。
@@ -90,7 +90,13 @@ class DictMatcher:
         self._terms: list[DictTerm] = []
         self._alias_to_idx: dict[str, list[int]] = {}
         self._name_to_idx: dict[str, int] = {}
-        self._built_key: tuple = (-1, "")
+        self._built_key: tuple = (-1, "", (-1, ""))
+
+    def invalidate(self) -> None:
+        """强制下次匹配时重建自动机（字典导入/词条修改/同义词补充后调用）。"""
+        with self._lock:
+            self._built_key = (-1, "", (-1, ""))
+            self._automaton = None
 
     # ----------------------------------------------------------- building
 
@@ -104,6 +110,8 @@ class DictMatcher:
 
         terms: list[DictTerm] = []
         alias_cache: dict[int, list[str]] = {}
+        code_to_idx: dict[tuple[str, str], int] = {}
+        term_to_idx: dict[tuple[str, str], int] = {}
         with self._db.connect() as conn:
             rows = conn.execute(
                 "SELECT code, term, synonyms_json, category FROM nlp_lexicon_terms"
@@ -114,14 +122,19 @@ class DictMatcher:
             dict_code = category_codes.get(category, "")
             if not dict_code:
                 continue  # 无字典身份的词条不参与（避免误挂）
+            idx = len(terms)
+            norm_code = str(code or "").strip()
             terms.append(
                 DictTerm(
-                    code=code or "",
+                    code=norm_code,
                     term=term,
                     category=category,
                     dict_code=dict_code,
                 )
             )
+            if norm_code:
+                code_to_idx.setdefault((category, norm_code), idx)
+            term_to_idx.setdefault((category, _norm(term)), idx)
             try:
                 synonyms = _json.loads(synonyms_json or "[]")
             except (TypeError, ValueError):
@@ -129,7 +142,40 @@ class DictMatcher:
             aliases = [str(s).strip() for s in synonyms if str(s).strip() and str(s).strip() != term]
             if aliases:
                 # key 用 terms 内的下标（无身份词条已被跳过，enumerate 会错位）。
-                alias_cache[len(terms) - 1] = aliases
+                alias_cache[idx] = aliases
+
+        # 叠加独立本地同义词表 dict_synonyms（与字典镜像表解耦，永不被重导覆盖）
+        for syn_row in dict_local_synonyms.load_enabled_rows(self._db):
+            cat = syn_row["category"]
+            dict_code = category_codes.get(cat, "")
+            if not dict_code:
+                continue
+            tcode = syn_row["target_code"]
+            tterm = syn_row["target_term"]
+            syn = syn_row["synonym"]
+            idx = code_to_idx.get((cat, tcode))
+            if idx is None and tterm:
+                idx = term_to_idx.get((cat, _norm(tterm)))
+            if idx is None:
+                # 兜底：即使镜像尚未导入该词条，也能凭本地同义词正常挂码
+                idx = len(terms)
+                terms.append(
+                    DictTerm(
+                        code=tcode,
+                        term=tterm or syn,
+                        category=cat,
+                        dict_code=dict_code,
+                    )
+                )
+                if tcode:
+                    code_to_idx.setdefault((cat, tcode), idx)
+                if tterm:
+                    term_to_idx.setdefault((cat, _norm(tterm)), idx)
+            existing_aliases = alias_cache.setdefault(idx, [])
+            existing_norms = {_norm(a) for a in existing_aliases}
+            if _norm(syn) not in existing_norms and _norm(syn) != _norm(terms[idx].term):
+                existing_aliases.append(syn)
+
         self._alias_cache = alias_cache
         return terms
 
@@ -150,7 +196,12 @@ class DictMatcher:
             count, latest = conn.execute(
                 "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM nlp_lexicon_terms"
             ).fetchone()
-        build_key = (int(count), str(latest or ""), dict_bindings.current_signature(self._db))
+        build_key = (
+            int(count),
+            str(latest or ""),
+            dict_bindings.current_signature(self._db),
+            dict_local_synonyms.fingerprint(self._db),
+        )
         if self._automaton is not None and build_key == self._built_key:
             return True
         with self._lock:
@@ -300,3 +351,34 @@ class DictMatcher:
                     )
             results[node["id"]] = match
         return results
+
+
+_shared_matchers: dict[str, DictMatcher] = {}
+_shared_matchers_lock = threading.Lock()
+
+
+def get_dict_matcher(db: Any) -> DictMatcher:
+    """进程级共享 DictMatcher（按 db.path 缓存），抽取与 /api/dict/status 复用同一自动机。"""
+    key = str(getattr(db, "path", "") or f"obj-{id(db)}")
+    matcher = _shared_matchers.get(key)
+    if matcher is not None and matcher._db is db:
+        return matcher
+    with _shared_matchers_lock:
+        matcher = _shared_matchers.get(key)
+        if matcher is None or matcher._db is not db:
+            matcher = DictMatcher(db)
+            _shared_matchers[key] = matcher
+        return matcher
+
+
+def invalidate_dict_matcher(db: Any | None = None) -> None:
+    """失效指定数据库（或全部）的共享匹配器缓存。"""
+    with _shared_matchers_lock:
+        if db is None:
+            for matcher in _shared_matchers.values():
+                matcher.invalidate()
+            return
+        key = str(getattr(db, "path", "") or f"obj-{id(db)}")
+        matcher = _shared_matchers.get(key)
+        if matcher is not None:
+            matcher.invalidate()

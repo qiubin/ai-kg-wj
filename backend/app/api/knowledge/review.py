@@ -7,6 +7,7 @@ from app.schemas.knowledge import (
     AiReviewRequest,
     KgAiAdoptRollbackRequest,
     KgReviewBatchRequest,
+    ResolveExamBasisRequest,
 )
 from app.services.ai_review_service import (
     AiReviewService,
@@ -14,6 +15,7 @@ from app.services.ai_review_service import (
     NodeReviewReport,
     NodeReviewUnavailable,
 )
+from app.services.exam_basis_dict import list_exam_basis_terms
 
 router = APIRouter()
 
@@ -26,8 +28,53 @@ async def ai_review_pending(
     """AI 预审 pending 图谱条目：结果落 ai_* 列，不改 status。"""
     try:
         return await service.review_pending(
-            payload.doc_id, node_limit=payload.node_limit, rel_limit=payload.rel_limit
+            payload.doc_id,
+            node_limit=payload.node_limit,
+            rel_limit=payload.rel_limit,
+            review_all=payload.review_all,
+            only_unreviewed=payload.only_unreviewed,
+            max_rounds=payload.max_rounds,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/ai-review/stats")
+def ai_review_stats(
+    doc_id: str | None = None,
+    service: AiReviewService = Depends(get_ai_review_service),
+):
+    """AI 预审覆盖度 + 人机一致率统计。"""
+    return service.review_stats(doc_id)
+
+
+@router.get("/exam-basis/terms")
+def get_exam_basis_terms(
+    service: AiReviewService = Depends(get_ai_review_service),
+):
+    """列出本地 ExamBasis 所见字典全部标准词条（审核页挂别名/查重用）。"""
+    return {"items": list_exam_basis_terms(service.db)}
+
+
+@router.post("/kg/nodes/{node_id}/resolve-exam-basis")
+def resolve_exam_basis_node(
+    node_id: str,
+    payload: ResolveExamBasisRequest,
+    service: AiReviewService = Depends(get_ai_review_service),
+):
+    """审核页一键补 ExamBasis 本地字典，立即重挂码并激活关联依据边与节点。"""
+    try:
+        return service.resolve_exam_basis_node(
+            node_id,
+            mode=payload.mode,
+            canonical_name=payload.canonical_name,
+            canonical_code=payload.canonical_code,
+            aliases=payload.aliases,
+            target_term_id=payload.target_term_id,
+            activate=payload.activate,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="节点或目标字典词条不存在") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

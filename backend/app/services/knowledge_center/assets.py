@@ -8,6 +8,15 @@ import uuid
 from typing import Any, Callable
 
 from app.db.database import utc_now
+from app.services.knowledge_center.graph_consolidation import (
+    ensure_source_tables_exist,
+    load_doc_meta_map,
+    reduce_node,
+    reduce_rel,
+    remove_doc_sources_and_reduce,
+    upsert_node_source,
+    upsert_rel_source,
+)
 from app.templating.graph_relation_properties import (
     relation_fields_for_edge,
     relation_property_schema,
@@ -98,17 +107,73 @@ class AssetsMixin:
                 "DELETE FROM kg_relationships WHERE start_node_id = end_node_id"
             ).rowcount
             # 回归：被去重删除的重复边也同步过业务库，必须收集进失效
-            # 集合，否则业务库里残留幽灵边。
-            dupe_ids = [r["id"] for r in conn.execute(
-                "SELECT id FROM kg_relationships WHERE id NOT IN ("
-                " SELECT MIN(id) FROM kg_relationships"
-                " GROUP BY doc_id, start_node_id, relation_type, end_node_id)"
-            ).fetchall()]
-            dupes = conn.execute(
-                "DELETE FROM kg_relationships WHERE id NOT IN ("
-                " SELECT MIN(id) FROM kg_relationships"
-                " GROUP BY doc_id, start_node_id, relation_type, end_node_id)"
-            ).rowcount
+            # 集合，否则业务库里残留幽灵边。全局唯一主表下按 (start, type, end) 去重。
+            has_sources = ensure_source_tables_exist(conn)
+            keep_rel_rows = conn.execute(
+                "SELECT MIN(id) AS keep_id, start_node_id, relation_type, end_node_id "
+                "FROM kg_relationships GROUP BY start_node_id, relation_type, end_node_id"
+            ).fetchall()
+            keep_rel_map = {
+                (r["start_node_id"], r["relation_type"], r["end_node_id"]): r["keep_id"]
+                for r in keep_rel_rows
+            }
+            keep_ids_set = set(keep_rel_map.values())
+            dupe_rows = [
+                dict(r) for r in conn.execute(
+                    "SELECT id, start_node_id, relation_type, end_node_id FROM kg_relationships"
+                ).fetchall()
+                if r["id"] not in keep_ids_set
+            ]
+            dupe_ids = [r["id"] for r in dupe_rows]
+            touched_keep_rels: set[str] = set()
+            if has_sources and dupe_rows:
+                for dr in dupe_rows:
+                    keep_rid = keep_rel_map.get((dr["start_node_id"], dr["relation_type"], dr["end_node_id"]))
+                    if not keep_rid:
+                        continue
+                    touched_keep_rels.add(keep_rid)
+                    for snap in conn.execute(
+                        "SELECT * FROM kg_rel_sources WHERE rel_id = ?", (dr["id"],)
+                    ).fetchall():
+                        upsert_rel_source(
+                            conn,
+                            rel_id=keep_rid, doc_id=snap["doc_id"],
+                            relation_name=snap["relation_name"], properties=snap["properties_json"],
+                            evidence=snap["evidence_json"], status=snap["status"],
+                            quality_score=float(snap["quality_score"] or 0.0),
+                            quality_flags=snap["quality_flags"],
+                            confidence=float(snap["confidence"] or 0.0),
+                            source_section=snap["source_section"],
+                            doc_year=int(snap["doc_year"] or 0), now=snap["updated_at"] or now,
+                        )
+                    conn.execute("DELETE FROM kg_rel_sources WHERE rel_id = ?", (dr["id"],))
+            dupes = 0
+            if dupe_ids:
+                ph = ",".join("?" * len(dupe_ids))
+                dupes = conn.execute(
+                    f"DELETE FROM kg_relationships WHERE id IN ({ph})", tuple(dupe_ids)
+                ).rowcount or 0
+            if has_sources:
+                doc_meta = load_doc_meta_map(conn)
+                for keep_rid in touched_keep_rels:
+                    reduce_rel(conn, keep_rid, doc_meta=doc_meta, now=now)
+                # 将 source 节点的来源快照全部迁到 target_id
+                for snap in conn.execute(
+                    "SELECT * FROM kg_node_sources WHERE node_id = ?", (source_id,)
+                ).fetchall():
+                    upsert_node_source(
+                        conn,
+                        node_id=target_id, doc_id=snap["doc_id"], name=snap["name"],
+                        label=snap["label"], code=snap["code"], dict_code=snap["dict_code"],
+                        dict_name=snap["dict_name"], dict_term_code=snap["dict_term_code"],
+                        properties=snap["properties_json"], evidence=snap["evidence_json"],
+                        status=snap["status"], quality_score=float(snap["quality_score"] or 0.0),
+                        quality_flags=snap["quality_flags"], score_detail=snap["score_detail_json"],
+                        confidence=float(snap["confidence"] or 0.0),
+                        source_section=snap["source_section"],
+                        doc_year=int(snap["doc_year"] or 0), now=snap["updated_at"] or now,
+                    )
+                conn.execute("DELETE FROM kg_node_sources WHERE node_id = ?", (source_id,))
 
             # 2) 属性合并（target 空缺补 source 值）+ 字典码保留 + 别名记录
             try:
@@ -139,10 +204,22 @@ class AssetsMixin:
             dict_term_code = str(tgt["dict_term_code"] or "") or str(src["dict_term_code"] or "")
             conn.execute(
                 "UPDATE kg_nodes SET properties_json = ?, evidence_json = ?, dict_code = ?, "
-                "dict_term_code = ?, updated_at = ? WHERE id = ?",
+                "dict_term_code = ?, reviewed_by = 'human', updated_at = ? WHERE id = ?",
                 (self.db.json_dumps(tgt_props), self.db.json_dumps(tgt_ev),
                  dict_code, dict_term_code, now, target_id),
             )
+            if has_sources:
+                src_doc_ids = [
+                    r["doc_id"] for r in conn.execute(
+                        "SELECT DISTINCT doc_id FROM kg_node_sources WHERE node_id = ? ORDER BY doc_year DESC, updated_at DESC",
+                        (target_id,),
+                    ).fetchall()
+                ]
+                if src_doc_ids:
+                    conn.execute(
+                        "UPDATE kg_nodes SET source_doc_ids_json = ?, source_count = ? WHERE id = ?",
+                        (self.db.json_dumps(src_doc_ids), len(src_doc_ids), target_id),
+                    )
             # 3) source 标记合并（保留行，同步/列表按 merged 过滤）
             conn.execute(
                 "UPDATE kg_nodes SET merged_into = ?, status = 'merged', updated_at = ? WHERE id = ?",
@@ -199,14 +276,10 @@ class AssetsMixin:
         return True
 
     def _dict_matcher_reset(self) -> None:
-        """Invalidate the cached dict matcher so new synonyms take effect.
+        """Invalidate the shared dict matcher so new synonyms take effect."""
+        from app.services.dict_matcher import invalidate_dict_matcher  # noqa: PLC0415
 
-        抽取路径每次 new DictMatcher 都从镜像表重建，无需失效；只有
-        app.api.dict 的进程级单例持有旧自动机，置空让它下次重建。
-        """
-        from app.api import dict as dict_api  # noqa: PLC0415
-
-        dict_api._matcher = None
+        invalidate_dict_matcher(self.db)
     # ── knowledge review workflow ──
 
     def approve_pending_knowledge(self, doc_id: str, item_ids: list[str] | None = None) -> dict[str, int]:
@@ -309,20 +382,40 @@ class AssetsMixin:
                 "SELECT id FROM knowledge_sections WHERE knowledge_id IN "
                 "(SELECT id FROM knowledge_items WHERE doc_id = ?)", (doc_id,),
             ).fetchall()]
-            node_ids = [r["id"] for r in conn.execute(
-                "SELECT id FROM kg_nodes WHERE doc_id = ?", (doc_id,),
-            ).fetchall()]
-            rel_ids = [r["id"] for r in conn.execute(
-                "SELECT id FROM kg_relationships WHERE doc_id = ?", (doc_id,),
-            ).fetchall()]
             item_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM knowledge_items WHERE doc_id = ?", (doc_id,),
             ).fetchall()]
-            # 图谱实体先通知业务库置失效；business_sync_log 映射保留，供消费端
-            # 重试与对账脚本定位（knowledge 条目暂不做删除传播，映射照旧清理）。
-            # 带文档标题：重抽/重传留下的旧批次没有映射，只能按标题兜底扫出来，
-            # 否则 Oracle 侧"看起来删了"、Neo4j 侧还留着（用户报的问题）。
-            graph_stats = self._invalidate_business_rows(node_ids + rel_ids, doc_title=doc_title)
+            has_sources = ensure_source_tables_exist(conn)
+            if has_sources:
+                reduce_stats = remove_doc_sources_and_reduce(conn, doc_id)
+                node_ids = reduce_stats["deleted_nodes"]
+                rel_ids = reduce_stats["deleted_rels"]
+                d_nodes = len(node_ids)
+                d_rels = len(rel_ids)
+                # 仅当没有任何共享主节点存活时才允许按 doc_title 兜底失效，
+                # 防止删 1 篇指南误把其它指南仍在支撑的 CDSS 唯一主节点置失效。
+                fallback_title = "" if (reduce_stats["updated_nodes"] or reduce_stats["updated_rels"]) else doc_title
+                graph_stats = self._invalidate_business_rows(node_ids + rel_ids, doc_title=fallback_title)
+            else:
+                node_ids = [r["id"] for r in conn.execute(
+                    "SELECT id FROM kg_nodes WHERE doc_id = ?", (doc_id,),
+                ).fetchall()]
+                rel_ids = [r["id"] for r in conn.execute(
+                    "SELECT id FROM kg_relationships WHERE doc_id = ?", (doc_id,),
+                ).fetchall()]
+                graph_stats = self._invalidate_business_rows(node_ids + rel_ids, doc_title=doc_title)
+                d_nodes = conn.execute("DELETE FROM kg_nodes WHERE doc_id = ?", (doc_id,)).rowcount or 0
+                if node_ids:
+                    ph = ",".join("?" * len(node_ids))
+                    d_rels = conn.execute(
+                        f"DELETE FROM kg_relationships WHERE doc_id = ? "
+                        f"OR start_node_id IN ({ph}) OR end_node_id IN ({ph})",
+                        (doc_id, *node_ids, *node_ids),
+                    ).rowcount or 0
+                else:
+                    d_rels = conn.execute(
+                        "DELETE FROM kg_relationships WHERE doc_id = ?", (doc_id,),
+                    ).rowcount or 0
             if item_ids:
                 ph = ",".join("?" * len(item_ids))
                 try:
@@ -337,20 +430,6 @@ class AssetsMixin:
             d_items = conn.execute(
                 "DELETE FROM knowledge_items WHERE doc_id = ?", (doc_id,),
             ).rowcount or 0
-            d_nodes = conn.execute("DELETE FROM kg_nodes WHERE doc_id = ?", (doc_id,)).rowcount or 0
-            # 关系按两端也清一遍：doc_id 为空/不一致的悬挂关系（历史数据、人工
-            # 合并产物）不会随节点删除消失，留着下次同步就把已删实体写回业务库。
-            if node_ids:
-                ph = ",".join("?" * len(node_ids))
-                d_rels = conn.execute(
-                    f"DELETE FROM kg_relationships WHERE doc_id = ? "
-                    f"OR start_node_id IN ({ph}) OR end_node_id IN ({ph})",
-                    (doc_id, *node_ids, *node_ids),
-                ).rowcount or 0
-            else:
-                d_rels = conn.execute(
-                    "DELETE FROM kg_relationships WHERE doc_id = ?", (doc_id,),
-                ).rowcount or 0
 
             # 任务记录：多文档任务要等它引用的文档全删完才清，否则会丢掉
             # 其它文档的抽取历史。doc_ids_json 由 task_service 补充建列，
@@ -434,6 +513,11 @@ class AssetsMixin:
                 "SELECT id FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?", (node_id, node_id),
             ).fetchall()]
             self._invalidate_business_rows([node_id] + rel_ids)
+            if ensure_source_tables_exist(conn):
+                if rel_ids:
+                    rph = ",".join("?" * len(rel_ids))
+                    conn.execute(f"DELETE FROM kg_rel_sources WHERE rel_id IN ({rph})", tuple(rel_ids))
+                conn.execute("DELETE FROM kg_node_sources WHERE node_id = ?", (node_id,))
             d_rels = conn.execute(
                 "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?", (node_id, node_id),
             ).rowcount or 0
@@ -450,6 +534,8 @@ class AssetsMixin:
             if not rel:
                 raise KeyError(f"KG relationship not found: {rel_id}")
             self._invalidate_business_rows([rel_id])
+            if ensure_source_tables_exist(conn):
+                conn.execute("DELETE FROM kg_rel_sources WHERE rel_id = ?", (rel_id,))
             d = conn.execute("DELETE FROM kg_relationships WHERE id = ?", (rel_id,)).rowcount or 0
             # 关系删掉可能让节点失去唯一挂靠：重新结算该文件的状态，
             # 断开的主干/叶子回到“未挂接”（数据保留，等人工补关系）。
@@ -639,14 +725,27 @@ class AssetsMixin:
             )
             # 手工编辑编码：code 列与字典编码列同步——列表/抽屉/业务同步
             # 都以 dict_term_code 为权威展示，只写 code 会让编号"改完又跳回"。
-            conn.execute(
-                "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, "
-                "reviewed_by = ?, quality_score = ?, quality_flags = ?, score_detail_json = ?, "
-                "dict_term_code = ?, dict_code = ?, updated_at = ? WHERE id = ?",
-                (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status,
-                 new_reviewed_by, quality_score, self.db.json_dumps(quality_flags),
-                 self.db.json_dumps(score_detail), dict_term, dict_code, now, node_id),
-            )
+            # 人工编辑保存后标记 reviewed_by='human' 并清零冲突（防止后续增量重抽覆写人工裁定）。
+            effective_reviewer = new_reviewed_by or "human"
+            node_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kg_nodes)").fetchall()}
+            if "conflicts_json" in node_cols:
+                conn.execute(
+                    "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, "
+                    "reviewed_by = ?, quality_score = ?, quality_flags = ?, score_detail_json = ?, "
+                    "dict_term_code = ?, dict_code = ?, conflicts_json = '{}', updated_at = ? WHERE id = ?",
+                    (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status,
+                     effective_reviewer, quality_score, self.db.json_dumps(quality_flags),
+                     self.db.json_dumps(score_detail), dict_term, dict_code, now, node_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, "
+                    "reviewed_by = ?, quality_score = ?, quality_flags = ?, score_detail_json = ?, "
+                    "dict_term_code = ?, dict_code = ?, updated_at = ? WHERE id = ?",
+                    (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status,
+                     effective_reviewer, quality_score, self.db.json_dumps(quality_flags),
+                     self.db.json_dumps(score_detail), dict_term, dict_code, now, node_id),
+                )
             if new_name != old_name:
                 conn.execute(
                     "UPDATE kg_relationships SET start_node_name = ?, updated_at = ? WHERE start_node_id = ? OR start_node_name = ?",
@@ -843,14 +942,15 @@ class AssetsMixin:
             related.append(item)
         return {"disease_code": code, "disease_nodes": disease_nodes, "related": related}
 
-    def list_generated(self, page: int = 1, page_size: int = 50) -> dict[str, Any]:
+    def list_generated(self, page: int = 1, page_size: int = 50, include_pending: bool = False) -> dict[str, Any]:
         offset = (max(1, page) - 1) * page_size
+        status_clause = "status IN ('active', 'pending')" if include_pending else "status = 'active'"
         with self.db.connect() as conn:
             # 排序 = 审核优先级：可疑项优先（见 NODE_RISK_ORDER），同级按质量分升序。
             knowledge_items = [dict(row) for row in conn.execute(f"SELECT * FROM knowledge_items ORDER BY {self.ITEM_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             sections = [dict(row) for row in conn.execute("SELECT * FROM knowledge_sections ORDER BY sort_no LIMIT ? OFFSET ?", (page_size * 3, offset)).fetchall()]
-            active_nodes = [dict(row) for row in conn.execute(f"SELECT * FROM kg_nodes WHERE status = 'active' ORDER BY {self.NODE_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
-            active_rels = [dict(row) for row in conn.execute(f"SELECT * FROM kg_relationships WHERE status = 'active' ORDER BY {self.REL_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
+            active_nodes = [dict(row) for row in conn.execute(f"SELECT * FROM kg_nodes WHERE {status_clause} ORDER BY {self.NODE_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
+            active_rels = [dict(row) for row in conn.execute(f"SELECT * FROM kg_relationships WHERE {status_clause} ORDER BY {self.REL_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             
             try:
                 conn.execute(
@@ -881,27 +981,80 @@ class AssetsMixin:
             item["content"] = content
             item["is_synced"] = (item["id"], "knowledge") in sync_log_map or (item["id"], "knowledge_item") in sync_log_map
             item["synced_at"] = sync_log_map.get((item["id"], "knowledge")) or sync_log_map.get((item["id"], "knowledge_item"))
-        for node in active_nodes:
-            node["properties"] = self.db.json_loads(node.pop("properties_json"), {})
-            # 分项明细：前端展示“身份/内容/证据”三段分，不再猜公式
-            node["score_detail"] = self.db.json_loads(node.pop("score_detail_json", "{}"), {}) or {}
-            node["is_synced"] = (node["id"], "kg_node") in sync_log_map
-            node["synced_at"] = sync_log_map.get((node["id"], "kg_node"))
-        # 依据出处要能落到原文档：证据 span 只带页码/章节，文档名从 documents 补，
-        # 否则审核页只看到章节标题（如「1 STEMI 早期快速诊断」），像一篇独立文档。
         doc_title_map: dict[str, str] = {}
+        node_sources_map: dict[str, list[dict[str, Any]]] = {}
+        rel_sources_map: dict[str, list[str]] = {}
         try:
-            # conn 在 with 块结束时已关闭；这里必须开新连接，否则查询抛
-            # ProgrammingError 被兜底吞掉，doc_title 恒为空——审核页只剩页码。
             with self.db.connect() as doc_conn:
                 for row in doc_conn.execute("SELECT id, title, filename FROM documents").fetchall():
                     fname = str(row["filename"] or "")
                     doc_title_map[row["id"]] = str(row["title"] or "").strip() or fname.rsplit(".", 1)[0]
+                if ensure_source_tables_exist(doc_conn):
+                    nids = [n["id"] for n in active_nodes]
+                    if nids:
+                        ph = ",".join("?" * len(nids))
+                        for sr in doc_conn.execute(
+                            f"SELECT node_id, doc_id, name, dict_term_code, properties_json, evidence_json, "
+                            f"quality_score, source_section, doc_year, updated_at "
+                            f"FROM kg_node_sources WHERE node_id IN ({ph}) AND status IN ('active', 'pending') "
+                            f"ORDER BY doc_year DESC, quality_score DESC, updated_at DESC",
+                            tuple(nids),
+                        ).fetchall():
+                            did = str(sr["doc_id"] or "")
+                            node_sources_map.setdefault(str(sr["node_id"]), []).append({
+                                "doc_id": did,
+                                "doc_title": doc_title_map.get(did) or did,
+                                "doc_year": int(sr["doc_year"] or 0),
+                                "name": str(sr["name"] or ""),
+                                "dict_term_code": str(sr["dict_term_code"] or ""),
+                                "properties": self.db.json_loads(sr["properties_json"], {}) or {},
+                                "evidence": self.db.json_loads(sr["evidence_json"], {}) or {},
+                                "quality_score": float(sr["quality_score"] or 0.0),
+                                "source_section": str(sr["source_section"] or ""),
+                                "updated_at": str(sr["updated_at"] or ""),
+                            })
+                    rids = [r["id"] for r in active_rels]
+                    if rids:
+                        ph = ",".join("?" * len(rids))
+                        for sr in doc_conn.execute(
+                            f"SELECT rel_id, doc_id FROM kg_rel_sources "
+                            f"WHERE rel_id IN ({ph}) AND status IN ('active', 'pending') "
+                            f"ORDER BY doc_year DESC, updated_at DESC",
+                            tuple(rids),
+                        ).fetchall():
+                            rel_sources_map.setdefault(str(sr["rel_id"]), []).append(str(sr["doc_id"] or ""))
         except Exception:
             doc_title_map = {}
+
+        for node in active_nodes:
+            node["properties"] = self.db.json_loads(node.pop("properties_json"), {})
+            # 分项明细：前端展示“身份/内容/证据”三段分，不再猜公式
+            node["score_detail"] = self.db.json_loads(node.pop("score_detail_json", "{}"), {}) or {}
+            src_ids = self.db.json_loads(node.pop("source_doc_ids_json", "[]"), []) or []
+            if not isinstance(src_ids, list) or not src_ids:
+                src_ids = [node["doc_id"]] if node.get("doc_id") else []
+            src_details = node_sources_map.get(node["id"]) or []
+            if src_details:
+                detail_ids = list(dict.fromkeys(s["doc_id"] for s in src_details if s.get("doc_id")))
+                if detail_ids:
+                    src_ids = detail_ids
+            node["source_doc_ids"] = src_ids
+            node["source_count"] = max(1, len(src_ids)) if src_ids else int(node.get("source_count") or 1)
+            node["sources"] = src_details
+            conflicts = self.db.json_loads(node.pop("conflicts_json", "{}"), {}) or {}
+            node["conflicts"] = conflicts if isinstance(conflicts, dict) else {}
+            node["is_synced"] = (node["id"], "kg_node") in sync_log_map
+            node["synced_at"] = sync_log_map.get((node["id"], "kg_node"))
+
         for rel in active_rels:
             rel["properties"] = self.db.json_loads(rel.pop("properties_json"), {})
+            r_src_ids = self.db.json_loads(rel.pop("source_doc_ids_json", "[]"), []) or []
+            if not isinstance(r_src_ids, list) or not r_src_ids:
+                r_src_ids = rel_sources_map.get(rel["id"]) or ([rel["doc_id"]] if rel.get("doc_id") else [])
+            rel["source_doc_ids"] = r_src_ids
+            rel["source_count"] = max(1, len(r_src_ids)) if r_src_ids else int(rel.get("source_count") or 1)
             rel["doc_title"] = doc_title_map.get(str(rel.get("doc_id") or "")) or ""
+            rel["source_titles"] = [doc_title_map.get(did) or did for did in r_src_ids]
             rel["is_synced"] = (rel["id"], "kg_relationship") in sync_log_map
             rel["synced_at"] = sync_log_map.get((rel["id"], "kg_relationship"))
 

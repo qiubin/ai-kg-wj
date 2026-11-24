@@ -6,6 +6,16 @@ import uuid
 from typing import Any
 
 from app.db.database import utc_now
+from app.services.knowledge_center.graph_consolidation import (
+    ensure_source_tables_exist,
+    find_canonical_node,
+    find_canonical_rel,
+    load_doc_meta_map,
+    reduce_node,
+    reduce_rel,
+    upsert_node_source,
+    upsert_rel_source,
+)
 from app.services.knowledge_center.normalization import (
     normalize_graph_output,
     resolve_relation_cn_name,
@@ -83,9 +93,9 @@ class GraphPersistMixin:
         dict_matches: dict[str, Any] = {}
         dict_text = ""
         try:
-            from app.services.dict_matcher import DictMatcher
+            from app.services.dict_matcher import get_dict_matcher
 
-            matcher = DictMatcher(self.db)
+            matcher = get_dict_matcher(self.db)
             link_targets = [
                 {
                     "id": f"{str(n.get('label',''))}|{str(n.get('name',''))}",
@@ -341,6 +351,9 @@ class GraphPersistMixin:
             logger.warning("graph rename reconcile skipped (non-fatal): %s", exc)
 
         with self.db.connect() as conn:
+            has_source_tables = ensure_source_tables_exist(conn)
+            doc_meta = load_doc_meta_map(conn) if has_source_tables else {}
+            doc_year = int((doc_meta.get(doc_id) or {}).get("year") or 0)
             node_status_map: dict[str, str] = {}
             # 依据边属性提升用：依据节点上已经抽到 direction/polarity/依据原文/出处，
             # 落边时复制到边属性，供同步侧输出 CDSS recommendBasis 读取的平铺键。
@@ -392,11 +405,18 @@ class GraphPersistMixin:
                 # 报告永远写不出，等于死数据），改由下方闸门降 pending。
                 if str(label).strip() == "ExamBasis":
                     try:
+                        from app.services import dict_bindings
                         from app.services.exam_basis_dict import ExamBasisDict
 
-                        canonical = ExamBasisDict.lookup(self.db, name)
-                        if canonical and not dict_term_code:
-                            dict_term_code = canonical[0]
+                        exam_binding = dict_bindings.binding_for(self.db, label)
+                        in_pack = (
+                            not pack_categories
+                            or (exam_binding is not None and exam_binding.category in pack_categories)
+                        )
+                        if exam_binding is not None and in_pack:
+                            canonical = ExamBasisDict.lookup(self.db, name)
+                            if canonical and not dict_term_code:
+                                dict_term_code = canonical[0]
                     except Exception as exc:
                         logger.warning("exam basis dict lookup failed (pass-through): %s", exc)
 
@@ -516,35 +536,107 @@ class GraphPersistMixin:
                 confidence = float(info.get("candidate_score") or 0)
                 source_section = str(info.get("section") or "")
 
-                existing = conn.execute(
-                    "SELECT id FROM kg_nodes WHERE doc_id = ? AND label = ? AND name = ?",
-                    (doc_id, label, name),
-                ).fetchone()
-                if existing:
-                    nid = existing["id"]
-                    conn.execute(
-                        "UPDATE kg_nodes SET properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
-                        "score_detail_json = ?, evidence_json = ?, confidence = ?, source_section = ?, "
-                        "dict_code = ?, dict_term_code = ?, "
-                        # 重抽后内容已变：陈旧的 AI 预审建议必须作废，否则
-                        # 「采纳 AI 建议」会把未复审的 v2 内容一键放行。
-                        "ai_verdict = NULL, ai_reason = NULL, ai_confidence = NULL, "
-                        "ai_reviewed_at = NULL, reviewed_by = NULL, updated_at = ? WHERE id = ?",
-                        (self.db.json_dumps(props), status, quality_score, self.db.json_dumps(quality_flags),
-                         self.db.json_dumps(score_detail),
-                         evidence_json, confidence, source_section, dict_code, dict_term_code, now, nid),
+                if has_source_tables:
+                    existing = find_canonical_node(
+                        conn, label, name, dict_term_code=dict_term_code, doc_id=doc_id
                     )
                 else:
+                    existing_row = conn.execute(
+                        "SELECT id, status, dict_code, dict_term_code, properties_json FROM kg_nodes "
+                        "WHERE doc_id = ? AND label = ? AND name = ?",
+                        (doc_id, label, name),
+                    ).fetchone()
+                    existing = dict(existing_row) if existing_row else None
+
+                if existing:
+                    nid = existing["id"]
+                    from app.services.publish_service import PublishService
+
+                    if PublishService.published_entity_ids(conn, "kg_node", [nid]):
+                        # 已发布保护：该节点已进入未撤回的正式发布批次，重抽不直接
+                        # 覆盖其属性、标准码和已审状态，避免把线上专病打穿。
+                        if has_source_tables and status != "rejected":
+                            upsert_node_source(
+                                conn,
+                                node_id=nid, doc_id=doc_id, name=name, label=label,
+                                code="", dict_code=dict_code, dict_name="",
+                                dict_term_code=dict_term_code, properties=props,
+                                evidence=evidence_json, status=status,
+                                quality_score=quality_score, quality_flags=quality_flags,
+                                score_detail=score_detail, confidence=confidence,
+                                source_section=source_section, doc_year=doc_year, now=now,
+                            )
+                            reduce_node(conn, nid, doc_meta=doc_meta, now=now)
+                        status = str(existing["status"] or "active")
+                        dict_code = str(existing["dict_code"] or dict_code)
+                        dict_term_code = str(existing["dict_term_code"] or dict_term_code)
+                        props = self.db.json_loads(existing["properties_json"], props) or props
+                        logger.info("graph persist skipped overwrite for published node %s (%s)", nid, name)
+                    elif has_source_tables:
+                        if status == "rejected":
+                            # 若有其它文档仍支撑该全局节点，仅移除本篇文档的快照并重算，绝不破坏其它文档。
+                            conn.execute(
+                                "DELETE FROM kg_node_sources WHERE node_id = ? AND doc_id = ?",
+                                (nid, doc_id),
+                            )
+                            reduce_node(conn, nid, doc_meta=doc_meta, now=now, allow_delete=False)
+                        else:
+                            upsert_node_source(
+                                conn,
+                                node_id=nid, doc_id=doc_id, name=name, label=label,
+                                code="", dict_code=dict_code, dict_name="",
+                                dict_term_code=dict_term_code, properties=props,
+                                evidence=evidence_json, status=status,
+                                quality_score=quality_score, quality_flags=quality_flags,
+                                score_detail=score_detail, confidence=confidence,
+                                source_section=source_section, doc_year=doc_year, now=now,
+                            )
+                            reduce_node(conn, nid, doc_meta=doc_meta, now=now, clear_ai_review=True)
+                    else:
+                        conn.execute(
+                            "UPDATE kg_nodes SET properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
+                            "score_detail_json = ?, evidence_json = ?, confidence = ?, source_section = ?, "
+                            "dict_code = ?, dict_term_code = ?, "
+                            "ai_verdict = NULL, ai_reason = NULL, ai_confidence = NULL, "
+                            "ai_reviewed_at = NULL, reviewed_by = NULL, updated_at = ? WHERE id = ?",
+                            (self.db.json_dumps(props), status, quality_score, self.db.json_dumps(quality_flags),
+                             self.db.json_dumps(score_detail),
+                             evidence_json, confidence, source_section, dict_code, dict_term_code, now, nid),
+                        )
+                else:
                     nid = f"kg_node_{uuid.uuid4().hex[:12]}"
-                    conn.execute(
-                        "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
-                        "quality_score, quality_flags, score_detail_json, evidence_json, confidence, source_section, "
-                        "dict_code, dict_term_code, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (nid, doc_id, label, name, "", self.db.json_dumps(props), status,
-                         quality_score, self.db.json_dumps(quality_flags), self.db.json_dumps(score_detail),
-                         evidence_json, confidence, source_section, dict_code, dict_term_code, now, now),
-                    )
+                    if has_source_tables:
+                        conn.execute(
+                            "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
+                            "quality_score, quality_flags, score_detail_json, evidence_json, confidence, source_section, "
+                            "dict_code, dict_term_code, source_doc_ids_json, source_count, conflicts_json, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (nid, doc_id, label, name, "", self.db.json_dumps(props), status,
+                             quality_score, self.db.json_dumps(quality_flags), self.db.json_dumps(score_detail),
+                             evidence_json, confidence, source_section, dict_code, dict_term_code,
+                             self.db.json_dumps([doc_id]), 1, "{}", now, now),
+                        )
+                        if status != "rejected":
+                            upsert_node_source(
+                                conn,
+                                node_id=nid, doc_id=doc_id, name=name, label=label,
+                                code="", dict_code=dict_code, dict_name="",
+                                dict_term_code=dict_term_code, properties=props,
+                                evidence=evidence_json, status=status,
+                                quality_score=quality_score, quality_flags=quality_flags,
+                                score_detail=score_detail, confidence=confidence,
+                                source_section=source_section, doc_year=doc_year, now=now,
+                            )
+                    else:
+                        conn.execute(
+                            "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, "
+                            "quality_score, quality_flags, score_detail_json, evidence_json, confidence, source_section, "
+                            "dict_code, dict_term_code, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (nid, doc_id, label, name, "", self.db.json_dumps(props), status,
+                             quality_score, self.db.json_dumps(quality_flags), self.db.json_dumps(score_detail),
+                             evidence_json, confidence, source_section, dict_code, dict_term_code, now, now),
+                        )
                 node_map[name] = nid
                 node_status_map[name] = status
                 node_props_by_name[name] = dict(props)
@@ -698,104 +790,181 @@ class GraphPersistMixin:
                         rel_evidence_payload["chunk_index"] = rel_span["chunk_index"]
                 rel_evidence_json = self.db.json_dumps(rel_evidence_payload) if rel_evidence_payload else ""
                 rel_confidence = float(r.get("confidence") or 0)
-                existing = conn.execute(
-                    "SELECT id, properties_json FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
-                    "AND relation_type = ? AND end_node_name = ?",
-                    (doc_id, start_name, rel_type, end_name),
-                ).fetchone()
-                if existing:
-                    previous = self.db.json_loads(existing["properties_json"], {})
+                if has_source_tables and start_id and end_id:
+                    existing_rel = find_canonical_rel(conn, start_id, rel_type, end_id)
+                else:
+                    existing_row = conn.execute(
+                        "SELECT id, properties_json FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
+                        "AND relation_type = ? AND end_node_name = ?",
+                        (doc_id, start_name, rel_type, end_name),
+                    ).fetchone()
+                    existing_rel = dict(existing_row) if existing_row else None
+
+                # Align endpoint display names with canonical node rows
+                canon_start_name = start_name
+                canon_end_name = end_name
+                if start_id:
+                    srow = conn.execute("SELECT name FROM kg_nodes WHERE id = ?", (start_id,)).fetchone()
+                    if srow and srow["name"]:
+                        canon_start_name = str(srow["name"])
+                if end_id:
+                    erow = conn.execute("SELECT name FROM kg_nodes WHERE id = ?", (end_id,)).fetchone()
+                    if erow and erow["name"]:
+                        canon_end_name = str(erow["name"])
+
+                if existing_rel:
+                    previous = self.db.json_loads(existing_rel["properties_json"], {})
                     if isinstance(previous, dict):
                         for code, schema in fields.items():
                             if code not in rel_props and valid_relation_property(previous.get(code), schema):
                                 rel_props[code] = previous[code]
-                    rid = existing["id"]
-                    conn.execute(
-                        "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
-                        "relation_name = ?, properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
-                        "evidence_json = ?, confidence = ?, "
-                        # 同 kg_nodes：重抽即作废陈旧 AI 建议。
-                        "ai_verdict = NULL, ai_reason = NULL, ai_confidence = NULL, "
-                        "ai_reviewed_at = NULL, reviewed_by = NULL, updated_at = ? WHERE id = ?",
-                        (start_id, end_id, rel_cn_name, self.db.json_dumps(rel_props),
-                         rel_status, rel_q, self.db.json_dumps(rel_flags),
-                         rel_evidence_json, rel_confidence, now, rid),
-                    )
+                    rid = existing_rel["id"]
+                    if has_source_tables:
+                        if rel_status == "rejected":
+                            conn.execute(
+                                "DELETE FROM kg_rel_sources WHERE rel_id = ? AND doc_id = ?",
+                                (rid, doc_id),
+                            )
+                            reduce_rel(conn, rid, doc_meta=doc_meta, now=now, allow_delete=False)
+                        else:
+                            upsert_rel_source(
+                                conn,
+                                rel_id=rid, doc_id=doc_id, relation_name=rel_cn_name,
+                                properties=rel_props, evidence=rel_evidence_json,
+                                status=rel_status, quality_score=rel_q, quality_flags=rel_flags,
+                                confidence=rel_confidence, source_section="",
+                                doc_year=doc_year, now=now,
+                            )
+                            conn.execute(
+                                "UPDATE kg_relationships SET start_node_name = ?, end_node_name = ? WHERE id = ?",
+                                (canon_start_name, canon_end_name, rid),
+                            )
+                            reduce_rel(conn, rid, doc_meta=doc_meta, now=now, clear_ai_review=True)
+                    else:
+                        conn.execute(
+                            "UPDATE kg_relationships SET start_node_id = ?, end_node_id = ?, "
+                            "relation_name = ?, properties_json = ?, status = ?, quality_score = ?, quality_flags = ?, "
+                            "evidence_json = ?, confidence = ?, "
+                            "ai_verdict = NULL, ai_reason = NULL, ai_confidence = NULL, "
+                            "ai_reviewed_at = NULL, reviewed_by = NULL, updated_at = ? WHERE id = ?",
+                            (start_id, end_id, rel_cn_name, self.db.json_dumps(rel_props),
+                             rel_status, rel_q, self.db.json_dumps(rel_flags),
+                             rel_evidence_json, rel_confidence, now, rid),
+                        )
                 else:
                     rid = f"kg_rel_{uuid.uuid4().hex[:12]}"
-                    conn.execute(
-                        "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
-                        "relation_type, relation_name, properties_json, status, quality_score, quality_flags, "
-                        "evidence_json, confidence, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (rid, doc_id, start_id, start_name, end_id, end_name, rel_type, rel_cn_name,
-                         self.db.json_dumps(rel_props), rel_status, rel_q, self.db.json_dumps(rel_flags),
-                         rel_evidence_json, rel_confidence, now, now),
-                    )
+                    if has_source_tables:
+                        conn.execute(
+                            "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
+                            "relation_type, relation_name, properties_json, status, quality_score, quality_flags, "
+                            "evidence_json, confidence, source_doc_ids_json, source_count, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (rid, doc_id, start_id, canon_start_name, end_id, canon_end_name, rel_type, rel_cn_name,
+                             self.db.json_dumps(rel_props), rel_status, rel_q, self.db.json_dumps(rel_flags),
+                             rel_evidence_json, rel_confidence, self.db.json_dumps([doc_id]), 1, now, now),
+                        )
+                        if rel_status != "rejected":
+                            upsert_rel_source(
+                                conn,
+                                rel_id=rid, doc_id=doc_id, relation_name=rel_cn_name,
+                                properties=rel_props, evidence=rel_evidence_json,
+                                status=rel_status, quality_score=rel_q, quality_flags=rel_flags,
+                                confidence=rel_confidence, source_section="",
+                                doc_year=doc_year, now=now,
+                            )
+                    else:
+                        conn.execute(
+                            "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
+                            "relation_type, relation_name, properties_json, status, quality_score, quality_flags, "
+                            "evidence_json, confidence, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (rid, doc_id, start_id, canon_start_name, end_id, canon_end_name, rel_type, rel_cn_name,
+                             self.db.json_dumps(rel_props), rel_status, rel_q, self.db.json_dumps(rel_flags),
+                             rel_evidence_json, rel_confidence, now, now),
+                        )
                 relationships.append({
-                    "id": rid, "doc_id": doc_id, "start_node_id": start_id, "start_node_name": start_name,
-                    "end_node_id": end_id, "end_node_name": end_name,
+                    "id": rid, "doc_id": doc_id, "start_node_id": start_id, "start_node_name": canon_start_name,
+                    "end_node_id": end_id, "end_node_name": canon_end_name,
                     "relation_type": rel_type, "relation_name": rel_cn_name, "properties": rel_props,
                     "status": rel_status, "quality_score": rel_q, "quality_flags": rel_flags,
                 })
 
             # Pass 3: 入图资格（status）在关系全部落库后统一结算：
             # 根类有出边才算入图，叶子经 active 关系挂到根上才入图。
-            # pass 1 已把所有非拒节点写成 pending，这里只需把挂上的点亮。
             attached = self._graph_attached_ids(conn, doc_id, root_classes)
             activate_ids = [
                 n["id"] for n in nodes
                 if n["status"] != "rejected" and n["id"] in attached
             ]
             if activate_ids:
-                conn.execute(
-                    "UPDATE kg_nodes SET status = 'active', updated_at = ? WHERE id IN ({})".format(
-                        ",".join("?" * len(activate_ids))
-                    ),
-                    (now, *activate_ids),
-                )
+                if has_source_tables:
+                    conn.executemany(
+                        "UPDATE kg_node_sources SET status = 'active', updated_at = ? "
+                        "WHERE node_id = ? AND doc_id = ?",
+                        [(now, nid, doc_id) for nid in activate_ids],
+                    )
+                    for nid in activate_ids:
+                        reduce_node(conn, nid, doc_meta=doc_meta, now=now)
+                else:
+                    conn.execute(
+                        "UPDATE kg_nodes SET status = 'active', updated_at = ? WHERE id IN ({})".format(
+                            ",".join("?" * len(activate_ids))
+                        ),
+                        (now, *activate_ids),
+                    )
             for n in nodes:
                 if n["status"] != "rejected":
                     n["status"] = "active" if n["id"] in attached else "pending"
 
-            # ── 疾病模板专属规则（2026-11 产品决策）─────────────────────
-            # ── 未挂接 = 删除（2026-11 产品决策，取代上一版"只拒疾病"）───────
-            # 判据统一：CDSS 的查询永远是"疾病 → X"，一个节点只要挂不到任何
-            # 已入图疾病上，**没有任何查询路径能到达它** —— 不管它是疾病本身
-            # 还是药品/检验/症状，留着都只是占空间、误导审核（"100% 可信但
-            # 未挂接"这种自相矛盾的展示就是这么来的）。
-            # 所以：判定不过的节点与关系一律并入 rejected，由下面的 purge 清掉。
-            # 代价已知：原文"不推荐用比伐芦定"这类信息会丢，因为模板没有"禁忌"
-            # 这种边能表达它 —— 那是模板要补的事，不是留孤儿节点的理由。
-            # 例外：依据码域闸落 pending 的节点（basis_no_dict_code）不能清。
-            # 它们 pending 的原因是"字典缺码等人工补"，不是挂靠拓扑——
-            # README/交付记录承诺的"节点整批 pending 等字典"若被这里清掉，
-            # 受控抽取的人工补字典闭环就断了（pending 面板永远空）。
             detached_nodes = [
                 n for n in nodes
                 if n["status"] == "pending"
                 and "basis_no_dict_code" not in (n.get("quality_flags") or [])
             ]
             if detached_nodes:
+                detached_ids = {str(n["id"]) for n in detached_nodes}
                 detached_names = {str(n["name"]) for n in detached_nodes}
-                conn.executemany(
-                    "UPDATE kg_nodes SET status = 'rejected', updated_at = ? WHERE id = ?",
-                    [(now, n["id"]) for n in detached_nodes],
-                )
-                conn.executemany(
-                    "UPDATE kg_relationships SET status = 'rejected', updated_at = ? "
-                    "WHERE doc_id = ? AND (start_node_name = ? OR end_node_name = ?)",
-                    [(now, doc_id, name, name) for name in detached_names],
-                )
+                if has_source_tables:
+                    # 全局唯一主表：只移除本篇文档在 sources 里的未挂接贡献并重算，
+                    # 若其它文档仍挂接着该主节点，主节点完好保留；无其它来源才转 rejected。
+                    conn.executemany(
+                        "DELETE FROM kg_node_sources WHERE node_id = ? AND doc_id = ?",
+                        [(nid, doc_id) for nid in detached_ids],
+                    )
+                    touch_rel_ids = [
+                        r["id"]
+                        for r in relationships
+                        if r["status"] == "pending"
+                        and (str(r["start_node_id"]) in detached_ids or str(r["end_node_id"]) in detached_ids)
+                    ]
+                    if touch_rel_ids:
+                        conn.executemany(
+                            "DELETE FROM kg_rel_sources WHERE rel_id = ? AND doc_id = ?",
+                            [(rid, doc_id) for rid in touch_rel_ids],
+                        )
+                        for rid in touch_rel_ids:
+                            reduce_rel(conn, rid, doc_meta=doc_meta, now=now, allow_delete=False)
+                    for nid in detached_ids:
+                        reduce_node(conn, nid, doc_meta=doc_meta, now=now, allow_delete=False)
+                else:
+                    conn.executemany(
+                        "UPDATE kg_nodes SET status = 'rejected', updated_at = ? WHERE id = ?",
+                        [(now, n["id"]) for n in detached_nodes],
+                    )
+                    conn.executemany(
+                        "UPDATE kg_relationships SET status = 'rejected', updated_at = ? "
+                        "WHERE doc_id = ? AND (start_node_name = ? OR end_node_name = ?)",
+                        [(now, doc_id, name, name) for name in detached_names],
+                    )
                 for node in detached_nodes:
                     node["status"] = "rejected"
                     if "unattached" not in node["quality_flags"]:
                         node["quality_flags"].append("unattached")
                 for rel in relationships:
-                    # 只清触碰被清节点的 pending 边；依据边（终点是存活的
-                    # 无码依据节点）保持 pending，审核面板可见。
                     if rel["status"] == "pending" and (
-                        rel["start_node_name"] in detached_names
+                        str(rel["start_node_id"]) in detached_ids
+                        or str(rel["end_node_id"]) in detached_ids
+                        or rel["start_node_name"] in detached_names
                         or rel["end_node_name"] in detached_names
                     ):
                         rel["status"] = "rejected"
@@ -806,47 +975,72 @@ class GraphPersistMixin:
                     len(detached_nodes), "Disease" in root_classes,
                 )
 
-            # ── 收尾清理（回归背景：原为独立事务，主提交成功而清理失败会留
-            # 下半态行；移入主 with 块内、主提交前执行，保证原子）─────────
-            # 同名异类旧行清理：归名/同名折叠只在内存里合并，上一轮落库的行
-            # （如 AMI 改名后与上一轮的 Complication 急性心肌梗死 同名）会留下来，
-            # 因为 upsert 键是 (label, name)。这里只删"名字在本次图里、但
-            # (label, name) 不在本次图里"的行——不碰本次没抽到的其它数据。
+            # ── 收尾清理：同名异类旧行清理（只清本篇 doc_id 的旧贡献）─────────
             try:
                 keep_pairs = {(str(n["label"]), str(n["name"])) for n in nodes}
                 keep_names = {name for _, name in keep_pairs}
-                stale_ids = [
-                    row["id"]
-                    for row in conn.execute(
-                        "SELECT id, label, name FROM kg_nodes WHERE doc_id = ?", (doc_id,))
-                    if str(row["name"]) in keep_names
-                    and (str(row["label"]), str(row["name"])) not in keep_pairs
-                ]
-                for stale_id in stale_ids:
-                    conn.execute(
-                        "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?",
-                        (stale_id, stale_id),
-                    )
-                    conn.execute("DELETE FROM kg_nodes WHERE id = ?", (stale_id,))
+                if has_source_tables:
+                    stale_ids = [
+                        row["node_id"]
+                        for row in conn.execute(
+                            "SELECT node_id, label, name FROM kg_node_sources WHERE doc_id = ?",
+                            (doc_id,),
+                        )
+                        if str(row["name"]) in keep_names
+                        and (str(row["label"]), str(row["name"])) not in keep_pairs
+                    ]
+                    for stale_id in stale_ids:
+                        conn.execute(
+                            "DELETE FROM kg_node_sources WHERE node_id = ? AND doc_id = ?",
+                            (stale_id, doc_id),
+                        )
+                        outcome = reduce_node(conn, stale_id, doc_meta=doc_meta, now=now, allow_delete=True)
+                        if outcome == "deleted":
+                            conn.execute(
+                                "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?",
+                                (stale_id, stale_id),
+                            )
+                else:
+                    stale_ids = [
+                        row["id"]
+                        for row in conn.execute(
+                            "SELECT id, label, name FROM kg_nodes WHERE doc_id = ?", (doc_id,))
+                        if str(row["name"]) in keep_names
+                        and (str(row["label"]), str(row["name"])) not in keep_pairs
+                    ]
+                    for stale_id in stale_ids:
+                        conn.execute(
+                            "DELETE FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?",
+                            (stale_id, stale_id),
+                        )
+                        conn.execute("DELETE FROM kg_nodes WHERE id = ?", (stale_id,))
                 if stale_ids:
                     logger.info("graph stale duplicate purge: %d row(s)", len(stale_ids))
             except Exception as exc:  # 清理失败不影响本次结果，下轮重抽会再试
                 logger.warning("graph stale duplicate purge skipped (non-fatal): %s", exc)
 
-            # Physical purge: drop only outright rejects. `pending`（前端“未挂接”）
-            # 是数据保留态——资产库展示 active+pending，人工补一条关系或修改
-            # 结构后由 _refresh_graph_attachment 重新结算；业务同步只推送
-            # active 行。这里绝不能顺手删 pending，否则未挂接数据连同补挂入口
-            # 一起消失。
+            # Physical purge: drop only outright rejects with no surviving source backing.
             if bool(self._get_config("graph_purge_low_score", True)):
-                conn.execute(
-                    "DELETE FROM kg_nodes WHERE doc_id = ? AND status = 'rejected'",
-                    (doc_id,),
-                )
-                conn.execute(
-                    "DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'rejected'",
-                    (doc_id,),
-                )
+                if has_source_tables:
+                    conn.execute(
+                        "DELETE FROM kg_nodes WHERE status = 'rejected' "
+                        "AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = kg_nodes.id "
+                        "AND s.status IN ('active', 'pending'))"
+                    )
+                    conn.execute(
+                        "DELETE FROM kg_relationships WHERE status = 'rejected' "
+                        "AND NOT EXISTS (SELECT 1 FROM kg_rel_sources s WHERE s.rel_id = kg_relationships.id "
+                        "AND s.status IN ('active', 'pending'))"
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM kg_nodes WHERE doc_id = ? AND status = 'rejected'",
+                        (doc_id,),
+                    )
+                    conn.execute(
+                        "DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'rejected'",
+                        (doc_id,),
+                    )
 
         logger.info(
             "graph persist doc=%s nodes=%d (active=%d pending=%d rejected=%d) rels=%d (active=%d rejected=%d)",

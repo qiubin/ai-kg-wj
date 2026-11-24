@@ -85,14 +85,95 @@ class DictBindingsTest(unittest.TestCase):
         self.assertEqual(codes["symptom"], "KNOWLEDGE_SYMPTOM")
         self.assertEqual(codes["lab_subitem"], "KNOWLEDGE_LAB_SUBITEM")
         self.assertEqual(codes["procedure"], "KNOWLEDGE_OPERATION")
-        # 不参与匹配的 category：词条不进自动机（空串）
+        # 中医暂时使用业务库 K_KNOWLEDGE TYPE=24 参与 AC 挂码
+        self.assertEqual(codes["tcm"], "TCM_KNOWLEDGE")
+        # 本地所见字典走 ExamBasisDict 精确归一，不进 AC 自动机
         self.assertEqual(codes["exam_basis"], "")
-        self.assertEqual(codes["tcm"], "")
 
     def test_matchable_flag(self):
         self.assertTrue(dict_bindings.binding_for(self.db, "Drug").matchable)
         self.assertFalse(dict_bindings.binding_for(self.db, "ExamBasis").matchable)
-        self.assertFalse(dict_bindings.binding_for(self.db, "TcmPrescription").matchable)
+        tcm = dict_bindings.binding_for(self.db, "TcmPrescription")
+        self.assertTrue(tcm.matchable)
+        self.assertEqual(tcm.dict_code, "TCM_KNOWLEDGE")
+        self.assertEqual(tcm.dict_table, "K_KNOWLEDGE")
+        self.assertEqual(tcm.source_kind, "oracle_knowledge")
+        self.assertEqual(tcm.sync_mode, "best_effort")
+
+    def test_create_binding_inherits_category_and_never_wipes_siblings(self):
+        """新增类绑定归入已有 category 时自动继承字典，绝不清空同类别兄弟行。"""
+        binding, affected = dict_bindings.upsert_binding(self.db, "DiseaseSubtype", category="disease")
+        self.assertEqual(binding.dict_code, "ICD10_DICT")
+        self.assertEqual(binding.dict_table, "K_ICD10_DICT")
+        self.assertEqual(affected, 0)
+        self.assertEqual(dict_bindings.binding_for(self.db, "Disease").dict_code, "ICD10_DICT")
+
+        # 即便新增时误传空串 dict_code=''，也不得把 disease 类别清空
+        binding2, affected2 = dict_bindings.upsert_binding(
+            self.db, "DiseaseVariant", category="disease", dict_code=""
+        )
+        self.assertEqual(binding2.dict_code, "ICD10_DICT")
+        self.assertEqual(affected2, 0)
+        self.assertEqual(dict_bindings.binding_for(self.db, "Disease").dict_code, "ICD10_DICT")
+
+    def test_tcm_legacy_empty_row_auto_migrated_on_seed(self):
+        """老库里 TcmPrescription.dict_code='' 的内置行重跑建表初始化后自动升为 TCM_KNOWLEDGE。"""
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE dict_bindings SET dict_code = '', dict_table = '', dict_name = '' "
+                "WHERE class_code = 'TcmPrescription'"
+            )
+        dict_bindings.invalidate_cache()
+        dict_bindings._create_and_seed(self.db)
+        dict_bindings.invalidate_cache()
+        tcm = dict_bindings.binding_for(self.db, "TcmPrescription")
+        self.assertEqual(tcm.dict_code, "TCM_KNOWLEDGE")
+        self.assertEqual(tcm.dict_table, "K_KNOWLEDGE")
+
+    def test_sync_resolve_dict_identity_for_all_bound_classes_and_tcm(self):
+        """BusinessSyncService 统一按 dict_bindings + dict_sources 查回全部绑定类与中医 K_KNOWLEDGE TYPE=24 的 DICT_ID。"""
+        from app.core.config import Settings
+        from app.services.business_sync_service import BusinessSyncService
+
+        root = Path(self.tmp.name)
+        settings = Settings(
+            _env_file=None, data_dir=root, sqlite_path=self.db.path,
+            upload_dir=root / "u", parsed_dir=root / "p",
+        )
+        sync_svc = BusinessSyncService(self.db, settings)
+
+        class _FakeCur:
+            def __init__(self, row):
+                self.row = row
+                self.calls = []
+
+            def execute(self, sql, params=None):
+                self.calls.append((sql, params))
+
+            def fetchone(self):
+                return self.row
+
+        # 1) 药品节点（非强契约类）：有码即查 K_DRUG_DICT 写 DICT_ID
+        cur_drug = _FakeCur(("DRUG_ID_1", "阿司匹林肠溶片"))
+        res_drug = sync_svc._resolve_dict_identity(cur_drug, {"label": "Drug", "dict_term_code": "D001"})
+        self.assertEqual(res_drug, ("DRUG_ID_1", "阿司匹林肠溶片"))
+        self.assertIn("zycdss.K_DRUG_DICT", cur_drug.calls[0][0])
+
+        # 2) 中医方剂节点：有码即查 K_KNOWLEDGE WHERE ID = :1 AND TYPE = '24'
+        cur_tcm = _FakeCur(("TCM_ROW_99", "血府逐瘀汤"))
+        res_tcm = sync_svc._resolve_dict_identity(cur_tcm, {"label": "TcmPrescription", "dict_term_code": "TCM_ROW_99"})
+        self.assertEqual(res_tcm, ("TCM_ROW_99", "血府逐瘀汤"))
+        self.assertIn("zycdss.K_KNOWLEDGE", cur_tcm.calls[0][0])
+        self.assertIn("TYPE = :2", cur_tcm.calls[0][0])
+        self.assertEqual(cur_tcm.calls[0][1], ("TCM_ROW_99", "24"))
+
+        # 3) 非强契约类无码：不发 Oracle 查询，返回 None（不阻断同步）
+        cur_empty = _FakeCur(None)
+        self.assertIsNone(sync_svc._resolve_dict_identity(cur_empty, {"label": "Drug", "dict_term_code": ""}))
+        self.assertEqual(cur_empty.calls, [])
+
+        # 4) 强契约类（Disease）无码：返回 ("", "") 由 sync_graph 拒推
+        self.assertEqual(sync_svc._resolve_dict_identity(cur_empty, {"label": "Disease", "dict_term_code": ""}), ("", ""))
 
     # ---------------------------------------------------------- 幂等
 

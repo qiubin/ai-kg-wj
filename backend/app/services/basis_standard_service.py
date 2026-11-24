@@ -104,9 +104,13 @@ class BasisStandardService:
 
     @staticmethod
     def _cascade_to_rules(
-        conn: Any, standard_id: str, new_judgment: dict[str, Any] | None, mark_stale: bool
+        conn: Any,
+        standard_id: str,
+        new_judgment: dict[str, Any] | None,
+        mark_stale: bool,
+        new_item_code: str | None = None,
     ) -> int:
-        """同步更新引用该标准的组合规则叶子快照；上游回退待审/拒绝时置关联规则为 stale。"""
+        """同步更新引用该标准的组合规则叶子快照（含编码纠正）；上游回退待审/拒绝时置关联规则为 stale。"""
         has_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='generated_rules'"
         ).fetchone()
@@ -130,6 +134,11 @@ class BasisStandardService:
                     touched = True
                     if new_judgment is not None:
                         leaf["judgment"] = new_judgment
+                    if new_item_code:
+                        if "lab_code" in leaf:
+                            leaf["lab_code"] = new_item_code
+                        if "code" in leaf:
+                            leaf["code"] = new_item_code
             if not touched:
                 continue
             next_status = r["status"]
@@ -142,10 +151,88 @@ class BasisStandardService:
             affected += 1
         return affected
 
+    @staticmethod
+    def invalidate_for_graph_entities(
+        conn: Any,
+        node_ids: list[str] | None = None,
+        rel_ids: list[str] | None = None,
+    ) -> dict[str, int]:
+        """上游图谱节点/依据边退审、删除或回滚时，自动熔断下游已激活的标准与规则（置 stale）。
+
+        回归背景：此前图谱退审/AI 回滚后，引用已失效依据边的 active 标准与组合规则
+        仍保持 active，可能继续被同步到业务库造成带病发布。
+        """
+        now = _utc_now()
+        tables = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "basis_standards" not in tables and "generated_rules" not in tables:
+            return {"staled_standards": 0, "staled_rules": 0}
+
+        affected_edge_ids: set[str] = {str(rid) for rid in (rel_ids or []) if str(rid or "").strip()}
+        clean_node_ids = [str(nid) for nid in (node_ids or []) if str(nid or "").strip()]
+        if clean_node_ids and "kg_relationships" in tables:
+            ph = ",".join("?" * len(clean_node_ids))
+            for r in conn.execute(
+                f"SELECT id FROM kg_relationships WHERE start_node_id IN ({ph}) OR end_node_id IN ({ph})",
+                [*clean_node_ids, *clean_node_ids],
+            ).fetchall():
+                affected_edge_ids.add(str(r["id"]))
+
+        if not affected_edge_ids:
+            return {"staled_standards": 0, "staled_rules": 0}
+
+        staled_standards = 0
+        staled_std_ids: set[str] = set()
+        if "basis_standards" in tables:
+            edge_list = sorted(affected_edge_ids)
+            ph = ",".join("?" * len(edge_list))
+            rows = conn.execute(
+                f"SELECT id, status FROM basis_standards WHERE edge_id IN ({ph})",
+                edge_list,
+            ).fetchall()
+            for row in rows:
+                sid = str(row["id"])
+                staled_std_ids.add(sid)
+                if str(row["status"] or "") == "active":
+                    conn.execute(
+                        "UPDATE basis_standards SET status = 'stale', updated_at = ? WHERE id = ?",
+                        (now, sid),
+                    )
+                    staled_standards += 1
+
+        staled_rules = 0
+        if "generated_rules" in tables:
+            rules = conn.execute(
+                "SELECT id, source_edge_ids, condition_json FROM generated_rules WHERE status = 'active'"
+            ).fetchall()
+            for rule in rules:
+                try:
+                    src_edges = set(json.loads(rule["source_edge_ids"] or "[]"))
+                except (TypeError, ValueError):
+                    src_edges = set()
+                try:
+                    cond = json.loads(rule["condition_json"] or "{}")
+                    leaf_stds = {
+                        str(lf.get("standard_id") or "")
+                        for lf in (cond.get("leaves") or [])
+                        if isinstance(lf, dict) and lf.get("standard_id")
+                    }
+                except (TypeError, ValueError):
+                    leaf_stds = set()
+                if (src_edges & affected_edge_ids) or (leaf_stds & staled_std_ids):
+                    conn.execute(
+                        "UPDATE generated_rules SET status = 'stale', updated_at = ? WHERE id = ?",
+                        (now, rule["id"]),
+                    )
+                    staled_rules += 1
+
+        return {"staled_standards": staled_standards, "staled_rules": staled_rules}
+
     # ── 起草（幂等，edge_id 唯一）──────────────────────────────────────
 
     def generate_from_edges(self, doc_id: str | None = None) -> dict[str, int]:
-        """为已审依据边起草/刷新标准。边语义变化 → 已批标准置 stale；人工锁定且原文未变则保留。"""
+        """为已审依据边起草/刷新标准。边语义或权威编码变化 → 已批标准置 stale；人工锁定且原文/编码未变则保留。"""
         edges = self._load_edges(doc_id)
         result = {"edges": len(edges), "created": 0, "staled": 0, "skipped": 0}
         now = _utc_now()
@@ -160,14 +247,19 @@ class BasisStandardService:
                 content = _judgment_hash(judgment, quote)
                 src_hash = _source_hash(quote, e.get("direction") or "")
                 existing = conn.execute(
-                    "SELECT id, status, content_hash, source_hash, human_locked, reference_range "
+                    "SELECT id, status, disease_code, disease_name, item_code, "
+                    "content_hash, source_hash, human_locked, reference_range "
                     "FROM basis_standards WHERE edge_id = ?",
                     (e["edge_id"],),
                 ).fetchone()
                 if existing:
                     old_src = existing["source_hash"] or ""
                     old_ref = existing["reference_range"] or ""
-                    if existing["human_locked"] and (not old_src or old_src == src_hash):
+                    code_drifted = (
+                        str(existing["disease_code"] or "") != str(e["disease_code"] or "")
+                        or str(existing["item_code"] or "") != str(e["lab_code"] or "")
+                    )
+                    if existing["human_locked"] and not code_drifted and (not old_src or old_src == src_hash):
                         if not old_src or (not old_ref and ref_range):
                             conn.execute(
                                 "UPDATE basis_standards SET source_hash = ?, reference_range = ? WHERE id = ?",
@@ -175,7 +267,7 @@ class BasisStandardService:
                             )
                         result["skipped"] += 1
                         continue
-                    if existing["content_hash"] == content and existing["status"] in ("pending", "active"):
+                    if not code_drifted and existing["content_hash"] == content and existing["status"] in ("pending", "active"):
                         if not old_src or (not old_ref and ref_range):
                             conn.execute(
                                 "UPDATE basis_standards SET source_hash = ?, reference_range = ? WHERE id = ?",
@@ -183,19 +275,28 @@ class BasisStandardService:
                             )
                         result["skipped"] += 1
                         continue
+                    next_status = "pending" if existing["status"] == "pending" else "stale"
                     conn.execute(
-                        "UPDATE basis_standards SET judgment_json = ?, reference_range = ?, evidence_text = ?, "
-                        "source_name = ?, status = 'stale', content_hash = ?, source_hash = ?, "
-                        "human_locked = 0, updated_at = ? WHERE edge_id = ?",
+                        "UPDATE basis_standards SET disease_code = ?, disease_name = ?, "
+                        "item_code = ?, item_name = ?, judgment_json = ?, reference_range = ?, "
+                        "evidence_text = ?, source_name = ?, status = ?, content_hash = ?, "
+                        "source_hash = ?, human_locked = 0, updated_at = ? WHERE edge_id = ?",
                         (
+                            e["disease_code"],
+                            e["disease_name"],
+                            e["lab_code"],
+                            e["lab_name"],
                             json.dumps(judgment, ensure_ascii=False),
                             ref_range or old_ref,
                             quote,
                             e.get("source_name") or "",
+                            next_status,
                             content, src_hash, now, e["edge_id"],
                         ),
                     )
-                    self._cascade_to_rules(conn, existing["id"], judgment, mark_stale=True)
+                    self._cascade_to_rules(
+                        conn, existing["id"], judgment, mark_stale=True, new_item_code=e["lab_code"]
+                    )
                     result["staled"] += 1
                     continue
                 conn.execute(
@@ -219,11 +320,13 @@ class BasisStandardService:
         return result
 
     def _load_edges(self, doc_id: str | None = None) -> list[dict[str, Any]]:
-        """已审（active）依据边，含端点码与属性。与草稿生成同口径。"""
+        """已审（active）依据边，含端点权威标准码（dict_term_code 优先）与属性。"""
         sql = (
             "SELECT r.id AS edge_id, r.doc_id, r.relation_type, r.properties_json, "
-            "       s.name AS disease_name, s.code AS disease_code, s.properties_json AS sprops, "
-            "       e.name AS lab_name, e.code AS lab_code, e.properties_json AS eprops "
+            "       s.name AS disease_name, s.code AS disease_code, s.dict_term_code AS disease_dict_code, "
+            "       s.properties_json AS sprops, "
+            "       e.name AS lab_name, e.code AS lab_code, e.dict_term_code AS lab_dict_code, "
+            "       e.properties_json AS eprops "
             "FROM kg_relationships r "
             "JOIN kg_nodes s ON s.id = r.start_node_id "
             "JOIN kg_nodes e ON e.id = r.end_node_id "
@@ -231,11 +334,20 @@ class BasisStandardService:
             "AND r.relation_type IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS')"
         )
         params: list[Any] = []
-        if doc_id:
-            sql += " AND r.doc_id = ?"
-            params.append(doc_id)
         rows: list[dict[str, Any]] = []
         with self.db.connect() as conn:
+            if doc_id:
+                has_rel_sources = bool(
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kg_rel_sources'"
+                    ).fetchone()
+                )
+                if has_rel_sources:
+                    sql += " AND (r.doc_id = ? OR EXISTS (SELECT 1 FROM kg_rel_sources s WHERE s.rel_id = r.id AND s.doc_id = ?))"
+                    params.extend([doc_id, doc_id])
+                else:
+                    sql += " AND r.doc_id = ?"
+                    params.append(doc_id)
             for r in conn.execute(sql, params).fetchall():
                 rel = dict(r)
                 props = json.loads(rel.get("properties_json") or "{}")
@@ -244,11 +356,19 @@ class BasisStandardService:
                 ).strip().upper()
                 sprops = json.loads(rel.get("sprops") or "{}")
                 eprops = json.loads(rel.get("eprops") or "{}")
+                # 权威标准码优先级：dict_term_code（字典链接锚定产物）> node.code > props.code > props.icd10
                 disease_code = str(
-                    rel.get("disease_code") or sprops.get("code") or sprops.get("icd10") or ""
+                    rel.get("disease_dict_code")
+                    or rel.get("disease_code")
+                    or sprops.get("code")
+                    or sprops.get("icd10")
+                    or ""
                 ).strip()
                 lab_code = str(
-                    rel.get("lab_code") or eprops.get("code") or ""
+                    rel.get("lab_dict_code")
+                    or rel.get("lab_code")
+                    or eprops.get("code")
+                    or ""
                 ).strip() or re.sub(r"\s+", "", str(rel.get("lab_name") or "")).lower()
                 if not direction or not disease_code or not lab_code:
                     continue

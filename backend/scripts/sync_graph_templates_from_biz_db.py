@@ -157,20 +157,44 @@ def build(classes, attrs, rels) -> tuple[list[tuple[str, str, dict]], dict[str, 
     return built, dropped
 
 def preserve_relation_properties(payload: dict, prior_payload: str | None) -> None:
+    """保留本地抽取增强元数据：关系属性（rel_properties）、提示词覆盖（prompt_config）、
+    手工归属分组（management_group）与属性必填标记（required），避免重跑同步把本地配置冲掉。"""
     try:
         old = json.loads(prior_payload) if prior_payload else {}
     except (json.JSONDecodeError, TypeError):
         old = {}
+    if not isinstance(old, dict):
+        old = {}
     prior_fields = {
         relation_template_key(relation): relation["rel_properties"]
         for relation in (old.get("relation_templates") or old.get("relationTemplates") or [])
-        if "rel_properties" in relation
+        if isinstance(relation, dict) and "rel_properties" in relation
     }
     for relation in payload["relation_templates"]:
         key = relation_template_key(relation)
         if key in prior_fields:
             relation["rel_properties"] = prior_fields[key]
         add_default_relation_properties(relation)
+
+    if isinstance(old.get("prompt_config"), dict) and old["prompt_config"]:
+        payload["prompt_config"] = old["prompt_config"]
+    if isinstance(old.get("management_group"), str) and old["management_group"].strip():
+        payload["management_group"] = old["management_group"].strip()
+
+    old_classes = old.get("node_classes") or old.get("nodeClasses") or []
+    old_required: dict[str, bool] = {}
+    if old_classes and isinstance(old_classes[0], dict):
+        for prop in old_classes[0].get("properties") or []:
+            if isinstance(prop, dict) and "required" in prop:
+                pcode = str(prop.get("code") or prop.get("id") or "").strip()
+                if pcode:
+                    old_required[pcode] = bool(prop["required"])
+    new_classes = payload.get("node_classes") or []
+    if old_required and new_classes and isinstance(new_classes[0], dict):
+        for prop in new_classes[0].get("properties") or []:
+            pcode = str(prop.get("code") or prop.get("id") or "").strip()
+            if pcode in old_required:
+                prop["required"] = old_required[pcode]
 
 
 def relation_wipe_guard(
@@ -281,6 +305,8 @@ def main() -> None:
     with db.connect() as conn:
         if args.replace:
             doomed = [t for t in existing if t not in guarded]
+            rebuilt_ids = {tpl_id for tpl_id, _, _ in built}
+            removed_permanently = [t for t in doomed if t not in rebuilt_ids]
             for tpl_id in doomed:
                 conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (tpl_id,))
                 conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (tpl_id,))
@@ -290,6 +316,17 @@ def main() -> None:
                     f"DELETE FROM knowledge_templates WHERE template_type = 'graph' AND id IN ({ph})",
                     doomed,
                 )
+            if removed_permanently:
+                has_groups = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_template_groups'"
+                ).fetchone()
+                if has_groups:
+                    ph_rm = ",".join("?" * len(removed_permanently))
+                    conn.execute(
+                        f"UPDATE graph_template_groups SET default_template_id = NULL "
+                        f"WHERE default_template_id IN ({ph_rm})",
+                        removed_permanently,
+                    )
 
         for tpl_id, name, payload in built:
             if tpl_id in guarded:

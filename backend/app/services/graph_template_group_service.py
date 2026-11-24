@@ -76,6 +76,19 @@ class GraphTemplateGroupService:
                 "UPDATE graph_template_groups SET categories_json = '[\"tcm\"]', dict_sources_json = '[\"TCM_KNOWLEDGE\"]' "
                 "WHERE id = 'tcm' AND categories_json = '[]'",
             )
+            # 若存在内置中药处方图谱模板且中医包未配置默认入口，幂等补齐默认入口
+            has_tpl_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_templates'"
+            ).fetchone()
+            if has_tpl_table:
+                has_tcm_tpl = conn.execute(
+                    "SELECT 1 FROM knowledge_templates WHERE id = 'tpl_biz_TcmPrescription' AND template_type = 'graph'"
+                ).fetchone()
+                if has_tcm_tpl:
+                    conn.execute(
+                        "UPDATE graph_template_groups SET default_template_id = 'tpl_biz_TcmPrescription' "
+                        "WHERE id = 'tcm' AND (default_template_id IS NULL OR default_template_id = '')"
+                    )
 
     @staticmethod
     def _name(name):
@@ -99,6 +112,7 @@ class GraphTemplateGroupService:
             'dict_sources': _loads(row['dict_sources_json'], []),
             'default_template_id': row['default_template_id'] or '',
             'description': row['description'] or '',
+            'is_builtin': row['id'] in ('disease', 'tcm', 'shared'),
         }
 
     def list_groups(self):
@@ -175,28 +189,39 @@ class GraphTemplateGroupService:
             raise ValueError(f'default_template_id 指向的图谱模板不存在：{default_template}')
 
     def update_group(self, group_id, name: str | None = None, config: dict | None = None):
-        """改名和/或更新包配置。未传的字段保持原值。"""
-        if group_id in ('disease', 'tcm'):
-            # 内置包的字典域是抽取白名单的权威口径，清空会让包退化为
-            # 空壳（选包抽取 = 无码域），直接拒绝；改名/换默认模板不受限。
-            if config is not None and not (
-                [c for c in config.get('categories') or [] if str(c).strip()]
-                or [s for s in config.get('dict_sources') or [] if str(s).strip()]
-            ):
-                raise ValueError('内置包必须绑定字典域，不能清空')
+        """改名和/或局部更新包配置。未传入的字段保持数据库原值，不再误清空。"""
+        existing = self.get_group(group_id)  # KeyError('分类不存在') if missing
         sets, params = [], []
         if name is not None:
             sets.append('name = ?')
             params.append(self._name(name))
         if config is not None:
-            categories, sources, default_template, description = self._pack_config(config)
+            merged_cfg = {
+                'categories': config['categories'] if 'categories' in config else existing['categories'],
+                'dict_sources': config['dict_sources'] if 'dict_sources' in config else existing['dict_sources'],
+                'default_template_id': (
+                    config['default_template_id']
+                    if 'default_template_id' in config
+                    else existing['default_template_id']
+                ),
+                'description': config['description'] if 'description' in config else existing['description'],
+            }
+            if group_id in ('disease', 'tcm'):
+                # 内置包的字典域是抽取白名单的权威口径，清空会让包退化为
+                # 空壳（选包抽取 = 无码域），直接拒绝；改名/换默认模板不受限。
+                if not (
+                    [c for c in merged_cfg.get('categories') or [] if str(c).strip()]
+                    or [s for s in merged_cfg.get('dict_sources') or [] if str(s).strip()]
+                ):
+                    raise ValueError('内置包必须绑定字典域，不能清空')
+            categories, sources, default_template, description = self._pack_config(merged_cfg)
             self._check_default_template(default_template)
             sets.extend(['categories_json = ?', 'dict_sources_json = ?',
                          'default_template_id = ?', 'description = ?'])
             params.extend([json.dumps(categories), json.dumps(sources),
                            default_template or None, description])
         if not sets:
-            return self.get_group(group_id)
+            return existing
         params.append(group_id)
         try:
             with self.db.connect() as conn:

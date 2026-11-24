@@ -1,0 +1,1132 @@
+"""Global canonical KG consolidation & reversible per-document source snapshots.
+
+Design:
+- Single-document extraction still runs cleanly per document (isolated LLM
+  context, cacheable, accurate provenance).
+- `kg_nodes` and `kg_relationships` store ONE canonical row per logical entity
+  / edge:
+    - Node identity: (lower(label), dict_term_code) when coded, else
+      (lower(label), normalized_name) without ever merging two distinct non-empty
+      dictionary codes.
+    - Edge identity: (start_node_id, relation_type, end_node_id).
+- `kg_node_sources` and `kg_rel_sources` store each document's raw extraction
+  snapshot. Any per-document mutation (new extract, re-extract, detached purge,
+  document deletion) updates ONLY that document's source rows and deterministically
+  reduces the affected canonical rows. Deleting one document never deletes a
+  canonical node still backed by other documents, and never invalidates its
+  CDSS business record prematurely.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections import defaultdict
+from typing import Any
+
+from app.db.database import Database, utc_now
+
+logger = logging.getLogger("zoe-cdss")
+
+_YEAR_RE = re.compile(r"(?<!\d)(199\d|20[0-3]\d)(?!\d)")
+_SPLIT_ITEMS_RE = re.compile(r"[；;、,，\n]+")
+_NORM_SPACE_RE = re.compile(r"\s+")
+
+# Properties whose values across documents should be union-merged rather than
+# treated as scalar conflicts.
+_UNION_PROP_KEYS = frozenset({
+    "aliasSynonym",
+    "aliases",
+    "commonSymptoms",
+    "highRiskFactor",
+    "contraindicatedPhysiology",
+    "indication",
+    "indication2",
+})
+
+
+def normalize_entity_name(name: str | None) -> str:
+    return _NORM_SPACE_RE.sub("", str(name or "").strip()).casefold()
+
+
+def infer_doc_year(title: str | None = "", filename: str | None = "") -> int:
+    """Extract the newest publication year (1990..2039) from title/filename."""
+    years: list[int] = []
+    for text in (title or "", filename or ""):
+        for match in _YEAR_RE.findall(str(text)):
+            try:
+                years.append(int(match))
+            except ValueError:
+                continue
+    return max(years) if years else 0
+
+
+def _json_loads(raw: Any, default: Any) -> Any:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        parsed = json.loads(raw)
+        return parsed if parsed is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def load_doc_meta_map(conn: Any) -> dict[str, dict[str, Any]]:
+    """Return {doc_id: {title, filename, year}} for all known documents."""
+    meta: dict[str, dict[str, Any]] = {}
+    try:
+        rows = conn.execute("SELECT id, title, filename FROM documents").fetchall()
+    except Exception:
+        return meta
+    for row in rows:
+        did = str(row["id"])
+        title = str(row["title"] or "").strip()
+        filename = str(row["filename"] or "").strip()
+        display = title or filename.rsplit(".", 1)[0] or did
+        meta[did] = {
+            "doc_id": did,
+            "title": display,
+            "filename": filename,
+            "year": infer_doc_year(title, filename),
+        }
+    return meta
+
+
+def ensure_source_tables_exist(conn: Any) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kg_node_sources'"
+    ).fetchone()
+    return row is not None
+
+
+def _is_published(conn: Any, entity_type: str, entity_id: str) -> bool:
+    try:
+        from app.services.publish_service import PublishService
+
+        return bool(PublishService.published_entity_ids(conn, entity_type, [entity_id]))
+    except Exception:
+        return False
+
+
+def find_canonical_node(
+    conn: Any,
+    label: str,
+    name: str,
+    dict_term_code: str = "",
+    doc_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Locate the unique canonical kg_nodes row for (label, code/name).
+
+    Priority:
+    1. Exact (lower(label), dict_term_code) among active/pending unmerged nodes.
+    2. Normalized (lower(label), norm(name)) among active/pending unmerged nodes,
+       refusing to merge two nodes that carry DIFFERENT non-empty dict_term_codes.
+    3. Legacy same-doc exact match (e.g. a rejected row being re-extracted).
+    """
+    lbl_low = str(label or "").strip().lower()
+    code_clean = str(dict_term_code or "").strip()
+    norm_name = normalize_entity_name(name)
+
+    if code_clean:
+        row = conn.execute(
+            "SELECT * FROM kg_nodes "
+            "WHERE lower(label) = ? AND trim(dict_term_code) = ? "
+            "  AND status IN ('active', 'pending') AND COALESCE(merged_into, '') = '' "
+            "ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, source_count DESC, created_at ASC "
+            "LIMIT 1",
+            (lbl_low, code_clean),
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+
+    if norm_name:
+        candidates = conn.execute(
+            "SELECT * FROM kg_nodes "
+            "WHERE lower(label) = ? AND status IN ('active', 'pending') "
+            "  AND COALESCE(merged_into, '') = '' "
+            "ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, source_count DESC, created_at ASC",
+            (lbl_low,),
+        ).fetchall()
+        for cand in candidates:
+            if normalize_entity_name(cand["name"]) != norm_name:
+                continue
+            cand_code = str(cand["dict_term_code"] or "").strip()
+            if code_clean and cand_code and cand_code != code_clean:
+                continue
+            return dict(cand)
+
+    if doc_id:
+        row = conn.execute(
+            "SELECT * FROM kg_nodes WHERE doc_id = ? AND lower(label) = ? AND name = ? LIMIT 1",
+            (doc_id, lbl_low, name),
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+    return None
+
+
+def find_canonical_rel(
+    conn: Any,
+    start_node_id: str,
+    relation_type: str,
+    end_node_id: str,
+) -> dict[str, Any] | None:
+    """Locate the unique canonical kg_relationships row for (start, type, end)."""
+    if not start_node_id or not end_node_id or not relation_type:
+        return None
+    row = conn.execute(
+        "SELECT * FROM kg_relationships "
+        "WHERE start_node_id = ? AND relation_type = ? AND end_node_id = ? "
+        "ORDER BY CASE WHEN status = 'active' THEN 0 WHEN status = 'pending' THEN 1 ELSE 2 END, "
+        "         source_count DESC, created_at ASC "
+        "LIMIT 1",
+        (start_node_id, relation_type, end_node_id),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def upsert_node_source(
+    conn: Any,
+    *,
+    node_id: str,
+    doc_id: str,
+    name: str,
+    label: str,
+    code: str = "",
+    dict_code: str = "",
+    dict_name: str = "",
+    dict_term_code: str = "",
+    properties: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | str | None = None,
+    status: str = "active",
+    quality_score: float = 1.0,
+    quality_flags: list[str] | str | None = None,
+    score_detail: dict[str, Any] | str | None = None,
+    confidence: float = 0.0,
+    source_section: str = "",
+    doc_year: int = 0,
+    now: str | None = None,
+) -> None:
+    now = now or utc_now()
+    props_json = _json_dumps(properties or {}) if not isinstance(properties, str) else properties
+    ev_json = (
+        evidence
+        if isinstance(evidence, str)
+        else (_json_dumps(evidence) if evidence else "")
+    )
+    flags_json = (
+        quality_flags
+        if isinstance(quality_flags, str)
+        else _json_dumps(quality_flags or [])
+    )
+    detail_json = (
+        score_detail
+        if isinstance(score_detail, str)
+        else _json_dumps(score_detail or {})
+    )
+    conn.execute(
+        """
+        INSERT INTO kg_node_sources(
+            node_id, doc_id, name, label, code, dict_code, dict_name, dict_term_code,
+            properties_json, evidence_json, status, quality_score, quality_flags,
+            score_detail_json, confidence, source_section, doc_year, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(node_id, doc_id) DO UPDATE SET
+            name = excluded.name,
+            label = excluded.label,
+            code = excluded.code,
+            dict_code = excluded.dict_code,
+            dict_name = excluded.dict_name,
+            dict_term_code = excluded.dict_term_code,
+            properties_json = excluded.properties_json,
+            evidence_json = excluded.evidence_json,
+            status = excluded.status,
+            quality_score = excluded.quality_score,
+            quality_flags = excluded.quality_flags,
+            score_detail_json = excluded.score_detail_json,
+            confidence = excluded.confidence,
+            source_section = excluded.source_section,
+            doc_year = excluded.doc_year,
+            updated_at = excluded.updated_at
+        """,
+        (
+            node_id, doc_id, str(name or ""), str(label or ""), str(code or ""),
+            str(dict_code or ""), str(dict_name or ""), str(dict_term_code or ""),
+            props_json, ev_json, str(status or "active"), float(quality_score or 0.0),
+            flags_json, detail_json, float(confidence or 0.0), str(source_section or ""),
+            int(doc_year or 0), now,
+        ),
+    )
+
+
+def upsert_rel_source(
+    conn: Any,
+    *,
+    rel_id: str,
+    doc_id: str,
+    relation_name: str = "",
+    properties: dict[str, Any] | str | None = None,
+    evidence: dict[str, Any] | str | None = None,
+    status: str = "active",
+    quality_score: float = 1.0,
+    quality_flags: list[str] | str | None = None,
+    confidence: float = 0.0,
+    source_section: str = "",
+    doc_year: int = 0,
+    now: str | None = None,
+) -> None:
+    now = now or utc_now()
+    props_json = _json_dumps(properties or {}) if not isinstance(properties, str) else properties
+    ev_json = (
+        evidence
+        if isinstance(evidence, str)
+        else (_json_dumps(evidence) if evidence else "")
+    )
+    flags_json = (
+        quality_flags
+        if isinstance(quality_flags, str)
+        else _json_dumps(quality_flags or [])
+    )
+    conn.execute(
+        """
+        INSERT INTO kg_rel_sources(
+            rel_id, doc_id, relation_name, properties_json, evidence_json,
+            status, quality_score, quality_flags, confidence, source_section,
+            doc_year, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(rel_id, doc_id) DO UPDATE SET
+            relation_name = excluded.relation_name,
+            properties_json = excluded.properties_json,
+            evidence_json = excluded.evidence_json,
+            status = excluded.status,
+            quality_score = excluded.quality_score,
+            quality_flags = excluded.quality_flags,
+            confidence = excluded.confidence,
+            source_section = excluded.source_section,
+            doc_year = excluded.doc_year,
+            updated_at = excluded.updated_at
+        """,
+        (
+            rel_id, doc_id, str(relation_name or ""), props_json, ev_json,
+            str(status or "active"), float(quality_score or 0.0), flags_json,
+            float(confidence or 0.0), str(source_section or ""), int(doc_year or 0), now,
+        ),
+    )
+
+
+def _merge_union_value(values: list[Any]) -> Any:
+    """Merge collection-like property values (list or delimited string) preserving order."""
+    is_list = any(isinstance(v, list) for v in values)
+    seen: dict[str, str] = {}
+    for raw in values:
+        if isinstance(raw, list):
+            parts = [str(item).strip() for item in raw if str(item or "").strip()]
+        else:
+            parts = [p.strip() for p in _SPLIT_ITEMS_RE.split(str(raw or "")) if p.strip()]
+        for part in parts:
+            key = normalize_entity_name(part)
+            if key and key not in seen:
+                seen[key] = part
+    ordered = list(seen.values())
+    if is_list:
+        return ordered
+    return "；".join(ordered)
+
+
+def _norm_compare(value: Any) -> str:
+    return re.sub(r"[\s,，;；。\.]+", "", str(value or "").strip()).casefold()
+
+
+def _source_rank(src: dict[str, Any], doc_meta: dict[str, dict[str, Any]]) -> tuple:
+    did = str(src.get("doc_id") or "")
+    year = int(src.get("doc_year") or 0) or int((doc_meta.get(did) or {}).get("year") or 0)
+    is_active = 1 if src.get("status") == "active" else 0
+    has_code = 1 if str(src.get("dict_term_code") or "").strip() else 0
+    score = float(src.get("quality_score") or 0.0)
+    updated = str(src.get("updated_at") or "")
+    return (is_active, year, has_code, score, updated)
+
+
+def reduce_node(
+    conn: Any,
+    node_id: str,
+    doc_meta: dict[str, dict[str, Any]] | None = None,
+    now: str | None = None,
+    allow_delete: bool = False,
+    clear_ai_review: bool = False,
+) -> str:
+    """Recompute canonical kg_nodes row from its kg_node_sources snapshots.
+
+    Returns one of: 'updated', 'deleted', 'missing'.
+    """
+    node_row = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (node_id,)).fetchone()
+    if node_row is None:
+        return "missing"
+    node = dict(node_row)
+    now = now or utc_now()
+    if doc_meta is None:
+        doc_meta = load_doc_meta_map(conn)
+
+    raw_sources = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM kg_node_sources WHERE node_id = ? AND status IN ('active', 'pending')",
+            (node_id,),
+        ).fetchall()
+    ]
+
+    if not raw_sources:
+        if allow_delete:
+            conn.execute("DELETE FROM kg_node_sources WHERE node_id = ?", (node_id,))
+            conn.execute("DELETE FROM kg_nodes WHERE id = ?", (node_id,))
+            return "deleted"
+        conn.execute(
+            "UPDATE kg_nodes SET status = 'rejected', source_doc_ids_json = '[]', "
+            "source_count = 0, conflicts_json = '{}', updated_at = ? WHERE id = ?",
+            (now, node_id),
+        )
+        return "updated"
+
+    sources = sorted(raw_sources, key=lambda s: _source_rank(s, doc_meta), reverse=True)
+    primary = sources[0]
+
+    source_doc_ids: list[str] = []
+    for s in sources:
+        did = str(s.get("doc_id") or "").strip()
+        if did and did not in source_doc_ids:
+            source_doc_ids.append(did)
+    source_count = len(source_doc_ids)
+
+    # Merge properties & collect scalar conflicts across documents.
+    merged_props: dict[str, Any] = {}
+    prop_owner: dict[str, str] = {}  # prop_key -> winning doc_id
+    scalar_values: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    union_values: dict[str, list[Any]] = defaultdict(list)
+
+    parsed_props_by_doc: dict[str, dict[str, Any]] = {}
+    parsed_ev_by_doc: dict[str, dict[str, Any]] = {}
+    for s in sources:
+        did = str(s.get("doc_id") or "")
+        props = _json_loads(s.get("properties_json"), {})
+        if not isinstance(props, dict):
+            props = {}
+        parsed_props_by_doc[did] = props
+        ev = _json_loads(s.get("evidence_json"), {})
+        parsed_ev_by_doc[did] = ev if isinstance(ev, dict) else {}
+
+        meta = doc_meta.get(did) or {}
+        year = int(s.get("doc_year") or 0) or int(meta.get("year") or 0)
+        doc_title = meta.get("title") or did
+
+        for key, value in props.items():
+            if value is None:
+                continue
+            if isinstance(value, list):
+                if not [x for x in value if str(x or "").strip()]:
+                    continue
+                union_values[key].append(value)
+                prop_owner.setdefault(key, did)
+                continue
+            text_val = str(value).strip()
+            if not text_val:
+                continue
+            if key in _UNION_PROP_KEYS:
+                union_values[key].append(text_val)
+                prop_owner.setdefault(key, did)
+            else:
+                if key not in merged_props:
+                    merged_props[key] = text_val
+                    prop_owner[key] = did
+                scalar_values[key].append({
+                    "doc_id": did,
+                    "doc_title": doc_title,
+                    "doc_year": year,
+                    "value": text_val,
+                })
+
+    for key, vals in union_values.items():
+        merged_props[key] = _merge_union_value(vals)
+
+    conflicts: dict[str, list[dict[str, Any]]] = {}
+    for key, entries in scalar_values.items():
+        distinct: dict[str, dict[str, Any]] = {}
+        for entry in entries:
+            norm = _norm_compare(entry["value"])
+            if norm and norm not in distinct:
+                distinct[norm] = entry
+        if len(distinct) >= 2:
+            conflicts[key] = list(distinct.values())
+
+    # Merge evidence: primary mention + per-property best span + multi-doc summary.
+    merged_ev: dict[str, Any] = {}
+    doc_mentions: list[dict[str, Any]] = []
+    merged_aliases: set[str] = set()
+    primary_mention: dict[str, Any] | None = None
+    for s in sources:
+        did = str(s.get("doc_id") or "")
+        ev = parsed_ev_by_doc.get(did) or {}
+        for a in ev.get("aliases") or []:
+            if str(a or "").strip():
+                merged_aliases.add(str(a).strip())
+        if str(s.get("name") or "").strip() and s.get("name") != primary.get("name"):
+            merged_aliases.add(str(s["name"]).strip())
+        mention = ev.get("mention")
+        if isinstance(mention, dict) and str(mention.get("quote") or "").strip():
+            entry = dict(mention)
+            entry["doc_id"] = did
+            entry["doc_title"] = (doc_meta.get(did) or {}).get("title") or did
+            doc_mentions.append(entry)
+            if primary_mention is None:
+                primary_mention = dict(entry)
+    if primary_mention is not None:
+        merged_ev["mention"] = primary_mention
+    if doc_mentions:
+        merged_ev["doc_mentions"] = doc_mentions
+    if merged_aliases:
+        merged_ev["aliases"] = sorted(merged_aliases)
+
+    merged_prop_spans: dict[str, Any] = {}
+    for prop_key in merged_props:
+        owner_did = prop_owner.get(prop_key)
+        chosen: dict[str, Any] | None = None
+        if owner_did:
+            owner_spans = (parsed_ev_by_doc.get(owner_did) or {}).get("properties")
+            if isinstance(owner_spans, dict) and isinstance(owner_spans.get(prop_key), dict):
+                chosen = dict(owner_spans[prop_key])
+                chosen.setdefault("doc_id", owner_did)
+        if chosen is None:
+            for s in sources:
+                did = str(s.get("doc_id") or "")
+                spans = (parsed_ev_by_doc.get(did) or {}).get("properties")
+                if isinstance(spans, dict) and isinstance(spans.get(prop_key), dict):
+                    chosen = dict(spans[prop_key])
+                    chosen.setdefault("doc_id", did)
+                    break
+        if chosen is not None:
+            merged_prop_spans[prop_key] = chosen
+    if merged_prop_spans:
+        merged_ev["properties"] = merged_prop_spans
+
+    # Pick authoritative dictionary code & display name.
+    dict_code = ""
+    dict_name = ""
+    dict_term_code = ""
+    code = ""
+    for s in sources:
+        if not dict_term_code and str(s.get("dict_term_code") or "").strip():
+            dict_term_code = str(s["dict_term_code"]).strip()
+            dict_code = str(s.get("dict_code") or "").strip()
+            dict_name = str(s.get("dict_name") or "").strip()
+        if not code and str(s.get("code") or "").strip():
+            code = str(s["code"]).strip()
+
+    best_score_src = max(sources, key=lambda s: (float(s.get("quality_score") or 0.0), _source_rank(s, doc_meta)))
+    quality_score = float(best_score_src.get("quality_score") or 0.0)
+    quality_flags = _json_loads(best_score_src.get("quality_flags"), [])
+    score_detail = _json_loads(best_score_src.get("score_detail_json"), {})
+    if not isinstance(quality_flags, list):
+        quality_flags = []
+    if conflicts and "multi_doc_conflict" not in quality_flags:
+        quality_flags = [*quality_flags, "multi_doc_conflict"]
+    confidence = max(float(s.get("confidence") or 0.0) for s in sources)
+    new_status = "active" if any(s.get("status") == "active" for s in sources) else "pending"
+
+    # Protect human-reviewed or already-published nodes from automated overwrite
+    # of curated attributes, while still keeping provenance & conflicts fresh.
+    locked = (
+        str(node.get("reviewed_by") or "").strip().lower() == "human"
+        or _is_published(conn, "kg_node", node_id)
+    )
+    if locked:
+        existing_props = _json_loads(node.get("properties_json"), {}) or {}
+        if isinstance(existing_props, dict):
+            # Only backfill blank properties; never clobber curated values.
+            for k, v in merged_props.items():
+                if str(v or "").strip() and not str(existing_props.get(k) or "").strip():
+                    existing_props[k] = v
+            merged_props = existing_props
+        conn.execute(
+            "UPDATE kg_nodes SET doc_id = ?, source_doc_ids_json = ?, source_count = ?, "
+            "conflicts_json = ?, properties_json = ?, evidence_json = ?, updated_at = ? "
+            "WHERE id = ?",
+            (
+                primary["doc_id"],
+                _json_dumps(source_doc_ids),
+                source_count,
+                _json_dumps(conflicts),
+                _json_dumps(merged_props),
+                _json_dumps(merged_ev) if merged_ev else "",
+                now,
+                node_id,
+            ),
+        )
+        return "updated"
+
+    ai_reset = (
+        ", ai_verdict = NULL, ai_reason = NULL, ai_confidence = NULL, "
+        "ai_reviewed_at = NULL, reviewed_by = NULL"
+        if clear_ai_review
+        else ""
+    )
+    conn.execute(
+        f"UPDATE kg_nodes SET doc_id = ?, name = ?, code = ?, dict_code = ?, dict_name = ?, "
+        f"dict_term_code = ?, properties_json = ?, evidence_json = ?, status = ?, "
+        f"quality_score = ?, quality_flags = ?, score_detail_json = ?, confidence = ?, "
+        f"source_section = ?, source_doc_ids_json = ?, source_count = ?, conflicts_json = ?, "
+        f"updated_at = ?{ai_reset} WHERE id = ?",
+        (
+            primary["doc_id"],
+            str(primary.get("name") or node.get("name") or ""),
+            code or str(node.get("code") or ""),
+            dict_code or str(node.get("dict_code") or ""),
+            dict_name or str(node.get("dict_name") or ""),
+            dict_term_code or str(node.get("dict_term_code") or ""),
+            _json_dumps(merged_props),
+            _json_dumps(merged_ev) if merged_ev else "",
+            new_status,
+            quality_score,
+            _json_dumps(quality_flags),
+            _json_dumps(score_detail if isinstance(score_detail, dict) else {}),
+            confidence,
+            str(primary.get("source_section") or ""),
+            _json_dumps(source_doc_ids),
+            source_count,
+            _json_dumps(conflicts),
+            now,
+            node_id,
+        ),
+    )
+    return "updated"
+
+
+def reduce_rel(
+    conn: Any,
+    rel_id: str,
+    doc_meta: dict[str, dict[str, Any]] | None = None,
+    now: str | None = None,
+    allow_delete: bool = False,
+    clear_ai_review: bool = False,
+) -> str:
+    """Recompute canonical kg_relationships row from its kg_rel_sources snapshots."""
+    rel_row = conn.execute("SELECT * FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone()
+    if rel_row is None:
+        return "missing"
+    rel = dict(rel_row)
+    now = now or utc_now()
+    if doc_meta is None:
+        doc_meta = load_doc_meta_map(conn)
+
+    raw_sources = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM kg_rel_sources WHERE rel_id = ? AND status IN ('active', 'pending')",
+            (rel_id,),
+        ).fetchall()
+    ]
+
+    if not raw_sources:
+        if allow_delete:
+            conn.execute("DELETE FROM kg_rel_sources WHERE rel_id = ?", (rel_id,))
+            conn.execute("DELETE FROM kg_relationships WHERE id = ?", (rel_id,))
+            return "deleted"
+        conn.execute(
+            "UPDATE kg_relationships SET status = 'rejected', source_doc_ids_json = '[]', "
+            "source_count = 0, updated_at = ? WHERE id = ?",
+            (now, rel_id),
+        )
+        return "updated"
+
+    sources = sorted(raw_sources, key=lambda s: _source_rank(s, doc_meta), reverse=True)
+    primary = sources[0]
+
+    source_doc_ids: list[str] = []
+    for s in sources:
+        did = str(s.get("doc_id") or "").strip()
+        if did and did not in source_doc_ids:
+            source_doc_ids.append(did)
+    source_count = len(source_doc_ids)
+
+    merged_props: dict[str, Any] = {}
+    for s in sources:
+        props = _json_loads(s.get("properties_json"), {})
+        if not isinstance(props, dict):
+            continue
+        for k, v in props.items():
+            if str(v or "").strip() and not str(merged_props.get(k) or "").strip():
+                merged_props[k] = v
+
+    primary_ev: dict[str, Any] = {}
+    ev_sources: list[dict[str, Any]] = []
+    for s in sources:
+        did = str(s.get("doc_id") or "")
+        ev = _json_loads(s.get("evidence_json"), {})
+        if isinstance(ev, dict) and str(ev.get("quote") or "").strip():
+            item = {
+                "doc_id": did,
+                "doc_title": (doc_meta.get(did) or {}).get("title") or did,
+                "quote": ev.get("quote") or "",
+                "page_no": ev.get("page_no"),
+                "section_title": ev.get("section_title") or "",
+                "chunk_index": ev.get("chunk_index"),
+            }
+            ev_sources.append(item)
+            if not primary_ev:
+                primary_ev = dict(ev)
+                primary_ev["doc_id"] = did
+    if ev_sources:
+        primary_ev["sources"] = ev_sources
+
+    best_score = max(float(s.get("quality_score") or 0.0) for s in sources)
+    flags = _json_loads(primary.get("quality_flags"), [])
+    if not isinstance(flags, list):
+        flags = []
+    confidence = max(float(s.get("confidence") or 0.0) for s in sources)
+    new_status = "active" if any(s.get("status") == "active" for s in sources) else "pending"
+
+    locked = (
+        str(rel.get("reviewed_by") or "").strip().lower() == "human"
+        or _is_published(conn, "kg_relationship", rel_id)
+    )
+    if locked:
+        conn.execute(
+            "UPDATE kg_relationships SET doc_id = ?, source_doc_ids_json = ?, source_count = ?, "
+            "evidence_json = ?, updated_at = ? WHERE id = ?",
+            (
+                primary["doc_id"],
+                _json_dumps(source_doc_ids),
+                source_count,
+                _json_dumps(primary_ev) if primary_ev else "",
+                now,
+                rel_id,
+            ),
+        )
+        return "updated"
+
+    ai_reset = (
+        ", ai_verdict = NULL, ai_reason = NULL, ai_confidence = NULL, "
+        "ai_reviewed_at = NULL, reviewed_by = NULL"
+        if clear_ai_review
+        else ""
+    )
+    conn.execute(
+        f"UPDATE kg_relationships SET doc_id = ?, relation_name = ?, properties_json = ?, "
+        f"evidence_json = ?, status = ?, quality_score = ?, quality_flags = ?, confidence = ?, "
+        f"source_section = ?, source_doc_ids_json = ?, source_count = ?, updated_at = ?{ai_reset} "
+        f"WHERE id = ?",
+        (
+            primary["doc_id"],
+            str(primary.get("relation_name") or rel.get("relation_name") or ""),
+            _json_dumps(merged_props),
+            _json_dumps(primary_ev) if primary_ev else "",
+            new_status,
+            best_score,
+            _json_dumps(flags),
+            confidence,
+            str(primary.get("source_section") or ""),
+            _json_dumps(source_doc_ids),
+            source_count,
+            now,
+            rel_id,
+        ),
+    )
+    return "updated"
+
+
+def remove_doc_sources_and_reduce(
+    conn: Any,
+    doc_id: str,
+    now: str | None = None,
+) -> dict[str, list[str]]:
+    """Remove `doc_id`'s contribution from canonical KG tables and re-reduce.
+
+    Canonical nodes/edges still backed by other documents survive with their
+    merged attributes/evidence recalculated; only nodes/edges whose source
+    count drops to 0 are physically deleted and returned for business-DB
+    invalidation.
+    """
+    now = now or utc_now()
+    doc_meta = load_doc_meta_map(conn)
+
+    affected_rel_ids = {
+        str(r["rel_id"])
+        for r in conn.execute("SELECT rel_id FROM kg_rel_sources WHERE doc_id = ?", (doc_id,)).fetchall()
+    }
+    legacy_rel_ids = {
+        str(r["id"])
+        for r in conn.execute("SELECT id FROM kg_relationships WHERE doc_id = ?", (doc_id,)).fetchall()
+    }
+    affected_rel_ids |= legacy_rel_ids
+
+    affected_node_ids = {
+        str(r["node_id"])
+        for r in conn.execute("SELECT node_id FROM kg_node_sources WHERE doc_id = ?", (doc_id,)).fetchall()
+    }
+    legacy_node_ids = {
+        str(r["id"])
+        for r in conn.execute("SELECT id FROM kg_nodes WHERE doc_id = ?", (doc_id,)).fetchall()
+    }
+    affected_node_ids |= legacy_node_ids
+
+    conn.execute("DELETE FROM kg_rel_sources WHERE doc_id = ?", (doc_id,))
+    conn.execute("DELETE FROM kg_node_sources WHERE doc_id = ?", (doc_id,))
+
+    deleted_rels: list[str] = []
+    updated_rels: list[str] = []
+    for rel_id in sorted(affected_rel_ids):
+        outcome = reduce_rel(conn, rel_id, doc_meta=doc_meta, now=now, allow_delete=True)
+        if outcome == "deleted":
+            deleted_rels.append(rel_id)
+        elif outcome == "updated":
+            updated_rels.append(rel_id)
+
+    deleted_nodes: list[str] = []
+    updated_nodes: list[str] = []
+    for node_id in sorted(affected_node_ids):
+        outcome = reduce_node(conn, node_id, doc_meta=doc_meta, now=now, allow_delete=True)
+        if outcome == "deleted":
+            deleted_nodes.append(node_id)
+        elif outcome == "updated":
+            updated_nodes.append(node_id)
+
+    # Clean up any dangling relationships whose endpoint was just deleted.
+    if deleted_nodes:
+        ph = ",".join("?" * len(deleted_nodes))
+        extra_rels = [
+            str(r["id"])
+            for r in conn.execute(
+                f"SELECT id FROM kg_relationships WHERE start_node_id IN ({ph}) OR end_node_id IN ({ph})",
+                (*deleted_nodes, *deleted_nodes),
+            ).fetchall()
+        ]
+        if extra_rels:
+            rph = ",".join("?" * len(extra_rels))
+            conn.execute(f"DELETE FROM kg_rel_sources WHERE rel_id IN ({rph})", extra_rels)
+            conn.execute(f"DELETE FROM kg_relationships WHERE id IN ({rph})", extra_rels)
+            for rid in extra_rels:
+                if rid not in deleted_rels:
+                    deleted_rels.append(rid)
+
+    return {
+        "deleted_nodes": deleted_nodes,
+        "updated_nodes": updated_nodes,
+        "deleted_rels": deleted_rels,
+        "updated_rels": updated_rels,
+    }
+
+
+def backfill_sources_if_missing(conn: Any, doc_meta: dict[str, dict[str, Any]] | None = None) -> int:
+    """Idempotently populate kg_node_sources / kg_rel_sources for legacy rows."""
+    if doc_meta is None:
+        doc_meta = load_doc_meta_map(conn)
+    now = utc_now()
+    added = 0
+
+    rows = conn.execute(
+        "SELECT n.* FROM kg_nodes n "
+        "WHERE n.status IN ('active', 'pending') AND COALESCE(n.merged_into, '') = '' "
+        "AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = n.id)"
+    ).fetchall()
+    for r in rows:
+        did = str(r["doc_id"] or "").strip()
+        if not did:
+            continue
+        year = int((doc_meta.get(did) or {}).get("year") or 0)
+        upsert_node_source(
+            conn,
+            node_id=r["id"],
+            doc_id=did,
+            name=r["name"],
+            label=r["label"],
+            code=r["code"] or "",
+            dict_code=r["dict_code"] or "",
+            dict_name=r["dict_name"] or "",
+            dict_term_code=r["dict_term_code"] or "",
+            properties=r["properties_json"] or "{}",
+            evidence=r["evidence_json"] or "",
+            status=r["status"] or "active",
+            quality_score=float(r["quality_score"] or 0.0),
+            quality_flags=r["quality_flags"] or "[]",
+            score_detail=r["score_detail_json"] or "{}",
+            confidence=float(r["confidence"] or 0.0),
+            source_section=r["source_section"] or "",
+            doc_year=year,
+            now=r["updated_at"] or now,
+        )
+        conn.execute(
+            "UPDATE kg_nodes SET source_doc_ids_json = ?, source_count = 1 WHERE id = ? "
+            "AND (source_doc_ids_json = '[]' OR source_doc_ids_json = '')",
+            (_json_dumps([did]), r["id"]),
+        )
+        added += 1
+
+    rel_rows = conn.execute(
+        "SELECT r.* FROM kg_relationships r "
+        "WHERE r.status IN ('active', 'pending') "
+        "AND NOT EXISTS (SELECT 1 FROM kg_rel_sources s WHERE s.rel_id = r.id)"
+    ).fetchall()
+    for r in rel_rows:
+        did = str(r["doc_id"] or "").strip()
+        if not did:
+            continue
+        year = int((doc_meta.get(did) or {}).get("year") or 0)
+        upsert_rel_source(
+            conn,
+            rel_id=r["id"],
+            doc_id=did,
+            relation_name=r["relation_name"] or "",
+            properties=r["properties_json"] or "{}",
+            evidence=r["evidence_json"] or "",
+            status=r["status"] or "active",
+            quality_score=float(r["quality_score"] or 0.0),
+            quality_flags=r["quality_flags"] or "[]",
+            confidence=float(r["confidence"] or 0.0),
+            source_section=r["source_section"] or "",
+            doc_year=year,
+            now=r["updated_at"] or now,
+        )
+        conn.execute(
+            "UPDATE kg_relationships SET source_doc_ids_json = ?, source_count = 1 WHERE id = ? "
+            "AND (source_doc_ids_json = '[]' OR source_doc_ids_json = '')",
+            (_json_dumps([did]), r["id"]),
+        )
+        added += 1
+    return added
+
+
+def consolidate_existing_graph(db: Database) -> dict[str, int]:
+    """One-time idempotent consolidation of cross-doc duplicate KG nodes & edges."""
+    now = utc_now()
+    stats = {
+        "backfilled_sources": 0,
+        "merged_node_groups": 0,
+        "folded_nodes": 0,
+        "folded_rels": 0,
+        "removed_self_loops": 0,
+    }
+    with db.connect() as conn:
+        if not ensure_source_tables_exist(conn):
+            return stats
+        doc_meta = load_doc_meta_map(conn)
+        stats["backfilled_sources"] = backfill_sources_if_missing(conn, doc_meta)
+
+        # Load synced ids so already-synced rows win target selection.
+        synced_nodes: set[str] = set()
+        synced_rels: set[str] = set()
+        try:
+            for row in conn.execute("SELECT local_id, entity_type FROM business_sync_log").fetchall():
+                if row["entity_type"] == "kg_node":
+                    synced_nodes.add(str(row["local_id"]))
+                elif row["entity_type"] == "kg_relationship":
+                    synced_rels.add(str(row["local_id"]))
+        except Exception:
+            pass
+
+        nodes = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM kg_nodes WHERE status IN ('active', 'pending') "
+                "AND COALESCE(merged_into, '') = ''"
+            ).fetchall()
+        ]
+
+        # Group first by (lower(label), dict_term_code), then fold uncoded same-name nodes
+        # into matching coded or uncoded canonical groups without merging distinct codes.
+        by_code: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        uncoded: list[dict[str, Any]] = []
+        for n in nodes:
+            lbl = str(n["label"] or "").strip().lower()
+            code = str(n["dict_term_code"] or "").strip()
+            if code:
+                by_code[(lbl, code)].append(n)
+            else:
+                uncoded.append(n)
+
+        # Map (lbl, norm_name) -> unique coded key if unambiguous
+        coded_name_to_key: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+        for key, group in by_code.items():
+            for n in group:
+                nm = normalize_entity_name(n["name"])
+                if nm and key not in coded_name_to_key[(key[0], nm)]:
+                    coded_name_to_key[(key[0], nm)].append(key)
+
+        by_name: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for n in uncoded:
+            lbl = str(n["label"] or "").strip().lower()
+            nm = normalize_entity_name(n["name"])
+            matched_keys = coded_name_to_key.get((lbl, nm), [])
+            if len(matched_keys) == 1:
+                by_code[matched_keys[0]].append(n)
+            elif nm:
+                by_name[(lbl, nm)].append(n)
+
+        all_groups = [g for g in (*by_code.values(), *by_name.values()) if len(g) > 1]
+
+        def target_rank(n: dict[str, Any]) -> tuple:
+            did = str(n.get("doc_id") or "")
+            year = int((doc_meta.get(did) or {}).get("year") or 0)
+            return (
+                1 if n["id"] in synced_nodes else 0,
+                1 if str(n.get("reviewed_by") or "").lower() == "human" else 0,
+                1 if n.get("status") == "active" else 0,
+                year,
+                1 if str(n.get("dict_term_code") or "").strip() else 0,
+                float(n.get("quality_score") or 0.0),
+                str(n.get("created_at") or ""),
+            )
+
+        has_basis_table = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'basis_standards'"
+            ).fetchone()
+        )
+        has_sync_table = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'business_sync_log'"
+            ).fetchone()
+        )
+
+        touched_nodes: set[str] = set()
+        for group in all_groups:
+            ordered = sorted(group, key=target_rank, reverse=True)
+            target = ordered[0]
+            target_id = target["id"]
+            target_name = str(target["name"] or "")
+            stats["merged_node_groups"] += 1
+            touched_nodes.add(target_id)
+
+            for src in ordered[1:]:
+                src_id = src["id"]
+                # Move source snapshots onto target_id
+                src_snaps = conn.execute(
+                    "SELECT * FROM kg_node_sources WHERE node_id = ?", (src_id,)
+                ).fetchall()
+                for snap in src_snaps:
+                    upsert_node_source(
+                        conn,
+                        node_id=target_id,
+                        doc_id=snap["doc_id"],
+                        name=snap["name"],
+                        label=snap["label"],
+                        code=snap["code"],
+                        dict_code=snap["dict_code"],
+                        dict_name=snap["dict_name"],
+                        dict_term_code=snap["dict_term_code"],
+                        properties=snap["properties_json"],
+                        evidence=snap["evidence_json"],
+                        status=snap["status"],
+                        quality_score=float(snap["quality_score"] or 0.0),
+                        quality_flags=snap["quality_flags"],
+                        score_detail=snap["score_detail_json"],
+                        confidence=float(snap["confidence"] or 0.0),
+                        source_section=snap["source_section"],
+                        doc_year=int(snap["doc_year"] or 0),
+                        now=snap["updated_at"] or now,
+                    )
+                conn.execute("DELETE FROM kg_node_sources WHERE node_id = ?", (src_id,))
+
+                # Rewrite relationships to point at canonical target_id
+                conn.execute(
+                    "UPDATE kg_relationships SET start_node_id = ?, start_node_name = ?, updated_at = ? "
+                    "WHERE start_node_id = ?",
+                    (target_id, target_name, now, src_id),
+                )
+                conn.execute(
+                    "UPDATE kg_relationships SET end_node_id = ?, end_node_name = ?, updated_at = ? "
+                    "WHERE end_node_id = ?",
+                    (target_id, target_name, now, src_id),
+                )
+                # Keep business_sync_log 1:1 on target_id
+                if has_sync_table:
+                    conn.execute(
+                        "DELETE FROM business_sync_log WHERE local_id = ? AND entity_type = 'kg_node'",
+                        (src_id,),
+                    )
+                # Remove duplicate physical row (its provenance lives in kg_node_sources)
+                conn.execute("DELETE FROM kg_nodes WHERE id = ?", (src_id,))
+                stats["folded_nodes"] += 1
+
+        # Remove self-loops introduced by consolidation
+        self_loops = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM kg_relationships WHERE start_node_id = end_node_id"
+            ).fetchall()
+        ]
+        if self_loops:
+            ph = ",".join("?" * len(self_loops))
+            conn.execute(f"DELETE FROM kg_rel_sources WHERE rel_id IN ({ph})", self_loops)
+            conn.execute(f"DELETE FROM kg_relationships WHERE id IN ({ph})", self_loops)
+            stats["removed_self_loops"] = len(self_loops)
+
+        # Deduplicate edges sharing (start_node_id, relation_type, end_node_id)
+        rel_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        for row in conn.execute(
+            "SELECT * FROM kg_relationships WHERE status IN ('active', 'pending')"
+        ).fetchall():
+            r = dict(row)
+            rel_groups[(r["start_node_id"], r["relation_type"], r["end_node_id"])].append(r)
+
+        touched_rels: set[str] = set()
+        for _key, rgroup in rel_groups.items():
+            if len(rgroup) <= 1:
+                continue
+            rgroup.sort(
+                key=lambda r: (
+                    1 if r["id"] in synced_rels else 0,
+                    1 if str(r.get("reviewed_by") or "").lower() == "human" else 0,
+                    1 if r.get("status") == "active" else 0,
+                    int((doc_meta.get(str(r.get("doc_id") or "")) or {}).get("year") or 0),
+                    float(r.get("quality_score") or 0.0),
+                ),
+                reverse=True,
+            )
+            tgt_rel = rgroup[0]
+            tgt_rid = tgt_rel["id"]
+            touched_rels.add(tgt_rid)
+            for src_rel in rgroup[1:]:
+                src_rid = src_rel["id"]
+                for snap in conn.execute(
+                    "SELECT * FROM kg_rel_sources WHERE rel_id = ?", (src_rid,)
+                ).fetchall():
+                    upsert_rel_source(
+                        conn,
+                        rel_id=tgt_rid,
+                        doc_id=snap["doc_id"],
+                        relation_name=snap["relation_name"],
+                        properties=snap["properties_json"],
+                        evidence=snap["evidence_json"],
+                        status=snap["status"],
+                        quality_score=float(snap["quality_score"] or 0.0),
+                        quality_flags=snap["quality_flags"],
+                        confidence=float(snap["confidence"] or 0.0),
+                        source_section=snap["source_section"],
+                        doc_year=int(snap["doc_year"] or 0),
+                        now=snap["updated_at"] or now,
+                    )
+                conn.execute("DELETE FROM kg_rel_sources WHERE rel_id = ?", (src_rid,))
+                if has_basis_table:
+                    conn.execute(
+                        "UPDATE OR IGNORE basis_standards SET edge_id = ? WHERE edge_id = ?",
+                        (tgt_rid, src_rid),
+                    )
+                if has_sync_table:
+                    conn.execute(
+                        "DELETE FROM business_sync_log WHERE local_id = ? AND entity_type = 'kg_relationship'",
+                        (src_rid,),
+                    )
+                conn.execute("DELETE FROM kg_relationships WHERE id = ?", (src_rid,))
+                stats["folded_rels"] += 1
+
+        for nid in touched_nodes:
+            reduce_node(conn, nid, doc_meta=doc_meta, now=now)
+        for rid in touched_rels:
+            reduce_rel(conn, rid, doc_meta=doc_meta, now=now)
+
+    return stats
