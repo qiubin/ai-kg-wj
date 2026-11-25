@@ -1,0 +1,267 @@
+"""Evidence-backed proposals. Review decisions and publication state are independent."""
+
+import json
+import re
+import uuid
+from collections import defaultdict
+from typing import Any
+
+from app.db.database import utc_now
+from app.services import dict_bindings, dict_mirror, dict_sources
+from app.services.dict_matcher import DictMatch, _norm, _strip_lab_direction_suffix
+
+
+def ensure_tables(conn: Any) -> None:
+    dict_mirror.ensure_mirror(conn)
+    conn.execute("""CREATE TABLE IF NOT EXISTS dict_candidates (
+        id TEXT PRIMARY KEY, raw TEXT NOT NULL, normalized TEXT NOT NULL, category TEXT NOT NULL,
+        kind TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', options_json TEXT NOT NULL DEFAULT '[]',
+        review_status TEXT NOT NULL DEFAULT 'pending', publish_status TEXT NOT NULL DEFAULT 'none',
+        decision_json TEXT NOT NULL DEFAULT '{}', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_at TEXT,
+        result_json TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '', published_at TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(category, normalized, kind, scope))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS dict_candidate_sources (
+        candidate_id TEXT NOT NULL REFERENCES dict_candidates(id) ON DELETE CASCADE,
+        doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        quote TEXT NOT NULL, page_no INTEGER NOT NULL DEFAULT 0, section TEXT NOT NULL DEFAULT '',
+        node_id TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
+        job_ids_json TEXT NOT NULL DEFAULT '[]',
+        PRIMARY KEY(candidate_id, doc_id, page_no, section, quote))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_dict_candidate_doc ON dict_candidate_sources(doc_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_dict_candidate_review ON dict_candidates(review_status, updated_at)")
+
+
+def add_candidate(conn, category, kind, raw, evidence, *, options=(), scope="", job_id="") -> str:
+    now = utc_now()
+    key = (category, _norm(raw), kind, scope)
+    row = conn.execute(
+        "INSERT INTO dict_candidates(id, raw, category, normalized, kind, scope, options_json, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(category,normalized,kind,scope) DO UPDATE SET "
+        "options_json=CASE WHEN review_status='pending' THEN excluded.options_json ELSE options_json END, "
+        "updated_at=CASE WHEN review_status='pending' THEN excluded.updated_at ELSE updated_at END RETURNING id",
+        (uuid.uuid4().hex, raw, *key, json.dumps(options, ensure_ascii=False), now, now),
+    ).fetchone()
+    candidate_id = row["id"]
+    source_key = (candidate_id, evidence["doc_id"], evidence.get("page_no") or 0,
+                  evidence.get("section") or "", evidence["quote"])
+    previous = conn.execute(
+        "SELECT job_ids_json FROM dict_candidate_sources WHERE candidate_id=? AND doc_id=? "
+        "AND page_no=? AND section=? AND quote=?", source_key,
+    ).fetchone()
+    jobs = json.loads(previous[0]) if previous else []
+    if job_id and job_id not in jobs:
+        jobs.append(job_id)
+    conn.execute(
+        "INSERT INTO dict_candidate_sources(candidate_id,doc_id,page_no,section,quote,node_id,label,job_ids_json) "
+        "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET job_ids_json=excluded.job_ids_json, "
+        "node_id=CASE WHEN excluded.node_id<>'' THEN excluded.node_id ELSE node_id END",
+        (*source_key, evidence.get("node_id", ""), evidence.get("label", ""), json.dumps(jobs)),
+    )
+    return candidate_id
+
+
+def _find_source(chunks, raw, preferred=""):
+    sought = _norm(raw)
+    preferred_key = _norm(preferred)
+    if len(sought) < 2:
+        return None
+    for chunk in chunks:
+        content = chunk["content"]
+        if preferred_key and sought in preferred_key and preferred_key in _norm(content):
+            return chunk, preferred
+    for chunk in chunks:
+        for sentence in re.split(r"(?<=[。！？；])|\n", chunk["content"]):
+            if sought in _norm(sentence):
+                return chunk, sentence.strip()[:1200]
+    return None
+
+
+def load_sample_terms(db):
+    with db.connect() as conn:
+        ensure_tables(conn)
+        return [dict(row) for row in conn.execute(
+            "SELECT business_id,code,term,synonyms_json FROM nlp_lexicon_terms WHERE category='lab_sample'"
+        )]
+
+
+def sample_for_quote(rows, quote):
+    normalized = _norm(quote)
+    hits = []
+    for row in rows:
+        for name in (row["term"], *json.loads(row["synonyms_json"])):
+            key = _norm(name)
+            if len(key) >= 2 and key in normalized:
+                hits.append((key, row))
+    # A general name (血浆) inside a longer name (抗凝血浆) is one mention. Separate specimens are ambiguous.
+    distinct = {row["business_id"] or row["code"]: row for key, row in hits
+                if not any(key != other and key in other for other, _ in hits)}
+    if len(distinct) != 1:
+        return None
+    row = next(iter(distinct.values()))
+    return {key: row[key] for key in ("business_id", "code", "term")}
+
+
+def resolve_lab_matches(db, matches, evidence_info, samples, doc_text):
+    """Resolve same-name indicator codes when the explicit specimen singles one out."""
+    conflicts = {key: match for key, match in matches.items() if key.startswith("LabBasis|") and match.conflict}
+    if not conflicts or not samples or not doc_text:
+        return
+    with db.connect() as conn:
+        rows = conn.execute("SELECT code,term,business_id,synonyms_json,metadata_json FROM nlp_lexicon_terms "
+                            "WHERE category='lab_subitem'").fetchall()
+    normalized_doc = _norm(doc_text)
+    for key, match in conflicts.items():
+        name = key.partition("|")[2]
+        info = evidence_info.get(("LabBasis", name)) or evidence_info.get(("LabBasis", re.sub(r"\s+", "", name))) or {}
+        quote = info.get("evidence") or ""
+        if not quote or _norm(quote) not in normalized_doc:
+            continue
+        sample = sample_for_quote(samples, quote)
+        if not sample:
+            continue
+        normalized = _norm(_strip_lab_direction_suffix(name) or name)
+        options = [row for row in rows if normalized in {_norm(row["term"]), *map(_norm, json.loads(row["synonyms_json"]))}
+                   and any(context.get("sample_id") == sample["business_id"]
+                           for context in json.loads(row["metadata_json"]).get("contexts", []))]
+        if len(options) == 1 and options[0]["code"]:
+            row = options[0]
+            matches[key] = DictMatch(name=match.name, matched=True, exact=True,
+                                     dict_code="KNOWLEDGE_LAB_SUBITEM", term_code=row["code"],
+                                     standard_term=row["term"], business_id=row["business_id"])
+
+
+def reuse_reviewed_matches(db, doc_id, matches, evidence_info, samples, categories=None):
+    """Reuse an explicit match for the same source document and dictionary context."""
+    if not any(not match.matched for match in matches.values()):
+        return
+    bindings = dict_bindings.load_bindings(db)
+    with db.connect() as conn:
+        ensure_tables(conn)
+        reviewed = conn.execute(
+            "SELECT DISTINCT c.category,c.normalized,c.scope,t.business_id,t.code,t.term FROM dict_candidates c "
+            "JOIN dict_candidate_sources s ON s.candidate_id=c.id "
+            "JOIN nlp_lexicon_terms t ON t.category=c.category AND t.code=json_extract(c.decision_json,'$.target_code') "
+            "AND t.business_id=json_extract(c.decision_json,'$.target_id') "
+            "WHERE s.doc_id=? AND c.publish_status='published' "
+            "AND json_extract(c.decision_json,'$.action') IN ('bind','resolve_business')", (doc_id,),
+        ).fetchall()
+    if not reviewed:
+        return
+    targets = defaultdict(list)
+    for row in reviewed:
+        targets[(row["category"], row["normalized"], row["scope"])].append(row)
+    for key, match in matches.items():
+        label, _, name = key.partition("|")
+        binding = bindings.get(label)
+        if match.matched or not binding or not binding.enabled or (categories and binding.category not in categories):
+            continue
+        scope = ""
+        if binding.category == "lab_subitem":
+            info = evidence_info.get((label, name)) or evidence_info.get((label, re.sub(r"\s+", "", name))) or {}
+            scope = (sample_for_quote(samples, info.get("evidence") or "") or {}).get("business_id", "")
+            name = _strip_lab_direction_suffix(name) or name
+        options = targets[(binding.category, _norm(name), scope)]
+        if len(options) == 1 and options[0]["code"]:
+            row = options[0]
+            matches[key] = DictMatch(name=match.name, matched=True, exact=True, dict_code=binding.dict_code,
+                                     term_code=row["code"], standard_term=row["term"], business_id=row["business_id"])
+
+
+def collect_document(db, doc_id, *, nodes=(), job_id="", categories=None) -> int:
+    """Use persisted provenance for backfill and explicit entity evidence for new extraction."""
+    bindings = dict_bindings.category_map(db)
+    with db.connect() as conn:
+        ensure_tables(conn)
+        chunks = conn.execute(
+            "SELECT content,page_no,section_title FROM chunks WHERE doc_id=? ORDER BY chunk_index", (doc_id,),
+        ).fetchall()
+        if not chunks:
+            return 0
+        rows = list(nodes)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "kg_node_sources" in tables:
+            rows += [dict(r) for r in conn.execute(
+                "SELECT *, node_id AS id FROM kg_node_sources WHERE doc_id=? AND status IN ('active','pending')",
+                (doc_id,),
+            )]
+        if "kg_nodes" in tables:
+            source_exclusion = (" AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id=kg_nodes.id "
+                                "AND s.doc_id=kg_nodes.doc_id)" if "kg_node_sources" in tables else "")
+            rows += [dict(r) for r in conn.execute(
+                "SELECT * FROM kg_nodes WHERE doc_id=? AND status IN ('active','pending')" + source_exclusion,
+                (doc_id,),
+            )]
+        term_index = defaultdict(lambda: defaultdict(list))
+        code_index = defaultdict(list)
+        sample_terms = []
+        for row in conn.execute(
+            "SELECT code, term, category, business_id, synonyms_json, metadata_json FROM nlp_lexicon_terms"
+        ):
+            data = {key: row[key] for key in ("code", "term", "business_id")}
+            data["metadata"] = json.loads(row["metadata_json"])
+            if row["category"] == "lab_sample":
+                sample_terms.append(dict(row))
+            code_index[(row["category"], row["code"])].append(data)
+            for surface in {row["term"], *json.loads(row["synonyms_json"])}:
+                term_index[row["category"]][_norm(surface)].append(data)
+        if "dict_synonyms" in tables:
+            for syn in conn.execute("SELECT * FROM dict_synonyms WHERE enabled=1"):
+                term_index[syn["category"]][_norm(syn["synonym"])].extend(
+                    code_index[(syn["category"], syn["target_code"])])
+
+        candidate_ids = set()
+        for node in rows:
+            label = node.get("label", "")
+            category = node.get("candidate_category") or bindings.get(label) or (
+                "exam_basis" if label == "ExamBasis" else "")
+            if not category or (categories and category not in categories and category not in {"lab_sample", "clinical_term"}):
+                continue
+            if not term_index[category] and category not in {"lab_sample", "clinical_term", "exam_basis"}:
+                continue  # An unimported dictionary cannot establish a vocabulary gap.
+            evidence = node.get("evidence") or json.loads(node.get("evidence_json") or "{}")
+            if isinstance(evidence, str):
+                evidence = {"mention": {"quote": evidence}}
+            preferred = (evidence.get("mention") or {}).get("quote", "")
+            name = node.get("name", "")
+            for raw in dict.fromkeys([name, *(evidence.get("aliases") or [])]):
+                if not isinstance(raw, str) or not raw.strip() or len(raw) > 160:
+                    continue
+                if category == "lab_subitem":
+                    raw = _strip_lab_direction_suffix(raw) or raw
+                normalized = _norm(raw)
+                hits = list({(t["business_id"], t["code"]): t for t in term_index[category][normalized]}.values())
+                code = node.get("dict_term_code") or ""
+                if len(hits) == 1 and (hits[0]["code"] == code or label in {"LabSample", "ClinicalTerm"}):
+                    continue
+                located = _find_source(chunks, raw, preferred)
+                if not located:
+                    continue
+                chunk, quote = located
+                source = dict(doc_id=doc_id, page_no=chunk["page_no"], section=chunk["section_title"],
+                              quote=quote, node_id=node.get("id", ""), label=label)
+                options = hits or code_index[(category, code)]
+                if code and hits and all(hit["code"] != code for hit in hits):
+                    options = [*hits, *code_index[(category, code)]]
+                kind = ("ambiguous" if len(options) > 1 or (code and hits and hits[0]["code"] != code)
+                        else "alias" if code and options and not hits
+                        else "bind" if options else "missing")
+                scope = code if kind == "alias" else ""
+                if category == "lab_subitem" and not scope:
+                    specimen = (sample_for_quote(sample_terms, quote) or {}).get("business_id", "")
+                    scope = specimen
+                    if specimen and len(options) > 1:
+                        matching = [option for option in options if any(
+                            context["sample_id"] == specimen for context in option["metadata"].get("contexts", []))]
+                        options = matching or options
+                candidate_ids.add(add_candidate(conn, category, kind, raw, source,
+                                                options=options, scope=scope, job_id=job_id))
+        return len(candidate_ids)
+
+
+def candidate_view(row):
+    item = dict(row)
+    for key in ("options", "decision", "result"):
+        item[key] = json.loads(item.pop(f"{key}_json"))
+    item["category_label"] = dict_sources.category_labels().get(item["category"], item["category"])
+    return item

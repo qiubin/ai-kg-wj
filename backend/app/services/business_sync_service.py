@@ -1497,24 +1497,9 @@ class BusinessSyncService:
         别名后 UPDATE；没有的 INSERT。失败不阻断同步（调用方 catch）。
         """
         code_aliases: dict[str, set[str]] = {}
-        for node in nodes:
-            if str(node.get("label") or "").strip() != "ExamBasis":
-                continue
-            code = str(node.get("dict_term_code") or node.get("code") or "").strip()
-            name = str(node.get("name") or "").strip()
-            if not code or not name:
-                continue
-            entry = code_aliases.setdefault(code, set())
-            entry.add(name)
-            try:
-                evidence = json.loads(node.get("evidence_json") or "")
-            except (json.JSONDecodeError, TypeError):
-                evidence = None
-            if isinstance(evidence, dict):
-                for alias in evidence.get("aliases") or []:
-                    if str(alias or "").strip():
-                        entry.add(str(alias).strip())
-        # 本地所见字典的权威别名（CSV 种子+人工新增）一并带上
+        # 只从已有的检查所见标准词表发布。抽取证据中的写法由字典补充审核发布。
+        if not any(node.get("label") == "ExamBasis" for node in nodes):
+            return {"codes": 0, "inserted": 0, "updated": 0, "written": 0}
         try:
             with self.db.connect() as conn:
                 rows = conn.execute(
@@ -1951,10 +1936,12 @@ class BusinessSyncService:
         strict = label in self._STRICT_ANCHOR_LABELS
 
         target = None
+        configured_dict_code = ""
         try:
             binding = dict_bindings.binding_for(self.db, label)
             if binding is not None and binding.enabled and (binding.dict_code or binding.dict_table):
                 target = dict_sources.resolve_sync_table(binding.dict_code, binding.dict_table)
+                configured_dict_code = binding.dict_code
         except Exception as exc:
             logger.warning("dict_bindings lookup failed during sync (%s): %s", label, exc)
 
@@ -1970,15 +1957,33 @@ class BusinessSyncService:
         if not dict_term_code:
             return ("", "") if strict else None
 
+        try:
+            evidence = json.loads(node.get("evidence_json") or "{}")
+        except (ValueError, TypeError):
+            evidence = {}
+        identity = evidence.get("dictionary") if isinstance(evidence, dict) else None
+        if (isinstance(identity, dict) and identity.get("code") == dict_term_code and identity.get("business_id")
+                and identity.get("dict_code") == node.get("dict_code")
+                and (not configured_dict_code or configured_dict_code == node.get("dict_code"))):
+            params = [identity["business_id"], dict_term_code]
+            query = (f"SELECT ID, {target.name_col} FROM zycdss.{target.table} "
+                     f"WHERE ID = :1 AND {target.code_col} = :2 AND VALID_FLAG = 1")
+            if target.type_filter is not None:
+                query += " AND TYPE = :3"
+                params.append(target.type_filter)
+            cur.execute(query, params)
+            found = cur.fetchone()
+            return (str(found[0]), str(found[1] or "")) if found else (("", "") if strict else None)
+
         if target.type_filter is not None:
             cur.execute(
-                f"SELECT ID, NAME FROM zycdss.{target.table} "
+                f"SELECT ID, {target.name_col} FROM zycdss.{target.table} "
                 f"WHERE {target.code_col} = :1 AND TYPE = :2 AND VALID_FLAG = 1 AND ROWNUM = 1",
                 (dict_term_code, target.type_filter),
             )
         else:
             cur.execute(
-                f"SELECT ID, NAME FROM zycdss.{target.table} "
+                f"SELECT ID, {target.name_col} FROM zycdss.{target.table} "
                 f"WHERE {target.code_col} = :1 AND VALID_FLAG = 1 AND ROWNUM = 1",
                 (dict_term_code,),
             )

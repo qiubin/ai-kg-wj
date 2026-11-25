@@ -1,5 +1,5 @@
 import { CloudDownloadOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
-import { Button, Form, Input, Modal, Popconfirm, Space, Table, Tooltip, Typography, message } from 'antd';
+import { Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tooltip, Typography, message } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import { api } from '../../api/client';
@@ -16,6 +16,9 @@ export const DICT_SOURCES: { code: string; table: string; label: string; categor
   { code: 'KNOWLEDGE_EXAM', table: 'K_EXAM_ITEM_DICT', label: '检查项目', category: 'exam' },
   { code: 'KNOWLEDGE_TREATMENT', table: 'K_TREATMENT_DICT', label: '治疗', category: 'treatment' },
   { code: 'KNOWLEDGE_OPERATION', table: 'K_OPERATION_HANDLE_DICT', label: '手术/操作', category: 'procedure' },
+  { code: 'KNOWLEDGE_LAB_SAMPLE', table: 'K_LAB_SAMPLE_DICT', label: '检验标本', category: 'lab_sample' },
+  { code: 'CLINICAL_TERM', table: 'K_TERM', label: '诊疗术语', category: 'clinical_term' },
+  { code: 'CLINICAL_TERM_CLASS', table: 'K_TERM_CLASS', label: '诊疗术语分类', category: 'term_class' },
   { code: 'TCM_KNOWLEDGE', table: 'K_KNOWLEDGE (TYPE=24)', label: '中医方剂/中成药', category: 'tcm' },
 ];
 
@@ -45,11 +48,13 @@ interface ImportResult {
 
 interface DictTermRow {
   id: string;
+  business_id: string;
   code: string;
   term: string;
   synonyms: string[];
   category: string;
   updated_at: string;
+  metadata?: { class_name?: string; parent_name?: string; term_code_rule?: string };
 }
 
 function formatTime(value?: string): string {
@@ -87,6 +92,8 @@ export function CategoryTermSearch({
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState('');
+  const [classId, setClassId] = useState<string>();
+  const [termClasses, setTermClasses] = useState<DictTermRow[]>([]);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_TABLE_PAGE_SIZE);
   const [addOpen, setAddOpen] = useState(false);
@@ -99,6 +106,7 @@ export function CategoryTermSearch({
       params: {
         q: q || undefined,
         category,
+        class_id: category === 'clinical_term' ? classId : undefined,
         limit: nextSize,
         offset: (nextPage - 1) * nextSize,
       },
@@ -109,6 +117,26 @@ export function CategoryTermSearch({
       })
       .catch(() => message.error('词条查询失败'))
       .finally(() => setLoading(false));
+  }, [category, classId]);
+
+  useEffect(() => {
+    if (category !== 'clinical_term') return;
+    const controller = new AbortController();
+    async function loadClasses() {
+      const all: DictTermRow[] = [];
+      let total: number;
+      do {
+        const response = await api.get<{ items: DictTermRow[]; total: number }>('/dict/terms', {
+          params: { category: 'term_class', limit: 500, offset: all.length }, signal: controller.signal,
+        });
+        all.push(...response.data.items);
+        total = response.data.total;
+        if (!response.data.items.length) break;
+      } while (all.length < total);
+      setTermClasses(all);
+    }
+    void loadClasses().catch(() => { if (!controller.signal.aborted) void message.error('术语分类查询失败'); });
+    return () => controller.abort();
   }, [category]);
 
   useEffect(() => {
@@ -181,6 +209,13 @@ export function CategoryTermSearch({
     },
   ];
 
+  if (category === 'clinical_term' || category === 'term_class') {
+    columns.splice(2, 0, {
+      title: category === 'clinical_term' ? '术语分类' : '上级分类',
+      render: (_: unknown, row: DictTermRow) => row.metadata?.class_name || row.metadata?.parent_name || '—',
+    });
+  }
+
   if (editable) {
     columns.push({
       title: '操作',
@@ -219,6 +254,10 @@ export function CategoryTermSearch({
           }}
           style={{ width: 340 }}
         />
+        {category === 'clinical_term' && <Select allowClear showSearch optionFilterProp="label" placeholder="按分类及下级筛选"
+          style={{ minWidth: 200 }} value={classId} onChange={setClassId} options={termClasses.map((item) => ({
+            value: item.business_id, label: item.metadata?.parent_name ? `${item.metadata.parent_name} / ${item.term}` : item.term,
+          }))} />}
         {editable && (
           <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => setAddOpen(true)}>
             新增本地词条

@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 from app.core.config import get_settings
 from app.db.database import Database, get_db
 from app.db.oracle import config_from_mapping, connect as oracle_connect
-from app.services import dict_local_synonyms, dict_sources
+from app.services import dict_local_synonyms, dict_mirror, dict_sources
 from app.services.dict_matcher import DictMatcher, get_dict_matcher
 from app.services.dict_synonyms import plan_updates
 from app.services.exam_basis_dict import CATEGORY as EXAM_BASIS_CATEGORY, ExamBasisDict
@@ -72,51 +72,8 @@ def _fetch_mapping_rows(cur: Any, dict_code: str) -> list[dict[str, Any]]:
     ]
 
 
-def _apply_mapping_synonyms(
-    db: Database, category: str, mapping_rows: list[dict[str, Any]], now: str
-) -> dict[str, int]:
-    """把业务同义词合并进本地镜像的 synonyms_json（只 UPDATE 别名有变化的行）。"""
-    if not mapping_rows:
-        return {"mapping_rows": 0, "updated": 0, "unmatched": 0, "synonyms_added": 0}
-    with db.connect() as conn:
-        local_rows = [
-            {
-                "id": row["id"],
-                "code": row["code"],
-                "term": row["term"],
-                "synonyms": json.loads(row["synonyms_json"] or "[]"),
-            }
-            for row in conn.execute(
-                "SELECT id, code, term, synonyms_json FROM nlp_lexicon_terms WHERE category = ?",
-                (category,),
-            ).fetchall()
-        ]
-        updates, stats = plan_updates(local_rows, mapping_rows)
-        if updates:
-            conn.executemany(
-                "UPDATE nlp_lexicon_terms SET synonyms_json = ?, updated_at = ? WHERE id = ?",
-                [
-                    (json.dumps(item["synonyms"], ensure_ascii=False), now, item["id"])
-                    for item in updates
-                ],
-            )
-    logger.info(
-        "dict synonyms merged category=%s rows=%d matched=%d added=%d updated=%d unmatched=%d",
-        category, stats["mapping_rows"], stats["matched"], stats["synonyms_added"],
-        stats["updated"], stats["unmatched"],
-    )
-    return stats
-
-
 def _ensure_lexicon_table(conn: Any) -> None:
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS nlp_lexicon_terms ("
-        "id TEXT PRIMARY KEY, code TEXT NOT NULL DEFAULT '', "
-        "term TEXT NOT NULL, synonyms_json TEXT NOT NULL DEFAULT '[]', "
-        "category TEXT NOT NULL, icd_category TEXT NOT NULL DEFAULT '', "
-        "is_core INTEGER NOT NULL DEFAULT 0, "
-        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-    )
+    dict_mirror.ensure_mirror(conn)
 
 
 def _get_matcher(db: Database) -> DictMatcher:
@@ -137,6 +94,7 @@ class TermIn(BaseModel):
 def list_terms(
     category: str = Query("", description="按类别过滤，多个用逗号分隔；空=全部"),
     q: str = Query("", description="词条/编码/别名模糊搜索"),
+    class_id: str = Query("", description="按术语分类及下级分类过滤"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: Database = Depends(get_db),
@@ -151,6 +109,12 @@ def list_terms(
     if q:
         where.append("(term LIKE ? OR code LIKE ? OR synonyms_json LIKE ?)")
         params.extend([f"%{q}%"] * 3)
+    if class_id:
+        where.append("category='clinical_term' AND json_extract(metadata_json,'$.class_id') IN ("
+                     "WITH RECURSIVE classes(id) AS (SELECT ? UNION SELECT t.business_id "
+                     "FROM nlp_lexicon_terms t JOIN classes c ON json_extract(t.metadata_json,'$.parent_id')=c.id "
+                     "WHERE t.category='term_class' AND t.business_id<>'') SELECT id FROM classes)")
+        params.append(class_id)
     clause = f"WHERE {' AND '.join(where)}" if where else ""
     with db.connect() as conn:
         _ensure_lexicon_table(conn)
@@ -161,6 +125,19 @@ def list_terms(
             f"SELECT * FROM nlp_lexicon_terms {clause} ORDER BY category, term LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
+        class_names = {
+            r["business_id"]: r["term"] for r in conn.execute(
+                "SELECT business_id,term FROM nlp_lexicon_terms WHERE category='term_class'"
+            )
+        }
+
+    def metadata(row):
+        data = json.loads(row["metadata_json"] or "{}")
+        for id_key, label_key in (("class_id", "class_name"), ("parent_id", "parent_name")):
+            if data.get(id_key):
+                data[label_key] = class_names.get(data[id_key], data[id_key])
+        return data
+
     return {
         "total": total,
         "items": [
@@ -170,6 +147,8 @@ def list_terms(
                 "term": r["term"],
                 "synonyms": json.loads(r["synonyms_json"] or "[]"),
                 "category": r["category"],
+                "business_id": r["business_id"],
+                "metadata": metadata(r),
                 "icd_category": r["icd_category"],
                 "is_core": bool(r["is_core"]),
                 "updated_at": r["updated_at"],
@@ -219,151 +198,38 @@ def import_from_oracle(
     if source is None:
         raise HTTPException(400, f"未知字典源: {dict_code}；可选: {dict_sources.all_source_codes()}")
     category = source.category
-    is_knowledge = isinstance(source, dict_sources.KnowledgeTableSource)
-
-    sys_config = SysConfigService(db)
-    mapping = sys_config.get_all_configs()
     try:
-        conn_oracle = oracle_connect(config_from_mapping(mapping))
+        conn_oracle = oracle_connect(config_from_mapping(SysConfigService(db).get_all_configs()))
     except Exception as exc:
         raise HTTPException(502, f"业务库连接失败: {exc}") from exc
 
-    # 只拉在用词条（VALID_FLAG 在用）。知识表源按 TYPE 过滤，别名从
-    # CONTENT 解析（「别名」属性）+ 名称剥《出处》派生；字典码表源无别名。
     try:
         cur = conn_oracle.cursor()
-        if is_knowledge:
-            sql = (
-                f"SELECT ID, {source.name_field}, {source.content_field} FROM {source.table} "
-                f"WHERE TYPE = :t AND VALID_FLAG = 1"
-            )
-            if limit:
-                sql = f"SELECT * FROM ({sql}) WHERE ROWNUM <= {int(limit)}"
-            cur.execute(sql, t=source.type_filter)
-            rows: list[tuple[str, str, list[str]]] = []
-            for raw_id, raw_name, raw_content in cur.fetchall():
-                name = str(raw_name or "").strip()
-                if not name:
-                    continue
-                aliases = dict_sources.parse_knowledge_aliases(raw_content)
-                aliases.extend(a for a in dict_sources.derive_stripped_aliases(name) if a not in aliases)
-                rows.append((str(raw_id or "").strip(), name, aliases))
-        else:
-            sql = f"SELECT {source.code_col}, {source.name_col} FROM {source.table} WHERE VALID_FLAG = '1'"
-            if limit:
-                sql = f"SELECT * FROM ({sql}) WHERE ROWNUM <= {int(limit)}"
-            rows = [
-                (str(code or "").strip(), str(name or "").strip(), [])
-                for code, name in cur.execute(sql).fetchall()
-                if str(name or "").strip()
-            ]
+        rows = dict_mirror.read_source(cur, source, limit)
+        mapping_available = True
         try:
             mapping_rows = _fetch_mapping_rows(cur, dict_code)
-        except Exception as exc:  # 旧环境没有同义词表/列：字典导入照常
+        except Exception as exc:
             logger.warning("dict mapping words unavailable (%s): %s", dict_code, str(exc)[:160])
             mapping_rows = []
+            mapping_available = False
     except Exception as exc:
         raise HTTPException(502, f"字典查询失败: {exc}") from exc
     finally:
         conn_oracle.close()
 
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    inserted = updated = synonyms_merged = 0
-    # 全量镜像按 (term, category) 幂等：批量建内存索引替代逐行 SELECT，
-    # 4 万行 ICD10 从 ~130s 降到秒级，且分批 commit 避免长事务锁库。
-    # 同名知识条目（不同出处）会撞 (term, category) 幂等键：名称是 AC
-    # 匹配的键，同名的两条本来就分不开，后到的 code 覆盖前一条。
+    mapping_items = [
+        {"id": row["business_id"], "code": row["code"], "term": row["term"], "synonyms": row["aliases"]}
+        for row in rows
+    ]
+    mapping_updates, mapping_stats = plan_updates(mapping_items, mapping_rows)
+    aliases_by_id = {item["id"]: item["synonyms"] for item in mapping_updates}
+    for row in rows:
+        row["aliases"] = aliases_by_id.get(row["business_id"], row["aliases"])
     with db.connect() as conn:
-        _ensure_lexicon_table(conn)
-        existing_ids: dict[tuple[str, str], str] = {
-            (r["term"], r["category"]): r["id"]
-            for r in conn.execute(
-                "SELECT id, term, category FROM nlp_lexicon_terms WHERE category = ?", (category,)
-            )
-        }
-        existing_synonyms: dict[str, list[str]] = {}
-        if is_knowledge and existing_ids:
-            existing_synonyms = {
-                r["id"]: json.loads(r["synonyms_json"] or "[]")
-                for r in conn.execute(
-                    "SELECT id, synonyms_json FROM nlp_lexicon_terms WHERE category = ?", (category,)
-                )
-            }
-        batch: list[tuple[str, str, str, str]] = []
-        stamp = now.replace(":", "").replace("-", "")
-        for code, name, aliases in rows:
-            key = (name, category)
-            if key in existing_ids:
-                row_id = existing_ids[key]
-                if aliases:
-                    # 知识源重导：派生别名合并进已有同义词（只增不减，
-                    # 人工维护的别名不会被导入冲掉）。
-                    merged = list(dict.fromkeys([*existing_synonyms.get(row_id, []), *aliases]))
-                    if len(merged) != len(existing_synonyms.get(row_id, [])):
-                        conn.execute(
-                            "UPDATE nlp_lexicon_terms SET code = ?, synonyms_json = ?, updated_at = ? WHERE id = ?",
-                            (code, json.dumps(merged, ensure_ascii=False), now, row_id),
-                        )
-                        synonyms_merged += 1
-                    else:
-                        conn.execute(
-                            "UPDATE nlp_lexicon_terms SET code = ?, updated_at = ? WHERE id = ?",
-                            (code, now, row_id),
-                        )
-                else:
-                    conn.execute(
-                        "UPDATE nlp_lexicon_terms SET code = ?, updated_at = ? WHERE id = ?",
-                        (code, now, row_id),
-                    )
-                updated += 1
-                continue
-            if aliases:
-                # 带派生别名的新行单独插（synonyms_json 非空），不进批量通道。
-                conn.execute(
-                    "INSERT INTO nlp_lexicon_terms(id, code, term, synonyms_json, category, "
-                    "icd_category, is_core, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '', 0, ?, ?)",
-                    (f"term_{stamp}_{inserted}", code, name,
-                     json.dumps(aliases, ensure_ascii=False), category, now, now),
-                )
-                inserted += 1
-                continue
-            batch.append((f"term_{stamp}_{inserted + len(batch)}", code, name, category))
-            if len(batch) >= 5000:
-                conn.executemany(
-                    "INSERT INTO nlp_lexicon_terms(id, code, term, synonyms_json, category, "
-                    "icd_category, is_core, created_at, updated_at) VALUES (?, ?, ?, '[]', ?, '', 0, ?, ?)",
-                    [(i, c, t, category, now, now) for i, c, t, category in batch],
-                )
-                inserted += len(batch)
-                batch.clear()
-        if batch:
-            conn.executemany(
-                "INSERT INTO nlp_lexicon_terms(id, code, term, synonyms_json, category, "
-                "icd_category, is_core, created_at, updated_at) VALUES (?, ?, ?, '[]', ?, '', 0, ?, ?)",
-                [(i, c, t, category, now, now) for i, c, t, category in batch],
-            )
-            # 最后一批不足 5000 时也要计入新增数（此前只统计满批，页面少报）。
-            inserted += len(batch)
-        # 差集清理：Oracle 侧已停用（VALID_FLAG!=1）或删除的词条从镜像
-        # 移除——只删本类别的、且本次拉到了全量数据（limit=0）才清理，
-        # 试跑模式（limit>0）删了会把没拉到的词误伤。
-        if not limit:
-            incoming_names = {name for _code, name, _aliases in rows}
-            stale_ids = [
-                existing_ids[(name, cat)]
-                for (name, cat) in existing_ids
-                if cat == category and name not in incoming_names
-            ]
-            for i in range(0, len(stale_ids), 5000):
-                chunk = stale_ids[i : i + 5000]
-                conn.executemany(
-                    "DELETE FROM nlp_lexicon_terms WHERE id = ?",
-                    [(sid,) for sid in chunk],
-                )
-    # 同义词合并：业务侧 K_DICT_MAPPING_WORDS → 本地 synonyms_json。
-    # 必须在 matcher._built_rows = -1 之前执行：别名变化不改变行数，
-    # 只按行数判断是否重建的自动机不会自己发现镜像变了。
-    mapping_stats = _apply_mapping_synonyms(db, category, mapping_rows, now)
+        inserted, updated, synonyms_merged = dict_mirror.update_mirror(
+            conn, category, rows, partial=bool(limit), keep_existing_aliases=not mapping_available,
+        )
 
     # 字典变更后强制下一次匹配时重建自动机。
     _get_matcher(db).invalidate()

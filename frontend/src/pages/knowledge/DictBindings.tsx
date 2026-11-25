@@ -1,5 +1,6 @@
 import {
   CloudDownloadOutlined,
+  DatabaseOutlined,
   LinkOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -35,7 +36,7 @@ import {
   type DictIdentity,
 } from '../../api/knowledge';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
-import { CategoryTermSearch } from '../settings/DictManager';
+import { CategoryTermSearch, DictManager } from '../settings/DictManager';
 
 /**
  * 字典绑定：全宽主列表 + 弹窗查看/维护词条（无 Tab、无次级左侧栏）。
@@ -97,6 +98,7 @@ export function DictBindings() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [payload, setPayload] = useState<DictBindingsPayload | null>(null);
   const [loading, setLoading] = useState(false);
+  const [browseOpen, setBrowseOpen] = useState(false);
   const [saving, setSaving] = useState(false);
 
   // 词条弹窗对应的 category（支持 URL ?category=xxx 自动打开）
@@ -507,6 +509,10 @@ export function DictBindings() {
 
   return (
     <>
+      <Modal title="业务词条" open={browseOpen} width="min(1200px, 96vw)" footer={null}
+        onCancel={() => setBrowseOpen(false)} destroyOnHidden>
+        <DictManager onImported={() => void reload()} />
+      </Modal>
       <div className="tpl-main">
         <div className="tpl-main-header">
           <div>
@@ -520,6 +526,7 @@ export function DictBindings() {
           </div>
 
           <Space size={8} wrap>
+            <Button icon={<DatabaseOutlined />} onClick={() => setBrowseOpen(true)}>浏览业务词条</Button>
             <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void reload()}>
               刷新
             </Button>

@@ -71,6 +71,7 @@ class GraphExtractionMixin:
         progress: Callable[..., None] | None = None,
         pack_categories: list[str] | None = None,
         focus_diseases: list[str] | None = None,
+        candidate_job_id: str = "",
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """LLM graph extraction with cache + optional long-doc map-reduce."""
         clean_focus = normalize_focus_diseases(focus_diseases)
@@ -88,8 +89,6 @@ class GraphExtractionMixin:
                 focus_diseases=clean_focus or None,
             )
             self._cache_put(cache_key, parsed)
-        if clean_focus and not parsed.get("nodes"):
-            return [], []
         # Attach identification evidence/section/confidence to merged nodes so
         # persistence can record provenance. 缓存命中时从 parsed 内恢复（类级
         # _graph_entity_info 会被后续文档覆盖），未命中走实时识别结果。
@@ -120,7 +119,7 @@ class GraphExtractionMixin:
             parsed["_document_text"] = ""
         if progress:
             progress("saving graph results", 88)
-        return self._persist_graph(
+        nodes, relations = ([], []) if clean_focus and not parsed.get("nodes") else self._persist_graph(
             doc_id,
             parsed,
             payload.get("node_classes", []),
@@ -128,6 +127,16 @@ class GraphExtractionMixin:
             entity_info=entity_info,
             pack_categories=pack_categories,
         )
+        try:
+            from app.services.dict_candidates import collect_document
+
+            candidate_nodes = parsed.get("_dictionary_entities") or []
+            await asyncio.to_thread(collect_document, self.db, doc_id, nodes=candidate_nodes,
+                                    job_id=candidate_job_id, categories=set(pack_categories or []))
+        except Exception:
+            logger.exception("Dictionary candidate collection failed for document %s", doc_id)
+        return nodes, relations
+
     async def _llm_extract_graph(
         self, doc_id: str, text: str, payload: dict[str, Any], model: str,
         progress: Callable[..., None] | None = None,
@@ -155,6 +164,10 @@ class GraphExtractionMixin:
         entities = await self._identify_graph_entities(
             text, node_classes, model, doc_layout=doc_layout, focus_diseases=clean_focus or None
         )
+        dictionary_entities = [
+            item for item in entities if item.get("candidate_category")
+        ]
+        entities = [item for item in entities if not item.get("candidate_category")]
         # Resume support: entities already persisted for this doc (pending or
         # reviewed) are skipped, so a retry only re-runs failed segments.
         # 聚焦病种模式不跳过既有实体：同一综合指南按病种 B 再抽时，共享症状/检验
@@ -231,7 +244,8 @@ class GraphExtractionMixin:
 
         total = len(entities)
         if clean_focus and not total:
-            return {"nodes": [], "relationships": [], "_entity_info_cache": {}}
+            return {"nodes": [], "relationships": [], "_entity_info_cache": {},
+                    "_dictionary_entities": dictionary_entities}
         done = 0
         failed_entities = 0
         batch_size = max(1, int(self._get_config("llm_graph_batch_size", 4)))
@@ -443,6 +457,7 @@ class GraphExtractionMixin:
             merged = self._scope_focused_graph(merged, chunks, focus_ctx)
         # 识别证据快照进 parsed：外层抽取缓存命中后 _graph_entity_info 已被
         # 后续文档覆盖，mention 只能从这里恢复（键拼成字符串以进 JSON）。
+        merged["_dictionary_entities"] = dictionary_entities
         merged["_entity_info_cache"] = {
             f"{label}\u0000{name}": info
             for (label, name), info in self._graph_entity_info.items()
@@ -671,6 +686,12 @@ class GraphExtractionMixin:
                 mode=effective_mode,
                 focus_diseases=focus_diseases,
             )
+            prompt += (
+                '\nAlso return optional "dictionary_mentions" (at most five) for explicit laboratory specimens '
+                'or named clinical terms not represented by the listed graph classes. Each object contains '
+                '"name" copied verbatim, "category" (lab_sample or clinical_term), and "evidence" (verbatim '
+                'sentence containing the name). These are dictionary candidates only. Respect the target-disease scope.'
+            )
             max_tokens = int(self._get_config("llm_graph_identify_max_tokens", 6144))
             try:
                 async with self._llm_gate:
@@ -759,6 +780,17 @@ class GraphExtractionMixin:
                     "graph identify section cap: %d -> %d candidates", len(candidates), section_limit,
                 )
                 candidates = candidates[:section_limit]
+            if isinstance(data, dict) and isinstance(data.get("dictionary_mentions"), list):
+                for item in data["dictionary_mentions"][:5]:
+                    if not isinstance(item, dict):
+                        continue
+                    category = item.get("category")
+                    label = {"lab_sample": "LabSample", "clinical_term": "ClinicalTerm"}.get(str(category))
+                    name = str(item.get("name") or "").strip()
+                    evidence = str(item.get("evidence") or "").strip()
+                    if label and name and evidence and name in evidence and evidence in segment:
+                        candidates.append({"label": label, "name": name, "evidence": evidence,
+                                           "candidate_category": str(category)})
             return candidates
 
         # 识别遍数 > 1 时重复跑并取并集：实测同一文档两次独立抽取，实体召回
@@ -790,7 +822,7 @@ class GraphExtractionMixin:
 
         entities: list[dict[str, str]] = list(merged.values())
 
-        if not entities and (not focus_diseases or not results or any(result is None for result in results)):
+        if not any(not item.get("candidate_category") for item in entities) and (not focus_diseases or not results or any(result is None for result in results)):
             raise RuntimeError("LLM 图谱实体识别结果为空（不降级，请检查文档与提示词）")
         return entities
 

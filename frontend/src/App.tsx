@@ -8,6 +8,7 @@ import { ExtractionHistory } from './pages/ExtractionHistory';
 import { GraphData } from './pages/knowledge/GraphData';
 import { GraphTemplates } from './pages/knowledge/GraphTemplates';
 import { DictBindings } from './pages/knowledge/DictBindings';
+import { DictCandidateReview } from './pages/knowledge/DictCandidateReview';
 import { DictSynonyms } from './pages/knowledge/DictSynonyms';
 import RuleWorkbench from './pages/knowledge/RuleWorkbench';
 
@@ -39,6 +40,7 @@ export default function App() {
           <Route index element={<Navigate to="bindings" replace />} />
           <Route path="bindings" element={<DictBindings />} />
           <Route path="synonyms" element={<DictSynonyms />} />
+          <Route path="candidates" element={<DictCandidateReview />} />
         </Route>
 
         {/* 图谱数据：结构化知识已隐藏 */}

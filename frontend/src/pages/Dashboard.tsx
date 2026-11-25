@@ -10,6 +10,8 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { getStats, StatsData } from '../api/stats';
+import { listKnowledgeTemplates } from '../api/knowledge';
+import { buildGraphNodeLabelMap, graphNodeDisplayName } from './knowledge/graph/useGraphMeta';
 
 const statusColorMap: Record<string, string> = {
   uploaded: 'blue', parsing: 'processing', parsed: 'cyan',
@@ -30,9 +32,11 @@ export function Dashboard() {
   const [stats, setStats] = useState<StatsData | null>(null);
   const [loading, setLoading] = useState(true);
   const [pieChart, setPieChart] = useState<echarts.ECharts | null>(null);
+  const [nodeLabels, setNodeLabels] = useState<Record<string, string>>({});
 
   useEffect(() => {
     getStats().then(setStats).catch(() => {}).finally(() => setLoading(false));
+    void listKnowledgeTemplates('graph').then(items => setNodeLabels(buildGraphNodeLabelMap(items))).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -41,10 +45,19 @@ export function Dashboard() {
     if (!pieChart) setPieChart(chart);
 
     const dist = stats.node_label_distribution || [];
+    const displayLabel = (code: string) => graphNodeDisplayName(code, nodeLabels);
     const colors = ['#0E7490', '#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6'];
-    chart.setOption({
-      tooltip: { trigger: 'item' },
-      legend: { top: 'bottom', textStyle: { color: '#6b7280' } },
+    const options: echarts.EChartsOption = {
+      tooltip: {
+        trigger: 'item',
+        renderMode: 'richText',
+        formatter: params => {
+          const item = Array.isArray(params) ? params[0] : params;
+          if (!item || !dist.length) return '暂无数据';
+          return `${displayLabel(item.name)} · ${item.value} 个`;
+        },
+      },
+      legend: { top: 'bottom', formatter: displayLabel, textStyle: { color: '#6b7280' } },
       series: [{
         name: '实体分布',
         type: 'pie',
@@ -52,18 +65,19 @@ export function Dashboard() {
         avoidLabelOverlap: false,
         itemStyle: { borderRadius: 10, borderColor: '#fff', borderWidth: 2 },
         label: { show: false, position: 'center' },
-        emphasis: { label: { show: true, fontSize: 18, fontWeight: 'bold', color: '#1f2937' } },
+        emphasis: { label: { show: true, formatter: ({ name }) => displayLabel(name), fontSize: 18, fontWeight: 'bold', color: '#1f2937' } },
         labelLine: { show: false },
         data: dist.length > 0
           ? dist.map((d, i) => ({ value: d.cnt, name: d.label || '未分类', itemStyle: { color: colors[i % colors.length] } }))
           : [{ value: 1, name: '暂无数据', itemStyle: { color: '#e5e7eb' } }],
       }],
-    });
+    };
+    chart.setOption(options);
 
     const handleResize = () => chart.resize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, [stats]);
+  }, [stats, nodeLabels]);
 
   if (loading) {
     return <div style={{ textAlign: 'center', padding: 100 }}><Spin size="large" /></div>;

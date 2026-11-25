@@ -11,6 +11,7 @@ resolution — matched nodes carry their standard codes end to end.
 """
 
 
+import json
 import logging
 import re
 import threading
@@ -66,6 +67,7 @@ class DictTerm:
     term: str          # 标准名
     category: str      # disease / drug / symptom / procedure …
     dict_code: str     # TableNameEnum 枚举名（dict_identity 口径）
+    business_id: str = ""
 
 
 @dataclass
@@ -82,6 +84,7 @@ class DictMatch:
     standard_term: str = ""
     aliases: list[str] = field(default_factory=list)
     doc_frequency: int = 0         # 词在文档正文中的出现次数（证据强度）
+    business_id: str = ""
 
 
 class DictMatcher:
@@ -112,8 +115,6 @@ class DictMatcher:
     # ----------------------------------------------------------- building
 
     def _load_terms(self) -> list[DictTerm]:
-        import json as _json
-
         # category → dict_code 来自 dict_bindings 表（迁移前是
         # category_to_label + dict_identity 两个代码常量）。空串 = 该
         # category 不参与匹配：exam_basis 走本地所见字典，tcm 字典未接入。
@@ -123,12 +124,20 @@ class DictMatcher:
         alias_cache: dict[int, list[str]] = {}
         code_to_idx: dict[tuple[str, str], int] = {}
         term_to_idx: dict[tuple[str, str], int] = {}
+        disease_ids: dict[str, int] = {}
+        clinical_rows = []
         with self._db.connect() as conn:
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(nlp_lexicon_terms)")}
+            business_id_col = "business_id" if "business_id" in columns else "''"
             rows = conn.execute(
-                "SELECT code, term, synonyms_json, category FROM nlp_lexicon_terms"
+                f"SELECT code, term, synonyms_json, category, {business_id_col} FROM nlp_lexicon_terms"
             ).fetchall()
+            if "metadata_json" in columns:
+                clinical_rows = conn.execute(
+                    "SELECT term,synonyms_json,metadata_json FROM nlp_lexicon_terms WHERE category='clinical_term'"
+                ).fetchall()
         for row in rows:
-            code, term, synonyms_json, raw_category = row[0], row[1], row[2], row[3]
+            code, term, synonyms_json, raw_category, business_id = row
             category = str(raw_category or "").strip()
             dict_code = category_codes.get(category, "")
             if not dict_code:
@@ -141,19 +150,29 @@ class DictMatcher:
                     term=term,
                     category=category,
                     dict_code=dict_code,
+                    business_id=business_id or "",
                 )
             )
             if norm_code:
                 code_to_idx.setdefault((category, norm_code), idx)
+            if category == "disease" and business_id:
+                disease_ids[business_id] = idx
             term_to_idx.setdefault((category, _norm(term)), idx)
             try:
-                synonyms = _json.loads(synonyms_json or "[]")
+                synonyms = json.loads(synonyms_json or "[]")
             except (TypeError, ValueError):
                 synonyms = []
             aliases = [str(s).strip() for s in synonyms if str(s).strip() and str(s).strip() != term]
             if aliases:
                 # key 用 terms 内的下标（无身份词条已被跳过，enumerate 会错位）。
                 alias_cache[idx] = aliases
+
+        for term, synonyms, metadata in clinical_rows:
+            ids = set(json.loads(metadata).get("icd10_ids") or [])
+            if len(ids) == 1:
+                idx = disease_ids.get(next(iter(ids)))
+                if idx is not None:
+                    alias_cache.setdefault(idx, []).extend([term, *json.loads(synonyms)])
 
         # 叠加独立本地同义词表 dict_synonyms（与字典镜像表解耦，永不被重导覆盖）
         for syn_row in dict_local_synonyms.load_enabled_rows(self._db):
@@ -315,21 +334,10 @@ class DictMatcher:
                 def _try_exact_or_alias(query_key: str) -> bool:
                     if not query_key:
                         return False
-                    idx = self._name_to_idx.get(query_key)
-                    if idx is not None and _accept(idx):
-                        entry = self._terms[idx]
-                        match.matched = True
-                        match.exact = True
-                        match.dict_code = entry.dict_code
-                        match.term_code = entry.code
-                        match.standard_term = entry.term
-                        return True
-                    idxs = [
-                        i
-                        for i in (self._alias_to_idx.get(query_key) or [])
-                        if _accept(i)
-                    ] if built else []
-                    codes = {str(self._terms[i].code or "").strip() for i in idxs}
+                    idxs = list(dict.fromkeys(
+                        i for i in self._alias_to_idx.get(query_key, []) if _accept(i)
+                    )) if built else []
+                    codes = {self._terms[i].business_id or self._terms[i].code for i in idxs}
                     codes.discard("")
                     if len(codes) > 1:
                         # 同一个写法在不同码下都有登记（同义词越补越容易撞车）。
@@ -343,6 +351,7 @@ class DictMatcher:
                         match.dict_code = entry.dict_code
                         match.term_code = entry.code
                         match.standard_term = entry.term
+                        match.business_id = entry.business_id
                         return True
                     return False
 
@@ -353,22 +362,27 @@ class DictMatcher:
                     stripped = _strip_lab_direction_suffix(name)
                     if stripped and _norm(stripped) != key:
                         _try_exact_or_alias(_norm(stripped))
-                if not match.matched and built and surface_counts:
+                if not match.matched and not match.conflict and built and surface_counts:
                     # 2) 名称是某标准词的子串且该词在文档中出现（变体→标准），
                     #    同类别内取最长标准词（去空白比对）。
-                    best_idx, best_len = None, 0
+                    best_indices, best_len = [], 0
                     for idx, count in surface_counts.items():
                         if not _accept(idx):
                             continue
                         standard = _norm(self._terms[idx].term)
-                        if key and key in standard and len(standard) > best_len and count > 0:
-                            best_idx, best_len = idx, len(standard)
-                    if best_idx is not None:
-                        entry = self._terms[best_idx]
+                        if key and key in standard and len(standard) >= best_len and count > 0:
+                            if len(standard) > best_len:
+                                best_indices, best_len = [], len(standard)
+                            best_indices.append(idx)
+                    if len({self._terms[i].business_id or self._terms[i].code for i in best_indices}) > 1:
+                        match.conflict = True
+                    elif best_indices:
+                        entry = self._terms[best_indices[0]]
                         match.matched = True
                         match.dict_code = entry.dict_code
                         match.term_code = entry.code
                         match.standard_term = entry.term
+                        match.business_id = entry.business_id
                 if match.matched:
                     match.doc_frequency = surface_counts.get(
                         self._name_to_idx.get(_norm(match.standard_term), -1), 0

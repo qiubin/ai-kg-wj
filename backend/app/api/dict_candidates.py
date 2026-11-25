@@ -1,0 +1,129 @@
+"""Review and publish dictionary proposals from document extraction."""
+
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from app.api.dict import import_from_oracle
+from app.db.database import Database, get_db
+from app.services import dict_candidate_publication, dict_candidates
+from app.services.dict_matcher import _norm
+from app.services.dict_sources import category_labels
+
+
+router = APIRouter(prefix="/dict/candidates", tags=["dict"])
+
+
+@router.get("")
+def list_candidates(
+    category: str = "", status: str = "pending", doc_id: str = "", job_id: str = "", q: str = "",
+    limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0), db: Database = Depends(get_db),
+):
+    clauses, args = [], []
+    for column, value in (("category", category), ("review_status", status)):
+        if value:
+            clauses.append(f"c.{column}=?")
+            args.append(value)
+    if q:
+        clauses.append("c.raw LIKE ?")
+        args.append(f"%{q}%")
+    if doc_id or job_id:
+        filters = ["s.candidate_id=c.id"]
+        if doc_id:
+            filters.append("s.doc_id=?")
+            args.append(doc_id)
+        if job_id:
+            filters.append("EXISTS (SELECT 1 FROM json_each(s.job_ids_json) WHERE value=?)")
+            args.append(job_id)
+        clauses.append(f"EXISTS (SELECT 1 FROM dict_candidate_sources s WHERE {' AND '.join(filters)})")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with db.connect() as conn:
+        dict_candidates.ensure_tables(conn)
+        total = conn.execute(f"SELECT COUNT(*) FROM dict_candidates c {where}", args).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT c.*, (SELECT COUNT(*) FROM dict_candidate_sources s WHERE s.candidate_id=c.id) AS source_count "
+            f"FROM dict_candidates c {where} ORDER BY c.updated_at DESC,c.id LIMIT ? OFFSET ?", (*args, limit, offset),
+        ).fetchall()
+    return {"total": total, "items": [dict_candidates.candidate_view(row) for row in rows]}
+
+
+@router.post("/backfill")
+def backfill_candidates(doc_id: str = "", after: str = "", db: Database = Depends(get_db)):
+    with db.connect() as conn:
+        if doc_id:
+            docs = [row[0] for row in conn.execute("SELECT id FROM documents WHERE id=?", (doc_id,))]
+        else:
+            docs = [row[0] for row in conn.execute("SELECT id FROM documents WHERE id>? ORDER BY id LIMIT 26", (after,))]
+    counts = [dict_candidates.collect_document(db, doc) for doc in docs[:25]]
+    return {"documents": len(counts), "candidate_hits": sum(counts), "next": docs[24] if len(docs) > 25 else ""}
+
+
+class ProposalIn(BaseModel):
+    doc_id: str = Field(min_length=1, max_length=200)
+    category: str = Field(min_length=1, max_length=100)
+    raw: str = Field(min_length=2, max_length=160)
+    quote: str = Field(min_length=2, max_length=1200)
+
+
+@router.post("")
+def propose_candidate(payload: ProposalIn, db: Database = Depends(get_db)):
+    raw, quote = payload.raw.strip(), payload.quote.strip()
+    if payload.category not in category_labels() or len(_norm(raw)) < 2 or _norm(raw) not in _norm(quote):
+        raise HTTPException(422, "请选择字典，并引用包含原词的文档原文")
+    with db.connect() as conn:
+        dict_candidates.ensure_tables(conn)
+        chunk = next((r for r in conn.execute("SELECT content,page_no,section_title FROM chunks WHERE doc_id=? "
+                                             "ORDER BY chunk_index", (payload.doc_id,))
+                      if _norm(quote) in _norm(r["content"])), None)
+        if not chunk:
+            raise HTTPException(422, "在所选文档里找不到这段原文")
+        candidate_id = dict_candidates.add_candidate(conn, payload.category, "missing", raw, {
+            "doc_id": payload.doc_id, "quote": quote, "page_no": chunk["page_no"], "section": chunk["section_title"],
+        })
+    return {"id": candidate_id}
+
+
+@router.get("/{candidate_id}/sources")
+def list_sources(candidate_id: str, db: Database = Depends(get_db)):
+    with db.connect() as conn:
+        dict_candidates.ensure_tables(conn)
+        return {"items": [dict(row) for row in conn.execute(
+            "SELECT s.doc_id,s.quote,s.page_no,s.section,s.node_id,d.title FROM dict_candidate_sources s "
+            "JOIN documents d ON d.id=s.doc_id WHERE s.candidate_id=? ORDER BY d.title,s.page_no LIMIT 200", (candidate_id,),
+        )]}
+
+
+class ReviewIn(BaseModel):
+    action: Literal["bind", "alias_local", "alias_business", "create_local", "create_business", "maintenance", "resolve_business", "reject"]
+    reviewer: str = Field(min_length=1, max_length=80, pattern=r"\S")
+    target_id: str = Field(default="", max_length=200)
+    target_code: str = Field(default="", max_length=200)
+    name: str = Field(default="", max_length=200)
+    new_code: str = Field(default="", max_length=200)
+    class_id: str = Field(default="", max_length=200)
+    term_code_rule: str = Field(default="", max_length=100)
+    note: str = Field(default="", max_length=500)
+
+
+@router.post("/{candidate_id}/review")
+def review_candidate(candidate_id: str, payload: ReviewIn, db: Database = Depends(get_db)):
+    decision = {key: value.strip() for key, value in payload.model_dump(exclude={"reviewer"}).items()}
+    try:
+        return dict_candidate_publication.review(db, candidate_id, decision, payload.reviewer.strip())
+    except KeyError as exc:
+        raise HTTPException(404, "找不到候选") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/{candidate_id}/publish")
+def publish_candidate(candidate_id: str, db: Database = Depends(get_db)):
+    try:
+        return dict_candidate_publication.publish(
+            db, candidate_id, import_source=lambda code: import_from_oracle(dict_code=code, limit=0, db=db),
+        )
+    except KeyError as exc:
+        raise HTTPException(404, "找不到候选") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc

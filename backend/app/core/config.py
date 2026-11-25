@@ -277,6 +277,8 @@ class Settings(BaseSettings):
     # 图谱正式同步成功后，可选自动触发 CDSS 术语中心快照刷新
     # （例如 http://<cdss-host>/knowledge-dict/term-center/refresh-snapshot）
     cdss_term_center_refresh_url: str = ""
+    cdss_dict_api_url: str = ""
+    cdss_dict_api_token: str = ""
     # 发布后 CDSS 消费验证端点（接收固定测试病例 JSON，校验返回命中目标病种/依据）
     cdss_verify_url: str = ""
 

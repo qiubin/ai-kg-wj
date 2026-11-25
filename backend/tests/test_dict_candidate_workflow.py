@@ -1,0 +1,155 @@
+import json
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.api.dict_candidates import router
+from app.api.dict import router as dictionary_router
+from app.db.database import Database, get_db, utc_now
+from app.services import dict_candidate_publication as publication, dict_candidates, dict_mirror
+from app.services.dict_matcher import DictMatcher
+
+
+def seed_document(db):
+    now = utc_now()
+    with db.connect() as conn:
+        conn.execute("INSERT INTO documents(id,filename,title,status,file_path,created_at,updated_at) "
+                     "VALUES ('doc','source','指南','parsed','',?,?)", (now, now))
+        conn.execute("INSERT INTO chunks(id,doc_id,doc_title,content,page_no,section_title,chunk_index,metadata_json,created_at) "
+                     "VALUES ('chunk','doc','指南','检查使用枸橼酸血浆。血清检测记为别写甲。',2,'检验',0,'{}',?)", (now,))
+
+
+def seed_terms(db, category, *terms):
+    with db.connect() as conn:
+        dict_mirror.update_mirror(conn, category, [dict(business_id=i, code=c, term=n, aliases=[], metadata=m)
+                                                  for i, c, n, m in terms], partial=False)
+
+
+def make_client(db):
+    app = FastAPI()
+    app.include_router(dictionary_router)
+    app.include_router(router)
+    app.dependency_overrides[get_db] = lambda: db
+    return TestClient(app)
+
+
+def test_candidate_dedup_verbatim_sources_and_job_filters(tmp_path):
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    mentions = [dict(label="LabSample", name="枸橼酸血浆", candidate_category="lab_sample", evidence="检查使用枸橼酸血浆。"),
+                dict(label="LabSample", name="脑脊液", candidate_category="lab_sample", evidence="模型编造的句子")]
+    assert dict_candidates.collect_document(db, "doc", nodes=mentions, job_id="job1") == 1
+    assert dict_candidates.collect_document(db, "doc", nodes=mentions, job_id="job2") == 1
+    client = make_client(db)
+    for job in ("job1", "job2"):
+        response = client.get("/dict/candidates", params={"job_id": job}).json()
+        assert response["total"] == 1
+        candidate = response["items"][0]
+        assert candidate["source_count"] == 1
+    assert client.get(f"/dict/candidates/{candidate['id']}/sources").json()["items"][0]["page_no"] == 2
+    assert client.post("/dict/candidates", json={"doc_id": "doc", "category": "term_class", "raw": "虚构术语",
+                                                 "quote": "虚构术语不在原文"}).status_code == 422
+
+
+def test_approved_alias_publishes_and_changes_future_matching(tmp_path):
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    seed_terms(db, "lab_subitem", ("TERM1", "TEST1", "指标甲", {}))
+    nodes = [{"label": "LabBasis", "name": "指标甲", "dict_term_code": "TEST1",
+              "evidence_json": json.dumps({"aliases": ["别写甲"], "mention": {"quote": "血清检测记为别写甲。"}})}]
+    assert dict_candidates.collect_document(db, "doc", nodes=nodes) == 1
+    client = make_client(db)
+    item = client.get("/dict/candidates").json()["items"][0]
+    target = f"/dict/candidates/{item['id']}"
+    assert item["kind"] == "alias"
+    assert client.post(f"{target}/publish").status_code == 409
+    review = client.post(f"{target}/review", json={"action": "alias_local", "reviewer": "reviewer", "target_id": "TERM1"})
+    assert review.json()["publish_status"] == "queued"
+    for _ in range(2):
+        assert client.post(f"{target}/publish").json()["publish_status"] == "published"
+    match = DictMatcher(db).match_nodes([{"id": "match", "label": "LabBasis", "name": "别写甲"}], "")
+    assert match["match"].term_code == "TEST1"
+
+
+def test_identity_collision_and_specimen_resolution(tmp_path):
+    db = Database(tmp_path / "test.db")
+    seed_terms(db, "lab_sample", ("S1", "SER", "血清", {}), ("S2", "PLS", "血浆", {}))
+    seed_terms(db, "lab_subitem", ("ID1", "A", "指标甲", {"contexts": [{"sample_id": "S1"}]}),
+               ("ID2", "B", "指标甲", {"contexts": [{"sample_id": "S2"}]}))
+    matcher = DictMatcher(db)
+    key = "LabBasis|指标甲"
+    nodes = [{"id": key, "label": "LabBasis", "name": "指标甲"}]
+    matches = matcher.match_nodes(nodes, "血清检测指标甲。")
+    assert matches[key].conflict and not matches[key].matched
+    samples = dict_candidates.load_sample_terms(db)
+    dict_candidates.resolve_lab_matches(db, matches, {("LabBasis", "指标甲"): {"evidence": "血清检测指标甲。"}},
+                                       samples, "血清检测指标甲。")
+    assert matches[key].term_code == "A"
+    assert dict_candidates.sample_for_quote(samples, "分别检查血浆与血清") is None
+
+
+def test_business_write_is_reconciled_before_retried_mirror_refresh(tmp_path, monkeypatch):
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    client = make_client(db)
+    created = client.post("/dict/candidates", json={"doc_id": "doc", "category": "lab_sample", "raw": "枸橼酸血浆",
+                                                    "quote": "检查使用枸橼酸血浆。"}).json()
+    candidate_id = created["id"]
+    publication.review(db, candidate_id, {"action": "create_business", "new_code": "S001"}, "reviewer")
+    calls = []
+
+    class Oracle:
+        def cursor(self):
+            return self
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(publication, "config_from_mapping", lambda _: None)
+    monkeypatch.setattr(publication, "oracle_connect", lambda _: Oracle())
+    monkeypatch.setattr(publication, "_new_business", lambda *_: calls.append("write") or
+                        {"business_id": "B1", "code": "S001", "dict_code": "KNOWLEDGE_LAB_SAMPLE"})
+
+    def interrupted_import(_):
+        raise ValueError("mirror unavailable")
+
+    failed = publication.publish(db, candidate_id, import_source=interrupted_import)
+    assert failed["review_status"] == "approved" and failed["publish_status"] == "failed"
+    assert failed["result"]["business_id"] == "B1"
+    published = publication.publish(db, candidate_id, import_source=lambda _: calls.append("import"))
+    assert published["publish_status"] == "published"
+    assert calls == ["write", "import"]
+
+
+def test_clinical_class_filter_and_existing_icd_mapping(tmp_path):
+    db = Database(tmp_path / "test.db")
+    seed_terms(db, "term_class", ("root", "R", "根分类", {}), ("child", "C", "子分类", {"parent_id": "root"}))
+    seed_terms(db, "clinical_term", ("T1", "T001", "病名别写", {"class_id": "child", "icd10_ids": ["ICD1"]}))
+    seed_terms(db, "disease", ("ICD1", "E00", "标准病名", {}))
+    client = make_client(db)
+    terms = client.get("/dict/terms", params={"category": "clinical_term", "class_id": "root"}).json()
+    assert terms["total"] == 1 and terms["items"][0]["metadata"]["class_name"] == "子分类"
+    match = DictMatcher(db).match_nodes([{"id": "match", "label": "Disease", "name": "病名别写"}], "")
+    assert match["match"].term_code == "E00" and match["match"].business_id == "ICD1"
+
+
+def test_new_business_specimen_uses_cdss_save_and_oracle_readback(monkeypatch):
+    written: list[dict] = []
+
+    class Cursor:
+        def execute(self, sql, params):
+            assert "ZYCDSS.K_LAB_SAMPLE_DICT" in sql and "VALID_FLAG=1" in sql
+            assert params == {"name": "枸橼酸血浆"}
+
+        def fetchmany(self, size):
+            return [("B1", "S001")] if written else []
+
+    def post(path, fields):
+        assert path == "/knowledge-dict/lab-sample/save"
+        written.append(fields)
+
+    monkeypatch.setattr(publication, "_business_post", post)
+    for _ in range(2):
+        result = publication._new_business(Cursor(), "lab_sample", {"name": "枸橼酸血浆", "new_code": "S001"})
+        assert result == {"business_id": "B1", "code": "S001", "dict_code": "KNOWLEDGE_LAB_SAMPLE"}
+    assert written == [{"validFlag": "1", "name": "枸橼酸血浆", "code": "S001"}]

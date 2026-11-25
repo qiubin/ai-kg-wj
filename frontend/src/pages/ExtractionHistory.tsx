@@ -3,10 +3,12 @@ import { Alert, Button, Card, Descriptions, Drawer, Select, Space, Spin, Table, 
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../utils/tablePagination';
+import { api } from '../api/client';
 import { listDocuments } from '../api/documents';
 import { getExtractionResult, listExtractionHistory, listKnowledgeTemplates, listTemplateGroups } from '../api/knowledge';
 import type { ExtractJob, ExtractionResult } from '../api/knowledge';
 import { tableDetailColumn } from '../components/TableDetails';
+import { buildGraphNodeLabelMap, graphNodeDisplayName } from './knowledge/graph/useGraphMeta';
 
 const jobStatuses = {
   running: { label: '排队中', color: 'processing' },
@@ -22,6 +24,21 @@ const itemStatuses: Record<string, { label: string; color: string }> = {
   stale: { label: '待重新确认', color: 'orange' },
   rejected: { label: '已驳回', color: 'default' },
 };
+
+function DictionaryCandidateLink({ jobId, docId }: { jobId: string; docId: string }) {
+  const [count, setCount] = useState<number>();
+  useEffect(() => {
+    const request = new AbortController();
+    setCount(undefined);
+    api.get<{ total: number }>('/dict/candidates', {
+      params: { job_id: jobId, doc_id: docId, limit: 1, status: '' }, signal: request.signal,
+    }).then(({ data }) => setCount(data.total)).catch(() => {});
+    return () => request.abort();
+  }, [docId, jobId]);
+  return <Link to={`/dict/candidates?${new URLSearchParams({ job_id: jobId, doc_id: docId })}`}>
+    {count === undefined ? '查看字典候选' : `本次发现 ${count} 条字典候选`}
+  </Link>;
+}
 
 function itemStatus(status: string) {
   return <Tag color={itemStatuses[status]?.color}>{itemStatuses[status]?.label || status}</Tag>;
@@ -54,14 +71,14 @@ function resultAttributes<Row extends { properties?: Record<string, unknown> }>(
   });
 }
 
-function ResultTabs({ data }: { data: ExtractionResult }) {
+function ResultTabs({ data, nodeLabels }: { data: ExtractionResult; nodeLabels: Record<string, string> }) {
   return (
     <Tabs items={[
       {
         key: 'nodes', label: `图谱节点 (${data.nodes.length})`,
         children: <Table size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.nodes} columns={[
           { title: '实体', dataIndex: 'name' },
-          { title: '类型', dataIndex: 'label' },
+          { title: '类型', dataIndex: 'label', render: (code: string) => graphNodeDisplayName(code, nodeLabels) },
           { title: '状态', dataIndex: 'status', render: itemStatus },
           { title: '原文依据', dataIndex: 'evidence', render: evidenceText },
           resultAttributes<ExtractionResult['nodes'][number]>(row => row.name),
@@ -104,6 +121,7 @@ function ResultTabs({ data }: { data: ExtractionResult }) {
 export function ExtractionHistory() {
   const [docNames, setDocNames] = useState<Record<string, string>>({});
   const [templateNames, setTemplateNames] = useState<Record<string, string>>({});
+  const [nodeLabels, setNodeLabels] = useState<Record<string, string>>({});
   const [packNames, setPackNames] = useState<Record<string, string>>({});
   const [jobs, setJobs] = useState<ExtractJob[]>([]);
   const [page, setPage] = useState(1);
@@ -120,7 +138,10 @@ export function ExtractionHistory() {
 
   useEffect(() => {
     void listDocuments().then(items => setDocNames(Object.fromEntries(items.map(doc => [doc.id, doc.filename])))).catch(() => {});
-    void listKnowledgeTemplates().then(items => setTemplateNames(Object.fromEntries(items.map(item => [item.id, item.name])))).catch(() => {});
+    void listKnowledgeTemplates().then(items => {
+      setTemplateNames(Object.fromEntries(items.map(item => [item.id, item.name])));
+      setNodeLabels(buildGraphNodeLabelMap(items.filter(item => item.template_type === 'graph')));
+    }).catch(() => {});
     void listTemplateGroups().then(items => setPackNames(Object.fromEntries(items.map(item => [item.id, item.name])))).catch(() => {});
   }, []);
 
@@ -258,6 +279,7 @@ export function ExtractionHistory() {
                     pathname: '/knowledge-data/graph',
                     search: new URLSearchParams({ doc_id: resultDocId }).toString(),
                   }}>前往图谱节点实例查看该文档数据</Link>}
+                  {resultDocId && <DictionaryCandidateLink jobId={selectedJob.id} docId={resultDocId} />}
                   <Link to="/rules">前往规则中心审核与试算</Link>
                   {selectedJob.focus_diseases?.length ? (
                     <Space size={4} wrap>
@@ -268,7 +290,7 @@ export function ExtractionHistory() {
                     </Space>
                   ) : null}
                 </Space>
-                <ResultTabs key={resultDocId} data={result} />
+                <ResultTabs key={resultDocId} data={result} nodeLabels={nodeLabels} />
               </>
             ) : <Spin />}
           </Space>

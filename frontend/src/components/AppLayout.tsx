@@ -87,6 +87,7 @@ export function AppLayout() {
               children: [
                 { key: 'dict/bindings', icon: <DatabaseOutlined />, label: <Link to="/dict/bindings">实体字典</Link> },
                 { key: 'dict/synonyms', icon: <SwapOutlined />, label: <Link to="/dict/synonyms">同义词字典</Link> },
+                { key: 'dict/candidates', icon: <BookOutlined />, label: <Link to="/dict/candidates">字典补充审核</Link> },
               ]
             },
 

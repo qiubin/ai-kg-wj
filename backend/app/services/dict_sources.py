@@ -62,6 +62,7 @@ class SyncDictTarget:
     code_col: str
     type_filter: str | None = None
     source_kind: str = "oracle_dict"
+    name_col: str = "NAME"
 
 
 DICT_TABLE_SOURCES: dict[str, DictTableSource] = {
@@ -96,6 +97,15 @@ DICT_TABLE_SOURCES: dict[str, DictTableSource] = {
     "KNOWLEDGE_OPERATION": DictTableSource(
         "K_OPERATION_HANDLE_DICT", "CODE", "NAME", "procedure", "手术/操作",
         dict_seq="11", dict_name="ICD-9手术标准字典",
+    ),
+    "KNOWLEDGE_LAB_SAMPLE": DictTableSource(
+        "K_LAB_SAMPLE_DICT", "CODE", "NAME", "lab_sample", "检验标本",
+    ),
+    "CLINICAL_TERM": DictTableSource(
+        "K_TERM", "TERM_CODE", "TERM_NAME", "clinical_term", "诊疗术语",
+    ),
+    "CLINICAL_TERM_CLASS": DictTableSource(
+        "K_TERM_CLASS", "CLASS_CODE", "CLASS_NAME", "term_class", "诊疗术语分类",
     ),
 }
 
@@ -285,7 +295,7 @@ def resolve_sync_table(dict_code: str, dict_table: str = "") -> SyncDictTarget |
     code = str(dict_code or "").strip()
     if code in DICT_TABLE_SOURCES:
         src = DICT_TABLE_SOURCES[code]
-        return SyncDictTarget(src.table, src.code_col, None, "oracle_dict")
+        return SyncDictTarget(src.table, src.code_col, None, "oracle_dict", src.name_col)
     if code in KNOWLEDGE_TABLE_SOURCES:
         src = KNOWLEDGE_TABLE_SOURCES[code]
         return SyncDictTarget(src.table, "ID", src.type_filter, "oracle_knowledge")

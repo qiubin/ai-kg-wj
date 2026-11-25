@@ -21,10 +21,12 @@ interface EvidenceSpan {
   section?: string;
   score?: number;
   chunk_index?: number;
+  lab_sample?: { term: string; code: string };
 }
 
 interface EvidenceDoc {
   mention?: EvidenceSpan;
+  lab_sample?: { term: string; code: string };
   doc_mentions?: EvidenceSpan[];
   properties?: Record<string, EvidenceSpan>;
 }
@@ -324,6 +326,7 @@ export function NodeInfoSection({
                         {docMap[m.doc_id || '']?.filename || m.doc_title || m.doc_id}
                       </Tag>
                       {spanPage(m) ? <Tag bordered={false} style={{ borderRadius: 99, fontSize: 11 }}>第 {spanPage(m)} 页</Tag> : null}
+                      {m.lab_sample && <Tag color="blue">标本 {m.lab_sample.term} {m.lab_sample.code}</Tag>}
                     </Space>
                     {m.doc_id && (
                       <Button
@@ -357,6 +360,7 @@ export function NodeInfoSection({
                 {spanPage(mention) ? <Tag bordered={false} color="cyan" style={{ borderRadius: 99 }}>第 {spanPage(mention)} 页</Tag> : null}
                 {mentionSection ? <Tag bordered={false} style={{ borderRadius: 99 }}>{mentionSection}</Tag> : null}
               </Space>
+              {evDoc.lab_sample && <Tag color="blue">标本 {evDoc.lab_sample.term} {evDoc.lab_sample.code}</Tag>}
               {(mention?.doc_id || selectedNode.doc_id) && (
                 <Button
                   type="link"

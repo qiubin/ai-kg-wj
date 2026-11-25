@@ -3,6 +3,28 @@ import type { KnowledgeTemplate } from '../../../api/knowledge';
 import { readRelationProperties } from '../../../utils/graphRelationProperties';
 import { COMMON_PROP_LABELS, DEFAULT_LABEL_MAP, type GraphRelationDefinition } from './constants';
 
+export function buildGraphNodeLabelMap(templates: KnowledgeTemplate[]): Record<string, string> {
+  const map: Record<string, string> = Object.assign(Object.create(null), DEFAULT_LABEL_MAP);
+  for (const { payload } of templates) {
+    const classes = payload?.node_classes || payload?.nodeClasses;
+    if (!Array.isArray(classes)) continue;
+    for (const nodeClass of classes) {
+      const code = nodeClass?.classCode || nodeClass?.class_code || nodeClass?.code || nodeClass?.label;
+      const name = nodeClass?.className || nodeClass?.class_name || nodeClass?.name;
+      if (typeof code === 'string' && typeof name === 'string' && code && name) map[code] = name;
+    }
+  }
+  return map;
+}
+
+export function graphNodeDisplayName(code: string, templateLabels: Record<string, string>): string {
+  const commonName = DEFAULT_LABEL_MAP[code];
+  const templateName = templateLabels[code];
+  if (typeof commonName === 'string' && commonName) return commonName;
+  if (typeof templateName === 'string' && templateName) return templateName;
+  return code || '未分类';
+}
+
 // 图谱模板派生数据：关系定义、类别翻译、节点类型选项。
 export function useGraphMeta(templates: KnowledgeTemplate[], labelItems: { label?: string; count?: number }[]) {
   const relationDefinitions = useMemo<GraphRelationDefinition[]>(() => {
@@ -31,23 +53,7 @@ export function useGraphMeta(templates: KnowledgeTemplate[], labelItems: { label
   };
 
   // Translation map for category labels (template classes + default dictionary)
-  const labelToNameMap = useMemo(() => {
-    const map: Record<string, string> = { ...DEFAULT_LABEL_MAP };
-    templates.forEach(t => {
-      const payload = (t.payload || {}) as any;
-      const nodeClasses = payload.node_classes || payload.nodeClasses || [];
-      if (Array.isArray(nodeClasses)) {
-        nodeClasses.forEach((nc: any) => {
-          const code = nc.classCode || nc.class_code || nc.code || nc.label;
-          const name = nc.className || nc.class_name || nc.name;
-          if (code && name) {
-            map[code] = name;
-          }
-        });
-      }
-    });
-    return map;
-  }, [templates]);
+  const labelToNameMap = useMemo(() => buildGraphNodeLabelMap(templates), [templates]);
 
   // Node type options extracted from graph templates + actual data labels
   const nodeTypeOptions = useMemo(() => {

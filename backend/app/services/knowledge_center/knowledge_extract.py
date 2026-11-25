@@ -155,6 +155,7 @@ class KnowledgeExtractionMixin:
                 tasks.append(self._extract_graph_with_llm(
                     doc_id, title, text, graph_template["payload"], graph_template_id, content_hash, model,
                     progress=progress, pack_categories=pack_categories, focus_diseases=focus_diseases,
+                    candidate_job_id=task_job_id or job_id or "",
                 ))
 
             results = await self._gather_or_raise(tasks) if tasks else []

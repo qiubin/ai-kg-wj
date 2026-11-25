@@ -113,6 +113,22 @@ class GraphPersistMixin:
             )
         except Exception as exc:  # 字典链接是增强，绝不让它失败抽取
             logger.warning("dict matching skipped: %s", exc)
+        lab_samples = []
+        if any(n.get("label") in {"LabBasis", "LabCheck"} for n in parsed.get("nodes") or []):
+            from app.services.dict_candidates import load_sample_terms, resolve_lab_matches, sample_for_quote
+
+            try:
+                lab_samples = load_sample_terms(self.db)
+                resolve_lab_matches(self.db, dict_matches, entity_info, lab_samples, _doc_text)
+            except Exception:
+                logger.exception("Cannot load specimen dictionary for document %s", doc_id)
+        if dict_matches:
+            from app.services.dict_candidates import reuse_reviewed_matches
+
+            try:
+                reuse_reviewed_matches(self.db, doc_id, dict_matches, entity_info, lab_samples, pack_categories)
+            except Exception:
+                logger.exception("Cannot reuse reviewed dictionary matches for document %s", doc_id)
         # ── graph quality gates (graph-only config; knowledge uses llm_*) ──
         min_node_q = float(self._get_config("graph_min_node_quality", 0.6))
         reject_node_q = float(self._get_config("graph_reject_node_quality", 0.3))
@@ -497,6 +513,9 @@ class GraphPersistMixin:
                 # 分母：编码来自标准字典而非原文，对不齐是必然且正确，
                 # 算进"证据 x/y"会把对的数据标红（噪音）。标记来源即可。
                 evidence_payload: dict[str, Any] = {}
+                if dm is not None and getattr(dm, "business_id", "") and dict_term_code:
+                    evidence_payload["dictionary"] = {"business_id": dm.business_id, "code": dict_term_code,
+                                                      "dict_code": dict_code}
                 merged_aliases = [str(a) for a in (info.get("merged_aliases") or []) if str(a).strip()]
                 if merged_aliases:
                     # 同义归并的别名记录（抽取期自动归并 / 人工合并都会写这里），
@@ -515,6 +534,13 @@ class GraphPersistMixin:
                         evidence_payload["mention"]["quote"] = mention_span["quote"]
                         if mention_span["section_title"]:
                             evidence_payload["mention"]["section_title"] = mention_span["section_title"]
+                if lab_samples and label in {"LabBasis", "LabCheck"} and mention_quote:
+                    aligned = _evidence_entry(mention_quote)
+                    if aligned and aligned.get("status") in {"exact", "exact_ws"}:
+                        sample = sample_for_quote(lab_samples, mention_quote)
+                        if sample:
+                            evidence_payload["lab_sample"] = sample
+                            evidence_payload["mention"]["lab_sample"] = sample
                 prop_spans: dict[str, Any] = {}
                 for pid in dict_filled_props:
                     # 字典来源的属性：注明出处是字典，不跑对齐
@@ -805,6 +831,13 @@ class GraphPersistMixin:
                         rel_evidence_payload["page_no"] = rel_span["page_no"]
                         rel_evidence_payload["section_title"] = rel_span["section_title"]
                         rel_evidence_payload["chunk_index"] = rel_span["chunk_index"]
+                if lab_samples and rel_type == "DISEASE_HAS_LAB_BASIS":
+                    quote = str(rel_props.get("evidence_text") or rel_evidence or "")
+                    span = _evidence_entry(quote)
+                    if span and span["status"] in {"exact", "exact_ws"}:
+                        sample = sample_for_quote(lab_samples, quote)
+                        if sample:
+                            rel_evidence_payload["lab_sample"] = sample
                 rel_evidence_json = self.db.json_dumps(rel_evidence_payload) if rel_evidence_payload else ""
                 rel_confidence = float(r.get("confidence") or 0)
                 if has_source_tables and start_id and end_id:

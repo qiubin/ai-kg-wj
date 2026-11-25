@@ -179,9 +179,9 @@ class AliasWritebackTest(unittest.TestCase):
         update_sql = next(s for s, _ in calls if s.startswith("UPDATE"))
         params = next(p for s, p in calls if s.startswith("UPDATE"))
         merged = set(params[0].split(","))
-        # 合并了：业务已有 + 镜像别名 + 节点 evidence 别名
+        # 合并业务已有和镜像别名，抽取证据中的新写法要经过字典审核。
         self.assertEqual(
-            merged, {"ST段抬高(弓背向上)", "ST段弓背向上型抬高", "新写的抬高"}
+            merged, {"ST段抬高(弓背向上)", "ST段弓背向上型抬高"}
         )
         self.assertIn("K_DICT_MAPPING_WORDS", update_sql)
         conn.close()
