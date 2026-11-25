@@ -18,7 +18,7 @@ router = APIRouter(prefix="/dict/candidates", tags=["dict"])
 @router.get("")
 def list_candidates(
     category: str = "", status: str = "pending", doc_id: str = "", job_id: str = "", q: str = "",
-    limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0), db: Database = Depends(get_db),
+    limit: int = Query(10, ge=1, le=100), offset: int = Query(0, ge=0), db: Database = Depends(get_db),
 ):
     clauses, args = [], []
     for column, value in (("category", category), ("review_status", status)):

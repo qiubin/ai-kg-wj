@@ -88,6 +88,38 @@ def test_identity_collision_and_specimen_resolution(tmp_path):
     assert dict_candidates.sample_for_quote(samples, "分别检查血浆与血清") is None
 
 
+def test_unique_standard_name_wins_over_subtype_alias_and_reconciles_pending_candidate(tmp_path):
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    standard = "急性心肌梗死"
+    with db.connect() as conn:
+        conn.execute("UPDATE chunks SET content=?", (f"诊断为{standard}。",))
+        dict_mirror.update_mirror(conn, "disease", [
+            dict(business_id="generic", code="I21.900", term=standard, aliases=[], metadata={}),
+            dict(business_id="subtype", code="I21.300x004", term="急性ST段抬高型心肌梗死", aliases=[standard], metadata={}),
+        ], partial=False)
+        for table, key in (("kg_nodes", "id"), ("kg_node_sources", "node_id")):
+            conn.execute(f"CREATE TABLE {table} ({key} TEXT, doc_id TEXT, label TEXT, name TEXT, "
+                         "status TEXT, dict_term_code TEXT, evidence_json TEXT)")
+            conn.execute(f"INSERT INTO {table} VALUES ('node','doc','Disease',?,'active','I21.900','{{}}')", (standard,))
+        dict_candidates.ensure_tables(conn)
+        candidate_id = dict_candidates.add_candidate(conn, "disease", "ambiguous", standard,
+                                                     dict(doc_id="doc", quote=standard, node_id="node"))
+
+    match = DictMatcher(db).match_nodes([{"id": "node", "label": "Disease", "name": standard}], "")["node"]
+    assert match.term_code == "I21.900" and not match.conflict
+    assert dict_candidates.collect_document(db, "doc") == 0
+    with db.connect() as conn:
+        assert conn.execute("SELECT review_status FROM dict_candidates WHERE id=?", (candidate_id,)).fetchone()[0] == "resolved"
+        conn.execute("UPDATE kg_nodes SET dict_term_code='I21.300x004'")
+        conn.execute("UPDATE kg_node_sources SET dict_term_code='I21.300x004'")
+    assert dict_candidates.collect_document(db, "doc") == 1
+    with db.connect() as conn:
+        candidate = dict_candidates.candidate_view(conn.execute("SELECT * FROM dict_candidates WHERE id=?", (candidate_id,)).fetchone())
+        assert candidate["review_status"] == "pending"
+        assert {option["code"] for option in candidate["options"]} == {"I21.900", "I21.300x004"}
+
+
 def test_business_write_is_reconciled_before_retried_mirror_refresh(tmp_path, monkeypatch):
     db = Database(tmp_path / "test.db")
     seed_document(db)

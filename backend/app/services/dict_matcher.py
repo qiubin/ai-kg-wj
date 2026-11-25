@@ -337,6 +337,8 @@ class DictMatcher:
                     idxs = list(dict.fromkeys(
                         i for i in self._alias_to_idx.get(query_key, []) if _accept(i)
                     )) if built else []
+                    standard_hits = [i for i in idxs if _norm(self._terms[i].term) == query_key]
+                    idxs = standard_hits or idxs
                     codes = {self._terms[i].business_id or self._terms[i].code for i in idxs}
                     codes.discard("")
                     if len(codes) > 1:

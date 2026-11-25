@@ -44,6 +44,8 @@ def review(db, candidate_id, decision, reviewer):
         row = conn.execute("SELECT * FROM dict_candidates WHERE id=?", (candidate_id,)).fetchone()
         if not row:
             raise KeyError(candidate_id)
+        if row["review_status"] == "resolved":
+            raise ValueError("现有编码已与唯一标准名一致，无需审核")
         if row["publish_status"] in {"publishing", "published", "failed"}:
             raise ValueError("发布尝试已开始，请从当前决定继续发布或对账")
         action = decision["action"]

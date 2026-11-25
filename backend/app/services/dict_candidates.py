@@ -38,8 +38,10 @@ def add_candidate(conn, category, kind, raw, evidence, *, options=(), scope="", 
     row = conn.execute(
         "INSERT INTO dict_candidates(id, raw, category, normalized, kind, scope, options_json, created_at, updated_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(category,normalized,kind,scope) DO UPDATE SET "
-        "options_json=CASE WHEN review_status='pending' THEN excluded.options_json ELSE options_json END, "
-        "updated_at=CASE WHEN review_status='pending' THEN excluded.updated_at ELSE updated_at END RETURNING id",
+        "options_json=CASE WHEN review_status IN ('pending','resolved') THEN excluded.options_json ELSE options_json END, "
+        "updated_at=CASE WHEN review_status IN ('pending','resolved') THEN excluded.updated_at ELSE updated_at END, "
+        "decision_json=CASE WHEN review_status='resolved' THEN '{}' ELSE decision_json END, "
+        "review_status=CASE WHEN review_status='resolved' THEN 'pending' ELSE review_status END RETURNING id",
         (uuid.uuid4().hex, raw, *key, json.dumps(options, ensure_ascii=False), now, now),
     ).fetchone()
     candidate_id = row["id"]
@@ -121,9 +123,11 @@ def resolve_lab_matches(db, matches, evidence_info, samples, doc_text):
         if not sample:
             continue
         normalized = _norm(_strip_lab_direction_suffix(name) or name)
-        options = [row for row in rows if normalized in {_norm(row["term"]), *map(_norm, json.loads(row["synonyms_json"]))}
-                   and any(context.get("sample_id") == sample["business_id"]
-                           for context in json.loads(row["metadata_json"]).get("contexts", []))]
+        options = [row for row in rows
+                   if normalized in {_norm(row["term"]), *map(_norm, json.loads(row["synonyms_json"]))}]
+        options = [row for row in options if _norm(row["term"]) == normalized] or options
+        options = [row for row in options if any(context.get("sample_id") == sample["business_id"]
+                   for context in json.loads(row["metadata_json"]).get("contexts", []))]
         if len(options) == 1 and options[0]["code"]:
             row = options[0]
             matches[key] = DictMatch(name=match.name, matched=True, exact=True,
@@ -168,6 +172,26 @@ def reuse_reviewed_matches(db, doc_id, matches, evidence_info, samples, categori
                                      term_code=row["code"], standard_term=row["term"], business_id=row["business_id"])
 
 
+def resolve_standard_name_conflict(conn, candidate_id, standard):
+    """Close an old conflict only when all linked occurrences already use the unique standard code."""
+    code = standard["code"]
+    if not code:
+        return False
+    decision = {"target_code": code, "target_term": standard["term"],
+                "note": f"唯一标准名命中 {code}，现有来源均已使用该编码。"}
+    result = conn.execute(
+        "UPDATE dict_candidates SET review_status='resolved', decision_json=?, updated_at=? "
+        "WHERE id=? AND kind='ambiguous' AND review_status='pending' AND publish_status='none' "
+        "AND EXISTS (SELECT 1 FROM dict_candidate_sources s WHERE s.candidate_id=dict_candidates.id) "
+        "AND NOT EXISTS (SELECT 1 FROM dict_candidate_sources s LEFT JOIN kg_nodes n ON n.id=s.node_id "
+        "LEFT JOIN kg_node_sources ns ON ns.doc_id=s.doc_id AND ns.node_id=s.node_id "
+        "WHERE s.candidate_id=dict_candidates.id AND (COALESCE(n.dict_term_code,'')<>? "
+        "OR (ns.node_id IS NOT NULL AND COALESCE(ns.dict_term_code,'')<>?)))",
+        (json.dumps(decision, ensure_ascii=False), utc_now(), candidate_id, code, code),
+    )
+    return result.rowcount == 1
+
+
 def collect_document(db, doc_id, *, nodes=(), job_id="", categories=None) -> int:
     """Use persisted provenance for backfill and explicit entity evidence for new extraction."""
     bindings = dict_bindings.category_map(db)
@@ -210,6 +234,15 @@ def collect_document(db, doc_id, *, nodes=(), job_id="", categories=None) -> int
                 term_index[syn["category"]][_norm(syn["synonym"])].extend(
                     code_index[(syn["category"], syn["target_code"])])
 
+        pending_conflicts = {}
+        if {"kg_nodes", "kg_node_sources"} <= tables:
+            pending_conflicts = {
+                (row["category"], row["normalized"]): row["id"] for row in conn.execute(
+                    "SELECT DISTINCT c.id,c.category,c.normalized FROM dict_candidates c "
+                    "JOIN dict_candidate_sources s ON s.candidate_id=c.id WHERE s.doc_id=? "
+                    "AND c.kind='ambiguous' AND c.scope='' AND c.review_status='pending'", (doc_id,),
+                )
+            }
         candidate_ids = set()
         for node in rows:
             label = node.get("label", "")
@@ -231,8 +264,13 @@ def collect_document(db, doc_id, *, nodes=(), job_id="", categories=None) -> int
                     raw = _strip_lab_direction_suffix(raw) or raw
                 normalized = _norm(raw)
                 hits = list({(t["business_id"], t["code"]): t for t in term_index[category][normalized]}.values())
+                standard_hits = [hit for hit in hits if _norm(hit["term"]) == normalized]
+                hits = standard_hits or hits
                 code = node.get("dict_term_code") or ""
                 if len(hits) == 1 and (hits[0]["code"] == code or label in {"LabSample", "ClinicalTerm"}):
+                    conflict_id = pending_conflicts.get((category, normalized))
+                    if conflict_id and len(standard_hits) == 1 and code:
+                        resolve_standard_name_conflict(conn, conflict_id, standard_hits[0])
                     continue
                 located = _find_source(chunks, raw, preferred)
                 if not located:

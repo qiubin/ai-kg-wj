@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../../api/client';
 import { listDocuments } from '../../api/documents';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 
 type Term = { id: string; business_id: string; code: string; term: string; metadata?: {
   contexts?: { sample_id: string; method: string; unit: string }[];
@@ -22,7 +23,7 @@ const kindLabels: Record<string, string> = { bind: '待绑定', alias: '新别�
 const publishLabels: Record<string, string> = {
   none: '未发布', queued: '待发布', publishing: '发布中', published: '已发布', failed: '发布失败', maintenance: '待业务维护',
 };
-const reviewLabels: Record<string, string> = { pending: '待审核', approved: '已通过', rejected: '已驳回' };
+const reviewLabels: Record<string, string> = { pending: '待审核', approved: '已通过', rejected: '已驳回', resolved: '无需审核' };
 const reviewActions = [
   { value: 'bind', label: '匹配已有词条' }, { value: 'alias_local', label: '发布为本地同义词' },
   { value: 'alias_business', label: '发布为业务同义词' }, { value: 'create_business', label: '新增业务词条' },
@@ -88,7 +89,7 @@ export function DictCandidateReview() {
   const [form] = Form.useForm<Review>();
   const [proposalForm] = Form.useForm<Proposal>();
   const action = Form.useWatch('action', form);
-  const pageSize = 30;
+  const pageSize = DEFAULT_TABLE_PAGE_SIZE;
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -219,7 +220,7 @@ export function DictCandidateReview() {
     finally { setBusy(false); }
   }
 
-  const locked = active && ['publishing', 'published', 'failed'].includes(active.publish_status);
+  const locked = active && (active.review_status === 'resolved' || ['publishing', 'published', 'failed'].includes(active.publish_status));
   return <div className="tpl-main">
     <div className="tpl-main-header">
       <h2 className="tpl-main-title">字典补充审核</h2>
@@ -242,7 +243,7 @@ export function DictCandidateReview() {
       current: page, pageSize, total, showSizeChanger: false, onChange: setPage,
     }} columns={[
       { title: '原词', dataIndex: 'raw' }, { title: '目标字典', dataIndex: 'category_label' },
-      { title: '候选类型', render: (_, item) => kindLabels[item.kind] || item.kind },
+      { title: '候选类型', render: (_, item) => item.review_status === 'resolved' ? '已匹配标准词' : kindLabels[item.kind] || item.kind },
       { title: '原文出处', dataIndex: 'source_count' },
       { title: '审核', render: (_, item) => reviewLabels[item.review_status] || item.review_status },
       { title: '发布', render: (_, item) => <Tag color={item.publish_status === 'failed' ? 'error' : item.publish_status === 'published' ? 'success' : undefined}>
@@ -270,7 +271,8 @@ export function DictCandidateReview() {
           <Button loading={busy} onClick={() => void save(true, true)}>{active.publish_status === 'queued' ? '发布已审核结果' : '重试发布'}</Button>}
       </Space>}>
       {active && <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-        <Space wrap><Tag>{active.category_label}</Tag><Tag>{kindLabels[active.kind]}</Tag><Tag>{publishLabels[active.publish_status]}</Tag></Space>
+        <Space wrap><Tag>{active.category_label}</Tag><Tag>{active.review_status === 'resolved' ? '已匹配标准词' : kindLabels[active.kind]}</Tag><Tag>{publishLabels[active.publish_status]}</Tag></Space>
+        {active.review_status === 'resolved' && <Alert type="success" showIcon title={active.decision.note} />}
         {active.error && <Alert type="error" showIcon title={active.error} />}
         {active.result.code && <Typography.Text>确认编码 {active.result.code}</Typography.Text>}
         {active.result.business_id && <Typography.Text>业务记录 {active.result.business_id}</Typography.Text>}
