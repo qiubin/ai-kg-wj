@@ -18,7 +18,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta
+from sqlite3 import Connection
 from typing import Any
 
 from app.core.config import Settings
@@ -192,6 +194,8 @@ class TaskService:
                 raise ValueError(f"知识包「{pack['name']}」未配置默认抽取模板，请先在模板页包设置中选择")
         if not knowledge_template_id and not graph_template_id:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
+        if focus_list and (not graph_template_id or knowledge_template_id):
+            raise ValueError("按病种抽取仅支持图谱模板")
         # 生效的 LLM 配置来自 sys_configs（页面），env 只是回退。
         # 之前只检查 env 的 llm_api_url，导致页面保存后仍被判定为「未配置」。
         try:
@@ -217,37 +221,44 @@ class TaskService:
         if graph_template_id:
             self.knowledge_center.get_template(graph_template_id)  # KeyError -> 404
 
-        # Idempotency: an in-flight job for the same doc + templates + pack + focus wins.
-        existing = self._find_running_job(
-            doc_ids, knowledge_template_id, graph_template_id, pack_id, focus_list
-        )
-        if existing:
-            return {"job_id": existing, "status": JOB_RUNNING, "reused": True}
-
-        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        independent = graph_template_id and not knowledge_template_id and not focus_list
+        groups = [[doc_ref] for doc_ref in doc_ids] if independent else [doc_ids]
+        job_ids: list[str] = []
+        queued: list[tuple[str, list[str]]] = []
         now = utc_now()
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             schema_hash = self._compute_template_schema_hash(conn, knowledge_template_id, graph_template_id)
-            conn.execute(
-                "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, pack_id, focus_diseases_json, knowledge_type, template_schema_hash, status, message, progress, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (job_id, doc_ids[0], self.db.json_dumps(doc_ids), knowledge_template_id, graph_template_id, pack_id, self.db.json_dumps(focus_list), knowledge_type, schema_hash, JOB_RUNNING, "", 0, now, now),
-            )
+            for group in groups:
+                existing = self._find_running_job(
+                    group, knowledge_template_id, graph_template_id, pack_id, focus_list, conn=conn,
+                )
+                if existing:
+                    job_ids.append(existing)
+                    continue
+                job_id = f"job_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    "INSERT INTO knowledge_extraction_jobs(id, doc_id, doc_ids_json, knowledge_template_id, graph_template_id, pack_id, focus_diseases_json, knowledge_type, template_schema_hash, status, message, progress, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (job_id, group[0], self.db.json_dumps(group), knowledge_template_id, graph_template_id, pack_id, self.db.json_dumps(focus_list), knowledge_type, schema_hash, JOB_RUNNING, "", 0, now, now),
+                )
+                job_ids.append(job_id)
+                queued.append((job_id, group))
 
         from app.core.notifier import notifier
-        await notifier.broadcast({
-            "type": "extract_status",
-            "job_id": job_id,
-            "doc_id": doc_ids[0],
-            "doc_ids": doc_ids,
-            "status": JOB_RUNNING,
-            "message": "",
-            "progress": 0
-        })
-
-        task = asyncio.create_task(self._run(job_id))
-        self._tasks[job_id] = task
-        return {"job_id": job_id, "status": JOB_RUNNING, "reused": False}
+        for job_id, group in queued:
+            await notifier.broadcast({
+                "type": "extract_status",
+                "job_id": job_id,
+                "doc_id": group[0],
+                "doc_ids": group,
+                "status": JOB_RUNNING,
+                "message": "",
+                "progress": 0,
+            })
+        for job_id, _ in queued:
+            self._tasks[job_id] = asyncio.create_task(self._run(job_id))
+        return {"job_id": job_ids[0], "job_ids": job_ids, "status": JOB_RUNNING, "reused": not queued}
 
     async def retry_job(self, job_id: str) -> dict[str, Any]:
         """Re-run a failed job from scratch (parse is content-hash cached).
@@ -345,6 +356,7 @@ class TaskService:
                         "graph_template_id": job["graph_template_id"],
                         "knowledge_type": job.get("knowledge_type") or "9999",
                         "job_id": sub_job_id,
+                        "task_job_id": job_id,
                         "pack_categories": pack_categories,
                     }
                     if focus_diseases:
@@ -354,6 +366,7 @@ class TaskService:
             failures: list[str] = []
             successful_docs: list[str] = []
             outcomes: list[dict[str, Any]] = []
+            graph_ids: dict[str, tuple[set[str], set[str]]] = {}
             pending = {asyncio.ensure_future(extract_one(doc_ref)): doc_ref for doc_ref in doc_ids}
             completed = 0
             while pending:
@@ -365,6 +378,8 @@ class TaskService:
                         successful_docs.append(doc_ref)
                         if isinstance(outcome, dict):
                             outcomes.append(outcome)
+                            if "graph_ids" in outcome:
+                                graph_ids[doc_ref] = outcome["graph_ids"]
                     except asyncio.CancelledError:
                         raise
                     except BaseException as exc:
@@ -412,28 +427,32 @@ class TaskService:
                 success_message = "完成"
             if failures:
                 success_message += f"（{len(failures)} 份文档失败：{'；'.join(failures)}）"
-            # 依据标准 + 组合规则自动一步串联起草：
-            # 1) 依据标准按本次文档（可选按目标病种聚焦）起草/刷新；
-            # 2) 组合规则按病种维度跨文档汇总全局有效依据边统一起草，避免多指南拆分导致凑不齐组合。
+            scoped = bool(focus_diseases)
+            graph_only = bool(job["graph_template_id"] and not job["knowledge_template_id"])
+            successful_docs.sort()
+            edge_ids_by_doc = {doc: graph_ids[doc][1] for doc in graph_ids}
             if not failures:
+                if self._basis_standards is not None or self._rule_generation is not None:
+                    self._set_status(job_id, JOB_EXTRACTING, "drafting extraction rules", 95)
                 if self._basis_standards is not None:
                     try:
-                        for did in doc_ids:
-                            if focus_diseases:
+                        for did in successful_docs:
+                            if scoped:
                                 stats = self._basis_standards.generate_from_edges(
-                                    did, focus_diseases=focus_diseases
+                                    did, focus_diseases=focus_diseases, edge_ids=edge_ids_by_doc.get(did, set()),
                                 )
                             else:
-                                stats = self._basis_standards.generate_from_edges(did)
+                                stats = self._basis_standards.generate_from_edges(did, local_only=graph_only)
                             if stats.get("created") or stats.get("staled"):
                                 logger.info("basis standards drafted for %s: %s", did, stats)
                     except Exception as exc:
                         logger.warning("basis standard drafting skipped: %s", exc)
                 if self._rule_generation is not None:
                     try:
-                        if hasattr(self._rule_generation, "generate_for_docs_by_disease"):
+                        if focus_diseases:
                             stats = await self._rule_generation.generate_for_docs_by_disease(
-                                doc_ids, focus_diseases=focus_diseases or None
+                                doc_ids, focus_diseases=focus_diseases,
+                                edge_ids_by_doc=edge_ids_by_doc,
                             )
                             if stats.get("created") or stats.get("staled"):
                                 logger.info(
@@ -441,13 +460,17 @@ class TaskService:
                                     doc_ids, focus_diseases, stats,
                                 )
                         else:
-                            for did in doc_ids:
-                                stats = await self._rule_generation.generate_for_doc(did)
+                            for did in successful_docs:
+                                stats = await self._rule_generation.generate_for_doc(did, local_only=graph_only)
                                 if stats.get("created") or stats.get("staled"):
                                     logger.info("rule drafts generated for %s: %s", did, stats)
                     except Exception as exc:
                         logger.warning("rule draft generation skipped: %s", exc)
-            self._set_status(job_id, JOB_SUCCESS, success_message, 100, result_docs=successful_docs)
+            self._set_status(
+                job_id, JOB_SUCCESS, success_message, 100,
+                result_docs=successful_docs, graph_ids=graph_ids if scoped else None,
+                include_graph_sources=graph_only,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -617,7 +640,8 @@ class TaskService:
         self._sweep_stale_jobs()
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM knowledge_extraction_jobs ORDER BY created_at DESC LIMIT ?",
+                f"SELECT j.* FROM knowledge_extraction_jobs j WHERE {self._TOP_LEVEL_JOB} "
+                "ORDER BY j.created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
             jobs = []
@@ -631,9 +655,15 @@ class TaskService:
             self._annotate_template_drift(conn, jobs)
         return jobs
 
+    _TOP_LEVEL_JOB = (
+        "NOT EXISTS (SELECT 1 FROM knowledge_extraction_jobs parent "
+        "WHERE parent.id = substr(j.id, 1, instr(j.id, ':') - 1) "
+        "AND j.id = parent.id || ':' || j.doc_id)"
+    )
+
     def list_history(self, page: int, page_size: int, doc_id: str | None, status: str | None) -> dict[str, Any]:
         self._sweep_stale_jobs()
-        filters, params = [], []
+        filters, params = [self._TOP_LEVEL_JOB], []
         if doc_id:
             filters.append(
                 "(j.doc_id = ? OR EXISTS (SELECT 1 FROM json_each("
@@ -644,7 +674,7 @@ class TaskService:
         if status:
             filters.append("j.status = ?")
             params.append(status)
-        where = f"WHERE {' AND '.join(filters)}" if filters else ""
+        where = f"WHERE {' AND '.join(filters)}"
         with self.db.connect() as conn:
             total = conn.execute(
                 f"SELECT COUNT(*) FROM knowledge_extraction_jobs j {where}", params,
@@ -688,6 +718,8 @@ class TaskService:
         self, doc_ids: list[str], knowledge_template_id: str | None, graph_template_id: str | None,
         pack_id: str | None = None,
         focus_diseases: list[str] | None = None,
+        *,
+        conn: Connection | None = None,
     ) -> str | None:
         """同批文档+模板+包+聚焦病种的**活**任务复用。
 
@@ -701,12 +733,12 @@ class TaskService:
         wanted = sorted(dict.fromkeys(doc_ids or []))
         wanted_focus = sorted(x.lower() for x in normalize_focus_diseases(focus_diseases))
         cutoff = (datetime.utcnow() - timedelta(seconds=90)).isoformat(timespec="seconds") + "Z"
-        with self.db.connect() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.connect()) as conn:
             rows = conn.execute(
                 "SELECT id, doc_ids_json, focus_diseases_json FROM knowledge_extraction_jobs "
                 "WHERE knowledge_template_id IS ? AND graph_template_id IS ? AND pack_id IS ? "
                 "AND status IN ('running','parsing','extracting') "
-                "AND updated_at >= ? LIMIT 20",
+                "AND updated_at >= ?",
                 (knowledge_template_id, graph_template_id, pack_id, cutoff),
             ).fetchall()
         for row in rows:
@@ -729,13 +761,20 @@ class TaskService:
         progress: int | None = None,
         *,
         result_docs: list[str] | None = None,
+        graph_ids: dict[str, tuple[set[str], set[str]]] | None = None,
+        include_graph_sources: bool = False,
     ) -> None:
         with self.db.connect() as conn:
             if result_docs is not None:
+                batch_edges = set().union(*(ids[1] for ids in (graph_ids or {}).values()))
                 conn.execute("DELETE FROM knowledge_extraction_results WHERE job_id = ?", (job_id,))
                 for doc_id in result_docs:
                     if conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone():
-                        payload = document_extraction_results(self.db, conn, doc_id)
+                        payload = document_extraction_results(
+                            self.db, conn, doc_id,
+                            graph_ids=(graph_ids or {}).get(doc_id), batch_edges=batch_edges,
+                            include_graph_sources=include_graph_sources,
+                        )
                         conn.execute(
                             "INSERT INTO knowledge_extraction_results(job_id, doc_id, payload_json) VALUES (?, ?, ?)",
                             (job_id, doc_id, self.db.json_dumps(payload)),

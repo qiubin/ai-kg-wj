@@ -187,11 +187,16 @@ export function ExtractionHistory() {
         </Space>
         {error && <Alert showIcon type="error" title="无法加载抽取记录" description={error} />}
         <Table
-          rowKey="id" loading={loading} dataSource={jobs} scroll={{ x: 820 }}
+          rowKey="id" loading={loading} dataSource={jobs} scroll={{ x: 930 }}
           pagination={{ current: page, pageSize: DEFAULT_TABLE_PAGE_SIZE, total, showSizeChanger: false, onChange: setPage }}
           locale={{ emptyText: '暂无抽取记录' }}
           columns={[
             { title: '文档', render: (_, job) => (job.doc_ids?.length ? job.doc_ids : [job.doc_id]).map(id => docNames[id] || id).join('、') },
+            { title: '抽取方式', render: (_, job) => {
+              const multiple = (job.doc_ids?.length ?? 0) > 1;
+              if (job.focus_diseases?.length) return multiple ? '病种合并抽取' : '病种抽取';
+              return multiple ? '批量抽取' : '文档独立抽取';
+            } },
             { title: '抽取模板', render: (_, job) => {
               const id = job.graph_template_id || job.knowledge_template_id;
               const label = (id && (templateNames[id] || id)) || (job.pack_id && (packNames[job.pack_id] || job.pack_id)) || '—';

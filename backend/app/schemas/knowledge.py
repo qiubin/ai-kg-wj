@@ -34,6 +34,7 @@ class ExtractRequest(BaseModel):
 class ExtractResponse(BaseModel):
     """Response of submitting an extraction job (runs in the background)."""
     job_id: str
+    job_ids: list[str] = Field(default_factory=list)
     status: str
     knowledge_count: int = 0
     section_count: int = 0

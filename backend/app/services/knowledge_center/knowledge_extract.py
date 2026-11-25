@@ -39,6 +39,7 @@ class KnowledgeExtractionMixin:
         job_id: str | None = None,
         pack_categories: list[str] | None = None,
         focus_diseases: list[str] | None = None,
+        task_job_id: str | None = None,
     ) -> dict[str, Any]:
         if not knowledge_template_id and not graph_template_id:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
@@ -79,20 +80,21 @@ class KnowledgeExtractionMixin:
 
         now = utc_now()
         job_id = job_id or f"job_{uuid.uuid4().hex[:12]}"
+        manages_status = job_id != task_job_id
         with self.db.connect() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM knowledge_extraction_jobs WHERE id = ?", (job_id,)
             ).fetchone()
-            if exists:
-                conn.execute(
-                    "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
-                    ("running", "", now, job_id),
-                )
-            else:
+            if not exists:
                 conn.execute(
                     "INSERT INTO knowledge_extraction_jobs(id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, status, message, progress, created_at, updated_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (job_id, doc_id, knowledge_template_id, graph_template_id, knowledge_type, "running", "", 0, now, now),
+                )
+            elif manages_status:
+                conn.execute(
+                    "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
+                    ("running", "", now, job_id),
                 )
 
         _last_progress_time = 0.0
@@ -120,6 +122,8 @@ class KnowledgeExtractionMixin:
                         "UPDATE knowledge_extraction_jobs SET message = ?, updated_at = ?, progress = COALESCE(?, progress) WHERE id = ?",
                         (message, utc_now(), percent, job_id),
                     )
+                if task_job_id and task_job_id != job_id:
+                    return
                 from app.core.notifier import notifier
                 loop = asyncio.get_running_loop()
                 payload = {
@@ -197,9 +201,10 @@ class KnowledgeExtractionMixin:
 
             with self.db.connect() as conn:
                 conn.execute(
-                    "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, stats_json = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE knowledge_extraction_jobs SET status = CASE WHEN ? THEN 'success' ELSE status END, "
+                    "message = ?, stats_json = ?, updated_at = ? WHERE id = ?",
                     (
-                        "success",
+                        manages_status,
                         job_msg,
                         self.db.json_dumps(stats) if stats else "",
                         utc_now(), job_id,
@@ -211,13 +216,18 @@ class KnowledgeExtractionMixin:
                 "relationship_count": len(relationships), "indexed_count": 0,
                 # 计数消息随返回值上抛，避免上层用「完成」覆盖掉它。
                 "message": job_msg, "stats": stats,
+                "graph_ids": (
+                    {n["id"] for n in nodes if n.get("id") and n.get("status") != "rejected"},
+                    {r["id"] for r in relationships if r.get("id") and r.get("status") != "rejected"},
+                ),
             }
         except Exception as exc:
-            with self.db.connect() as conn:
-                conn.execute(
-                    "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
-                    ("failed", str(exc), utc_now(), job_id),
-                )
+            if manages_status:
+                with self.db.connect() as conn:
+                    conn.execute(
+                        "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? WHERE id = ?",
+                        ("failed", str(exc), utc_now(), job_id),
+                    )
             raise
     @staticmethod
     def _payload_fingerprint(payload: dict[str, Any]) -> str:

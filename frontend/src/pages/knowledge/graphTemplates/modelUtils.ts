@@ -29,6 +29,13 @@ export interface PageModel {
   relations: PropertyItem[];
 }
 
+export function countModelRelations(relations: PropertyItem[]) {
+  const targetClassCodes = new Set(
+    relations.map((relation) => relation.targetClassCode?.trim()).filter(Boolean),
+  );
+  return { relatedClassCount: targetClassCodes.size, relationCount: relations.length };
+}
+
 /** 全库去重后的属性定义，供"添加"时选择并回显。 */
 export interface PropertyDef {
   key: string;

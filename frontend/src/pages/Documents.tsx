@@ -1,9 +1,9 @@
 import { DeleteOutlined, EyeOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined, LoadingOutlined } from '@ant-design/icons';
 import { Button, Drawer, List, message, Modal, Space, Table, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert, Switch } from 'antd';
-import type { MenuProps } from 'antd';
+import type { MenuProps, UploadProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useRef, useState, type Key } from 'react';
-import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocument } from '../api/documents';
+import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocuments } from '../api/documents';
 import { searchDictTermsForSynonym } from '../api/dictSynonyms';
 import { backfillRuleSources, extractGraph, listExtractJobs, listTemplateGroups, getTemplateGroupReadiness, type GraphTemplateGroup, type PackReadiness } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
@@ -26,6 +26,20 @@ const statusText: Record<string, string> = {
   failed: '失败'
 };
 
+function extractionStage(status: string, detail: string | undefined, documentCount: number) {
+  if (status === 'running') return '图谱抽取排队中';
+  if (status === 'parsing') return '正在准备文档';
+  if (detail === 'verifying graph relations') return '正在验证图谱关系';
+  if (detail === 'saving graph results') return '正在保存图谱结果';
+  if (detail === 'drafting extraction rules') return '正在生成标准和规则草稿';
+  if (detail === 'merging documents') return '正在合并文档结果';
+  const documents = detail?.match(/^document extraction (\d+\/\d+)$/);
+  if (documents && documentCount > 1) return `正在合并抽取 · 已处理 ${documents[1]} 份文档`;
+  const entities = detail?.match(/^graph entities (\d+\/\d+)/);
+  if (entities) return `正在抽取图谱实体 ${entities[1]}`;
+  return documentCount > 1 ? `正在合并抽取 ${documentCount} 份文档` : '正在抽取图谱';
+}
+
 // 抽取入口 = 知识整包（疾病/中医…）：包绑定默认模板与字典域，
 // 模板下拉为高级覆盖项。旧版「只放行 root=Disease 模板」的硬编码已删除——
 // 中医包模板现在同样可抽取。
@@ -33,6 +47,11 @@ const statusText: Record<string, string> = {
 export function Documents() {
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ completed: number; total: number } | null>(null);
+  const uploadingRef = useRef(false);
+  const refreshSequence = useRef(0);
+  const jobsRefreshSequence = useRef(0);
+  const activeExtractionNotices = useRef(new Set<string>());
   const [chunks, setChunks] = useState<ChunkItem[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [extractingDocs, setExtractingDocs] = useState<Record<string, boolean>>({});
@@ -109,14 +128,29 @@ export function Documents() {
   const [sourcing, setSourcing] = useState(false);
   const [sourceResult, setSourceResult] = useState<any>(null);
 
+  function finishExtractionNotice(jobId: string, status: 'success' | 'failed', detail?: string | null) {
+    if (!activeExtractionNotices.current.delete(jobId)) return;
+    const key = `extract_process_${jobId}`;
+    if (status === 'failed') {
+      message.error({ content: `图谱抽取失败：${detail || '未知错误'}`, key, duration: 8 });
+    } else {
+      message.success({ content: '图谱抽取已完成，可在「抽取记录」查看结果', key });
+    }
+  }
+
   async function refreshJobs() {
+    const request = ++jobsRefreshSequence.current;
     try {
       const jobs = await listExtractJobs(50);
+      if (request !== jobsRefreshSequence.current) return;
       const nextActive: Record<string, boolean> = {};
       const nextProgress: Record<string, number> = {};
       const nextFailures: Record<string, string> = {};
       const seen = new Set<string>();
       for (const job of jobs) {
+        if (job.status === 'success' || job.status === 'failed') {
+          finishExtractionNotice(job.id, job.status, job.message);
+        }
         const ids = job.doc_ids?.length ? job.doc_ids : [job.doc_id];
         for (const id of ids) {
           if (seen.has(id)) continue;
@@ -131,6 +165,12 @@ export function Documents() {
           }
         }
       }
+      const listedIds = new Set(jobs.map(job => job.id));
+      for (const jobId of activeExtractionNotices.current) {
+        if (listedIds.has(jobId)) continue;
+        message.destroy(`extract_process_${jobId}`);
+        activeExtractionNotices.current.delete(jobId);
+      }
       setExtractingDocs(nextActive);
       setJobProgress(nextProgress);
       setJobFailures(nextFailures);
@@ -140,12 +180,13 @@ export function Documents() {
   }
 
   async function refresh() {
+    const request = ++refreshSequence.current;
     setLoading(true);
     try {
       const [documentList] = await Promise.all([listDocuments(), refreshJobs()]);
-      setDocs(documentList);
+      if (request === refreshSequence.current) setDocs(documentList);
     } finally {
-      setLoading(false);
+      if (request === refreshSequence.current) setLoading(false);
     }
   }
 
@@ -190,7 +231,9 @@ export function Documents() {
           refresh();
         }
         if (data.type === 'extract_status') {
-          const { doc_id, doc_ids, status, message: msg, progress } = data;
+          const { job_id, doc_id, doc_ids, status, message: msg, progress } = data;
+          if (typeof job_id !== 'string' || job_id.includes(':')) return;
+          jobsRefreshSequence.current++;
           const targetIds = Array.isArray(doc_ids) && doc_ids.length ? doc_ids : [doc_id];
 
           if (status === 'running' || status === 'parsing' || status === 'extracting') {
@@ -211,12 +254,12 @@ export function Documents() {
               for (const id of targetIds) delete next[id];
               return next;
             });
-            const suffix = typeof progress === 'number' ? `（${progress}）` : '';
-            const stage = status === 'parsing' ? `文档解析中（首次解析较慢，请耐心等待）${suffix}` : ((msg || 'LLM 图谱抽取中') + suffix);
-            const messageKey = `extract_process_${targetIds.join('_')}`;
-            message.loading({ content: stage, key: messageKey });
+            const stage = extractionStage(status, msg, targetIds.length);
+            const suffix = typeof progress === 'number' ? ` · ${progress}%` : '';
+            activeExtractionNotices.current.add(job_id);
+            message.loading({ content: `${stage}${suffix}`, key: `extract_process_${job_id}` });
           } else if (status === 'success') {
-            message.success({ content: '图谱抽取完成，请到「知识资产库 → 图谱节点实例」查看结果', key: `extract_process_${targetIds.join('_')}` });
+            finishExtractionNotice(job_id, status);
             setExtractingDocs(prev => {
               const next = { ...prev };
               for (const id of targetIds) delete next[id];
@@ -234,7 +277,7 @@ export function Documents() {
             });
             refresh();
           } else if (status === 'failed') {
-            message.error({ content: `图谱抽取失败：${msg || '未知错误'}`, key: `extract_process_${targetIds.join('_')}`, duration: 8 });
+            finishExtractionNotice(job_id, status, msg);
             setExtractingDocs(prev => {
               const next = { ...prev };
               for (const id of targetIds) delete next[id];
@@ -267,25 +310,55 @@ export function Documents() {
     return () => {
       ws.close();
       window.clearInterval(pollTimer);
+      jobsRefreshSequence.current++;
+      for (const jobId of activeExtractionNotices.current) {
+        message.destroy(`extract_process_${jobId}`);
+      }
+      activeExtractionNotices.current.clear();
     };
   }, []);
 
-  async function handleUpload(file: File) {
-    setLoading(true);
+  async function uploadFiles(files: File[]) {
+    if (!files.length || uploadingRef.current) return;
+    uploadingRef.current = true;
+    setUploadProgress({ completed: 0, total: files.length });
     try {
-      await uploadDocument(file);
-      // 上传即落库：文档立即以“解析中”状态出现在列表，解析状态由后台流转，
-      // 不阻塞等待解析完成（首次 docling 解析可能较慢）
-      message.success('上传成功，已开始后台解析');
-      await refresh();
-    } catch (error: any) {
-      message.error(error?.response?.data?.detail || '上传失败');
-      await refresh();
+      const { uploaded, failures } = await uploadDocuments(files, (completed) => {
+        setUploadProgress({ completed, total: files.length });
+      });
+      if (failures.length) {
+        Modal.warning({
+          title: uploaded ? '部分文档上传失败' : '文档上传失败',
+          content: (
+            <div>
+              <p>上传成功 {uploaded} 份，失败 {failures.length} 份。</p>
+              <ul style={{ maxHeight: 280, overflowY: 'auto', paddingInlineStart: 20, overflowWrap: 'anywhere' }}>
+                {failures.map(({ name, reason }, index) => <li key={index}>{name} · {reason}</li>)}
+              </ul>
+            </div>
+          ),
+          okText: '知道了',
+        });
+      } else if (files.length === 1) {
+        message.success('上传成功，已开始后台解析');
+      } else {
+        message.success(`成功上传 ${uploaded} 份文档，已开始后台解析`);
+      }
+
+      if (uploaded) {
+        await refresh().catch(() => message.warning('文档已上传，列表刷新失败'));
+      }
     } finally {
-      setLoading(false);
+      uploadingRef.current = false;
+      setUploadProgress(null);
     }
-    return false;
   }
+
+  const handleBeforeUpload: NonNullable<UploadProps['beforeUpload']> = (file, files) => {
+    // Ant Design 会对同一批中的每个文件调用此回调。
+    if (file.uid === files[0]?.uid) void uploadFiles(files);
+    return Upload.LIST_IGNORE;
+  };
 
   async function handleParse(docId: string) {
     setLoading(true);
@@ -391,12 +464,15 @@ export function Documents() {
         pack_id: values.pack_id,
         ...(focusDiseases.length > 0 ? { focus_diseases: focusDiseases } : {}),
       });
-      message.success({ content: '图谱抽取任务已提交（后台执行），完成后自动提示', key: `extract_process_${docIds.join('_')}` });
+      message.success({
+        content: focusDiseases.length > 0 ? '病种抽取任务已提交' : `已提交 ${docIds.length} 个独立文档抽取任务`,
+        key: 'extract_process',
+      });
       setExtractModalOpen(false);
       setSelectedRowKeys([]);
       await refresh();
     } catch (error: unknown) {
-      const failKey = `extract_process_${extractDocs.map((d) => d.id).join('_')}`;
+      const failKey = 'extract_process';
       let detail = '图谱抽取失败';
       if (error && typeof error === 'object' && 'response' in error) {
         const resp = error.response;
@@ -534,8 +610,10 @@ export function Documents() {
   return (
     <div>
       <Space style={{ marginBottom: 16 }}>
-        <Upload beforeUpload={handleUpload} showUploadList={false}>
-          <Button icon={<UploadOutlined />}>上传文档</Button>
+        <Upload multiple beforeUpload={handleBeforeUpload} showUploadList={false} disabled={Boolean(uploadProgress)}>
+          <Button icon={<UploadOutlined />} loading={Boolean(uploadProgress)}>
+            {uploadProgress ? `上传中（${uploadProgress.completed}/${uploadProgress.total}）` : '上传文档'}
+          </Button>
         </Upload>
         <Button icon={<ReloadOutlined />} onClick={refresh}>刷新</Button>
         <Button
@@ -620,7 +698,7 @@ export function Documents() {
           <Form.Item
             name="focus_diseases"
             label="目标病种（可选）"
-            extra="默认留空按全文开放式抽取；指定后将聚焦目标病种及其亚型抽取，并在抽完后按病种跨文档汇总起草规则（支持从疾病字典搜索或直接输入多个病种名/ICD编码）。"
+            extra="选择病种后，仅抽取有原文依据的病种相关内容，并跨所选文档汇总证据。留空时，每份文档独立做开放式抽取。"
             style={{ marginTop: 12, marginBottom: 0 }}
           >
             <Select
@@ -631,7 +709,7 @@ export function Documents() {
               loading={diseaseSearchLoading}
               options={diseaseOptions}
               tokenSeparators={[',', '，', ';', '；', '、']}
-              placeholder="留空=全篇开放抽取；或搜索/输入如：急性心肌梗死、STEMI"
+              placeholder="搜索或输入病种名称、ICD 编码"
               onSearch={(kw) => loadDiseaseOptions(kw)}
               notFoundContent={diseaseSearchLoading ? '搜索疾病字典中...' : '无匹配词条，可直接回车作为自定义病种输入'}
             />

@@ -58,7 +58,7 @@ def _seed_lexicon_and_synonyms(db: Database) -> None:
         )
         rows = [
             ("d1", "disease", "I21.900", "急性心肌梗死", json.dumps(["AMI", "急性心梗"], ensure_ascii=False)),
-            ("d2", "disease", "I21.300x004", "急性ST段抬高型心肌梗死", json.dumps(["STEMI"], ensure_ascii=False)),
+            ("d2", "disease", "I21.300x004", "急性ST段抬高型心肌梗死", json.dumps(["STEMI", "急性心肌梗死"], ensure_ascii=False)),
             ("d3", "disease", "I21.400", "急性非ST段抬高型心肌梗死", json.dumps(["NSTEMI"], ensure_ascii=False)),
             ("d4", "disease", "I26.900", "肺栓塞", json.dumps(["PE", "肺血栓栓塞症"], ensure_ascii=False)),
         ]
@@ -163,6 +163,11 @@ class FocusDiseaseExtractionTests(unittest.TestCase):
             self.assertTrue(matches_focus_disease("急性ST段抬高型心肌梗死", ctx_stemi))
             self.assertFalse(matches_focus_disease("NSTEMI", ctx_stemi, code="I21.400"))
 
+            strict_stemi = expand_focus_disease_context(db, ["急性ST段抬高型心肌梗死 (I21.300x004)"], strict=True)
+            self.assertTrue(matches_focus_disease("STEMI", strict_stemi, strict=True))
+            self.assertFalse(matches_focus_disease("急性心肌梗死", strict_stemi, code="I21.900", strict=True))
+            self.assertFalse(matches_focus_disease("急性非ST段抬高型心肌梗死", strict_stemi, strict=True))
+
     def test_identify_prompt_injects_focus_block_only_when_provided(self):
         with tempfile.TemporaryDirectory() as tmp:
             db, _ = _make_db(tmp)
@@ -217,10 +222,45 @@ class FocusDiseaseExtractionTests(unittest.TestCase):
             self.assertIn(("急性心肌梗死", "DIFFERENTIAL_DIAGNOSIS", "肺栓塞"), triples)
             self.assertNotIn(("肺栓塞", "DISEASE_HAS_LAB_BASIS", "肌钙蛋白I"), triples)
 
-            # Fail-open when no extracted disease matches focus_ctx
+            # An unmatched target leaves the document with no proposed edges.
             unmatched_ctx = expand_focus_disease_context(db, ["罕见未知病种XYZ"])
             cands_open = kc._generate_relation_candidates(nodes, rel_tpls, chunks, focus_ctx=unmatched_ctx)
-            self.assertGreaterEqual(len(cands_open), 2)
+            self.assertEqual(cands_open, [])
+
+    def test_focused_graph_keeps_supported_edges_for_selected_disease_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, settings = _make_db(tmp)
+            _seed_lexicon_and_synonyms(db)
+            kc = KnowledgeCenterService(db, settings)
+            focus = expand_focus_disease_context(db, ["STEMI"], strict=True)
+            graph = {
+                "nodes": [
+                    {"name": "STEMI", "label": "Disease"},
+                    {"name": "室性心动过速", "label": "Disease", "properties": {"treatment": "电复律"}},
+                    {"name": "电复律", "label": "Treatment"},
+                    {"name": "溶栓", "label": "Treatment"},
+                    {"name": "药物方案", "label": "DosageRegimen"},
+                    {"name": "未证实的检查", "label": "Check"},
+                ],
+                "relationships": [
+                    {"start": "STEMI", "end": "室性心动过速", "evidence": "STEMI可并发室性心动过速"},
+                    {"start": "室性心动过速", "end": "电复律", "evidence": "室性心动过速可行电复律"},
+                    {"start": "STEMI", "end": "电复律", "evidence": "室性心动过速可行电复律"},
+                    {"start": "STEMI", "end": "溶栓", "evidence": "STEMI患者可接受溶栓"},
+                    {"start": "溶栓", "end": "药物方案", "evidence": "溶栓的药物方案如下"},
+                    {"start": "STEMI", "end": "未证实的检查", "evidence": "原文没有这段话"},
+                ],
+            }
+            chunks = [
+                {"section_title": "目标病种", "content": "STEMI可并发室性心动过速。STEMI患者可接受溶栓。溶栓的药物方案如下。"},
+                {"section_title": "其他病种", "content": "室性心动过速可行电复律。"},
+            ]
+            scoped = kc._scope_focused_graph(graph, chunks, focus)
+            self.assertEqual({(r["start"], r["end"]) for r in scoped["relationships"]}, {
+                ("STEMI", "室性心动过速"), ("STEMI", "溶栓"), ("溶栓", "药物方案"),
+            })
+            self.assertEqual(next(n for n in scoped["nodes"] if n["name"] == "室性心动过速")["properties"], {})
+            self.assertEqual(kc._scope_focused_graph(graph, chunks[1:], focus), {"nodes": [], "relationships": []})
 
     def test_cross_doc_disease_rule_drafting_and_focus_filtering(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -257,32 +297,44 @@ class FocusDiseaseExtractionTests(unittest.TestCase):
                 rel_id="e_pe_exam", rel_type="DISEASE_HAS_EXAM_BASIS",
                 props={"polarity": "POS", "role": "DIAGNOSTIC", "evidence_text": "CTPA示肺动脉充盈缺损"},
             )
+            _seed_doc_and_edge(
+                db, doc_id="outside", disease_id="n_ami", disease_name="急性心肌梗死", disease_code="I21.900",
+                item_id="n_ckmb", item_label="LabBasis", item_name="肌酸激酶同工酶", item_code="LAB_CKMB",
+                rel_id="e_outside", rel_type="DISEASE_HAS_LAB_BASIS",
+                props={"direction": "HIGH", "role": "DIAGNOSTIC", "evidence_text": "肌酸激酶同工酶升高"},
+            )
 
             # Focus on AMI only: basis standards only created for AMI, not PE
             s1 = bs_svc.generate_from_edges("doc1", focus_diseases=["急性心肌梗死"])
             s2 = bs_svc.generate_from_edges("doc2", focus_diseases=["急性心肌梗死"])
             self.assertEqual(s1["created"], 1)
             self.assertEqual(s2["created"], 1)
+            self.assertEqual(bs_svc.generate_from_edges("outside")["created"], 1)
 
             # Single-doc rule generation would see only 1 edge per doc (< MIN_LEAVES=2)
-            single_doc_res = asyncio.run(rule_svc.generate_for_doc("doc1"))
+            single_doc_res = asyncio.run(rule_svc.generate_for_doc("doc1", local_only=True))
             self.assertEqual(single_doc_res["created"], 0)
 
             # Cross-doc by-disease drafting combines doc1 (lab) + doc2 (exam) for AMI!
             by_disease_res = asyncio.run(
-                rule_svc.generate_for_docs_by_disease(["doc1", "doc2"], focus_diseases=["急性心肌梗死"])
+                rule_svc.generate_for_docs_by_disease(
+                    ["doc1", "doc2"], focus_diseases=["急性心肌梗死"],
+                    edge_ids_by_doc={"doc1": {"e_ami_lab"}, "doc2": {"e_ami_exam"}},
+                )
             )
             self.assertEqual(by_disease_res["diseases"], 1)
             self.assertEqual(by_disease_res["created"], 1)
             self.assertEqual(len(llm.calls), 1)
             self.assertIn("急性心肌梗死", llm.calls[0]["prompt"])
             self.assertNotIn("肺栓塞", llm.calls[0]["prompt"])
+            self.assertNotIn("肌酸激酶同工酶", llm.calls[0]["prompt"])
 
     def test_task_service_persists_isolates_and_forwards_focus_diseases(self):
         with tempfile.TemporaryDirectory() as tmp:
             db, settings = _make_db(tmp)
             seen_extracts: list[dict] = []
             seen_rule_calls: list[dict] = []
+            seen_independent_rules: list[str] = []
 
             class _FakeDocSvc:
                 def get_document(self, doc_id: str):
@@ -298,12 +350,18 @@ class FocusDiseaseExtractionTests(unittest.TestCase):
                 async def extract_document(self, **kwargs):
                     seen_extracts.append(kwargs)
                     await asyncio.sleep(0.02)
-                    return {"status": "success", "node_count": 2, "relationship_count": 1, "message": "ok"}
+                    return {"status": "success", "node_count": 2, "relationship_count": 1, "message": "ok",
+                            "graph_ids": ({f"node-{kwargs['doc_id']}"}, {f"edge-{kwargs['doc_id']}"})}
 
             class _FakeRuleSvc:
-                async def generate_for_docs_by_disease(self, doc_ids, *, focus_diseases=None):
-                    seen_rule_calls.append({"doc_ids": list(doc_ids), "focus_diseases": focus_diseases})
+                async def generate_for_docs_by_disease(self, doc_ids, *, focus_diseases=None, edge_ids_by_doc=None):
+                    seen_rule_calls.append({"doc_ids": list(doc_ids), "focus_diseases": focus_diseases, "edge_ids": edge_ids_by_doc})
                     return {"diseases": 1, "created": 1}
+
+                async def generate_for_doc(self, doc_id, *, local_only=False):
+                    assert local_only
+                    seen_independent_rules.append(doc_id)
+                    return {"created": 1}
 
             async def _run_scenario():
                 ts = TaskService(db, settings, _FakeDocSvc(), _FakeKC())
@@ -345,6 +403,8 @@ class FocusDiseaseExtractionTests(unittest.TestCase):
                     knowledge_type="9999",
                 )
                 self.assertFalse(r3["reused"])
+                self.assertEqual(len(r3["job_ids"]), 2)
+                self.assertEqual([ts.get_job(jid)["doc_ids"] for jid in r3["job_ids"]], [["d1"], ["d2"]])
 
                 await asyncio.gather(*list(ts._tasks.values()))
 
@@ -368,7 +428,8 @@ class FocusDiseaseExtractionTests(unittest.TestCase):
             rule_focuses = [c["focus_diseases"] for c in seen_rule_calls]
             self.assertIn(["急性心肌梗死", "STEMI"], rule_focuses)
             self.assertIn(["肺栓塞"], rule_focuses)
-            self.assertIn(None, rule_focuses)
+            self.assertCountEqual(seen_independent_rules, ["d1", "d2"])
+            self.assertTrue(all(c["edge_ids"] == {"d1": {"edge-d1"}, "d2": {"edge-d2"}} for c in seen_rule_calls))
 
     def test_extract_api_accepts_optional_focus_diseases(self):
         from fastapi.testclient import TestClient
@@ -412,10 +473,11 @@ class FocusDiseaseExtractionTests(unittest.TestCase):
                     # 2. Without focus_diseases (non-mandatory, backward compatible)
                     r2 = client.post(
                         "/api/knowledge/extract",
-                        json={"doc_ids": ["doc_b"], "graph_template_id": "tpl_1"},
+                        json={"doc_ids": ["doc_b", "doc_c"], "graph_template_id": "tpl_1"},
                     )
                     self.assertEqual(r2.status_code, 200, r2.text)
                     job_id_2 = r2.json()["job_id"]
+                    self.assertEqual(len(r2.json()["job_ids"]), 2)
 
                     hist = client.get("/api/knowledge/extract/history", params={"page": 1, "page_size": 10})
                     self.assertEqual(hist.status_code, 200, hist.text)
@@ -424,6 +486,7 @@ class FocusDiseaseExtractionTests(unittest.TestCase):
                         by_id[job_id_1]["focus_diseases"], ["急性心肌梗死 (I21.900)", "STEMI"]
                     )
                     self.assertEqual(by_id[job_id_2]["focus_diseases"], [])
+                    self.assertEqual([by_id[job]["doc_ids"] for job in r2.json()["job_ids"]], [["doc_b"], ["doc_c"]])
             finally:
                 m.app.dependency_overrides.clear()
 

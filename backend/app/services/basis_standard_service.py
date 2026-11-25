@@ -236,16 +236,21 @@ class BasisStandardService:
         doc_id: str | None = None,
         *,
         focus_diseases: list[str] | None = None,
+        edge_ids: set[str] | None = None,
+        local_only: bool = False,
     ) -> dict[str, int]:
         """为已审依据边起草/刷新标准。边语义或权威编码变化 → 已批标准置 stale；人工锁定且原文/编码未变则保留。"""
-        edges = self._load_edges(doc_id)
+        edges = (
+            self._load_edges(doc_id, edge_ids=edge_ids, local_only=local_only)
+            if edge_ids is not None or local_only else self._load_edges(doc_id)
+        )
         if focus_diseases:
             from app.services.knowledge_center.normalization import (
                 expand_focus_disease_context,
                 matches_focus_disease,
             )
 
-            focus_ctx = expand_focus_disease_context(self.db, focus_diseases)
+            focus_ctx = expand_focus_disease_context(self.db, focus_diseases, strict=edge_ids is not None)
             if focus_ctx.get("names") or focus_ctx.get("codes"):
                 edges = [
                     e for e in edges
@@ -253,6 +258,7 @@ class BasisStandardService:
                         str(e.get("disease_name") or ""),
                         focus_ctx,
                         code=str(e.get("disease_code") or ""),
+                        strict=edge_ids is not None,
                     )
                 ]
         result = {"edges": len(edges), "created": 0, "staled": 0, "skipped": 0}
@@ -340,8 +346,12 @@ class BasisStandardService:
         logger.info("basis standards drafted: %s", result)
         return result
 
-    def _load_edges(self, doc_id: str | None = None) -> list[dict[str, Any]]:
+    def _load_edges(
+        self, doc_id: str | None = None, *, edge_ids: set[str] | None = None, local_only: bool = False,
+    ) -> list[dict[str, Any]]:
         """已审（active）依据边，含端点权威标准码（dict_term_code 优先）与属性。"""
+        if edge_ids is not None and not edge_ids:
+            return []
         sql = (
             "SELECT r.id AS edge_id, r.doc_id, r.relation_type, r.properties_json, "
             "       s.name AS disease_name, s.code AS disease_code, s.dict_term_code AS disease_dict_code, "
@@ -369,8 +379,20 @@ class BasisStandardService:
                 else:
                     sql += " AND r.doc_id = ?"
                     params.append(doc_id)
+            if edge_ids is not None:
+                sql += " AND r.id IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(sorted(edge_ids)))
             for r in conn.execute(sql, params).fetchall():
                 rel = dict(r)
+                if (local_only or edge_ids is not None) and doc_id and has_rel_sources:
+                    source = conn.execute(
+                        "SELECT properties_json FROM kg_rel_sources WHERE rel_id = ? AND doc_id = ?",
+                        (rel["edge_id"], doc_id),
+                    ).fetchone()
+                    if source is not None:
+                        rel.update(dict(source), doc_id=doc_id)
+                    elif rel["doc_id"] != doc_id:
+                        continue
                 props = json.loads(rel.get("properties_json") or "{}")
                 direction = str(
                     props.get("direction" if rel["relation_type"].endswith("LAB_BASIS") else "polarity") or ""

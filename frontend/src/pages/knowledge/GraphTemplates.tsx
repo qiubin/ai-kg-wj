@@ -27,7 +27,6 @@ import {
   deleteKnowledgeTemplate,
   deleteTemplateGroup,
   getTemplateGroupReadiness,
-  getTemplateGroupStats,
   listDictBindings,
   listKnowledgeTemplates,
   listTemplateGroups,
@@ -39,7 +38,6 @@ import {
   type GraphTemplateGroup,
   type KnowledgeTemplate,
   type PackReadiness,
-  type PackStats,
 } from '../../api/knowledge';
 import { getPromptConfigs } from '../../api/prompts';
 import { readRelationProperties } from '../../utils/graphRelationProperties';
@@ -50,6 +48,7 @@ import { BasicInfoModal } from './graphTemplates/BasicInfoModal';
 import { GroupModal } from './graphTemplates/GroupModal';
 import { ItemModal, type EditingItem } from './graphTemplates/ItemModal';
 import {
+  countModelRelations,
   EMPTY_MODEL,
   nodeClassMeta,
   normalizeOrder,
@@ -75,6 +74,12 @@ import {
 } from './graphTemplates/saveHelpers';
 import { TemplateDetailView } from './graphTemplates/TemplateDetailView';
 
+const modelRelationsHint = '关联节点类按直接关系的目标类去重，关系按模型中定义的条数统计';
+
+function countDictTerms(readiness: PackReadiness) {
+  return readiness.categories.reduce((total, category) => total + category.rows, 0);
+}
+
 /**
  * 图谱模板：经典三层全宽下钻列表（无 Tab、无次级左侧栏）
  * 第 1 层：知识模板列表（西医-疾病知识模板 / 中医-知识模板 …，自动隐藏空「公共」分组）
@@ -87,7 +92,6 @@ export function GraphTemplates() {
   const [dictBindings, setDictBindings] = useState<DictBindingRow[]>([]);
   const [dictSources, setDictSources] = useState<DictSourceMeta[]>([]);
   const [categoryLabels, setCategoryLabels] = useState<Record<string, string>>({});
-  const [packStats, setPackStats] = useState<Record<string, PackStats>>({});
   const [packReadiness, setPackReadiness] = useState<Record<string, PackReadiness>>({});
   const [loading, setLoading] = useState(false);
 
@@ -173,13 +177,10 @@ export function GraphTemplates() {
   const propertyLibrary = useMemo<PropertyDef[]>(() => buildPropertyLibrary(templates), [templates]);
   const classOptions = useMemo(() => buildClassOptions(templates), [templates]);
 
-  const loadPackMeta = useCallback((groupList: GraphTemplateGroup[]) => {
+  const loadPackReadiness = useCallback((groupList: GraphTemplateGroup[]) => {
     groupList
       .filter((g) => g.id !== 'shared')
       .forEach((g) => {
-        getTemplateGroupStats(g.id)
-          .then((s) => setPackStats((prev) => ({ ...prev, [g.id]: s })))
-          .catch(() => {});
         getTemplateGroupReadiness(g.id)
           .then((r) => setPackReadiness((prev) => ({ ...prev, [g.id]: r })))
           .catch(() => {});
@@ -196,7 +197,7 @@ export function GraphTemplates() {
       ]);
       setTemplates(tplList);
       setGroups(groupList);
-      loadPackMeta(groupList);
+      loadPackReadiness(groupList);
       if (bindingsPayload) {
         setDictBindings(bindingsPayload.bindings || []);
         setDictSources(bindingsPayload.options?.sources || []);
@@ -212,7 +213,7 @@ export function GraphTemplates() {
     } finally {
       setLoading(false);
     }
-  }, [loadPackMeta]);
+  }, [loadPackReadiness]);
 
   useEffect(() => {
     void fetchAll();
@@ -242,22 +243,17 @@ export function GraphTemplates() {
     return sortTemplates(templates)
       .filter((t) => templateGroup(t) === activePackId)
       .map((t) => {
-        const classes = (t.payload as any)?.node_classes as { classCode?: string; properties?: unknown[] }[] | undefined;
-        const root = Array.isArray(classes) ? classes[0] : undefined;
-        const meta = nodeClassMeta(t);
-        const code = String(root?.classCode ?? '');
+        const model = toPageModel(t.payload);
         return {
           key: t.id,
           template: t,
           name: stripModelSuffix(t.name),
-          code,
-          remark: meta.remark,
-          relationCount: Array.isArray((t.payload as any)?.relation_templates)
-            ? (t.payload as any).relation_templates.length
-            : 0,
-          propertyCount: root?.properties?.length ?? 0,
+          code: model.code,
+          remark: model.remark,
+          propertyCount: model.properties.length,
+          ...countModelRelations(model.relations),
           isDefault: Boolean(activePack && activePack.default_template_id === t.id),
-          binding: code ? dictBindingMap[code] : undefined,
+          binding: model.code ? dictBindingMap[model.code] : undefined,
         };
       })
       .filter((r) => !q || `${r.name} ${r.code} ${r.remark}`.toLowerCase().includes(q));
@@ -312,7 +308,7 @@ export function GraphTemplates() {
           description: String(values.description || '').trim(),
         });
         setGroups((prev) => prev.map((g) => (g.id === saved.id ? saved : g)));
-        loadPackMeta([saved]);
+        loadPackReadiness([saved]);
         message.success('知识模板配置已保存');
       } else {
         const saved = await createTemplateGroup(String(values.name).trim(), {
@@ -322,7 +318,7 @@ export function GraphTemplates() {
           description: String(values.description || '').trim(),
         });
         setGroups((prev) => [...prev, saved]);
-        loadPackMeta([saved]);
+        loadPackReadiness([saved]);
         message.success(`已新建知识模板「${saved.name}」`);
       }
       setGroupModalMode(null);
@@ -697,7 +693,6 @@ export function GraphTemplates() {
   // ── 第 2 层：某知识模板下的图谱模型列表 ──────────────────────────────────
 
   if (activePack) {
-    const activeStats = packStats[activePack.id];
     const activeReadiness = packReadiness[activePack.id];
     const activeDefaultTpl = activePack.default_template_id ? templateById[activePack.default_template_id] : undefined;
     const missingSources = activeReadiness?.sources?.filter((s) => !s.imported) ?? [];
@@ -754,12 +749,12 @@ export function GraphTemplates() {
         },
       },
       {
-        title: '属性 / 出边',
-        width: 120,
+        title: <Tooltip title={modelRelationsHint}>属性 / 关联节点类 / 关系</Tooltip>,
+        width: 185,
         align: 'right' as const,
         render: (_: unknown, r: (typeof packModelRows)[number]) => (
           <span style={{ fontVariantNumeric: 'tabular-nums', color: '#475569', fontSize: 13 }}>
-            {r.propertyCount} / {r.relationCount}
+            {r.propertyCount} / {r.relatedClassCount} / {r.relationCount}
           </span>
         ),
       },
@@ -829,13 +824,10 @@ export function GraphTemplates() {
                   <span className={`tpl-dot ${missingSources.length === 0 && activePack.dict_sources.length > 0 ? 'tpl-dot-ok' : 'tpl-dot-warn'}`} />
                   <span>
                     字典域：{activePack.dict_sources.length} 源
-                    {activeStats ? ` · ${activeStats.dict_terms.toLocaleString()} 词条` : ''}
+                    {activeReadiness ? ` · ${countDictTerms(activeReadiness).toLocaleString()} 词条` : ''}
                     {missingSources.length > 0 ? `（${missingSources.length} 源待导入）` : ''}
                   </span>
                 </span>
-                {activeStats && (
-                  <span>产出：{activeStats.nodes} 节点 / {activeStats.relationships} 关系</span>
-                )}
               </div>
             </div>
 
@@ -914,19 +906,20 @@ export function GraphTemplates() {
       align: 'right' as const,
       render: (_: unknown, g: GraphTemplateGroup) => (
         <span style={{ fontVariantNumeric: 'tabular-nums', color: '#334155' }}>
-          {groupCounts[g.id] ?? packStats[g.id]?.templates ?? 0}
+          {groupCounts[g.id] ?? 0}
         </span>
       ),
     },
     {
-      title: '节点 / 关系',
-      width: 130,
+      title: <Tooltip title={modelRelationsHint}>默认模型关联节点类 / 关系</Tooltip>,
+      width: 195,
       align: 'right' as const,
       render: (_: unknown, g: GraphTemplateGroup) => {
-        const s = packStats[g.id];
+        const template = templateById[g.default_template_id];
+        const counts = template ? countModelRelations(toPageModel(template.payload).relations) : undefined;
         return (
           <span style={{ fontVariantNumeric: 'tabular-nums', color: '#475569' }}>
-            {s ? `${s.nodes} / ${s.relationships}` : '—'}
+            {counts ? `${counts.relatedClassCount} / ${counts.relationCount}` : '—'}
           </span>
         );
       },
@@ -936,7 +929,6 @@ export function GraphTemplates() {
       width: 150,
       align: 'right' as const,
       render: (_: unknown, g: GraphTemplateGroup) => {
-        const s = packStats[g.id];
         const rd = packReadiness[g.id];
         const missing = rd?.sources?.filter((src) => !src.imported).length ?? 0;
         if (!g.categories.length && !g.dict_sources.length) {
@@ -944,7 +936,7 @@ export function GraphTemplates() {
         }
         return (
           <span style={{ fontVariantNumeric: 'tabular-nums', color: missing > 0 ? '#d97706' : '#334155' }}>
-            {s ? s.dict_terms.toLocaleString() : '—'}
+            {rd ? countDictTerms(rd).toLocaleString() : '—'}
             {missing > 0 ? <span style={{ fontSize: 12, marginLeft: 4 }}>（{missing} 源待导入）</span> : null}
           </span>
         );

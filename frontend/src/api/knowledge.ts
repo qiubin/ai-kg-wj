@@ -1166,19 +1166,6 @@ export async function kgAiAdoptRollback(payload: {
   return data;
 }
 
-export interface PackStats {
-  group_id: string;
-  templates: number;
-  nodes: number;
-  relationships: number;
-  dict_terms: number;
-}
-
-export async function getTemplateGroupStats(groupId: string): Promise<PackStats> {
-  const { data } = await api.get(`/knowledge/template-groups/${groupId}/stats`);
-  return data;
-}
-
 export async function deleteTemplateGroup(groupId: string): Promise<{ deleted: string }> {
   const { data } = await api.delete(`/knowledge/template-groups/${groupId}`);
   return data;

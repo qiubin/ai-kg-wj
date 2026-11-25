@@ -577,12 +577,15 @@ def normalize_focus_diseases(values: list[str] | str | None) -> list[str]:
 def expand_focus_disease_context(
     db: Any | None,
     focus_diseases: list[str] | None,
+    *,
+    strict: bool = False,
 ) -> dict[str, set[str]]:
     """将用户输入的目标病种名/编码扩展为归一化匹配上下文（含字典标准名、编码与同义词）。"""
     cleaned = normalize_focus_diseases(focus_diseases)
     names: set[str] = set()
     codes: set[str] = set()
     raw_lower: set[str] = set()
+    uncoded_names: set[str] = set()
     for item in cleaned:
         norm = _norm_focus_token(item)
         if norm:
@@ -602,12 +605,15 @@ def expand_focus_disease_context(
             if part_code:
                 codes.add(part_code)
                 names.add(_norm_focus_token(part_code))
+        elif norm and low not in codes:
+            uncoded_names.add(norm)
 
     if not cleaned or db is None:
         return {"names": names, "codes": codes, "raw": raw_lower}
 
     try:
         with db.connect() as conn:
+            term_codes: dict[str, set[str]] = {}
             tables = {
                 r[0]
                 for r in conn.execute(
@@ -621,6 +627,7 @@ def expand_focus_disease_context(
                 ).fetchall()
                 parsed_rows: list[tuple[str, set[str]]] = []
                 parent_prefixes: set[str] = set()
+                strict_rows: list[tuple[str, str, set[str]]] = []
                 for row in rows:
                     code = str(row["code"] or "").strip().lower()
                     term = str(row["term"] or "").strip()
@@ -628,12 +635,17 @@ def expand_focus_disease_context(
                         syns = json.loads(row["synonyms_json"] or "[]")
                     except (TypeError, ValueError):
                         syns = []
-                    cand_norms = {_norm_focus_token(term)}
+                    term_norm = _norm_focus_token(term)
+                    cand_norms = {term_norm}
                     for s in syns if isinstance(syns, list) else []:
                         sn = _norm_focus_token(s)
                         if sn:
                             cand_norms.add(sn)
                     cand_norms.discard("")
+                    if strict:
+                        term_codes.setdefault(term_norm, set()).add(code)
+                        strict_rows.append((code, term_norm, cand_norms))
+                        continue
                     parsed_rows.append((code, cand_norms))
                     if (code and code in codes) or (cand_norms & names):
                         if code:
@@ -644,6 +656,19 @@ def expand_focus_disease_context(
                             if m_parent:
                                 parent_prefixes.add(m_parent.group(1) + ".")
                         names.update(cand_norms)
+
+                if strict:
+                    unspecified = uncoded_names - term_codes.keys()
+                    for code, term, aliases in strict_rows:
+                        if code in codes or term in uncoded_names or aliases & unspecified:
+                            codes.add(code)
+                            if re.fullmatch(r"[a-z]\d{2}\.9(?:00)?", code):
+                                parent_prefixes.add(code[:4])
+                    codes.update(code for code, _, _ in strict_rows if any(code.startswith(p) for p in parent_prefixes))
+                    for code, term, aliases in strict_rows:
+                        if code in codes:
+                            names.add(term)
+                            names.update(alias for alias in aliases if not (term_codes.get(alias, set()) - codes))
 
                 if parent_prefixes:
                     for code, cand_norms in parsed_rows:
@@ -660,6 +685,10 @@ def expand_focus_disease_context(
                     tcode = str(row["target_code"] or "").strip().lower()
                     tterm_norm = _norm_focus_token(row["target_term"])
                     snorm = _norm_focus_token(row["synonym"]) or str(row["norm_synonym"] or "").strip().lower()
+                    if strict and (term_codes.get(snorm, set()) - codes or (
+                        tcode not in codes and tterm_norm not in uncoded_names and snorm not in uncoded_names - term_codes.keys()
+                    )):
+                        continue
                     if (
                         (tcode and tcode in codes)
                         or (tterm_norm and tterm_norm in names)
@@ -683,6 +712,7 @@ def matches_focus_disease(
     *,
     code: str = "",
     aliases: list[str] | None = None,
+    strict: bool = False,
 ) -> bool:
     """判断疾病节点/编码是否命中目标聚焦病种（兼容编码、别名、中文子串与 ASCII 词边界）。"""
     focus_names = focus_ctx.get("names") or set()
@@ -706,6 +736,10 @@ def matches_focus_disease(
             return True
         for target in focus_names:
             if not target:
+                continue
+            if strict:
+                if _FOCUS_ASCII_RE.fullmatch(target) and norm == f"急性{target}":
+                    return True
                 continue
             if _FOCUS_ASCII_RE.match(target):
                 if len(target) >= 2 and re.search(

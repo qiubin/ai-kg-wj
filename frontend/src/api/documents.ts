@@ -10,6 +10,23 @@ export async function uploadDocument(file: File): Promise<DocumentItem> {
   return data;
 }
 
+export async function uploadDocuments(files: File[], onProgress: (completed: number) => void) {
+  const failures: { name: string; reason: string }[] = [];
+  for (const [index, file] of files.entries()) {
+    try {
+      await uploadDocument(file);
+    } catch (error: unknown) {
+      const detail = (error as { response?: { data?: { detail?: unknown } } } | null)?.response?.data?.detail;
+      failures.push({
+        name: file.name,
+        reason: typeof detail === 'string' && detail.trim() ? detail : '上传失败，请重试',
+      });
+    }
+    onProgress(index + 1);
+  }
+  return { uploaded: files.length - failures.length, failures };
+}
+
 export async function listDocuments(): Promise<DocumentItem[]> {
   const { data } = await api.get('/documents');
   return data;

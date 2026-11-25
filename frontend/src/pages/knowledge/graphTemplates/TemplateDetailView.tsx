@@ -10,7 +10,7 @@ import {
   type TemplateClosurePreview,
 } from '../../../api/knowledge';
 import { tableDetailColumn } from '../../../components/TableDetails';
-import { stripModelSuffix, type PageModel, type PropertyItem } from './modelUtils';
+import { countModelRelations, stripModelSuffix, type PageModel, type PropertyItem } from './modelUtils';
 import { TemplatePreviewChart } from './TemplatePreviewChart';
 
 interface TemplateDetailViewProps {
@@ -84,6 +84,7 @@ export function TemplateDetailView({
     __idx: idx,
     __key: `${r.code}__${r.targetClassCode || ''}__${idx}`,
   }));
+  const { relatedClassCount, relationCount } = countModelRelations(relRows);
 
   return (
     <div className="tpl-main" style={{ minHeight: 'calc(100vh - 32px)' }}>
@@ -130,7 +131,7 @@ export function TemplateDetailView({
           value={viewMode}
           onChange={(v) => setViewMode(v as 'schema' | 'closure')}
           options={[
-            { value: 'schema', label: `本类结构（${propRows.length} 属性 / ${relRows.length} 出边）` },
+            { value: 'schema', label: `本类结构（${propRows.length} 属性 / ${relatedClassCount} 关联节点类 / ${relationCount} 关系）` },
             {
               value: 'closure',
               label: `抽取闭包${closure ? `（${closure.class_count} 类 / ${closure.relation_count} 关系）` : ''}`,

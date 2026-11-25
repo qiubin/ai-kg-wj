@@ -1,11 +1,13 @@
 """Tests for the L3 orchestration layer: background extraction jobs."""
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
 import pytest
 
 from app.core.config import Settings
+from app.core.notifier import notifier
 from app.db.database import Database, utc_now
 from app.services.task_service import (
     JOB_FAILED,
@@ -97,6 +99,7 @@ def test_extraction_history_filters_batch_documents_and_preserves_saved_results(
             [
                 ("old", "doc-b", "[]", "success", "2026-01-01", "2026-01-01"),
                 ("batch", "doc-a", '["doc-a","doc-b"]', "extracting", "2026-01-02", "2026-01-02"),
+                ("batch:doc-b", "doc-b", "[]", "success", "2026-01-03", "2026-01-03"),
             ],
         )
         conn.execute(
@@ -110,6 +113,7 @@ def test_extraction_history_filters_batch_documents_and_preserves_saved_results(
     history = service.list_history(1, 1, "doc-b", "success")
     assert history["total"] == 2
     assert [job["id"] for job in history["items"]] == ["batch"]
+    assert {job["id"] for job in service.list_jobs()} == {"batch", "old"}
     assert service.list_history(2, 1, "doc-b", "success")["items"][0]["doc_ids"] == ["doc-b"]
 
     snapshot = service.get_document_result("batch", "doc-b")
@@ -120,6 +124,82 @@ def test_extraction_history_filters_batch_documents_and_preserves_saved_results(
     assert current["nodes"][0]["name"] == "Edited"
     with pytest.raises(KeyError):
         service.get_document_result("batch", "doc-a")
+
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO kg_node_sources(node_id,doc_id,name,label,updated_at) "
+            "VALUES ('node-b','doc-a','Local name','Disease','2026-01-02')"
+        )
+        conn.execute(
+            "INSERT INTO kg_nodes(id, doc_id, name, label, properties_json, created_at, updated_at) "
+            "VALUES ('other', 'doc-a', 'Other disease', 'Disease', '{}', '2026-01-01', '2026-01-01')"
+        )
+    service._set_status(
+        "batch", "success", "完成", 100, result_docs=["doc-a", "doc-b"],
+        graph_ids={"doc-a": ({"node-b"}, set()), "doc-b": (set(), set())},
+    )
+    assert [node["name"] for node in service.get_document_result("batch", "doc-a")["nodes"]] == ["Local name"]
+    assert service.get_document_result("batch", "doc-b")["nodes"] == []
+
+
+def test_public_extraction_progress_and_terminal_state(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path)
+    db = Database(settings.sqlite_path)
+    docs = FakeDocumentService()
+    docs.needs_parse_result = False
+    knowledge = KnowledgeCenterService(db, settings)
+    service = TaskService(db, settings, docs, knowledge)
+    events = []
+    rule_statuses = []
+    extraction_statuses = {}
+    extract_document = knowledge.extract_document
+
+    async def capture_event(payload):
+        events.append(payload)
+
+    async def extract_graph(*args, progress, **kwargs):
+        progress("graph entities 1/1", 70)
+        progress("verifying graph relations", 75)
+        return [], []
+
+    async def capture_document_status(**kwargs):
+        result = await extract_document(**kwargs)
+        job_id = kwargs["job_id"]
+        extraction_statuses[job_id] = service.get_job(job_id)["status"]
+        return result
+
+    class RuleGeneration:
+        async def generate_for_doc(self, doc_id, *, local_only):
+            job = next(job for job in service.list_jobs() if job["doc_id"] == doc_id)
+            rule_statuses.append((job["status"], job["progress"]))
+            return {"created": 0, "staled": 0}
+
+    monkeypatch.setattr(notifier, "broadcast", capture_event)
+    monkeypatch.setattr(knowledge, "get_template", lambda _: {"payload": {}})
+    monkeypatch.setattr(knowledge, "_document_text", lambda _: ("text", "title"))
+    monkeypatch.setattr(knowledge, "_extract_graph_with_llm", extract_graph)
+    monkeypatch.setattr(knowledge, "extract_document", capture_document_status)
+
+    async def run_jobs():
+        batch = await service.submit_extraction(None, None, "tpl_g", "9999", doc_ids=["doc-a", "doc-b"], focus_diseases=["STEMI"])
+        await service._tasks[batch["job_id"]]
+        batch_events = list(events)
+        events.clear()
+
+        service._rule_generation = RuleGeneration()
+        single = await service.submit_extraction("doc-c", None, "tpl_g", "9999")
+        await service._tasks[single["job_id"]]
+        return batch, batch_events, single
+
+    batch, batch_events, single = asyncio.run(run_jobs())
+    assert {event["job_id"] for event in batch_events} == {batch["job_id"]}
+    assert batch_events[-1]["status"] == "success"
+    assert any(event["message"] == "document extraction 1/2" for event in batch_events)
+    assert any(event["message"] == "verifying graph relations" for event in events)
+    assert extraction_statuses[single["job_id"]] == "extracting"
+    assert rule_statuses == [("extracting", 95)]
+    assert events[-1]["job_id"] == single["job_id"]
+    assert events[-1]["status"] == "success"
 
 
 class TaskServiceTest(unittest.IsolatedAsyncioTestCase):

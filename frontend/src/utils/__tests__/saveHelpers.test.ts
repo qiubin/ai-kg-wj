@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('antd', () => ({ message: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() } }));
 
 import { applyTouchedLists, buildPromptConfig, duplicateMessage, findBadTarget, mergeSelectedProperties, mergeSelectedRelations } from '../../pages/knowledge/graphTemplates/saveHelpers';
-import { toPayload } from '../../pages/knowledge/graphTemplates/modelUtils';
+import { countModelRelations, toPageModel, toPayload } from '../../pages/knowledge/graphTemplates/modelUtils';
 import type { PageModel, PropertyDef, PropertyItem } from '../../pages/knowledge/graphTemplates/modelUtils';
 
 const basePayload = {
@@ -38,6 +38,34 @@ const model = (over: Partial<PageModel> = {}): PageModel => ({
     { name: '用药', code: 'Disease_HAS_Drug', order: 1, field_type: 'relation', targetClassCode: 'Drug' },
   ],
   ...over,
+});
+
+describe('模板关系统计', () => {
+  it('同一目标节点类只计一次，每条关系定义单独计数', () => {
+    const { relations } = toPageModel({
+      ...basePayload,
+      relation_templates: [
+        ...basePayload.relation_templates,
+        { relation_code: 'Disease_AVOIDS_Drug', target_class_code: 'Drug' },
+        { relationCode: 'Disease_HAS_Symptom', targetClassCode: 'Symptom' },
+        { relationCode: 'Disease_RELATED_TO', targetClassCode: ' ' },
+      ],
+    });
+
+    expect(countModelRelations(relations)).toEqual({ relatedClassCount: 2, relationCount: 4 });
+  });
+
+  it('兼容旧模板，只统计关系字段', () => {
+    const { relations } = toPageModel({
+      node_label: 'Disease',
+      properties: [
+        { code: 'name', field_type: 'string' },
+        { code: 'Disease_HAS_Drug', field_type: 'relation', targetClassCode: 'Drug' },
+      ],
+    });
+
+    expect(countModelRelations(relations)).toEqual({ relatedClassCount: 1, relationCount: 1 });
+  });
 });
 
 describe('toPayload 防整体覆盖清空', () => {

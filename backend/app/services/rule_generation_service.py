@@ -193,6 +193,8 @@ class RuleGenerationService:
         include_pending_standards: bool = False,
         include_symptoms: bool = False,
         disease_code_filter: str | None = None,
+        edge_ids: set[str] | None = None,
+        local_only: bool = False,
     ) -> list[dict[str, Any]]:
         """加载疾病的检验/检查依据标准边（及可选的有原句核心症状边）。
 
@@ -200,6 +202,9 @@ class RuleGenerationService:
           无需人工先批完所有标准再手动二次点生成；审批规则时会连带激活所引标准。
         - include_symptoms=True：将带指南引句的 HAS_SYMPTOM 纳入跨模态候选（如胸痛+ST抬高）。
         """
+        if edge_ids is not None and not edge_ids:
+            return []
+        local_only = bool(doc_id and (local_only or edge_ids is not None))
         statuses = "('active', 'pending', 'stale')" if include_pending_standards else "('active')"
         sql = (
             "SELECT r.id AS edge_id, r.doc_id, r.relation_type, r.properties_json, "
@@ -233,8 +238,24 @@ class RuleGenerationService:
                 else:
                     sql += " AND r.doc_id = ?"
                     params.append(doc_id)
+            if edge_ids is not None:
+                sql += " AND r.id IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(sorted(edge_ids)))
+            if local_only:
+                sql += " AND b.doc_id = ?"
+                params.append(doc_id)
+            source_sql = (
+                "SELECT properties_json, evidence_json FROM kg_rel_sources "
+                "WHERE rel_id = ? AND doc_id = ? AND status = 'active'"
+            )
             for r in conn.execute(sql, params).fetchall():
                 rel = dict(r)
+                if local_only and has_rel_sources:
+                    source = conn.execute(source_sql, (rel["edge_id"], doc_id)).fetchone()
+                    if source is not None:
+                        rel.update(dict(source))
+                    elif rel["doc_id"] != doc_id:
+                        continue
                 props = json.loads(rel.get("properties_json") or "{}")
                 direction = str(
                     props.get(BASIS_EDGE_PROP.get(rel["relation_type"], "direction")) or ""
@@ -273,7 +294,7 @@ class RuleGenerationService:
                 rows.append(
                     {
                         "edge_id": rel["edge_id"],
-                        "doc_id": rel["doc_id"],
+                        "doc_id": doc_id if local_only else rel["doc_id"],
                         "disease_code": disease_code,
                         "disease_name": str(rel.get("disease_name") or disease_code),
                         "item_kind": item_kind,
@@ -309,9 +330,18 @@ class RuleGenerationService:
                     else:
                         sym_sql += " AND r.doc_id = ?"
                         sym_params.append(doc_id)
+                if edge_ids is not None:
+                    sym_sql += " AND r.id IN (SELECT value FROM json_each(?))"
+                    sym_params.append(json.dumps(sorted(edge_ids)))
                 per_disease_sym: dict[str, int] = {}
                 for sr in conn.execute(sym_sql, sym_params).fetchall():
                     srel = dict(sr)
+                    if local_only and has_rel_sources:
+                        source = conn.execute(source_sql, (srel["edge_id"], doc_id)).fetchone()
+                        if source is not None:
+                            srel.update(dict(source))
+                        elif srel["doc_id"] != doc_id:
+                            continue
                     sprops = json.loads(srel.get("sprops") or "{}")
                     d_code = str(
                         srel.get("disease_dict_code")
@@ -351,7 +381,7 @@ class RuleGenerationService:
                     rows.append(
                         {
                             "edge_id": srel["edge_id"],
-                            "doc_id": srel["doc_id"],
+                            "doc_id": doc_id if local_only else srel["doc_id"],
                             "disease_code": d_code,
                             "disease_name": str(srel.get("disease_name") or d_code),
                             "item_kind": "symptom",
@@ -642,10 +672,10 @@ class RuleGenerationService:
 
     # ── 对外入口 ──────────────────────────────────────────────────────
 
-    async def generate_for_doc(self, doc_id: str) -> dict[str, int]:
+    async def generate_for_doc(self, doc_id: str, *, local_only: bool = False) -> dict[str, int]:
         """为指定文档起草组合规则（包含待审依据标准与有引句症状边，一步到位）。"""
         edges = self._load_basis_edges(
-            doc_id, include_pending_standards=True, include_symptoms=True
+            doc_id, include_pending_standards=True, include_symptoms=True, local_only=local_only,
         )
         return await self._generate(edges)
 
@@ -702,6 +732,7 @@ class RuleGenerationService:
         doc_ids: list[str],
         *,
         focus_diseases: list[str] | None = None,
+        edge_ids_by_doc: dict[str, set[str]] | None = None,
     ) -> dict[str, int]:
         """按病种维度跨文档汇总全部有效依据边后统一起草组合规则。
 
@@ -715,31 +746,35 @@ class RuleGenerationService:
                 matches_focus_disease,
             )
 
-            focus_ctx = expand_focus_disease_context(self.db, focus_diseases)
+            focus_ctx = expand_focus_disease_context(self.db, focus_diseases, strict=edge_ids_by_doc is not None)
             if focus_ctx.get("names") or focus_ctx.get("codes"):
                 touched = {
                     code: name
                     for code, name in touched.items()
-                    if matches_focus_disease(name, focus_ctx, code=code)
+                    if matches_focus_disease(name, focus_ctx, code=code, strict=edge_ids_by_doc is not None)
                 }
         if not touched:
             return {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
 
         combined: list[dict[str, Any]] = []
         seen_edges: set[str] = set()
-        for disease_code in sorted(touched.keys()):
-            for edge in self._load_basis_edges(
-                doc_id=None,
-                include_pending_standards=True,
-                include_symptoms=True,
-                disease_code_filter=disease_code,
-            ):
-                eid = str(edge.get("edge_id") or "")
-                if eid and eid in seen_edges:
-                    continue
-                if eid:
-                    seen_edges.add(eid)
-                combined.append(edge)
+        sources = doc_ids if edge_ids_by_doc is not None else [None]
+        for disease_code in sorted(touched):
+            for doc_id in sources:
+                edge_ids = edge_ids_by_doc.get(doc_id, set()) if edge_ids_by_doc is not None else None
+                for edge in self._load_basis_edges(
+                    doc_id=doc_id,
+                    include_pending_standards=True,
+                    include_symptoms=True,
+                    disease_code_filter=disease_code,
+                    edge_ids=edge_ids,
+                ):
+                    eid = str(edge.get("edge_id") or "")
+                    if eid and eid in seen_edges:
+                        continue
+                    if eid:
+                        seen_edges.add(eid)
+                    combined.append(edge)
         return await self._generate(combined)
 
     async def generate_all(self, disease_code: str | None = None) -> dict[str, int]:

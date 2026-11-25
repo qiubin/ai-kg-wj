@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+from contextvars import ContextVar
 from typing import Any, Callable
 
 from app.clients.llm_client import LLMProviderError, LLMTransientError
@@ -61,7 +62,7 @@ class GraphExtractionMixin:
             focus_sig = hashlib.md5(
                 json.dumps(clean_focus, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:12]
-            return f"{base}:focus={focus_sig}"
+            return f"{base}:focus-v2={focus_sig}"
         return base
 
     async def _extract_graph_with_llm(
@@ -87,15 +88,17 @@ class GraphExtractionMixin:
                 focus_diseases=clean_focus or None,
             )
             self._cache_put(cache_key, parsed)
+        if clean_focus and not parsed.get("nodes"):
+            return [], []
         # Attach identification evidence/section/confidence to merged nodes so
         # persistence can record provenance. 缓存命中时从 parsed 内恢复（类级
         # _graph_entity_info 会被后续文档覆盖），未命中走实时识别结果。
         # 回归 2026-11：缓存对象是类级缓存的同一引用，直接 pop 会就地
         # 污染缓存——同进程二次重抽时 _entity_info_cache 已被拿走，识别
         # 证据全部丢失。先浅拷贝再取，缓存原样保留。
-        cached_info = dict(parsed).pop("_entity_info_cache", None)
+        cached_info = parsed.get("_entity_info_cache")
         entity_info: dict[tuple[str, str], dict[str, Any]] = {}
-        if isinstance(cached_info, dict) and cached_info:
+        if isinstance(cached_info, dict):
             for key, value in cached_info.items():
                 # 键格式 "label\u0000name"（_llm_extract_graph 快照）
                 label, sep, name = str(key).partition("\u0000")
@@ -115,6 +118,8 @@ class GraphExtractionMixin:
             parsed["_document_text"], _doc_title = self._document_text(doc_id)
         except Exception:
             parsed["_document_text"] = ""
+        if progress:
+            progress("saving graph results", 88)
         return self._persist_graph(
             doc_id,
             parsed,
@@ -136,7 +141,7 @@ class GraphExtractionMixin:
         """
         clean_focus = normalize_focus_diseases(focus_diseases)
         focus_ctx = (
-            expand_focus_disease_context(getattr(self, "db", None), clean_focus)
+            expand_focus_disease_context(getattr(self, "db", None), clean_focus, strict=True)
             if clean_focus
             else None
         )
@@ -171,7 +176,10 @@ class GraphExtractionMixin:
         entities = self._score_graph_candidates(entities, chunks)
         # 同义 surface form 归并（STEMI↔急性ST段抬高型心肌梗死 这类缩写/全称
         # 混用）：合并在批量抽取**之前**，重复节点与重复边从根上不会产生。
-        entities = await self._merge_synonym_entities(doc_id, entities, model)
+        if focus_ctx is not None:
+            entities = await self._merge_synonym_entities(doc_id, entities, model, focus_ctx=focus_ctx)
+        else:
+            entities = await self._merge_synonym_entities(doc_id, entities, model)
         # Evidence-coverage pre-gate: the entity's own evidence must back the
         # class's expected properties (mirrors the knowledge-side rule, which
         # counts fields whose evidence mentions the entity).
@@ -222,6 +230,8 @@ class GraphExtractionMixin:
             progress(f"graph entity identification completed ({len(entities)} items)", 20)
 
         total = len(entities)
+        if clean_focus and not total:
+            return {"nodes": [], "relationships": [], "_entity_info_cache": {}}
         done = 0
         failed_entities = 0
         batch_size = max(1, int(self._get_config("llm_graph_batch_size", 4)))
@@ -327,6 +337,8 @@ class GraphExtractionMixin:
         if not results:
             raise RuntimeError("图谱实体抽取全部失败（不降级）")
         merged = self._merge_graph(results)
+        if progress:
+            progress("verifying graph relations", 75)
         # Phase 2 relation candidate pipeline: locally propose type-closured,
         # co-occurring pairs, then let the LLM only confirm/deny them. This
         # recovers relations the entity-batch pass misses and keeps endpoint
@@ -427,6 +439,8 @@ class GraphExtractionMixin:
                 logger.info("orphan disease rescue doc=%s recovered %d disease(s)", doc_id, rescued)
         except Exception as exc:
             logger.warning("orphan disease rescue skipped (non-fatal): %s", exc)
+        if focus_ctx is not None:
+            merged = self._scope_focused_graph(merged, chunks, focus_ctx)
         # 识别证据快照进 parsed：外层抽取缓存命中后 _graph_entity_info 已被
         # 后续文档覆盖，mention 只能从这里恢复（键拼成字符串以进 JSON）。
         merged["_entity_info_cache"] = {
@@ -434,6 +448,119 @@ class GraphExtractionMixin:
             for (label, name), info in self._graph_entity_info.items()
         }
         return merged
+
+    def _scope_focused_graph(
+        self,
+        graph: dict[str, Any],
+        chunks: list[dict[str, Any]],
+        focus_ctx: dict[str, set[str]],
+    ) -> dict[str, Any]:
+        """Keep source-backed edges anchored to a selected disease in this document."""
+        nodes = graph["nodes"]
+        roots = self._focus_disease_names(nodes, focus_ctx)
+        if not roots:
+            return {"nodes": [], "relationships": []}
+
+        def normalized(text: str) -> str:
+            return re.sub(r"\s+", "", text).casefold()
+
+        source_texts = [str(chunk.get("content") or "") for chunk in chunks]
+        passages = [normalized(source) for source in source_texts]
+        target_terms = (focus_ctx.get("names", set()) | {normalized(name) for name in roots}) - focus_ctx.get("codes", set())
+        ascii_terms = sorted(term for term in target_terms if re.fullmatch(r"[a-z0-9]+", term))
+        chinese_terms = sorted(term for term in target_terms if re.search(r"[\u3400-\u9fff]", term))
+        ascii_mentions = (
+            re.compile(rf"(?<![a-z0-9非])(?:{'|'.join(map(re.escape, ascii_terms))})(?![a-z0-9])", re.I)
+            if ascii_terms else None
+        )
+        chinese_mentions = (
+            re.compile(rf"(?<!非)(?:{'|'.join(map(re.escape, chinese_terms))})") if chinese_terms else None
+        )
+
+        def mentions_target(value: str) -> bool:
+            return bool(
+                (ascii_mentions and ascii_mentions.search(value))
+                or (chinese_mentions and chinese_mentions.search(normalized(value)))
+            )
+
+        scope_locations = set()
+        focus_sections = set()
+        for index, (source, chunk) in enumerate(zip(source_texts, chunks)):
+            section = str(chunk.get("section_title") or "")
+            context = f"{section}\n{source}"
+            if mentions_target(context):
+                scope_locations.add(index)
+                if section:
+                    focus_sections.add(section)
+        scope_locations.update(index for index, chunk in enumerate(chunks) if chunk.get("section_title") in focus_sections)
+        labels = {str(node["name"]).strip(): node["label"] for node in nodes}
+        other_diseases = {normalized(name) for name, label in labels.items() if label == "Disease" and name not in roots}
+        kept = set(roots) if scope_locations else set()
+        edges = []
+        continuations: dict[str, set[int]] = {}
+        supporting_edges = []
+        for edge in graph["relationships"]:
+            start = str(edge.get("start") or "").strip()
+            end = str(edge.get("end") or "").strip()
+            if start not in labels or end not in labels:
+                continue
+            props = edge.get("properties") or {}
+            raw_quotes = [str(value) for value in (edge.get("evidence"), props.get("evidence_text")) if value]
+            quotes = {normalized(value) for value in raw_quotes}
+            locations = {index for index, passage in enumerate(passages) if any(quote and quote in passage for quote in quotes)}
+            if not locations:
+                continue
+            if start in roots or end in roots:
+                locations &= scope_locations
+                if not locations:
+                    continue
+                other = end if start in roots else start
+                if labels[other] not in {"Disease", "Complication"} and not any(mentions_target(q) for q in raw_quotes):
+                    if any(name in quote for name in other_diseases for quote in quotes):
+                        continue
+                edges.append(edge)
+                kept.update((start, end))
+                if start in roots:
+                    continuations.setdefault(end, set()).update(locations)
+            else:
+                supporting_edges.append((edge, start, end, locations))
+
+        # Follow treatment detail in the same source passage. A referenced disease
+        # or complication is an endpoint, so its independent care never expands the scope.
+        detail_classes = {"Treatment", "TREATMENT_PALN", "Drug", "DosageRegimen", "Operation"}
+        while supporting_edges:
+            remaining = []
+            for edge, start, end, locations in supporting_edges:
+                evidence = locations & continuations.get(start, set())
+                if labels[start] in detail_classes and labels[end] != "Disease" and evidence:
+                    edges.append(edge)
+                    kept.add(end)
+                    continuations.setdefault(end, set()).update(evidence)
+                else:
+                    remaining.append((edge, start, end, locations))
+            if len(remaining) == len(supporting_edges):
+                break
+            supporting_edges = remaining
+
+        scoped_nodes = [
+            {**node, "properties": {}} if node["label"] == "Disease" and node["name"].strip() not in roots else node
+            for node in nodes if node["name"].strip() in kept
+        ]
+        return {"nodes": scoped_nodes, "relationships": edges}
+
+    def _focus_disease_names(
+        self, nodes: list[dict[str, Any]], focus_ctx: dict[str, set[str]],
+    ) -> set[str]:
+        matches = set()
+        for node in nodes:
+            if node.get("label") != "Disease":
+                continue
+            name = str(node.get("name") or "").strip()
+            props = node.get("properties") or {}
+            code = str(node.get("dict_term_code") or node.get("code") or props.get("icd10") or props.get("code") or "")
+            if name and matches_focus_disease(name, focus_ctx, code=code, strict=True):
+                matches.add(name)
+        return matches
     async def _identify_graph_entities(
         self,
         text: str,
@@ -531,7 +658,7 @@ class GraphExtractionMixin:
             ]
             return scoped
 
-        async def identify_segment(segment: str) -> list[dict[str, str]]:
+        async def identify_segment(segment: str) -> list[dict[str, str]] | None:
             scoped_classes = node_classes
             if many_classes:
                 scoped_classes = await scope_segment_classes(segment)
@@ -573,7 +700,7 @@ class GraphExtractionMixin:
                     "graph entity identification slice failed len=%s: %s",
                     len(segment), exc,
                 )
-                return []
+                return None
 
             def make_candidate(name: str, label: str, evidence: str = "", section: str = "") -> dict[str, str] | None:
                 """Validate one candidate: the label must resolve to a class
@@ -663,11 +790,21 @@ class GraphExtractionMixin:
 
         entities: list[dict[str, str]] = list(merged.values())
 
-        if not entities:
+        if not entities and (not focus_diseases or not results or any(result is None for result in results)):
             raise RuntimeError("LLM 图谱实体识别结果为空（不降级，请检查文档与提示词）")
         return entities
 
-    _graph_entity_info: dict[tuple[str, str], dict[str, Any]] = {}
+    _entity_info_context: ContextVar[dict[tuple[str, str], dict[str, Any]] | None] = ContextVar(
+        "graph_entity_info", default=None,
+    )
+
+    @property
+    def _graph_entity_info(self) -> dict[tuple[str, str], dict[str, Any]]:
+        return self._entity_info_context.get() or {}
+
+    @_graph_entity_info.setter
+    def _graph_entity_info(self, value: dict[tuple[str, str], dict[str, Any]]) -> None:
+        self._entity_info_context.set(value)
 
     @staticmethod
     def _salvage_truncated_identify_json(text: str) -> dict[str, Any] | None:
@@ -714,6 +851,7 @@ class GraphExtractionMixin:
 
     async def _merge_synonym_entities(
         self, doc_id: str, entities: list[dict[str, str]], model: str,
+        *, focus_ctx: dict[str, set[str]] | None = None,
     ) -> list[dict[str, str]]:
         """同义 surface form 归并（识别后、批量抽取前，每文档一次 LLM 调用）。
 
@@ -771,6 +909,10 @@ class GraphExtractionMixin:
                 continue  # 主名称或别名不在本组候选里：模型幻觉，丢弃
             if any(ae is canonical for ae in alias_ents):
                 continue
+            if label == "Disease" and focus_ctx is not None:
+                canonical_matches = matches_focus_disease(canonical_name, focus_ctx, strict=True)
+                if any(matches_focus_disease(alias["name"], focus_ctx, strict=True) != canonical_matches for alias in alias_ents):
+                    continue
             # 模型把缩写选成主名时纠正：组里有中文全称就让中文名当主名。
             # 字典归名只覆盖"字典里有标准词"的实体（STEMI→急性ST段抬高型
             # 心肌梗死），没有字典条目的概念（AD↔主动脉夹层）只能靠这条
@@ -941,23 +1083,9 @@ class GraphExtractionMixin:
                 occurrence[name] = [i for i, t in enumerate(norm_texts) if key and key in t]
             by_label.setdefault(label, []).append(node)
 
-        # 病种聚焦过滤：仅当已抽取的疾病节点至少命中 1 个目标病种时生效（未命中时 fail-open 防误空）。
-        matched_focus_diseases: set[str] = set()
-        if focus_ctx and (focus_ctx.get("names") or focus_ctx.get("codes")):
-            for d_node in by_label.get("Disease", []):
-                d_name = str(d_node.get("name") or "").strip()
-                d_props = d_node.get("properties") if isinstance(d_node.get("properties"), dict) else {}
-                d_code = str(
-                    d_node.get("dict_term_code")
-                    or d_node.get("code")
-                    or d_props.get("icd10")
-                    or d_props.get("code")
-                    or ""
-                ).strip()
-                info = self._graph_entity_info.get(("Disease", re.sub(r"\s+", "", d_name))) or {}
-                d_aliases = list(info.get("merged_aliases") or [])
-                if matches_focus_disease(d_name, focus_ctx, code=d_code, aliases=d_aliases):
-                    matched_focus_diseases.add(d_name)
+        matched_focus_diseases = self._focus_disease_names(nodes, focus_ctx) if focus_ctx is not None else set()
+        if focus_ctx is not None and not matched_focus_diseases:
+            return []
 
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
@@ -1204,8 +1332,9 @@ class GraphExtractionMixin:
         if focus_diseases:
             focus += (
                 f"\n\n【病种聚焦约束】目标病种：{'、'.join(focus_diseases)}（含其亚型与同义缩写）。"
-                "请重点围绕目标病种抽取属性、检验/检查依据、症状、治疗与用药；"
-                "对仅作为鉴别诊断提及的其他疾病，只建立鉴别诊断关系，不要发散抽取其他疾病自身的诊疗/依据边。"
+                "仅抽取原文明确归属于目标病种的属性、诊断依据、症状、治疗、用药和并发症。"
+                "其他疾病只可作为与目标病种直接相关的关系端点，省略其属性和独立诊疗。"
+                "每条关系附原文逐字引句；未找到目标病种时返回空节点和空关系。"
             )
 
         # Prune relation templates: keep templates where source or target matches any batch label
