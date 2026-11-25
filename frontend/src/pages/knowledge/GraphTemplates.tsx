@@ -21,6 +21,7 @@ import {
 } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import {
   createTemplateGroup,
   deleteKnowledgeTemplate,
@@ -881,7 +882,7 @@ export function GraphTemplates() {
               loading={loading}
               columns={modelColumns}
               dataSource={packModelRows}
-              pagination={{ pageSize: 20, showSizeChanger: false, hideOnSinglePage: true }}
+              pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
               onRow={(r) => ({ onDoubleClick: () => setSelectedTemplate(r.template), style: { cursor: 'pointer' } })}
               locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该知识模板下暂无图谱模型" /> }}
             />
@@ -1049,7 +1050,7 @@ export function GraphTemplates() {
             loading={loading}
             columns={packColumns}
             dataSource={filteredPacks}
-            pagination={false}
+            pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
             onRow={(g) => ({ onDoubleClick: () => setActivePackId(g.id), style: { cursor: 'pointer' } })}
             locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无知识模板" /> }}
           />

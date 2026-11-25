@@ -1322,25 +1322,31 @@ class AssetsMixin:
                 self._validate_relationship_properties(
                     conn, new_type, row["start_node_id"], row["end_node_id"], curr_props,
                 )
-            # 人工/AI 复核确认后，按当前已修正属性清理可消除的软质检标记（保留缺字典码等客观结构标记）
             curr_flags = self.db.json_loads(row["quality_flags"], []) or []
             if not isinstance(curr_flags, list):
                 curr_flags = []
-            new_flags = list(curr_flags)
+            resolved_flags: set[str] = set()
             if clear_review_flags and new_status == "active":
-                soft_clearable = {
+                resolved_flags.update({
                     "basis_evidence_mismatch",
                     "basis_negation_context",
                     "basis_direction_contradicts_quote",
                     "basis_evidence_unaligned",
-                }
-                has_dir = bool(str(curr_props.get("direction") or curr_props.get("polarity") or "").strip())
-                has_ev = bool(str(curr_props.get("evidence_text") or "").strip())
-                if has_dir:
-                    soft_clearable.add("basis_no_direction")
-                if has_ev:
-                    soft_clearable.update({"basis_no_evidence", "no_relation_evidence"})
-                new_flags = [f for f in new_flags if f not in soft_clearable]
+                })
+            # 手工保存只消除能从已提交字段确认补齐的缺项。
+            if new_status == "active" and (properties is not None or clear_review_flags):
+                if new_type == "DISEASE_HAS_EXAM_BASIS":
+                    direction = curr_props.get("polarity")
+                elif new_type == "DISEASE_HAS_LAB_BASIS":
+                    direction = curr_props.get("direction")
+                else:
+                    direction = curr_props.get("direction") or curr_props.get("polarity")
+                evidence = curr_props.get("evidence_text")
+                if isinstance(direction, str) and direction.strip():
+                    resolved_flags.add("basis_no_direction")
+                if isinstance(evidence, str) and evidence.strip():
+                    resolved_flags.update({"basis_no_evidence", "no_relation_evidence"})
+            new_flags = [flag for flag in curr_flags if not isinstance(flag, str) or flag not in resolved_flags]
             now = utc_now()
             conn.execute(
                 "UPDATE kg_relationships SET relation_name = ?, relation_type = ?, properties_json = ?, "

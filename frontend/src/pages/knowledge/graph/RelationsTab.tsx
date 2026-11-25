@@ -1,460 +1,680 @@
-import { PlusOutlined, RobotOutlined, SearchOutlined } from '@ant-design/icons';
-import { Button, Card, Col, Descriptions, Form, Input, Popconfirm, Row, Segmented, Select, Space, Tag, Tooltip, Typography } from 'antd';
-import type { FormInstance } from 'antd';
-import { useMemo, useState } from 'react';
-import { buildEditableRelationFields, CatPill, CUSTOM_RELATION, extractIssueTags, type GraphRelationDefinition, type MergeNodeRow } from './constants';
-import type { NodeTableRow } from './nodeTableColumns';
+import { FileTextOutlined, PlusOutlined, RobotOutlined, SearchOutlined } from '@ant-design/icons';
+import { Button, Col, Descriptions, Form, Input, Modal, Popconfirm, Row, Segmented, Select, Space, Table, Tag, Tooltip, Typography, message } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import { useEffect, useMemo, useState } from 'react';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
+import {
+  createKgRelationship,
+  listKgNodeRelationships,
+  listKgNodesPage,
+  type KgNodeRelationshipItem,
+  type KgNodeRelationshipsPage,
+} from '../../../api/knowledge';
+import {
+  buildEditableRelationFields,
+  CatPill,
+  CUSTOM_RELATION,
+  DEFAULT_LABEL_MAP,
+  errorText,
+  extractIssueTags,
+  RelationPropertyFields,
+  relationPropertyValues,
+  type GraphRelationDefinition,
+  type MergeNodeRow,
+} from './constants';
+
+import { useReviewViewState } from './reviewViewState';
 
 export interface RelationsAiTriggerOptions {
-  scope: 'issues' | 'all' | 'selected';
-  targetRelIds?: string[];
-  relScopeLabel?: string;
-  relationTypeOptions?: { value: string; label: string }[];
+  targetRelIds: string[];
+  relScopeLabel: string;
+  relationTypeOptions: { value: string; label: string }[];
 }
 
+const REL_PROP_SHORT: Record<string, string> = {
+  direction: '方向',
+  polarity: '极性',
+  role: '角色',
+  strength: '权重',
+  reference_range: '参考范围',
+  source_name: '章节',
+};
+
+function parseRelEvidence(raw?: string | null): { quote: string; page?: number; section?: string; chunkIndex?: number } | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const doc = parsed as { quote?: unknown; page_no?: unknown; section_title?: unknown; section?: unknown; chunk_index?: unknown };
+      if (typeof doc.quote === 'string' && doc.quote.trim()) {
+        return {
+          quote: doc.quote.trim(),
+          page: typeof doc.page_no === 'number' ? doc.page_no : undefined,
+          section: typeof doc.section_title === 'string' ? doc.section_title : (typeof doc.section === 'string' ? doc.section : undefined),
+          chunkIndex: typeof doc.chunk_index === 'number' ? doc.chunk_index : undefined,
+        };
+      }
+    } else if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].trim()) {
+      return { quote: parsed[0].trim() };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/** 独立「新建关联关系」弹窗：目标节点远程搜索（每次最多 30 条），彻底移除常驻 2000 项下拉渲染开销。 */
+function NewRelationModal({
+  open,
+  onClose,
+  selectedNode,
+  labelToNameMap,
+  relationOptionsFor,
+  onCreated,
+}: {
+  open: boolean;
+  onClose: () => void;
+  selectedNode: MergeNodeRow & Record<string, any>;
+  labelToNameMap: Record<string, string>;
+  relationOptionsFor: (source: string, target: string) => GraphRelationDefinition[];
+  onCreated: () => Promise<void> | void;
+}) {
+  const [form] = Form.useForm();
+  const [saving, setSaving] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [searchKw, setSearchKw] = useState('');
+  const [targetCandidates, setTargetCandidates] = useState<{ id: string; name: string; label: string }[]>([]);
+
+  const direction = Form.useWatch('direction', form) || 'outbound';
+  const targetId = Form.useWatch('target_node_id', form);
+  const relType = Form.useWatch('relation_type', form);
+
+  useEffect(() => {
+    if (!open) return;
+    form.resetFields();
+    form.setFieldsValue({ direction: 'outbound' });
+    setSearchKw('');
+  }, [open, form, selectedNode.id]);
+
+  useEffect(() => {
+    if (!open) return;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      listKgNodesPage(
+        {
+          page: 1,
+          page_size: 30,
+          keyword: searchKw.trim() || undefined,
+          exclude_id: selectedNode.id,
+          include_summary: false,
+        },
+        ctrl.signal,
+      )
+        .then((res) => {
+          if (!ctrl.signal.aborted) {
+            setTargetCandidates(
+              (res.items || []).map((n: any) => ({ id: n.id, name: n.name, label: n.label })),
+            );
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!ctrl.signal.aborted) setSearching(false);
+        });
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [open, searchKw, selectedNode.id]);
+
+  const targetNode = targetCandidates.find((n) => n.id === targetId);
+  const relOptions = targetNode
+    ? relationOptionsFor(
+        direction === 'outbound' ? selectedNode.label : targetNode.label,
+        direction === 'outbound' ? targetNode.label : selectedNode.label,
+      )
+    : [];
+  const selectedDef = relOptions.find((r) => r.code === relType);
+
+  const handleSubmit = async () => {
+    if (saving) return;
+    try {
+      const vals = await form.validateFields();
+      if (!targetNode) {
+        message.warning('请选择目标节点');
+        return;
+      }
+      const isOutbound = vals.direction === 'outbound';
+      const definition = relOptions.find((r) => r.code === vals.relation_type);
+      const customName = String(vals.relation_name || '').trim();
+      if (!definition && (vals.relation_type !== CUSTOM_RELATION || !customName)) {
+        message.warning('请选择关系类型或填写自定义关系名称');
+        return;
+      }
+      setSaving(true);
+      await createKgRelationship({
+        doc_id: selectedNode.doc_id || undefined,
+        start_node_id: isOutbound ? selectedNode.id : targetNode.id,
+        start_node_name: isOutbound ? selectedNode.name : targetNode.name,
+        end_node_id: isOutbound ? targetNode.id : selectedNode.id,
+        end_node_name: isOutbound ? targetNode.name : selectedNode.name,
+        relation_type: definition?.code || customName,
+        relation_name: definition ? definition.name || definition.code : customName,
+        properties: relationPropertyValues(definition?.properties || [], vals.properties),
+        status: 'active',
+      });
+      message.success('已添加关联关系');
+      onClose();
+      await onCreated();
+    } catch (err) {
+      if (!(err && typeof err === 'object' && 'errorFields' in err)) {
+        message.error(`添加关系失败：${errorText(err)}`);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`新建关联关系 · ${selectedNode.name}`}
+      open={open}
+      zIndex={1200}
+      width={560}
+      destroyOnClose
+      onCancel={onClose}
+      onOk={() => void handleSubmit()}
+      confirmLoading={saving}
+      okText="添加关系"
+      cancelText="取消"
+    >
+      <Form
+        form={form}
+        layout="vertical"
+        initialValues={{ direction: 'outbound' }}
+        onValuesChange={(changed) => {
+          if ('direction' in changed || 'target_node_id' in changed) {
+            form.setFieldValue('relation_type', undefined);
+          }
+          if ('direction' in changed || 'target_node_id' in changed || 'relation_type' in changed) {
+            form.setFieldValue('properties', {});
+            form.setFieldValue('relation_name', undefined);
+          }
+        }}
+      >
+        <Row gutter={12}>
+          <Col span={9}>
+            <Form.Item name="direction" label="方向" style={{ marginBottom: 12 }}>
+              <Select
+                options={[
+                  { value: 'outbound', label: '当前节点 → 目标节点' },
+                  { value: 'inbound', label: '目标节点 → 当前节点' },
+                ]}
+              />
+            </Form.Item>
+          </Col>
+          <Col span={15}>
+            <Form.Item name="target_node_id" label="目标节点" rules={[{ required: true, message: '请选择目标节点' }]} style={{ marginBottom: 12 }}>
+              <Select
+                showSearch
+                filterOption={false}
+                loading={searching}
+                placeholder="输入关键词检索目标节点"
+                onSearch={setSearchKw}
+                notFoundContent={searching ? '检索中…' : '未找到匹配节点'}
+                options={targetCandidates.map((n) => ({
+                  value: n.id,
+                  label: `${n.name} (${labelToNameMap[n.label] || DEFAULT_LABEL_MAP[n.label] || n.label})`,
+                }))}
+              />
+            </Form.Item>
+          </Col>
+        </Row>
+
+        <Form.Item name="relation_type" label="关系类型" rules={[{ required: true, message: '请选择关系类型' }]}>
+          <Select
+            disabled={!targetNode}
+            placeholder={targetNode ? '选择关系类型' : '请先选择目标节点'}
+            options={[
+              ...relOptions.map((r) => ({ value: r.code, label: r.name || r.code })),
+              { value: CUSTOM_RELATION, label: '自定义关系' },
+            ]}
+          />
+        </Form.Item>
+
+        {relType === CUSTOM_RELATION && (
+          <Form.Item name="relation_name" label="自定义关系名称" rules={[{ required: true, whitespace: true, message: '请输入关系名称' }]}>
+            <Input placeholder="例如：相关检查" />
+          </Form.Item>
+        )}
+
+        {!!selectedDef?.properties.length && (
+          <RelationPropertyFields fields={selectedDef.properties} />
+        )}
+      </Form>
+    </Modal>
+  );
+}
+
+/**
+ * 审核工作台「关联关系」后端分页紧凑表格。
+ * - 按页加载关系，自动展示模板中文关系名；
+ * - 完整原文引句与扩展属性收进可展开行，点击对端节点名直接钻取审核；
+ * - 「+ 新建关系」改为顶部按钮弹窗（远程搜索目标节点）。
+ */
 export function RelationsTab({
   selectedNode,
-  currentRelations,
-  allNodes,
+  refreshKey,
   labelToNameMap,
-  definitionForRelation,
-  newRelForm,
-  newRelPropertiesForm,
-  setNewRelPropertiesOpen,
-  newRelTarget,
-  newRelOptions,
-  newRelDefinition,
-  newRelType,
-  newRelDirection,
-  editRelForm,
-  setEditingRelId,
-  handleDeleteRelationship,
-  savingRelationship,
-  handleAddRelationship,
-  onDrillNode,
+  relationOptionsFor,
+  openSourceView,
+  onReviewNode,
+  onEditRelation,
+  onDeleteRelationship,
+  onRelationshipCreated,
   onAiReviewRelations,
   onAiReviewSingleRelation,
 }: {
   selectedNode: MergeNodeRow & Record<string, any>;
-  currentRelations: any[];
-  allNodes: NodeTableRow[];
+  refreshKey: number;
   labelToNameMap: Record<string, string>;
-  definitionForRelation: (relation: { start_node_id: string; end_node_id: string; relation_type: string }) => GraphRelationDefinition | undefined;
-  newRelForm: FormInstance;
-  newRelPropertiesForm: FormInstance;
-  setNewRelPropertiesOpen: (open: boolean) => void;
-  newRelTarget: any;
-  newRelOptions: GraphRelationDefinition[];
-  newRelDefinition: GraphRelationDefinition | undefined;
-  newRelType: any;
-  newRelDirection: string;
-  editRelForm: FormInstance;
-  setEditingRelId: (id: string) => void;
-  handleDeleteRelationship: (rel: any) => void;
-  savingRelationship: boolean;
-  handleAddRelationship: () => void;
-  onDrillNode?: (node: NodeTableRow) => void;
-  onAiReviewRelations?: (opts: RelationsAiTriggerOptions) => void;
-  onAiReviewSingleRelation?: (rel: any) => void;
+  relationOptionsFor: (source: string, target: string) => GraphRelationDefinition[];
+  openSourceView: (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => void;
+  onReviewNode: (nodeId: string, fallbackName?: string) => void;
+  onEditRelation: (rel: KgNodeRelationshipItem) => void;
+  onDeleteRelationship: (rel: KgNodeRelationshipItem) => void;
+  onRelationshipCreated: () => Promise<void> | void;
+  onAiReviewRelations: (opts: RelationsAiTriggerOptions) => void;
+  onAiReviewSingleRelation: (rel: KgNodeRelationshipItem) => void;
 }) {
-  const [scopeFilter, setScopeFilter] = useState<'all' | 'issues'>('all');
-  const [relTypeFilter, setRelTypeFilter] = useState<string | undefined>(undefined);
-  const [keyword, setKeyword] = useState('');
+  const viewKey = `${selectedNode.id}:relations`;
+  const [page, setPage] = useReviewViewState(`${viewKey}:page`, 1);
+  const [pageSize, setPageSize] = useReviewViewState(`${viewKey}:size`, DEFAULT_TABLE_PAGE_SIZE);
+  const [scope, setScope] = useReviewViewState<'all' | 'issues'>(`${viewKey}:scope`, 'all');
+  const [relTypeFilter, setRelTypeFilter] = useReviewViewState<string | undefined>(`${viewKey}:type`, undefined);
+  const [direction, setDirection] = useReviewViewState<KgNodeRelationshipItem['direction'] | undefined>(`${viewKey}:direction`, undefined);
+  const [status, setStatus] = useReviewViewState<'active' | 'pending' | undefined>(`${viewKey}:status`, undefined);
+  const [debouncedKeyword, setDebouncedKeyword] = useReviewViewState(`${viewKey}:keyword`, '');
+  const [keywordInput, setKeywordInput] = useState(debouncedKeyword);
+  const [loading, setLoading] = useState(true);
+  const requestKey = JSON.stringify([page, pageSize, scope, relTypeFilter, direction, status, debouncedKeyword]);
+  const [loaded, setLoaded] = useState<{ key: string; result: KgNodeRelationshipsPage } | null>(null);
+  const data = loaded?.result;
+  const [newModalOpen, setNewModalOpen] = useState(false);
 
-  const relTypeOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const r of currentRelations) {
-      const code = String(r.relation_type || '').trim();
-      const name = String(r.relation_name || code).trim();
-      if (code && !map.has(code)) map.set(code, name);
-    }
-    return [...map.entries()].map(([value, label]) => ({ value, label }));
-  }, [currentRelations]);
+  useEffect(() => {
+    const next = keywordInput.trim();
+    if (next === debouncedKeyword) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedKeyword(next);
+      setPage(1);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [keywordInput, debouncedKeyword, setDebouncedKeyword, setPage]);
 
-  const enrichedRelations = useMemo(() => {
-    return currentRelations
-      .map((r) => {
-        const issues = extractIssueTags(r.quality_flags);
-        const hasIssue = r.status === 'pending' || issues.length > 0;
-        return { rel: r, issues, hasIssue };
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setLoading(true);
+    listKgNodeRelationships(
+      selectedNode.id,
+      {
+        page,
+        page_size: pageSize,
+        scope,
+        relation_type: relTypeFilter,
+        direction,
+        status,
+        keyword: debouncedKeyword || undefined,
+      },
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        const lastPage = Math.max(1, Math.ceil(res.total / pageSize));
+        if (page > lastPage) setPage(lastPage);
+        else setLoaded({ key: requestKey, result: res });
       })
-      .sort((a, b) => Number(b.hasIssue) - Number(a.hasIssue));
-  }, [currentRelations]);
+      .catch(() => {
+        if (ctrl.signal.aborted) return;
+        setLoaded(null);
+        message.error('加载关联关系失败');
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [selectedNode.id, page, pageSize, scope, relTypeFilter, direction, status, debouncedKeyword, refreshKey, requestKey, setPage]);
 
-  const issueTotal = useMemo(
-    () => enrichedRelations.filter((x) => x.hasIssue).length,
-    [enrichedRelations],
+  const relTypeOptions = useMemo(
+    () =>
+      (data?.relation_type_counts || []).map((item) => ({
+        value: item.code,
+        label: `${item.name} (${item.count})`,
+      })),
+    [data],
   );
 
-  const visibleRelations = useMemo(() => {
-    const kw = keyword.trim().toLowerCase();
-    return enrichedRelations.filter(({ rel, issues, hasIssue }) => {
-      if (scopeFilter === 'issues' && !hasIssue) return false;
-      if (relTypeFilter && rel.relation_type !== relTypeFilter) return false;
-      if (kw) {
-        const hay = [
-          rel.start_node_name,
-          rel.end_node_name,
-          rel.relation_name,
-          rel.relation_type,
-          rel.evidence_json,
-          ...issues.map((i) => i.label),
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(kw)) return false;
-      }
-      return true;
-    });
-  }, [enrichedRelations, scopeFilter, relTypeFilter, keyword]);
+  const pageItems = loaded?.key === requestKey ? loaded.result.items : [];
+  const aiScopeLabel = `本页 (${pageItems.length} 条)`;
+
+  const columns: ColumnsType<KgNodeRelationshipItem> = useMemo(
+    () => [
+      {
+        title: '起点 → 关系 → 终点',
+        render: (_, relation) => {
+          const outbound = relation.direction === 'outbound';
+          const other = relation.other_node;
+          const otherName = other?.name || (outbound ? relation.end_node_name : relation.start_node_name) || '—';
+          const otherNode = other ? (
+            <Typography.Link strong onClick={() => onReviewNode(other.id, otherName)}>{otherName}</Typography.Link>
+          ) : <Typography.Text>{otherName}</Typography.Text>;
+          const current = <Typography.Text strong>{selectedNode.name}</Typography.Text>;
+          return (
+            <div>
+              <Space size={6} wrap>
+                {outbound ? current : otherNode}
+                <span aria-hidden>→</span>
+                <Tooltip title={relation.relation_type}>
+                  <Typography.Text style={{ color: '#0E7490' }}>{relation.relation_display_name}</Typography.Text>
+                </Tooltip>
+                <span aria-hidden>→</span>
+                {outbound ? otherNode : current}
+              </Space>
+              {other?.label && (
+                <Space size={6} wrap style={{ display: 'flex', marginTop: 4 }}>
+                  <CatPill value={other.label} labelMap={labelToNameMap} />
+                  {other.code && <span className="tpl-code">{other.code}</span>}
+                </Space>
+              )}
+            </div>
+          );
+        },
+      },
+      {
+        title: '关系属性',
+        width: 220,
+        render: (_, r) => {
+          const entries = Object.entries(r.properties || {}).filter(
+            ([k, v]) => k !== 'evidence_text' && v != null && String(v).trim() !== '',
+          );
+          if (!entries.length) return <span style={{ color: '#94a3b8', fontSize: 12 }}>—</span>;
+          return (
+            <Space size={[4, 4]} wrap>
+              {entries.slice(0, 3).map(([k, v]) => {
+                const label = REL_PROP_SHORT[k] || k;
+                const val = typeof v === 'boolean' ? (v ? '是' : '否') : String(v);
+                return (
+                  <span key={k} className="tpl-pill" style={{ fontSize: 11.5 }}>
+                    {label}: {val.length > 18 ? `${val.slice(0, 18)}…` : val}
+                  </span>
+                );
+              })}
+              {entries.length > 3 && (
+                <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>+{entries.length - 3}</Typography.Text>
+              )}
+            </Space>
+          );
+        },
+      },
+      {
+        title: '问题 / 状态',
+        width: 136,
+        render: (_, r) => {
+          const tags = extractIssueTags(r.issue_flags);
+          return (
+            <Space size={[4, 4]} wrap>
+              <Tag bordered={false} color={r.status === 'pending' ? 'gold' : 'green'}>
+                {r.status === 'pending' ? '待确认' : '已确认'}
+              </Tag>
+              {tags.length > 0 ? (
+                tags.slice(0, 2).map((tag) => (
+                  <Tooltip key={tag.key} title={tag.desc}>
+                    <Tag
+                      color={tag.severity === 'error' ? 'error' : 'warning'}
+                      bordered={false}
+                      style={{ borderRadius: 99, marginInlineEnd: 0, fontSize: 11.5 }}
+                    >
+                      {tag.label}
+                    </Tag>
+                  </Tooltip>
+                ))
+              ) : r.has_issue && r.status !== 'pending' && (
+                <Tag color="warning" bordered={false} style={{ borderRadius: 99, marginInlineEnd: 0, fontSize: 11.5 }}>
+                  需核对
+                </Tag>
+              )}
+            </Space>
+          );
+        },
+      },
+      {
+        title: '原文',
+        width: 72,
+        align: 'center' as const,
+        render: (_, r) => {
+          const ev = parseRelEvidence(r.evidence_json);
+          if (!ev || !r.doc_id) return <span style={{ color: '#cbd5e1', fontSize: 12 }}>—</span>;
+          return (
+            <Tooltip title={`${r.doc_title ? `《${r.doc_title}》` : ''}${ev.page ? `第${ev.page}页：` : ''}${ev.quote.slice(0, 80)}`}>
+              <Button
+                type="text"
+                size="small"
+                icon={<FileTextOutlined style={{ color: '#0E7490' }} />}
+                onClick={() => openSourceView(r.doc_id || '', ev.chunkIndex, ev.quote, ev.page, ev.section)}
+              />
+            </Tooltip>
+          );
+        },
+      },
+      {
+        title: '操作',
+        width: 168,
+        align: 'right' as const,
+        render: (_, r) => (
+          <Space size={2}>
+            <Button type="link" size="small" style={{ paddingInline: 4 }} onClick={() => onAiReviewSingleRelation(r)}>
+              AI 核对
+            </Button>
+            <Button type="link" size="small" style={{ paddingInline: 4 }} onClick={() => onEditRelation(r)}>
+              编辑
+            </Button>
+            <Popconfirm
+              title="删除此关联关系?"
+              onConfirm={() => onDeleteRelationship(r)}
+              okText="删除"
+              okType="danger"
+              cancelText="取消"
+            >
+              <Button type="link" danger size="small" style={{ paddingInline: 4 }}>
+                删除
+              </Button>
+            </Popconfirm>
+          </Space>
+        ),
+      },
+    ],
+    [labelToNameMap, onAiReviewSingleRelation, onDeleteRelationship, onReviewNode, onEditRelation, openSourceView, selectedNode.name],
+  );
 
   return (
-    <div style={{ paddingBottom: 24 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
-        <Typography.Title level={5} style={{ margin: 0, color: '#0F172A' }}>
-          已挂载关联关系（{visibleRelations.length}/{currentRelations.length}）
-        </Typography.Title>
-        {currentRelations.length > 0 && (
-          <Space size={8} wrap>
-            <Segmented
-              size="small"
-              value={scopeFilter}
-              onChange={(val) => setScopeFilter(val as 'all' | 'issues')}
-              options={[
-                { value: 'all', label: `全部 (${currentRelations.length})` },
-                { value: 'issues', label: `仅看有问题 (${issueTotal})` },
-              ]}
-            />
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <Space size={8} wrap>
+          <Segmented
+            size="small"
+            value={scope}
+            onChange={(val) => {
+              setScope(val as 'all' | 'issues');
+              setPage(1);
+            }}
+            options={[
+              { value: 'all', label: `全部 (${data?.total_all ?? 0})` },
+              { value: 'issues', label: `待核对 (${data?.issue_total ?? 0})` },
+            ]}
+          />
+          {relTypeOptions.length > 0 && (
             <Select
               size="small"
               allowClear
               placeholder="按关系类型"
-              style={{ width: 150 }}
+              style={{ width: 170 }}
               value={relTypeFilter}
-              onChange={setRelTypeFilter}
+              onChange={(val) => {
+                setRelTypeFilter(val);
+                setPage(1);
+              }}
               options={relTypeOptions}
             />
-            <Input
-              size="small"
-              allowClear
-              prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
-              placeholder="搜索节点或问题"
-              style={{ width: 170 }}
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-            />
-            {onAiReviewRelations && (
-              <Button
-                size="small"
-                icon={<RobotOutlined />}
-                onClick={() => {
-                  const hasCustomFilter = Boolean(relTypeFilter || keyword.trim());
-                  if (hasCustomFilter && visibleRelations.length > 0 && visibleRelations.length <= 25) {
-                    onAiReviewRelations({
-                      scope: 'selected',
-                      targetRelIds: visibleRelations.map((x) => x.rel.id),
-                      relScopeLabel: `当前筛选 (${visibleRelations.length} 条)`,
-                      relationTypeOptions: relTypeOptions,
-                    });
-                  } else if (scopeFilter === 'issues' || issueTotal > 0) {
-                    onAiReviewRelations({
-                      scope: 'issues',
-                      relationTypeOptions: relTypeOptions,
-                    });
-                  } else {
-                    onAiReviewRelations({
-                      scope: 'all',
-                      relationTypeOptions: relTypeOptions,
-                    });
-                  }
-                }}
-              >
-                AI 审核关系
-              </Button>
-            )}
-          </Space>
-        )}
+          )}
+          <Select
+            size="small"
+            allowClear
+            placeholder="方向"
+            style={{ width: 95 }}
+            value={direction}
+            onChange={(value) => {
+              setDirection(value);
+              setPage(1);
+            }}
+            options={[{ value: 'outbound', label: '出向' }, { value: 'inbound', label: '入向' }]}
+          />
+          <Select
+            size="small"
+            allowClear
+            placeholder="确认状态"
+            style={{ width: 112 }}
+            value={status}
+            onChange={(value) => {
+              setStatus(value);
+              setPage(1);
+            }}
+            options={[{ value: 'pending', label: '待确认' }, { value: 'active', label: '已确认' }]}
+          />
+          <Input
+            size="small"
+            allowClear
+            prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
+            placeholder="搜索对端节点、关系或依据"
+            style={{ width: 220 }}
+            value={keywordInput}
+            onChange={(e) => setKeywordInput(e.target.value)}
+          />
+        </Space>
+
+        <Space size={8} wrap>
+          <Button
+            size="small"
+            icon={<RobotOutlined />}
+            disabled={loading || keywordInput.trim() !== debouncedKeyword || !pageItems.length}
+            onClick={() => onAiReviewRelations({
+              targetRelIds: pageItems.map((relation) => relation.id),
+              relScopeLabel: aiScopeLabel,
+              relationTypeOptions: (data?.relation_type_counts || []).map((item) => ({ value: item.code, label: item.name })),
+            })}
+          >
+            AI 审核{aiScopeLabel}
+          </Button>
+          <Button
+            size="small"
+            type="primary"
+            icon={<PlusOutlined />}
+            onClick={() => setNewModalOpen(true)}
+          >
+            新建关系
+          </Button>
+        </Space>
       </div>
 
-      {visibleRelations.length === 0 ? (
-        <div style={{ background: '#F8FAFC', padding: 28, borderRadius: 10, border: '1px solid #E2E8F0', textAlign: 'center', color: '#94a3b8', fontSize: 13, marginBottom: 20 }}>
-          {currentRelations.length === 0 ? '此节点暂无挂载关联关系' : '当前筛选条件下没有匹配的关联关系'}
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 24 }}>
-          {visibleRelations.map(({ rel: r, issues, hasIssue }, i: number) => {
-            // 端点一律按节点 id 取类：同名异类节点（头痛=Symptom+Alias
-            // 两个实例）按名字查会显示错误副本的类别。
-            const otherId = r.direction === 'outbound' ? r.end_node_id : r.start_node_id;
-            const otherNode = allNodes.find(n => n.id === otherId);
-            const otherName = otherNode?.name
-              || (r.direction === 'outbound' ? r.end_node_name : r.start_node_name);
-            const otherCat = otherNode?.label || '';
-            const currentNodeName = selectedNode?.name || '';
-            const editableFields = buildEditableRelationFields(r, definitionForRelation(r)?.properties || []);
-            const propertyNames = new Map(editableFields.map(field => [field.code, field.name]));
-            const propertyEntries = Object.entries(r.properties || {});
-            // 关系证据：新格式 dict {quote,page_no,section_title}，
-            // 旧格式 list [quote]。显示在关系行下方。
-            let relEvidence: { quote: string; page?: number } | null = null;
-            try {
-              const parsedRel: unknown = JSON.parse(r.evidence_json || '');
-              if (parsedRel && typeof parsedRel === 'object' && !Array.isArray(parsedRel)) {
-                const doc = parsedRel as { quote?: unknown; page_no?: unknown };
-                if (typeof doc.quote === 'string' && doc.quote.trim()) {
-                  relEvidence = {
-                    quote: doc.quote,
-                    page: typeof doc.page_no === 'number' ? doc.page_no : undefined,
-                  };
-                }
-              } else if (Array.isArray(parsedRel) && typeof parsedRel[0] === 'string' && parsedRel[0].trim()) {
-                relEvidence = { quote: parsedRel[0] };
-              }
-            } catch { relEvidence = null; }
-            // 原文档名：接口按 doc_id 关联 documents 补的，证据 span 里只有章节
-            const relDocTitle = typeof r.doc_title === 'string' && r.doc_title.trim() ? r.doc_title.trim() : '';
+      <Table<KgNodeRelationshipItem>
+        className="borderless-table"
+        size="small"
+        rowKey="id"
+        loading={loading}
+        columns={columns}
+        dataSource={pageItems}
+        expandable={{
+          rowExpandable: (r) =>
+            Boolean(parseRelEvidence(r.evidence_json)?.quote || Object.keys(r.properties || {}).length > 0),
+          expandedRowRender: (r) => {
+            const ev = parseRelEvidence(r.evidence_json);
+            const otherLabel = r.other_node?.label || '';
+            const sourceLabel = r.direction === 'outbound' ? selectedNode.label : otherLabel;
+            const targetLabel = r.direction === 'outbound' ? otherLabel : selectedNode.label;
+            const def = relationOptionsFor(sourceLabel, targetLabel).find((d) => d.code === r.relation_type);
+            const fieldDefs = buildEditableRelationFields(r, def?.properties || []);
+            const propNameMap = new Map(fieldDefs.map((f) => [f.code, f.name]));
+            const propEntries = Object.entries(r.properties || {});
 
             return (
-              <div
-                key={r.id || i}
-                style={{
-                  background: '#FFFFFF',
-                  padding: '14px 16px',
-                  borderRadius: 10,
-                  border: '1px solid #E2E8F0',
-                  boxShadow: '0 1px 3px rgba(0,0,0,0.03)',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Space size={8} wrap style={{ flex: 1 }}>
-                    {r.direction === 'inbound' && (
-                      <>
-                        {otherNode && onDrillNode ? (
-                          <Tooltip title={`点击进入「${otherName}」节点审核`}>
-                            <Typography.Link strong style={{ fontSize: 14, color: '#0E7490' }} onClick={() => onDrillNode(otherNode)}>
-                              {otherName}
-                            </Typography.Link>
-                          </Tooltip>
-                        ) : (
-                          <Typography.Text strong style={{ fontSize: 14 }}>
-                            {otherName}
-                          </Typography.Text>
-                        )}
-                        {otherCat && <CatPill value={otherCat} labelMap={labelToNameMap} />}
-                        {otherNode?.dict_term_code && (
-                          <span className="tpl-code" style={{ color: '#0e7490' }}>{otherNode.dict_term_code}</span>
-                        )}
-                      </>
-                    )}
-                    {r.direction === 'outbound' && (
-                      <Tooltip title="当前审核节点">
-                        <Typography.Text strong style={{ fontSize: 14, color: '#0F172A' }}>
-                          {currentNodeName}
-                        </Typography.Text>
-                      </Tooltip>
-                    )}
-                    <Tooltip title={r.relation_type}>
-                      <Typography.Text strong style={{ color: '#0891B2', fontSize: 13 }}>
-                        —&nbsp;{r.relation_name}&nbsp;→
-                      </Typography.Text>
-                    </Tooltip>
-                    {r.direction === 'inbound' && (
-                      <Tooltip title="当前审核节点">
-                        <Typography.Text strong style={{ fontSize: 14, color: '#0F172A' }}>
-                          {currentNodeName}
-                        </Typography.Text>
-                      </Tooltip>
-                    )}
-                    {r.direction === 'outbound' && (
-                      <>
-                        {otherNode && onDrillNode ? (
-                          <Tooltip title={`点击进入「${otherName}」节点审核`}>
-                            <Typography.Link strong style={{ fontSize: 14, color: '#0E7490' }} onClick={() => onDrillNode(otherNode)}>
-                              {otherName}
-                            </Typography.Link>
-                          </Tooltip>
-                        ) : (
-                          <Typography.Text strong style={{ fontSize: 14 }}>
-                            {otherName}
-                          </Typography.Text>
-                        )}
-                        {otherCat && <CatPill value={otherCat} labelMap={labelToNameMap} />}
-                        {otherNode?.dict_term_code && (
-                          <span className="tpl-code" style={{ color: '#0e7490' }}>{otherNode.dict_term_code}</span>
-                        )}
-                      </>
-                    )}
-                    {hasIssue && (issues.length > 0 ? (
-                      issues.map((tag) => (
-                        <Tooltip key={tag.key} title={tag.desc}>
-                          <Tag
-                            color={tag.severity === 'error' ? 'error' : 'warning'}
-                            bordered={false}
-                            style={{ borderRadius: 99, marginInlineEnd: 0, fontSize: 11.5 }}
-                          >
-                            {tag.label}
-                          </Tag>
-                        </Tooltip>
-                      ))
-                    ) : (
-                      <Tooltip title="该关系尚未确认，点「同步」时会自动一并确认并推送">
-                        <Tag color="warning" bordered={false} style={{ borderRadius: 99, marginInlineEnd: 0, fontSize: 11.5 }}>
-                          需核对
-                        </Tag>
-                      </Tooltip>
-                    ))}
-                  </Space>
-
-                  <Space size={4}>
-                    {otherNode && onDrillNode && (
-                      <Button
-                        type="link"
-                        size="small"
-                        onClick={() => onDrillNode(otherNode)}
-                      >
-                        审核节点
-                      </Button>
-                    )}
-                    {onAiReviewSingleRelation && (
-                      <Button
-                        type="link"
-                        size="small"
-                        onClick={() => onAiReviewSingleRelation(r)}
-                      >
-                        AI 核对
-                      </Button>
-                    )}
-                    <Button
-                      type="link"
-                      size="small"
-                      onClick={() => setEditingRelId(r.id)}
-                    >
-                      编辑关系
-                    </Button>
-                    <Popconfirm
-                      title="删除此关联关系?"
-                      onConfirm={() => handleDeleteRelationship(r)}
-                      okText="删除"
-                      okType="danger"
-                      cancelText="取消"
-                    >
-                      <Button type="link" danger size="small">
-                        删除
-                      </Button>
-                    </Popconfirm>
-                  </Space>
-                </div>
-                {propertyEntries.length > 0 && (
-                  <Descriptions size="small" column={1} style={{ marginTop: 8 }}>
-                    {propertyEntries.map(([code, value]) => (
-                      <Descriptions.Item key={code} label={propertyNames.get(code) || code}>
-                        <Typography.Text style={{ whiteSpace: 'pre-wrap' }}>
-                          {typeof value === 'boolean' ? (value ? '是' : '否')
-                            : typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')}
+              <div style={{ padding: '4px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {propEntries.length > 0 && (
+                  <Descriptions size="small" column={2}>
+                    {propEntries.map(([code, value]) => (
+                      <Descriptions.Item key={code} label={propNameMap.get(code) || code}>
+                        <Typography.Text style={{ whiteSpace: 'pre-wrap', fontSize: 12.5 }}>
+                          {typeof value === 'boolean'
+                            ? (value ? '是' : '否')
+                            : typeof value === 'object'
+                              ? JSON.stringify(value)
+                              : String(value ?? '')}
                         </Typography.Text>
                       </Descriptions.Item>
                     ))}
                   </Descriptions>
                 )}
-              {relEvidence?.quote && (
-                <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed #E2E8F0' }}>
-                  <Space size={6} wrap align="start">
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>依据：</Typography.Text>
-                    {relDocTitle ? <Tag bordered={false} color="geekblue" style={{ borderRadius: 99, fontSize: 11 }}>《{relDocTitle}》</Tag> : null}
-                    {relEvidence.page ? <Tag bordered={false} color="cyan" style={{ borderRadius: 99, fontSize: 11 }}>第 {relEvidence.page} 页</Tag> : null}
-                  </Space>
-                  <Typography.Paragraph style={{ margin: '4px 0 0', fontSize: 12, color: '#475569' }} ellipsis={{ rows: 5, expandable: true, symbol: '展开' }}>
-                    {relEvidence.quote}
-                  </Typography.Paragraph>
-                </div>
-              )}
+                {ev?.quote && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, fontSize: 12.5 }}>
+                    <div style={{ color: '#475569', lineHeight: 1.65 }}>
+                      <span style={{ fontWeight: 600, color: '#64748B' }}>
+                        依据{r.doc_title ? `（《${r.doc_title}》${ev.page ? ` · 第${ev.page}页` : ''}）` : ev.page ? `（第${ev.page}页）` : ''}：
+                      </span>
+                      {ev.quote}
+                    </div>
+                    {r.doc_id && (
+                      <Button
+                        type="link"
+                        size="small"
+                        style={{ padding: 0, flexShrink: 0 }}
+                        onClick={() => openSourceView(r.doc_id || '', ev.chunkIndex, ev.quote, ev.page, ev.section)}
+                      >
+                        定位原文
+                      </Button>
+                    )}
+                  </div>
+                )}
               </div>
             );
-          })}
-        </div>
-      )}
+          },
+        }}
+        pagination={{
+          current: page,
+          pageSize,
+          total: data?.total ?? 0,
+          showSizeChanger: true,
+          pageSizeOptions: [DEFAULT_TABLE_PAGE_SIZE, 15, 30, 50],
+          showTotal: (t) => `共 ${t} 条关联关系`,
+          onChange: (p, ps) => {
+            setPage(pageSize === ps ? p : 1);
+            setPageSize(ps);
+          },
+        }}
+        locale={{
+          emptyText: (data?.total_all ?? 0) === 0
+            ? '此节点暂无挂载关联关系，可点右上角「新建关系」手动补充'
+            : '当前筛选条件下暂无匹配的关联关系',
+        }}
+      />
 
-      {/* New relationship form */}
-      <Card
-        size="small"
-        title={<span style={{ fontSize: 13, fontWeight: 600 }}>新建关联关系</span>}
-        style={{ borderRadius: 10, background: '#F8FAFC' }}
-      >
-        <Form
-          form={newRelForm}
-          layout="vertical"
-          initialValues={{ direction: 'outbound' }}
-          onValuesChange={changed => {
-            if ('direction' in changed || 'target_node_id' in changed) {
-              newRelForm.setFieldValue('relation_type', undefined);
-            }
-            if ('direction' in changed || 'target_node_id' in changed || 'relation_type' in changed) {
-              newRelForm.setFieldValue('properties', {});
-              newRelForm.setFieldValue('relation_name', undefined);
-            }
-          }}
-        >
-          <Row gutter={12}>
-            <Col span={8}>
-              <Form.Item name="direction" label="方向" style={{ marginBottom: 12 }}>
-                <Select options={[
-                  { value: 'outbound', label: `当前节点 → 目标节点` },
-                  { value: 'inbound', label: `目标节点 → 当前节点` },
-                ]} />
-              </Form.Item>
-            </Col>
-            <Col span={16}>
-              <Form.Item name="target_node_id" label="目标节点" rules={[{ required: true, message: '请选择目标节点' }]} style={{ marginBottom: 12 }}>
-                <Select
-                  placeholder="搜索并选择目标节点"
-                  showSearch
-                  optionFilterProp="label"
-                  options={allNodes.filter(n => n.id !== selectedNode.id).map(n => ({
-                    value: n.id,
-                    label: `${n.name} (${labelToNameMap[n.label] || n.label})`,
-                  }))}
-                />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={12} align="middle">
-            <Col flex="auto">
-              <Form.Item name="relation_type" label="关系类型" rules={[{ required: true, message: '请选择关系类型' }]}>
-                <Select
-                  disabled={!newRelTarget}
-                  placeholder={newRelTarget ? '选择关系类型' : '请先选择目标节点'}
-                  options={[
-                    ...newRelOptions.map(relation => ({ value: relation.code, label: relation.name || relation.code })),
-                    { value: CUSTOM_RELATION, label: '自定义关系' },
-                  ]}
-                />
-              </Form.Item>
-            </Col>
-            {!!newRelDefinition?.properties.length && (
-              <Col>
-                <Button onClick={() => {
-                  newRelPropertiesForm.resetFields();
-                  newRelPropertiesForm.setFieldValue('properties', newRelForm.getFieldValue('properties') || {});
-                  setNewRelPropertiesOpen(true);
-                }}>
-                  关系属性
-                </Button>
-              </Col>
-            )}
-          </Row>
-          {newRelType === CUSTOM_RELATION && (
-            <Form.Item name="relation_name" label="关系名称" rules={[{ required: true, whitespace: true, message: '请输入关系名称' }]}>
-              <Input />
-            </Form.Item>
-          )}
-
-          <Button type="primary" block icon={<PlusOutlined />} style={{ background: '#0E7490', borderRadius: 8 }} loading={savingRelationship} onClick={handleAddRelationship}>
-            添加关联关系
-          </Button>
-        </Form>
-      </Card>
+      <NewRelationModal
+        open={newModalOpen}
+        onClose={() => setNewModalOpen(false)}
+        selectedNode={selectedNode}
+        labelToNameMap={labelToNameMap}
+        relationOptionsFor={relationOptionsFor}
+        onCreated={onRelationshipCreated}
+      />
     </div>
   );
 }

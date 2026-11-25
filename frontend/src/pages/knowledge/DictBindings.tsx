@@ -34,6 +34,7 @@ import {
   type DictBindingsPayload,
   type DictIdentity,
 } from '../../api/knowledge';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import { CategoryTermSearch } from '../settings/DictManager';
 
 /**
@@ -102,6 +103,8 @@ export function DictBindings() {
   const [termModalCategoryCode, setTermModalCategoryCode] = useState<string>(() => searchParams.get('category') || '');
   const [keyword, setKeyword] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string | undefined>(undefined);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(DEFAULT_TABLE_PAGE_SIZE);
 
   // Layer B：新增 / 编辑类绑定弹窗
   const [editingClass, setEditingClass] = useState<{ mode: 'create' | 'edit'; row?: DictBindingRow } | null>(null);
@@ -539,8 +542,14 @@ export function DictBindings() {
               allowClear
               placeholder="搜索图谱类、类编码或字典"
               value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-              onSearch={setKeyword}
+              onChange={(e) => {
+                setKeyword(e.target.value);
+                setPage(1);
+              }}
+              onSearch={(value) => {
+                setKeyword(value);
+                setPage(1);
+              }}
               style={{ width: 280 }}
             />
             <Select
@@ -548,7 +557,10 @@ export function DictBindings() {
               placeholder="按字典筛选"
               style={{ width: 180 }}
               value={categoryFilter}
-              onChange={setCategoryFilter}
+              onChange={(value) => {
+                setCategoryFilter(value);
+                setPage(1);
+              }}
               options={categoryFilterOptions}
             />
           </Space>
@@ -565,7 +577,16 @@ export function DictBindings() {
             loading={loading}
             dataSource={filteredRows}
             columns={columns}
-            pagination={false}
+            pagination={{
+              current: Math.min(page, Math.max(1, Math.ceil(filteredRows.length / pageSize))),
+              pageSize,
+              showSizeChanger: true,
+              hideOnSinglePage: filteredRows.length <= DEFAULT_TABLE_PAGE_SIZE,
+              onChange: (nextPage, nextSize) => {
+                setPage(nextSize === pageSize ? nextPage : 1);
+                setPageSize(nextSize);
+              },
+            }}
             onRow={(row) => ({ onDoubleClick: () => openTermsModal(row.category), style: { cursor: 'pointer' } })}
             locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无匹配的字典绑定" /> }}
           />

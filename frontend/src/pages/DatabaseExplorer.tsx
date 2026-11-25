@@ -32,6 +32,7 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useMemo, useState } from 'react';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../utils/tablePagination';
 import { executeQuery, getTables, QueryResult, TableInfo } from '../api/dbExplorer';
 
 const { Title, Text } = Typography;
@@ -449,9 +450,9 @@ export function DatabaseExplorer() {
               setDetailRow({ row: record, index: Number(record.__db_row_key__) || 0 })
           })}
           pagination={{
-            defaultPageSize: 20,
+            defaultPageSize: DEFAULT_TABLE_PAGE_SIZE,
             showSizeChanger: true,
-            pageSizeOptions: [10, 20, 50, 100],
+            pageSizeOptions: [DEFAULT_TABLE_PAGE_SIZE, 20, 50, 100],
             showTotal: total => `共 ${total} 行`
           }}
           scroll={{ x: Math.max(tableScrollWidth, 720), y: 1 }}

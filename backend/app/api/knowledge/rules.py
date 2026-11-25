@@ -89,11 +89,12 @@ def list_rule_drafts(
     status: str | None = None,
     disease_code: str | None = None,
     page: int = 1,
+    exclude_rejected: bool = False,
     page_size: int = 20,
     service=Depends(get_rule_generation_service),
 ):
     return service.list_rules(
-        doc_id=doc_id, status=status, disease_code=disease_code, page=page, page_size=page_size
+        doc_id=doc_id, status=status, disease_code=disease_code, page=page, page_size=page_size, exclude_rejected=exclude_rejected
     )
 
 
@@ -193,10 +194,11 @@ def list_basis_standards(
     status: str | None = None,
     disease_code: str | None = None,
     page: int = 1,
+    exclude_rejected: bool = False,
     page_size: int = 200,
     service=Depends(get_basis_standard_service),
 ):
-    return service.list_standards(status=status, disease_code=disease_code, page=page, page_size=page_size)
+    return service.list_standards(status=status, disease_code=disease_code, page=page, page_size=page_size, exclude_rejected=exclude_rejected)
 
 
 @router.put("/basis-standards/{standard_id}/judgment")

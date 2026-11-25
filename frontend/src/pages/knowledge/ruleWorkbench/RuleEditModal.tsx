@@ -1,12 +1,14 @@
 import { type Dispatch, type SetStateAction } from 'react';
-import { Checkbox, Col, Input, InputNumber, Modal, Row, Space, Spin, Tag, Typography } from 'antd';
+import { Alert, Checkbox, Col, Input, InputNumber, Modal, Row, Space, Spin, Tag, Typography } from 'antd';
 import type { DiseaseRuleCandidate } from '../../../api/knowledge';
 import { KIND_META, plainJudgmentText } from './shared';
 
 export function RuleEditModal(props: {
   editingRuleDiseaseName: string | undefined;
+  logicMode?: 'k_of_n' | 'all_groups';
   candidatesLoading: boolean;
   candidates: DiseaseRuleCandidate[];
+  unavailableLeaves: { id: string; name: string }[];
   pickedEdges: string[];
   setPickedEdges: Dispatch<SetStateAction<string[]>>;
   ruleMinHit: number;
@@ -20,8 +22,10 @@ export function RuleEditModal(props: {
 }) {
   const {
     editingRuleDiseaseName,
+    logicMode,
     candidatesLoading,
     candidates,
+    unavailableLeaves,
     pickedEdges,
     setPickedEdges,
     ruleMinHit,
@@ -41,12 +45,32 @@ export function RuleEditModal(props: {
       onCancel={onCancel}
       onOk={onOk}
       confirmLoading={ruleSaving}
+      okButtonProps={{
+        disabled: candidatesLoading || candidates.length === 0 || unavailableLeaves.length > 0,
+      }}
       okText="保存并通过审核"
       cancelText="取消"
       destroyOnHidden
     >
       <Spin spinning={candidatesLoading}>
         <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+          {unavailableLeaves.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              title="部分原有条件已不可用"
+              description={(
+                <Space orientation="vertical" size={4}>
+                  <Typography.Text>取消勾选下列条件，并从可用指标中选择替代项。</Typography.Text>
+                  {unavailableLeaves.map(({ id, name }) => (
+                    <Checkbox key={id} checked onChange={() => setPickedEdges((ids) => ids.filter((value) => value !== id))}>
+                      {name}
+                    </Checkbox>
+                  ))}
+                </Space>
+              )}
+            />
+          )}
           <div>
             <Typography.Text strong>勾选参与组合的指标（来自本疾病已抽取的指标）：</Typography.Text>
             <div
@@ -88,7 +112,9 @@ export function RuleEditModal(props: {
             </div>
           </div>
 
-          <Row gutter={16} align="middle">
+          {logicMode === 'all_groups' ? (
+            <Typography.Text>各组均须满足，组内条件按原规则判定。</Typography.Text>
+          ) : <Row gutter={16} align="middle">
             <Col span={13}>
               <Typography.Text strong>已选 {pickedEdges.length} 项中，至少满足几项算触发？</Typography.Text>
             </Col>
@@ -102,7 +128,7 @@ export function RuleEditModal(props: {
                 style={{ width: '100%' }}
               />
             </Col>
-          </Row>
+          </Row>}
 
           <div>
             <Typography.Text strong>规则说明（选填）：</Typography.Text>

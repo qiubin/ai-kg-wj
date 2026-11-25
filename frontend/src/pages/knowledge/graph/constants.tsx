@@ -329,7 +329,7 @@ const BUILTIN_RELATION_PROPERTIES: Record<string, string[]> = {
 
 /** 合并模板属性 + 依据关系内置契约属性 + 当前关系已有的扩展属性，确保编辑关系弹窗永不空壳。 */
 export function buildEditableRelationFields(
-  relation: { relation_type?: string; properties?: Record<string, unknown> } | undefined,
+  relation: { relation_type?: string; properties?: Record<string, unknown>; issue_flags?: string[] } | undefined,
   templateFields: RelationPropertyDefinition[] = [],
 ): RelationPropertyDefinition[] {
   if (!relation) return templateFields;
@@ -342,6 +342,10 @@ export function buildEditableRelationFields(
     if (!byCode.has(code) && KNOWN_RELATION_PROP_SCHEMAS[code]) {
       byCode.set(code, KNOWN_RELATION_PROP_SCHEMAS[code]);
     }
+  }
+  const missingEvidence = relation.issue_flags?.some((flag) => flag === 'basis_no_evidence' || flag === 'no_relation_evidence');
+  if (missingEvidence && !byCode.has('evidence_text')) {
+    byCode.set('evidence_text', KNOWN_RELATION_PROP_SCHEMAS.evidence_text);
   }
   for (const [key, val] of Object.entries(relation.properties || {})) {
     const code = String(key || '').trim();

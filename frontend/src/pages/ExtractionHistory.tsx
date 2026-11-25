@@ -2,6 +2,7 @@ import { ReloadOutlined } from '@ant-design/icons';
 import { Alert, Button, Card, Descriptions, Drawer, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../utils/tablePagination';
 import { listDocuments } from '../api/documents';
 import { getExtractionResult, listExtractionHistory, listKnowledgeTemplates, listTemplateGroups } from '../api/knowledge';
 import type { ExtractJob, ExtractionResult } from '../api/knowledge';
@@ -58,7 +59,7 @@ function ResultTabs({ data }: { data: ExtractionResult }) {
     <Tabs items={[
       {
         key: 'nodes', label: `图谱节点 (${data.nodes.length})`,
-        children: <Table size="small" rowKey="id" dataSource={data.nodes} columns={[
+        children: <Table size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.nodes} columns={[
           { title: '实体', dataIndex: 'name' },
           { title: '类型', dataIndex: 'label' },
           { title: '状态', dataIndex: 'status', render: itemStatus },
@@ -68,7 +69,7 @@ function ResultTabs({ data }: { data: ExtractionResult }) {
       },
       {
         key: 'relations', label: `关系 (${data.relations.length})`,
-        children: <Table size="small" rowKey="id" dataSource={data.relations} columns={[
+        children: <Table size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.relations} columns={[
           { title: '起点', dataIndex: 'start_node_name' },
           { title: '关系', render: (_, row) => row.relation_name || row.relation_type },
           { title: '终点', dataIndex: 'end_node_name' },
@@ -79,7 +80,7 @@ function ResultTabs({ data }: { data: ExtractionResult }) {
       },
       {
         key: 'standards', label: `单项标准 (${data.standards.length})`,
-        children: <Table size="small" rowKey="id" dataSource={data.standards} columns={[
+        children: <Table size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.standards} columns={[
           { title: '病种', dataIndex: 'disease_name' },
           { title: '指标', dataIndex: 'item_name' },
           { title: '判定标准', dataIndex: 'judgment_text' },
@@ -89,7 +90,7 @@ function ResultTabs({ data }: { data: ExtractionResult }) {
       },
       {
         key: 'rules', label: `组合规则 (${data.rules.length})`,
-        children: <Table size="small" rowKey="id" dataSource={data.rules} columns={[
+        children: <Table size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.rules} columns={[
           { title: '病种', dataIndex: 'disease_name' },
           { title: '组合条件', dataIndex: 'condition_text' },
           { title: '状态', dataIndex: 'status', render: itemStatus },
@@ -116,7 +117,6 @@ export function ExtractionHistory() {
   const [resultDocId, setResultDocId] = useState<string>();
   const [result, setResult] = useState<ExtractionResult>();
   const [resultError, setResultError] = useState<string | null>(null);
-  const pageSize = 20;
 
   useEffect(() => {
     void listDocuments().then(items => setDocNames(Object.fromEntries(items.map(doc => [doc.id, doc.filename])))).catch(() => {});
@@ -128,7 +128,7 @@ export function ExtractionHistory() {
     const request = new AbortController();
     setLoading(true);
     setError(null);
-    listExtractionHistory({ page, page_size: pageSize, doc_id: docFilter, status: statusFilter }, request.signal)
+    listExtractionHistory({ page, page_size: DEFAULT_TABLE_PAGE_SIZE, doc_id: docFilter, status: statusFilter }, request.signal)
       .then(data => {
         if (request.signal.aborted) return;
         setJobs(data.items);
@@ -188,7 +188,7 @@ export function ExtractionHistory() {
         {error && <Alert showIcon type="error" title="无法加载抽取记录" description={error} />}
         <Table
           rowKey="id" loading={loading} dataSource={jobs} scroll={{ x: 820 }}
-          pagination={{ current: page, pageSize, total, showSizeChanger: false, onChange: setPage }}
+          pagination={{ current: page, pageSize: DEFAULT_TABLE_PAGE_SIZE, total, showSizeChanger: false, onChange: setPage }}
           locale={{ emptyText: '暂无抽取记录' }}
           columns={[
             { title: '文档', render: (_, job) => (job.doc_ids?.length ? job.doc_ids : [job.doc_id]).map(id => docNames[id] || id).join('、') },

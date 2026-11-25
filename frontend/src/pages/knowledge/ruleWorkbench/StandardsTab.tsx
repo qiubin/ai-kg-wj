@@ -1,5 +1,6 @@
 import { CheckOutlined } from '@ant-design/icons';
 import { Alert, Button, Table, message, type TableColumnType } from 'antd';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
 import { BasisStandard, batchApproveBasisStandards } from '../../../api/knowledge';
 import { DiseaseBucket } from './shared';
 
@@ -42,7 +43,7 @@ export function StandardsTab(props: {
           columns={stdColumns}
           dataSource={currentDisease.standards}
           scroll={{ y: 1 }}
-          pagination={{ pageSize: 15, showSizeChanger: false }}
+          pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false }}
         />
       </div>
     </div>

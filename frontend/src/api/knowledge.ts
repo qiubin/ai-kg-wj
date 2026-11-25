@@ -201,6 +201,215 @@ export async function getGeneratedKnowledge(pageSize = 2000, includePending = fa
   return data as GeneratedData;
 }
 
+export interface KgNodesCounts {
+  all: number;
+  active: number;
+  pending: number;
+  synced: number;
+  unsynced: number;
+  relationships: number;
+}
+
+export interface KgLabelCount {
+  label: string;
+  count: number;
+}
+
+export interface KgNodesPage {
+  items: any[];
+  total: number;
+  page: number;
+  page_size: number;
+  counts: KgNodesCounts;
+  label_counts: KgLabelCount[];
+}
+
+export interface KgNodeDetailSummary {
+  pending_issue_count: number;
+  related_nodes_count: number;
+  related_nodes_issue_count: number;
+  relations_count: number;
+  relations_issue_count: number;
+  is_disease: boolean;
+  disease_code: string;
+  standards_count: number;
+  rules_count: number;
+}
+
+export interface KgNodeDetailResponse {
+  node: any;
+  summary: KgNodeDetailSummary;
+}
+
+export interface KgRelatedNodeLink {
+  id: string;
+  direction: 'outbound' | 'inbound';
+  relation_type: string;
+  relation_name: string;
+  status: string;
+  quality_flags: string[];
+  has_issue: boolean;
+  issue_flags: string[];
+  doc_id?: string | null;
+  doc_title?: string;
+  evidence_json?: string | null;
+}
+
+export interface KgRelatedNodeItem {
+  node: any;
+  relations: KgRelatedNodeLink[];
+  has_hard_issue: boolean;
+  hard_issue_flags: string[];
+  soft_hint_flags: string[];
+  rel_issue_count: number;
+  conflict_count: number;
+  code: string;
+  code_from_dict: boolean;
+  filled_prop_count: number;
+  score: number;
+}
+
+export interface KgRelatedNodesPage {
+  items: KgRelatedNodeItem[];
+  total: number;
+  total_all: number;
+  issue_total: number;
+  category_counts: KgLabelCount[];
+  page: number;
+  page_size: number;
+}
+
+export interface KgRelationshipOtherNode {
+  id: string;
+  name: string;
+  label: string;
+  dict_term_code?: string;
+  code?: string;
+  code_from_dict?: boolean;
+  status?: string;
+  is_synced?: boolean;
+}
+
+export interface KgNodeRelationshipItem {
+  id: string;
+  doc_id?: string | null;
+  doc_title?: string;
+  start_node_id: string;
+  start_node_name?: string;
+  end_node_id: string;
+  end_node_name?: string;
+  relation_type: string;
+  relation_name?: string;
+  relation_display_name: string;
+  direction: 'outbound' | 'inbound';
+  properties?: Record<string, unknown>;
+  evidence_json?: string | null;
+  status?: string;
+  quality_flags?: string[];
+  has_issue: boolean;
+  issue_flags: string[];
+  is_synced?: boolean;
+  other_node?: KgRelationshipOtherNode | null;
+}
+
+export interface KgNodeRelationshipsPage {
+  items: KgNodeRelationshipItem[];
+  total: number;
+  total_all: number;
+  issue_total: number;
+  relation_type_counts: { code: string; name: string; count: number }[];
+  page: number;
+  page_size: number;
+}
+
+export async function listKgNodesPage(
+  params: {
+    page?: number;
+    page_size?: number;
+    status?: string;
+    label?: string;
+    doc_id?: string;
+    keyword?: string;
+    exclude_id?: string;
+    include_summary?: boolean;
+  } = {},
+  signal?: AbortSignal,
+): Promise<KgNodesPage> {
+  const { data } = await api.get('/knowledge/kg/nodes', { params, signal });
+  return data as KgNodesPage;
+}
+
+export async function getKgNodeDetail(
+  nodeId: string,
+  signal?: AbortSignal,
+): Promise<KgNodeDetailResponse> {
+  const { data } = await api.get(`/knowledge/kg/nodes/${encodeURIComponent(nodeId)}`, { signal });
+  return data as KgNodeDetailResponse;
+}
+
+export async function listKgNodeRelatedNodes(
+  nodeId: string,
+  params: {
+    page?: number;
+    page_size?: number;
+    scope?: 'all' | 'issues';
+    label?: string;
+    node_ids?: string;
+    keyword?: string;
+  } = {},
+  signal?: AbortSignal,
+): Promise<KgRelatedNodesPage> {
+  const { data } = await api.get(
+    `/knowledge/kg/nodes/${encodeURIComponent(nodeId)}/related-nodes`,
+    { params, signal },
+  );
+  return data as KgRelatedNodesPage;
+}
+
+export async function listKgNodeRelationships(
+  nodeId: string,
+  params: {
+    page?: number;
+    page_size?: number;
+    scope?: 'all' | 'issues';
+    relation_type?: string;
+    direction?: 'outbound' | 'inbound';
+    relation_id?: string;
+    status?: 'active' | 'pending';
+    keyword?: string;
+  } = {},
+  signal?: AbortSignal,
+): Promise<KgNodeRelationshipsPage> {
+  const { data } = await api.get(
+    `/knowledge/kg/nodes/${encodeURIComponent(nodeId)}/relationships`,
+    { params, signal },
+  );
+  return data as KgNodeRelationshipsPage;
+}
+
+export interface KgNodeReviewIssue {
+  id: string;
+  kind: 'node' | 'related_node' | 'relation';
+  target_id: string;
+  name: string;
+  issues: string[];
+  property_key: string;
+  source: string;
+  relation: KgNodeRelationshipItem | null;
+}
+
+export async function listKgNodeReviewIssues(
+  nodeId: string,
+  params: { page: number; page_size: number; kind?: KgNodeReviewIssue['kind']; issue?: string; keyword?: string },
+  signal?: AbortSignal,
+): Promise<{ items: KgNodeReviewIssue[]; total: number; issue_types: string[] }> {
+  const { data } = await api.get(
+    `/knowledge/kg/nodes/${encodeURIComponent(nodeId)}/review-issues`,
+    { params, signal },
+  );
+  return data;
+}
+
 export async function backfillRuleSources(payload: {
   doc_id: string;
   rule_ids?: string[];
@@ -507,6 +716,7 @@ export async function listGeneratedRules(params: {
   disease_code?: string;
   page?: number;
   page_size?: number;
+  exclude_rejected?: boolean;
 }) {
   const { data } = await api.get('/knowledge/generated-rules', { params });
   return data as GeneratedRulePage;
@@ -626,37 +836,12 @@ export interface BasisStandard {
   updated_at: string;
 }
 
-export interface DiseaseKnowledge {
-  disease_code: string;
-  disease_nodes: { id: string; name: string; doc_id: string | null }[];
-  related: {
-    id: string;
-    doc_id: string | null;
-    disease_name: string;
-    direction: 'outbound' | 'inbound';
-    relation_type: string;
-    relation_name: string;
-    node_id: string;
-    node_name: string;
-    node_doc_id: string | null;
-    node_label: string;
-    evidence: { quote?: string; page_no?: number; chunk_index?: number; section_title?: string };
-  }[];
-  standards: BasisStandard[];
-  rules: GeneratedRule[];
-}
-
-export async function getDiseaseKnowledge(nodeId: string, signal?: AbortSignal) {
-  const { data } = await api.get('/knowledge/kg/nodes/' + encodeURIComponent(nodeId) + '/disease-knowledge', { signal });
-  return data as DiseaseKnowledge;
-}
-
 export async function generateBasisStandards(docId?: string) {
   const { data } = await api.post('/knowledge/basis-standards/generate', docId ? { doc_id: docId } : {});
   return data as Record<string, number>;
 }
 
-export async function listBasisStandards(params: { status?: string; disease_code?: string; page?: number; page_size?: number }) {
+export async function listBasisStandards(params: { status?: string; disease_code?: string; page?: number; page_size?: number; exclude_rejected?: boolean }) {
   const { data } = await api.get('/knowledge/basis-standards', { params });
   return data as { total: number; items: BasisStandard[] };
 }

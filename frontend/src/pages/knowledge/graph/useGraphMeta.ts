@@ -4,7 +4,7 @@ import { readRelationProperties } from '../../../utils/graphRelationProperties';
 import { COMMON_PROP_LABELS, DEFAULT_LABEL_MAP, type GraphRelationDefinition } from './constants';
 
 // 图谱模板派生数据：关系定义、类别翻译、节点类型选项。
-export function useGraphMeta(templates: KnowledgeTemplate[], allNodes: any[]) {
+export function useGraphMeta(templates: KnowledgeTemplate[], labelItems: { label?: string; count?: number }[]) {
   const relationDefinitions = useMemo<GraphRelationDefinition[]>(() => {
     const orderedTemplates = [...templates].sort((a, b) =>
       Number(b.id.startsWith('tpl_biz_')) - Number(a.id.startsWith('tpl_biz_')) || a.id.localeCompare(b.id));
@@ -68,7 +68,7 @@ export function useGraphMeta(templates: KnowledgeTemplate[], allNodes: any[]) {
       }
     });
     // Add existing labels from dataset
-    allNodes.forEach(n => {
+    labelItems.forEach(n => {
       if (n.label && !typeMap.has(n.label)) {
         typeMap.set(n.label, labelToNameMap[n.label] || n.label);
       }
@@ -77,7 +77,7 @@ export function useGraphMeta(templates: KnowledgeTemplate[], allNodes: any[]) {
       value: val,
       label: lbl,
     }));
-  }, [templates, allNodes, labelToNameMap]);
+  }, [templates, labelItems, labelToNameMap]);
 
   const propLabelMap = useMemo(() => {
     const map: Record<string, string> = { ...COMMON_PROP_LABELS };

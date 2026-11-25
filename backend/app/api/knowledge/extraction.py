@@ -52,7 +52,7 @@ def get_job(job_id: str, task_service: TaskService = Depends(get_task_service)):
 @router.get("/extract/history")
 def list_extraction_history(
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=100),
+    page_size: int = Query(default=10, ge=1, le=100),
     doc_id: str | None = None,
     status: str | None = None,
     task_service: TaskService = Depends(get_task_service),

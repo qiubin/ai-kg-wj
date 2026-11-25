@@ -16,6 +16,7 @@ from app.schemas.knowledge import (
     KnowledgeItemUpdate,
     KnowledgeReviewRequest,
 )
+from app.services.knowledge_center.graph_queries import DEFAULT_GRAPH_PAGE_SIZE
 from app.services.knowledge_center_service import KnowledgeCenterService
 
 router = APIRouter()
@@ -73,6 +74,117 @@ def delete_knowledge_item(item_id: str, service: KnowledgeCenterService = Depend
         return service.delete_knowledge_item(item_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/kg/nodes")
+def list_kg_nodes(
+    page: int = 1,
+    page_size: int = DEFAULT_GRAPH_PAGE_SIZE,
+    status: str = "all",
+    label: str | None = None,
+    doc_id: str | None = None,
+    keyword: str | None = None,
+    exclude_id: str | None = None,
+    include_summary: bool = True,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """图谱节点实例分页列表（轻量查询，不含无关知识段落；兼作关系目标节点远程搜索）。"""
+    return service.list_kg_nodes_page(
+        page=page,
+        page_size=page_size,
+        status=status,
+        label=label,
+        doc_id=doc_id,
+        keyword=keyword,
+        exclude_id=exclude_id,
+        include_summary=include_summary,
+    )
+
+
+@router.get("/kg/nodes/{node_id}")
+def get_kg_node_detail(
+    node_id: str,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """单节点完整详情与 5 板块计数摘要（供审核工作台按需加载）。"""
+    try:
+        return service.get_kg_node_detail(node_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="节点不存在或已删除") from exc
+
+
+@router.get("/kg/nodes/{node_id}/review-issues")
+def list_kg_node_review_issues(
+    node_id: str,
+    page: int = 1,
+    page_size: int = DEFAULT_GRAPH_PAGE_SIZE,
+    kind: str | None = None,
+    issue: str | None = None,
+    keyword: str | None = None,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    try:
+        return service.list_kg_node_review_issues(
+            node_id, page=page, page_size=page_size, kind=kind, issue=issue, keyword=keyword
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="节点不存在或已删除") from exc
+
+
+@router.get("/kg/nodes/{node_id}/related-nodes")
+def list_kg_node_related_nodes(
+    node_id: str,
+    page: int = 1,
+    page_size: int = DEFAULT_GRAPH_PAGE_SIZE,
+    scope: str = "all",
+    label: str | None = None,
+    node_ids: str | None = None,
+    keyword: str | None = None,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """单节点的「关联节点」后端分页列表（含类别计数、中文关系名与实质问题分级）。"""
+    try:
+        return service.list_kg_node_related_nodes(
+            node_id,
+            page=page,
+            page_size=page_size,
+            scope=scope,
+            label=label,
+            node_ids=node_ids.split(",") if node_ids else None,
+            keyword=keyword,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="节点不存在或已删除") from exc
+
+
+@router.get("/kg/nodes/{node_id}/relationships")
+def list_kg_node_relationships(
+    node_id: str,
+    page: int = 1,
+    page_size: int = DEFAULT_GRAPH_PAGE_SIZE,
+    scope: str = "all",
+    relation_type: str | None = None,
+    direction: str | None = None,
+    relation_id: str | None = None,
+    status: str | None = None,
+    keyword: str | None = None,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """单节点的「关联关系」后端分页列表（含对端节点摘要、模板中文关系名与类型计数）。"""
+    try:
+        return service.list_kg_node_relationships(
+            node_id,
+            page=page,
+            page_size=page_size,
+            scope=scope,
+            relation_type=relation_type,
+            direction=direction,
+            relation_id=relation_id,
+            status=status,
+            keyword=keyword,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="节点不存在或已删除") from exc
 
 
 @router.get("/kg/nodes/{node_id}/disease-knowledge")

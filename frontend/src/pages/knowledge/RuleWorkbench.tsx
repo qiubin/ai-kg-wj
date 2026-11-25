@@ -1,33 +1,27 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { ApartmentOutlined, CloudUploadOutlined, ExperimentOutlined, ReloadOutlined } from '@ant-design/icons';
-import { Button, Empty, Form, Modal, Popconfirm, Segmented, Space, Typography, message } from 'antd';
+import { Button, Empty, Modal, Popconfirm, Segmented, Space, Typography, message } from 'antd';
 import type { TableColumnType } from 'antd';
 import {
   BasisStandard,
-  DiseaseRuleCandidate,
   GeneratedRule,
-  StandardJudgment,
   approveGeneratedRule,
   generateRuleDrafts,
   listBasisStandards,
-  listDiseaseRuleCandidates,
   listGeneratedRules,
   rejectGeneratedRule,
   syncRulesToBusiness,
   syncStandardsToBusiness,
-  updateGeneratedRule,
-  updateStandardJudgment,
 } from '../../api/knowledge';
 import { DiseaseSidebar } from './ruleWorkbench/DiseaseSidebar';
 import { RuleDetailDrawer } from './ruleWorkbench/RuleDetailDrawer';
-import { RuleEditModal } from './ruleWorkbench/RuleEditModal';
 import { RulesTab } from './ruleWorkbench/RulesTab';
-import { StandardEditModal } from './ruleWorkbench/StandardEditModal';
 import { StandardsTab } from './ruleWorkbench/StandardsTab';
 import { buildRuleColumns } from './ruleWorkbench/ruleColumns';
 import { buildStdColumns } from './ruleWorkbench/stdColumns';
-import { DiseaseBucket, JudgmentFormValues, errDetail } from './ruleWorkbench/shared';
+import { useRuleReviewEditors } from './ruleWorkbench/useRuleReviewEditors';
+import { DiseaseBucket, errDetail } from './ruleWorkbench/shared';
 
 export default function RuleWorkbench() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -51,20 +45,6 @@ export default function RuleWorkbench() {
 
   // 详情抽屉（点击列表「详情/图形」打开，内含流程图 + 原文依据 + 交互模拟）
   const [detailRuleId, setDetailRuleId] = useState<string | null>(null);
-
-  // 修改单项标准弹窗
-  const [editingStd, setEditingStd] = useState<BasisStandard | null>(null);
-  const [stdForm] = Form.useForm<JudgmentFormValues>();
-  const [stdSaving, setStdSaving] = useState(false);
-
-  // 修改组合规则弹窗
-  const [editingRule, setEditingRule] = useState<GeneratedRule | null>(null);
-  const [candidates, setCandidates] = useState<DiseaseRuleCandidate[]>([]);
-  const [candidatesLoading, setCandidatesLoading] = useState(false);
-  const [pickedEdges, setPickedEdges] = useState<string[]>([]);
-  const [ruleMinHit, setRuleMinHit] = useState<number>(2);
-  const [ruleReason, setRuleReason] = useState<string>('');
-  const [ruleSaving, setRuleSaving] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -208,50 +188,12 @@ export default function RuleWorkbench() {
     }
   };
 
+  const { openEditStandard, openEditRule, dialogs } = useRuleReviewEditors(loadAll);
+
   const openEditStandardById = (standardId?: string | null) => {
     if (!standardId) return;
     const found = standards.find((s) => s.id === standardId);
     if (found) openEditStandard(found);
-  };
-
-  const openEditStandard = (s: BasisStandard) => {
-    setEditingStd(s);
-    const j = s.judgment;
-    stdForm.setFieldsValue({
-      kind: j.kind,
-      direction: j.direction || 'HIGH',
-      percentile: j.percentile ?? 99,
-      multiplier: j.multiplier ?? 3,
-      operator: j.operator || '>',
-      value: j.value,
-      unit: j.unit || '',
-      reference_range: s.reference_range || '',
-    });
-  };
-
-  const submitStandardEdit = async () => {
-    if (!editingStd) return;
-    const values = await stdForm.validateFields();
-    const judgment: StandardJudgment = { kind: values.kind };
-    if (values.kind === 'direction') judgment.direction = values.direction;
-    if (values.kind === 'percentile') judgment.percentile = values.percentile;
-    if (values.kind === 'uln_multiplier') judgment.multiplier = values.multiplier;
-    if (values.kind === 'absolute') {
-      judgment.operator = values.operator;
-      judgment.value = values.value;
-      judgment.unit = values.unit?.trim() || undefined;
-    }
-    setStdSaving(true);
-    try {
-      await updateStandardJudgment(editingStd.id, judgment, true, values.reference_range ?? '');
-      message.success('修改成功并已通过审核');
-      setEditingStd(null);
-      await loadAll();
-    } catch (e) {
-      message.error(errDetail(e) || '保存失败');
-    } finally {
-      setStdSaving(false);
-    }
   };
 
   const handleApproveRule = async (rule: GeneratedRule) => {
@@ -280,50 +222,6 @@ export default function RuleWorkbench() {
     });
   };
 
-  const openEditRule = async (rule: GeneratedRule) => {
-    setEditingRule(rule);
-    setCandidatesLoading(true);
-    try {
-      const list = await listDiseaseRuleCandidates(rule.disease_code);
-      setCandidates(list);
-      const leaves = rule.condition.leaves || [];
-      setPickedEdges(leaves.map((l) => String(l.edge_id || '')).filter(Boolean));
-      setRuleMinHit(rule.min_hit || 2);
-      setRuleReason(rule.llm_reason || '');
-    } catch (e) {
-      message.error('加载指标列表失败：' + errDetail(e));
-    } finally {
-      setCandidatesLoading(false);
-    }
-  };
-
-  const submitRuleEdit = async () => {
-    if (!editingRule) return;
-    if (pickedEdges.length < 2) {
-      message.warning('组合规则至少需要勾选 2 个指标');
-      return;
-    }
-    setRuleSaving(true);
-    try {
-      await updateGeneratedRule(editingRule.id, {
-        disease_code: editingRule.disease_code,
-        disease_name: editingRule.disease_name,
-        leaves: pickedEdges.map((eid, idx) => ({ edge_id: eid, group_no: idx + 1 })),
-        logic_mode: 'k_of_n',
-        min_hit: Math.min(ruleMinHit, pickedEdges.length),
-        llm_reason: ruleReason,
-        approve: true,
-      });
-      message.success('规则修改已保存并通过审核');
-      setEditingRule(null);
-      await loadAll();
-    } catch (e) {
-      message.error(errDetail(e) || '保存失败');
-    } finally {
-      setRuleSaving(false);
-    }
-  };
-
   const totalPendingAll = useMemo(
     () => diseaseBuckets.reduce((sum, b) => sum + b.pendingCount, 0),
     [diseaseBuckets],
@@ -342,13 +240,13 @@ export default function RuleWorkbench() {
   // ── 表格 1：组合规则列表 ──────────────────────────────────────────
   const ruleColumns = useMemo<TableColumnType<GeneratedRule>[]>(
     () => buildRuleColumns({ setDetailRuleId, handleApproveRule, openEditRule, loadAll }),
-    [loadAll],
+    [loadAll, openEditRule],
   );
 
   // ── 表格 2：单项指标标准列表 ──────────────────────────────────────
   const stdColumns = useMemo<TableColumnType<BasisStandard>[]>(
     () => buildStdColumns({ openEditStandard, loadAll }),
-    [loadAll],
+    [loadAll, openEditStandard],
   );
 
   return (
@@ -495,31 +393,7 @@ export default function RuleWorkbench() {
         openEditStandardById={openEditStandardById}
       />
 
-      {/* ── 弹窗 1：修改单项指标异常标准（全大白话） ── */}
-      <StandardEditModal
-        editingStd={editingStd}
-        stdForm={stdForm}
-        stdSaving={stdSaving}
-        setEditingStd={setEditingStd}
-        submitStandardEdit={submitStandardEdit}
-      />
-
-      {/* ── 弹窗 2：修改已有组合规则 ── */}
-      <RuleEditModal
-        editingRuleDiseaseName={editingRule?.disease_name}
-        candidatesLoading={candidatesLoading}
-        candidates={candidates}
-        pickedEdges={pickedEdges}
-        setPickedEdges={setPickedEdges}
-        ruleMinHit={ruleMinHit}
-        setRuleMinHit={setRuleMinHit}
-        ruleReason={ruleReason}
-        setRuleReason={setRuleReason}
-        ruleSaving={ruleSaving}
-        open={Boolean(editingRule)}
-        onCancel={() => setEditingRule(null)}
-        onOk={() => void submitRuleEdit()}
-      />
+      {dialogs}
     </div>
   );
 }

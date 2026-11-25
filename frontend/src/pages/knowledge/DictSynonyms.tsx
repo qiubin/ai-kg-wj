@@ -23,6 +23,7 @@ import {
   message,
 } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import {
   aiSuggestLocalSynonyms,
   batchCreateLocalSynonyms,
@@ -75,7 +76,7 @@ export function DictSynonyms() {
   const [enabledFilter, setEnabledFilter] = useState<boolean | undefined>(undefined);
   const [keyword, setKeyword] = useState('');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
+  const [pageSize, setPageSize] = useState(DEFAULT_TABLE_PAGE_SIZE);
 
   // 新增弹窗
   const [addOpen, setAddOpen] = useState(false);
@@ -557,7 +558,7 @@ export function DictSynonyms() {
               pageSize,
               total: payload?.total ?? 0,
               showSizeChanger: true,
-              pageSizeOptions: [20, 50, 100],
+              pageSizeOptions: [DEFAULT_TABLE_PAGE_SIZE, 20, 50, 100],
               showTotal: (t) => `共 ${t} 条`,
               onChange: (nextPage, nextSize) => {
                 const sizeChanged = nextSize !== pageSize;
@@ -809,7 +810,7 @@ export function DictSynonyms() {
           rowKey="key"
           loading={aiLoading}
           dataSource={aiSuggestions}
-          pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
+          pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
           rowSelection={{
             selectedRowKeys: aiSelectedKeys,
             onChange: (keys) => setAiSelectedKeys(keys),

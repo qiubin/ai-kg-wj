@@ -418,6 +418,7 @@ class BasisStandardService:
         disease_code: str | None = None,
         page: int = 1,
         page_size: int = 200,
+        exclude_rejected: bool = False,
     ) -> dict[str, Any]:
         where, params = [], []
         if status:
@@ -426,6 +427,8 @@ class BasisStandardService:
         if disease_code:
             where.append("disease_code = ?")
             params.append(disease_code)
+        if exclude_rejected:
+            where.append("status != 'rejected'")
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         with self.db.connect() as conn:
             total = conn.execute(

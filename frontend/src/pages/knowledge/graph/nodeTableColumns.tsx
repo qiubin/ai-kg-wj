@@ -4,7 +4,6 @@ import type { ColumnsType } from 'antd/es/table';
 import type { DocumentItem } from '../../../types';
 import {
   DEFAULT_LABEL_MAP,
-  extractIssueTags,
   GRAPH_QUALITY_FLAG_LABELS,
   parseQualityFlags,
   scoreDetail,
@@ -29,6 +28,8 @@ export type NodeTableRow = MergeNodeRow & {
   ai_reason?: string | null;
   ai_confidence?: number | null;
   created_at?: string;
+  relation_count?: number;
+  relation_issue_count?: number;
 };
 
 const AI_VERDICT_LABEL: Record<string, string> = {
@@ -40,7 +41,6 @@ const AI_VERDICT_LABEL: Record<string, string> = {
 export function buildNodeTableColumns({
   labelToNameMap,
   docMap,
-  relationsByNodeId,
   openSourceView,
   openNodeDrawer,
   openResolveExamBasis,
@@ -49,7 +49,6 @@ export function buildNodeTableColumns({
 }: {
   labelToNameMap: Record<string, string>;
   docMap: Record<string, DocumentItem>;
-  relationsByNodeId: Record<string, { id: string; status?: string; quality_flags?: unknown }[]>;
   openSourceView: (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => void;
   openNodeDrawer: (row: NodeTableRow) => void;
   openResolveExamBasis: (row: NodeTableRow) => void;
@@ -231,14 +230,8 @@ export function buildNodeTableColumns({
       width: 112,
       align: 'right' as const,
       render: (_, row) => {
-        const relList = relationsByNodeId[row.id] ?? [];
-        const uniqueMap = new Map<string, { id: string; status?: string; quality_flags?: unknown }>();
-        relList.forEach((rel) => { if (rel?.id) uniqueMap.set(rel.id, rel); });
-        const uniqueRels = [...uniqueMap.values()];
-        const count = uniqueRels.length;
-        const issueCount = uniqueRels.filter(
-          (rel) => rel.status === 'pending' || extractIssueTags(rel.quality_flags).length > 0,
-        ).length;
+        const count = row.relation_count ?? 0;
+        const issueCount = row.relation_issue_count ?? 0;
         return (
           <Space size={4}>
             <span style={{ fontVariantNumeric: 'tabular-nums', color: count > 0 ? '#334155' : '#94a3b8', fontSize: 13 }}>

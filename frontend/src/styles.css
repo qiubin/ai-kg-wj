@@ -486,3 +486,36 @@ body,
   background: #fffbeb;
   color: #b45309;
 }
+
+/* Graph node review */
+.tpl-main.kg-review-workspace {
+  height: calc(100vh - 32px);
+  min-height: 0;
+}
+
+.kg-review-tabs {
+  padding: 0 22px;
+}
+
+.kg-review-tabs .ant-tabs-nav {
+  margin-bottom: 0;
+}
+
+.kg-review-content {
+  flex: 1;
+  min-width: 0;
+  padding: 16px 22px 24px;
+  overflow: auto;
+}
+
+.kg-review-loading {
+  padding: 48px 0;
+  text-align: center;
+}
+
+.kg-review-conflict-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}

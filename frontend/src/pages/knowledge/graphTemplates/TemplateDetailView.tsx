@@ -2,6 +2,7 @@ import { ArrowLeftOutlined, EditOutlined, EyeOutlined, LinkOutlined } from '@ant
 import { Button, Segmented, Space, Spin, Table, Tooltip, Typography } from 'antd';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
 import {
   getTemplateClosure,
   type DictBindingRow,
@@ -163,7 +164,7 @@ export function TemplateDetailView({
                 className="borderless-table"
                 size="small"
                 rowKey="__key"
-                pagination={{ pageSize: 15, showSizeChanger: false, hideOnSinglePage: true }}
+                pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
                 dataSource={propRows}
                 columns={[
                   { title: '序', dataIndex: 'order', width: 56, align: 'center' as const, render: (v: number) => v || '—' },
@@ -214,7 +215,7 @@ export function TemplateDetailView({
                 className="borderless-table"
                 size="small"
                 rowKey="__key"
-                pagination={{ pageSize: 15, showSizeChanger: false, hideOnSinglePage: true }}
+                pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
                 dataSource={relRows}
                 columns={[
                   { title: '关系名称', dataIndex: 'name', width: 200 },
@@ -270,7 +271,7 @@ export function TemplateDetailView({
             className="borderless-table"
             size="small"
             rowKey="class_code"
-            pagination={{ pageSize: 25, showSizeChanger: false, hideOnSinglePage: true }}
+            pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
             dataSource={closure.classes}
             columns={[
               {

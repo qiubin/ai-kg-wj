@@ -20,29 +20,34 @@ import {
   Tooltip,
   message,
 } from 'antd';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import { listDocuments } from '../../api/documents';
 import {
   aiReviewPending,
-  createKgRelationship,
   deleteKgNode,
   deleteKgRelationship,
-  getDiseaseKnowledge,
-  getGeneratedKnowledge,
+  getKgNodeDetail,
   getSyncReconcileSummary,
   kgAiAdoptRollback,
   kgReviewBatch,
   listExamBasisTerms,
+  listKgNodeRelatedNodes,
+  listKgNodeRelationships,
+  listKgNodesPage,
   listKnowledgeTemplates,
   mergeGraphNodes,
   resolveExamBasisNode,
   syncGraphToBusiness,
   updateKgNode,
   updateKgRelationship,
-  type DiseaseKnowledge,
   type ExamBasisTerm,
   type GraphSyncResult,
+  type KgLabelCount,
+  type KgNodeDetailSummary,
+  type KgNodeRelationshipItem,
+  type KgNodesCounts,
   type KnowledgeTemplate,
   type SyncReconcileSummary,
 } from '../../api/knowledge';
@@ -56,76 +61,89 @@ import {
 } from './NodeAiReview';
 import {
   buildEditableRelationFields,
-  CUSTOM_RELATION,
   DEFAULT_FILTERS,
+  DEFAULT_LABEL_MAP,
   errorText,
+  extractIssueTags,
   relationPropertyValues,
-  storedScore,
   type MergeNodeRow,
 } from './graph/constants';
 import { FilterToolbar } from './graph/FilterToolbar';
-import { EditRelationModal, MergeNodesModal, NewRelationPropertiesModal, SyncResultModal } from './graph/GraphModals';
-import { NodeReviewDrawer, type DrawerHistoryItem, type NodeDrawerTab } from './graph/NodeReviewDrawer';
+import { EditRelationModal, MergeNodesModal, SyncResultModal } from './graph/GraphModals';
+import { InlineNodeReviewDrawer, type InlineNodeReviewTarget } from './graph/InlineNodeReviewDrawer';
+import { NodeReviewWorkspace, type ReviewSectionKey } from './graph/NodeReviewWorkspace';
+import { applyNodePropertyPatches, nodeReviewProperties, populateNodeReviewForm } from './graph/nodeReviewForm';
 import { SourceViewModal, useSourceView } from './graph/SourceViewModal';
 import { buildNodeTableColumns, type NodeTableRow } from './graph/nodeTableColumns';
-import { buildRelatedNodeEntries, toRelatedReviewableNodes } from './graph/relatedNodes';
+import type { RelatedReviewableNode } from './graph/relatedNodes';
 import { toolbarSyncConfirm } from './graph/toolbarSyncConfirm';
 import { useGraphMeta } from './graph/useGraphMeta';
 
+const EMPTY_COUNTS: KgNodesCounts = {
+  all: 0,
+  active: 0,
+  pending: 0,
+  synced: 0,
+  unsynced: 0,
+  relationships: 0,
+};
+
 /**
- * 图谱节点实例：单页全宽统一列表。
- * - 抽取出的全部节点与被质检标记的问题节点在同一张表中维护，问题原因以中文标签明确标注（如「缺字典码」「原句未提该病名」等）；
- * - 点开「审核」抽屉可改属性/补标准码、核对原文、管理关系，保存即确认；
- * - 点「同步」即自动确认并直接推送节点、关系及对应病种的依据标准与组合规则到 CDSS 业务库。
+ * 图谱节点实例：全链路后端真分页 + 全宽分层审核工作台。
+ * - 主列表按页查询（GET /kg/nodes），仅拉取当前页节点及统计数；
+ * - 点「审核」进入全宽工作台，默认显示待处理问题；
+ * - 关联节点与关联关系均走后端分页紧凑表格，支持就地审核、批量合并与 AI 审核。
  */
 export function GraphData() {
   const [searchParams] = useSearchParams();
   const linkedDocId = searchParams.get('doc_id') || undefined;
   const linkedStatus = searchParams.get('status') || (searchParams.get('view') === 'pending' ? 'pending' : undefined);
 
-  const [nodes, setNodes] = useState<NodeTableRow[]>([]);
-  const [relations, setRelations] = useState<any[]>([]);
+  // ── 静态元数据（文档、图谱模板、对账摘要） ────────────────────────────────
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [templates, setTemplates] = useState<KnowledgeTemplate[]>([]);
   const [reconcileSummary, setReconcileSummary] = useState<SyncReconcileSummary | null>(null);
-  const [loading, setLoading] = useState(false);
 
-  // 筛选条件（即时生效，默认查询疾病类型，URL 显式带 pending 时放开类型以便查看全部待核对项）
+  // ── 主列表后端分页状态 ───────────────────────────────────────────────────
   const [filters, setFilters] = useState<typeof DEFAULT_FILTERS>(() => ({
     ...DEFAULT_FILTERS,
     docId: linkedDocId,
     nodeType: linkedStatus === 'pending' ? undefined : DEFAULT_FILTERS.nodeType,
     status: linkedStatus === 'pending' || linkedStatus === 'synced' || linkedStatus === 'unsynced' ? linkedStatus : 'all',
   }));
-  useEffect(() => {
-    setFilters({
-      ...DEFAULT_FILTERS,
-      docId: linkedDocId,
-      nodeType: linkedStatus === 'pending' ? undefined : DEFAULT_FILTERS.nodeType,
-      status: linkedStatus === 'pending' || linkedStatus === 'synced' || linkedStatus === 'unsynced' ? linkedStatus : 'all',
-    });
-    setSelectedRowKeys([]);
-  }, [linkedDocId, linkedStatus]);
+  const [debouncedKeyword, setDebouncedKeyword] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(DEFAULT_TABLE_PAGE_SIZE);
+  const [listLoading, setListLoading] = useState(false);
+  const [loadedListQuery, setLoadedListQuery] = useState('');
+  const listQuery = JSON.stringify([filters.status, filters.nodeType, filters.docId, debouncedKeyword]);
+  const [pageItems, setPageItems] = useState<NodeTableRow[]>([]);
+  const [filteredTotal, setFilteredTotal] = useState(0);
+  const [counts, setCounts] = useState<KgNodesCounts>(EMPTY_COUNTS);
+  const [labelCounts, setLabelCounts] = useState<KgLabelCount[]>([]);
+  const [listRefreshKey, setListRefreshKey] = useState(0);
 
-  // 勾选
-  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  // 跨页多选映射
+  const [selectedMap, setSelectedMap] = useState<Record<string, NodeTableRow>>({});
 
-  // 详情 / 编辑抽屉（支持从关联节点钻取审核与返回上一节点）
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [selectedNode, setSelectedNode] = useState<NodeTableRow | null>(null);
-  const [drawerTab, setDrawerTab] = useState<NodeDrawerTab>('info');
-  const [drawerHistory, setDrawerHistory] = useState<DrawerHistoryItem[]>([]);
-  const [diseaseKnowledge, setDiseaseKnowledge] = useState<DiseaseKnowledge | null>(null);
-  const [diseaseKnowledgeError, setDiseaseKnowledgeError] = useState<string | null>(null);
-  const [savingDrawer, setSavingDrawer] = useState(false);
+  // ── 全宽审核工作台与页内审核抽屉 ─────────────────────────────────
+  const [reviewingNodeId, setReviewingNodeId] = useState<string | null>(null);
+  const [reviewNode, setReviewNode] = useState<NodeTableRow | null>(null);
+  const [reviewSummary, setReviewSummary] = useState<KgNodeDetailSummary | null>(null);
+  const [loadedDetailId, setLoadedDetailId] = useState<string | null>(null);
+  const [detailErrorId, setDetailErrorId] = useState<string | null>(null);
+  const [activeSection, setActiveSection] = useState<ReviewSectionKey>('pending');
+  const [inlineReviewTarget, setInlineReviewTarget] = useState<InlineNodeReviewTarget>();
+  const [workspaceRefreshKey, setWorkspaceRefreshKey] = useState(0);
+  const [savingNode, setSavingNode] = useState(false);
   const [adoptingConflictKey, setAdoptingConflictKey] = useState<string | null>(null);
+  const hydratedFormKeyRef = useRef<string>('');
 
-  // 关系弹窗
-  const [editingRelId, setEditingRelId] = useState<string | null>(null);
-  const [newRelPropertiesOpen, setNewRelPropertiesOpen] = useState(false);
+  // 关系编辑弹窗
+  const [editingRelation, setEditingRelation] = useState<KgNodeRelationshipItem | null>(null);
   const [savingRelationship, setSavingRelationship] = useState(false);
 
-  // AI 原文核对弹窗 & 待处理批量预审状态
+  // AI 审核弹窗 & 批量预审
   const [aiReviewScope, setAiReviewScope] = useState<NodeReviewScope>();
   const [aiBatchReviewing, setAiBatchReviewing] = useState(false);
 
@@ -141,273 +159,194 @@ export function GraphData() {
   const [resolveSubmitting, setResolveSubmitting] = useState(false);
   const [examTerms, setExamTerms] = useState<ExamBasisTerm[]>([]);
   const [examTermsLoading, setExamTermsLoading] = useState(false);
-  const [resolveForm] = Form.useForm();
 
-  // 原文查看弹窗
+  // 原文查看 & CDSS 同步
   const { sourceView, setSourceView, openSourceView } = useSourceView();
-
-  // CDSS 业务同步状态
   const [bizSyncing, setBizSyncing] = useState(false);
   const [bizSyncResult, setBizSyncResult] = useState<GraphSyncResult | null>(null);
 
   const [drawerForm] = Form.useForm();
-  const [newRelForm] = Form.useForm();
-  const [newRelPropertiesForm] = Form.useForm();
   const [editRelForm] = Form.useForm();
-  const newRelDirection = Form.useWatch('direction', newRelForm) || 'outbound';
-  const newRelTargetId = Form.useWatch('target_node_id', newRelForm);
-  const newRelType = Form.useWatch('relation_type', newRelForm);
+  const [resolveForm] = Form.useForm();
 
-  const fetchData = useCallback(async (): Promise<NodeTableRow[] | undefined> => {
-    setLoading(true);
+  // ── URL 筛选参数同步 ─────────────────────────────────────────────────────
+  useEffect(() => {
+    setFilters({
+      ...DEFAULT_FILTERS,
+      docId: linkedDocId,
+      nodeType: linkedStatus === 'pending' ? undefined : DEFAULT_FILTERS.nodeType,
+      status: linkedStatus === 'pending' || linkedStatus === 'synced' || linkedStatus === 'unsynced' ? linkedStatus : 'all',
+    });
+    setPage(1);
+    setSelectedMap({});
+  }, [linkedDocId, linkedStatus]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedKeyword(filters.keyword.trim());
+      setPage(1);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [filters.keyword]);
+
+  // ── 静态元数据加载 ───────────────────────────────────────────────────────
+  const fetchMeta = useCallback(async () => {
     try {
-      const [generated, docList, tpls, reconcile] = await Promise.all([
-        getGeneratedKnowledge(2000, true),
+      const [docList, tpls, reconcile] = await Promise.all([
         listDocuments(),
         listKnowledgeTemplates('graph'),
         getSyncReconcileSummary().catch(() => null),
       ]);
-      const loadedNodes = (generated.kg_nodes || []) as NodeTableRow[];
-      setNodes(loadedNodes);
-      setRelations(generated.kg_relationships || []);
       setDocs(docList);
       setTemplates(tpls);
       setReconcileSummary(reconcile);
-      setSelectedNode((prev) => (prev ? loadedNodes.find((n) => n.id === prev.id) || null : null));
-      return loadedNodes;
     } catch {
-      message.error('加载图谱数据失败');
-      return undefined;
-    } finally {
-      setLoading(false);
+      // 元数据失败不阻断列表展示
     }
   }, []);
 
   useEffect(() => {
-    void fetchData();
-  }, [fetchData]);
+    void fetchMeta();
+  }, [fetchMeta]);
+
+  const refreshReconcile = useCallback(() => {
+    getSyncReconcileSummary()
+      .then((res) => setReconcileSummary(res))
+      .catch(() => {});
+  }, []);
+
+  // ── 主列表后端分页查询 ───────────────────────────────────────────────────
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setListLoading(true);
+    listKgNodesPage(
+      {
+        page,
+        page_size: pageSize,
+        status: filters.status,
+        label: filters.nodeType,
+        doc_id: filters.docId,
+        keyword: debouncedKeyword || undefined,
+      },
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        const total = res.total || 0;
+        setFilteredTotal(total);
+        setCounts(res.counts || EMPTY_COUNTS);
+        setLabelCounts(res.label_counts || []);
+        const lastPage = Math.max(1, Math.ceil(total / pageSize));
+        if (page > lastPage) {
+          setLoadedListQuery('');
+          setPage(lastPage);
+          return;
+        }
+        setPageItems((res.items || []) as NodeTableRow[]);
+        setLoadedListQuery(listQuery);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) {
+          setLoadedListQuery('');
+          message.error('加载图谱节点列表失败');
+        }
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setListLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [page, pageSize, filters.status, filters.nodeType, filters.docId, debouncedKeyword, listRefreshKey, listQuery]);
 
   const docMap = useMemo(() => Object.fromEntries(docs.map((d) => [d.id, d])), [docs]);
-  const diseaseNodeId =
-    drawerOpen && selectedNode && selectedNode.status !== 'pending' && String(selectedNode.label || '').toLowerCase() === 'disease'
-      ? selectedNode.id
-      : undefined;
+  const { relationOptionsFor, labelToNameMap, nodeTypeOptions, propLabelMap } = useGraphMeta(templates, labelCounts);
 
+  const selectedNodes = useMemo(() => Object.values(selectedMap), [selectedMap]);
+  const selectedRowKeys = useMemo(() => Object.keys(selectedMap), [selectedMap]);
+
+  const bumpAllRefresh = useCallback(() => {
+    setListRefreshKey((k) => k + 1);
+    setWorkspaceRefreshKey((k) => k + 1);
+    refreshReconcile();
+  }, [refreshReconcile]);
+
+  // ── 工作台单节点详情按需加载 ─────────────────────────────────────────────
   useEffect(() => {
-    setDiseaseKnowledge(null);
-    setDiseaseKnowledgeError(null);
-    if (!diseaseNodeId) return;
-    const request = new AbortController();
-    getDiseaseKnowledge(diseaseNodeId, request.signal)
-      .then((data) => {
-        if (!request.signal.aborted) setDiseaseKnowledge(data);
+    if (!reviewingNodeId) return;
+    const ctrl = new AbortController();
+    setDetailErrorId(null);
+    getKgNodeDetail(reviewingNodeId, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        const fresh = res.node as NodeTableRow;
+        setReviewNode(fresh);
+        setReviewSummary(res.summary);
+        setLoadedDetailId(fresh.id);
+
+        if (hydratedFormKeyRef.current !== fresh.id) {
+          populateNodeReviewForm(drawerForm, fresh);
+          hydratedFormKeyRef.current = fresh.id;
+        }
       })
-      .catch((error) => {
-        if (!request.signal.aborted) setDiseaseKnowledgeError(errorText(error));
+      .catch(() => {
+        if (!ctrl.signal.aborted) setDetailErrorId(reviewingNodeId);
       });
-    return () => request.abort();
-  }, [diseaseNodeId, relations]);
+    return () => ctrl.abort();
+  }, [reviewingNodeId, workspaceRefreshKey, drawerForm]);
 
-  // 全部节点（去重 + 默认排序：有标准编码优先，再按可信度由高到低，同级字典码与疾病优先、时间倒序）
-  const allNodes = useMemo(() => {
-    const map = new Map<string, NodeTableRow>();
-    nodes.forEach((n) => { if (n?.id) map.set(n.id, n); });
-    const hasDictCode = (n: NodeTableRow) =>
-      typeof n.dict_term_code === 'string' && n.dict_term_code.trim().length > 0;
-    const hasStandardCode = (n: NodeTableRow) => {
-      if (hasDictCode(n)) return true;
-      const propCode = typeof n.properties?.code === 'string' ? n.properties.code.trim() : '';
-      const propIcd = typeof n.properties?.icd10 === 'string' ? n.properties.icd10.trim() : '';
-      return Boolean(propCode || propIcd);
-    };
-    return [...map.values()].sort((a, b) => {
-      const codedDiff = Number(hasStandardCode(b)) - Number(hasStandardCode(a));
-      if (codedDiff !== 0) return codedDiff;
-      const scoreDiff = storedScore(b) - storedScore(a);
-      if (scoreDiff !== 0) return scoreDiff;
-      const dictDiff = Number(hasDictCode(b)) - Number(hasDictCode(a));
-      if (dictDiff !== 0) return dictDiff;
-      const diseaseFirst =
-        (String(a?.label || '').toLowerCase() === 'disease' ? 0 : 1) -
-        (String(b?.label || '').toLowerCase() === 'disease' ? 0 : 1);
-      if (diseaseFirst !== 0) return diseaseFirst;
-      return String(b.created_at || '').localeCompare(String(a.created_at || ''));
-    });
-  }, [nodes]);
-
-  const { relationOptionsFor, labelToNameMap, nodeTypeOptions, propLabelMap } = useGraphMeta(templates, allNodes);
-
-  const relationsByNodeId = useMemo(() => {
-    const map: Record<string, any[]> = {};
-    relations.forEach((r: any) => {
-      (map[r.start_node_id] ||= []).push({ ...r, direction: 'outbound' });
-      (map[r.end_node_id] ||= []).push({ ...r, direction: 'inbound' });
-    });
-    return map;
-  }, [relations]);
-
-  const counts = useMemo(() => {
-    let pending = 0;
-    let synced = 0;
-    let unsynced = 0;
-    for (const n of allNodes) {
-      if (n.status === 'pending') pending += 1;
-      if (n.is_synced) synced += 1;
-      else unsynced += 1;
-    }
-    return { all: allNodes.length, active: allNodes.length - pending, pending, synced, unsynced };
-  }, [allNodes]);
-
-  const filteredNodes = useMemo(() => {
-    const kw = filters.keyword.trim().toLowerCase();
-    return allNodes.filter((n) => {
-      if (filters.status === 'pending' && n.status !== 'pending') return false;
-      if (filters.status === 'synced' && !n.is_synced) return false;
-      if (filters.status === 'unsynced' && n.is_synced) return false;
-      if (filters.docId) {
-        const srcIds: string[] = Array.isArray(n.source_doc_ids) && n.source_doc_ids.length > 0
-          ? n.source_doc_ids
-          : (n.doc_id ? [n.doc_id] : []);
-        if (!srcIds.includes(filters.docId)) return false;
-      }
-      if (filters.nodeType) {
-        if ((n.label || '').toLowerCase() !== filters.nodeType.toLowerCase()) return false;
-      }
-      if (kw) {
-        const nameMatch = (n.name || '').toLowerCase().includes(kw);
-        const codeMatch = String(n.dict_term_code || n.properties?.code || '').toLowerCase().includes(kw);
-        if (!nameMatch && !codeMatch) return false;
-      }
-      return true;
-    });
-  }, [allNodes, filters]);
-
-  const selectedNodes = useMemo(
-    () => allNodes.filter((n) => selectedRowKeys.includes(n.id)),
-    [allNodes, selectedRowKeys],
+  // ── 工作台进入 / 退出 ─────────────────────────────────────
+  const openReviewWorkspace = useCallback(
+    (record: NodeTableRow) => {
+      hydratedFormKeyRef.current = '';
+      setInlineReviewTarget(undefined);
+      setReviewNode(record);
+      setReviewSummary(null);
+      setLoadedDetailId(null);
+      setActiveSection('pending');
+      setReviewingNodeId(record.id);
+    },
+    [],
   );
 
-  // ── 审核抽屉、钻取导航 & 保存即确认 ─────────────────────────────────────
+  const exitReviewWorkspace = useCallback(() => {
+    setReviewingNodeId(null);
+    setReviewNode(null);
+    setReviewSummary(null);
+    setLoadedDetailId(null);
+    setInlineReviewTarget(undefined);
+    hydratedFormKeyRef.current = '';
+  }, []);
 
-  const populateDrawerForm = (record: NodeTableRow) => {
-    const propsList = Object.entries(record.properties || {}).map(([key, value]) => ({
-      key,
-      value: String(value ?? ''),
-    }));
-    drawerForm.setFieldsValue({
-      name: record.name || '',
-      label: record.label || '',
-      code: String(record.dict_term_code || '').trim() || String(record.properties?.code || '') || '',
-      properties: propsList,
-    });
-    newRelForm.resetFields();
-    setEditingRelId(null);
+  const openInlineNodeReview = (id: string, name?: string) => {
+    setInlineReviewTarget((current) => current?.id === id ? current : { id, name });
   };
 
-  const openNodeDrawer = (record: NodeTableRow) => {
-    setDrawerHistory([]);
-    setSelectedNode(record);
-    setDrawerTab('info');
-    populateDrawerForm(record);
-    setDrawerOpen(true);
+  const handleInlineNodeChanged = (id: string) => {
+    if (id === reviewingNodeId) hydratedFormKeyRef.current = '';
+    bumpAllRefresh();
   };
 
-  const closeNodeDrawer = () => {
-    setDrawerOpen(false);
-    setDrawerHistory([]);
-  };
-
-  const navigateDrawerBack = (targetIndex?: number) => {
-    if (!drawerHistory.length) return;
-    const idx = targetIndex === undefined ? drawerHistory.length - 1 : targetIndex;
-    if (idx < 0 || idx >= drawerHistory.length) return;
-    const targetItem = drawerHistory[idx];
-    const nextHistory = drawerHistory.slice(0, idx);
-    const prevNode = allNodes.find((n) => n.id === targetItem.nodeId);
-    setDrawerHistory(nextHistory);
-    if (!prevNode) {
-      message.warning(`节点「${targetItem.nodeName}」已不存在`);
-      return;
-    }
-    setSelectedNode(prevNode);
-    setDrawerTab(targetItem.tab);
-    populateDrawerForm(prevNode);
-  };
-
-  const drillToNode = (target: NodeTableRow) => {
-    if (!target) return;
-    if (selectedNode?.id === target.id) {
-      setDrawerTab('info');
-      setDrawerOpen(true);
-      return;
-    }
-    const existingIdx = drawerHistory.findIndex((item) => item.nodeId === target.id);
-    if (existingIdx >= 0) {
-      const nextHistory = drawerHistory.slice(0, existingIdx);
-      setDrawerHistory(nextHistory);
-    } else if (drawerOpen && selectedNode) {
-      setDrawerHistory((prev) => [
-        ...prev,
-        {
-          nodeId: selectedNode.id,
-          nodeName: selectedNode.name,
-          nodeLabel: selectedNode.label,
-          tab: drawerTab,
-        },
-      ]);
-    }
-    setSelectedNode(target);
-    setDrawerTab('info');
-    populateDrawerForm(target);
-    setDrawerOpen(true);
-  };
-
-  const saveDrawerNode = async () => {
-    if (!selectedNode) return;
+  // ── 保存节点 & 采纳多文档属性差异 ────────────────────────────────────────
+  const saveReviewNode = async () => {
+    if (!reviewNode || loadedDetailId !== reviewNode.id || savingNode) return;
     try {
-      setSavingDrawer(true);
+      setSavingNode(true);
       const values = await drawerForm.validateFields();
-      const propsMap: Record<string, string> = {};
-      (values.properties || []).forEach((p: any) => {
-        if (p && p.key && p.key.trim()) {
-          propsMap[p.key.trim()] = p.value || '';
-        }
-      });
-      const wasPending = selectedNode.status === 'pending';
-      const parentEntry = drawerHistory.length > 0 ? drawerHistory[drawerHistory.length - 1] : null;
-      const nextHistory = parentEntry ? drawerHistory.slice(0, -1) : [];
+      const wasPending = reviewNode.status === 'pending';
 
-      await updateKgNode(selectedNode.id, {
+      await updateKgNode(reviewNode.id, {
         name: values.name,
         label: values.label,
         code: values.code,
-        properties: propsMap,
+        properties: nodeReviewProperties(values.properties),
         ...(wasPending ? { status: 'active' } : {}),
       });
 
-      const baseMsg = wasPending ? '已保存并确认' : '保存成功';
-      if (parentEntry) {
-        const freshNodes = await fetchData();
-        const parentNode = (freshNodes || allNodes).find((n) => n.id === parentEntry.nodeId);
-        setDrawerHistory(nextHistory);
-        if (parentNode) {
-          setSelectedNode(parentNode);
-          setDrawerTab(parentEntry.tab);
-          populateDrawerForm(parentNode);
-          message.success(`${baseMsg}，已返回「${parentNode.name}」`);
-        } else {
-          message.success(baseMsg);
-          closeNodeDrawer();
-        }
-      } else {
-        message.success(baseMsg);
-        closeNodeDrawer();
-        await fetchData();
-      }
+      handleInlineNodeChanged(reviewNode.id);
+      message.success(wasPending ? '已保存并确认' : '保存成功');
     } catch (err: any) {
       if (!err?.errorFields) message.error(`保存失败：${errorText(err)}`);
     } finally {
-      setSavingDrawer(false);
+      setSavingNode(false);
     }
   };
 
@@ -417,47 +356,37 @@ export function GraphData() {
     sourceDocId: string,
     sourceLabel: string,
   ) => {
-    if (!selectedNode || adoptingConflictKey) return;
+    if (!reviewNode || adoptingConflictKey) return;
     const actionKey = `${propKey}::${sourceDocId}`;
     setAdoptingConflictKey(actionKey);
     try {
       const formVals = drawerForm.getFieldsValue();
       const currPropsList: { key?: string; value?: string }[] = Array.isArray(formVals.properties)
         ? formVals.properties
-        : Object.entries(selectedNode.properties || {}).map(([key, value]) => ({ key, value: String(value ?? '') }));
+        : Object.entries(reviewNode.properties || {}).map(([key, value]) => ({ key, value: String(value ?? '') }));
       const nextList = [...currPropsList];
       const idx = nextList.findIndex((item) => item?.key === propKey);
-      if (idx >= 0) {
-        nextList[idx] = { ...nextList[idx], value: val };
-      } else {
-        nextList.push({ key: propKey, value: val });
-      }
+      if (idx >= 0) nextList[idx] = { ...nextList[idx], value: val };
+      else nextList.push({ key: propKey, value: val });
 
-      const propsMap: Record<string, string> = {};
-      nextList.forEach((p) => {
-        if (p && p.key && p.key.trim()) {
-          propsMap[p.key.trim()] = p.value ?? '';
-        }
-      });
-      const resolvedName = String(formVals.name ?? selectedNode.name ?? '').trim() || selectedNode.name;
-      const resolvedLabel = String(formVals.label ?? selectedNode.label ?? '').trim() || selectedNode.label;
+      const resolvedName = String(formVals.name ?? reviewNode.name ?? '').trim() || reviewNode.name;
+      const resolvedLabel = String(formVals.label ?? reviewNode.label ?? '').trim() || reviewNode.label;
       const resolvedCode =
         formVals.code !== undefined
           ? formVals.code
-          : (String(selectedNode.dict_term_code || '').trim() || String(selectedNode.properties?.code || '') || '');
+          : (String(reviewNode.dict_term_code || '').trim() || String(reviewNode.properties?.code || '') || '');
 
-      await updateKgNode(selectedNode.id, {
+      await updateKgNode(reviewNode.id, {
         name: resolvedName,
         label: resolvedLabel,
         code: resolvedCode,
-        properties: propsMap,
+        properties: nodeReviewProperties(nextList),
         resolved_conflict_keys: [propKey],
         ...(sourceDocId ? { adopted_property_sources: { [propKey]: sourceDocId } } : {}),
       });
       drawerForm.setFieldsValue({ properties: nextList });
-      const displayProp = propLabelMap[propKey] || propKey;
-      message.success(`已采纳「${sourceLabel}」的「${displayProp}」并保存`);
-      await fetchData();
+      message.success(`已采纳「${sourceLabel}」的「${propLabelMap[propKey] || propKey}」并保存`);
+      bumpAllRefresh();
     } catch (err) {
       message.error(`采纳失败：${errorText(err)}`);
     } finally {
@@ -465,68 +394,15 @@ export function GraphData() {
     }
   };
 
-  // ── 关系 CRUD ───────────────────────────────────────────────────────────
-
-  const newRelTarget = allNodes.find((node) => node.id === newRelTargetId);
-  const newRelOptions = newRelTarget && selectedNode
-    ? relationOptionsFor(
-      newRelDirection === 'outbound' ? selectedNode.label : newRelTarget.label,
-      newRelDirection === 'outbound' ? newRelTarget.label : selectedNode.label,
-    )
-    : [];
-  const newRelDefinition = newRelOptions.find((relation) => relation.code === newRelType);
-  const currentRelations = selectedNode ? (relationsByNodeId[selectedNode.id] || []) : [];
-  const relatedNodeEntries = useMemo(
-    () => (selectedNode ? buildRelatedNodeEntries(selectedNode.id, currentRelations, allNodes) : []),
-    [selectedNode, currentRelations, allNodes],
-  );
-  const definitionForRelation = (relation: { start_node_id: string; end_node_id: string; relation_type: string }) => {
-    const source = allNodes.find((node) => node.id === relation.start_node_id)?.label || '';
-    const target = allNodes.find((node) => node.id === relation.end_node_id)?.label || '';
-    return relationOptionsFor(source, target).find((definition) => definition.code === relation.relation_type);
-  };
-  const editingRelation = editingRelId ? currentRelations.find((relation) => relation.id === editingRelId) : undefined;
-  const editingRelationFields = editingRelation
-    ? buildEditableRelationFields(editingRelation, definitionForRelation(editingRelation)?.properties || [])
-    : [];
-
-  const handleAddRelationship = async () => {
-    if (!selectedNode || savingRelationship) return;
-    try {
-      const vals = await newRelForm.validateFields();
-      const targetNode = allNodes.find((n) => n.id === vals.target_node_id);
-      if (!targetNode) {
-        message.warning('请选择目标节点');
-        return;
-      }
-      const isOutbound = vals.direction === 'outbound';
-      const definition = newRelOptions.find((relation) => relation.code === vals.relation_type);
-      const customName = String(vals.relation_name || '').trim();
-      if (!definition && (vals.relation_type !== CUSTOM_RELATION || !customName)) {
-        message.warning('请选择关系类型或填写自定义关系名称');
-        return;
-      }
-      setSavingRelationship(true);
-      await createKgRelationship({
-        doc_id: selectedNode.doc_id || undefined,
-        start_node_id: isOutbound ? selectedNode.id : targetNode.id,
-        start_node_name: isOutbound ? selectedNode.name : targetNode.name,
-        end_node_id: isOutbound ? targetNode.id : selectedNode.id,
-        end_node_name: isOutbound ? targetNode.name : selectedNode.name,
-        relation_type: definition?.code || customName,
-        relation_name: definition ? definition.name || definition.code : customName,
-        properties: relationPropertyValues(definition?.properties || [], newRelForm.getFieldValue('properties')),
-        status: 'active',
-      });
-      message.success('已添加关联关系');
-      newRelForm.resetFields();
-      await fetchData();
-    } catch (err) {
-      if (!(err && typeof err === 'object' && 'errorFields' in err)) message.error(`添加关系失败：${errorText(err)}`);
-    } finally {
-      setSavingRelationship(false);
-    }
-  };
+  // ── 关系编辑 / 删除 ──────────────────────────────────────────────────────
+  const editingRelationFields = useMemo(() => {
+    if (!editingRelation || !reviewNode) return [];
+    const otherLabel = editingRelation.other_node?.label || '';
+    const source = editingRelation.direction === 'outbound' ? reviewNode.label : otherLabel;
+    const target = editingRelation.direction === 'outbound' ? otherLabel : reviewNode.label;
+    const def = relationOptionsFor(source, target).find((d) => d.code === editingRelation.relation_type);
+    return buildEditableRelationFields(editingRelation, def?.properties || []);
+  }, [editingRelation, reviewNode, relationOptionsFor]);
 
   const handleUpdateRelationship = async (
     relation: { id: string; properties?: Record<string, unknown> },
@@ -542,10 +418,12 @@ export function GraphData() {
         status: 'active',
       });
       message.success('关联关系已保存');
-      setEditingRelId(null);
-      await fetchData();
+      setEditingRelation(null);
+      bumpAllRefresh();
     } catch (err) {
-      if (!(err && typeof err === 'object' && 'errorFields' in err)) message.error(`更新关系失败：${errorText(err)}`);
+      if (!(err && typeof err === 'object' && 'errorFields' in err)) {
+        message.error(`更新关系失败：${errorText(err)}`);
+      }
     } finally {
       setSavingRelationship(false);
     }
@@ -555,30 +433,32 @@ export function GraphData() {
     try {
       await deleteKgRelationship(rel.id);
       message.success('关系已删除');
-      await fetchData();
+      bumpAllRefresh();
     } catch (err) {
       message.error(`删除失败：${errorText(err)}`);
     }
   };
 
-  // ── ExamBasis 一键补本地所见字典 ────────────────────────────────────────
-
-  const openResolveExamBasis = (row: NodeTableRow) => {
-    setResolveNode(row);
-    setResolveMode('new');
-    resolveForm.setFieldsValue({
-      canonical_name: row.name || '',
-      canonical_code: '',
-      aliases: '',
-      target_term_id: undefined,
-      activate: true,
-    });
-    setExamTermsLoading(true);
-    listExamBasisTerms()
-      .then((res) => setExamTerms(res.items || []))
-      .catch(() => setExamTerms([]))
-      .finally(() => setExamTermsLoading(false));
-  };
+  // ── ExamBasis 一键补本地所见字典 ─────────────────────────────────────────
+  const openResolveExamBasis = useCallback(
+    (row: NodeTableRow) => {
+      setResolveNode(row);
+      setResolveMode('new');
+      resolveForm.setFieldsValue({
+        canonical_name: row.name || '',
+        canonical_code: '',
+        aliases: '',
+        target_term_id: undefined,
+        activate: true,
+      });
+      setExamTermsLoading(true);
+      listExamBasisTerms()
+        .then((res) => setExamTerms(res.items || []))
+        .catch(() => setExamTerms([]))
+        .finally(() => setExamTermsLoading(false));
+    },
+    [resolveForm],
+  );
 
   const submitResolveExamBasis = async () => {
     if (!resolveNode) return;
@@ -602,11 +482,10 @@ export function GraphData() {
       );
       const resolvedId = resolveNode.id;
       setResolveNode(null);
-      const freshNodes = await fetchData();
-      if (drawerOpen && selectedNode?.id === resolvedId) {
-        const refreshed = (freshNodes || []).find((n) => n.id === resolvedId);
-        if (refreshed) populateDrawerForm(refreshed);
+      if (reviewingNodeId === resolvedId) {
+        hydratedFormKeyRef.current = '';
       }
+      bumpAllRefresh();
     } catch (err) {
       if (err && typeof err === 'object' && 'errorFields' in err) return;
       message.error(`补字典失败：${errorText(err)}`);
@@ -615,105 +494,111 @@ export function GraphData() {
     }
   };
 
-  // ── AI 审核（属性 + 关联节点 + 关系）& 待处理项批量 AI 预审 ────────────────
+  // ── AI 审核（按需拉取单节点的关联节点列表与关系类型选项） ────────────────
+  const openSingleNodeAiReview = useCallback(
+    async (
+      node: NodeTableRow,
+      extra?: Omit<NodeReviewScope, 'title' | 'nodes' | 'relatedNodes' | 'relationTypeOptions'> & {
+        relationTypeOptions?: { value: string; label: string }[];
+      },
+    ) => {
+      let relatedNodes: RelatedReviewableNode[] | undefined;
+      let relationTypeOptions = extra?.relationTypeOptions || [];
+      try {
+        const targetIds = extra?.targetRelatedNodeIds;
+        const batches = [];
+        if (targetIds) {
+          for (let index = 0; index < targetIds.length; index += 40) {
+            batches.push(targetIds.slice(index, index + 40));
+          }
+        }
+        const [relatedPages, relMetaRes] = await Promise.all([
+          Promise.all(batches.map((ids) => (
+            listKgNodeRelatedNodes(node.id, { page_size: ids.length, node_ids: ids.join(',') })
+          ))),
+          extra?.initialTab === 'relations' && relationTypeOptions.length === 0
+            ? listKgNodeRelationships(node.id, { page_size: 1 })
+            : Promise.resolve(null),
+        ]);
+        const relatedItems = relatedPages.flatMap((result) => result.items);
+        if (targetIds?.length && relatedItems.length !== targetIds.length) {
+          message.warning('部分关联节点已变化，请刷新列表后重新发起 AI 审核');
+          return;
+        }
+        relatedNodes = (targetIds ? relatedItems : undefined)?.map((entry) => {
+          const n = entry.node as NodeTableRow;
+          const lbl = n.label || '';
+          const relNames = [...new Set(entry.relations.map((r) => r.relation_name || r.relation_type).filter(Boolean))];
+          const hardLabels = extractIssueTags(entry.hard_issue_flags).map((t) => t.label);
+          return {
+            id: n.id,
+            name: n.name,
+            doc_id: n.doc_id,
+            documentName: n.doc_id ? docMap[n.doc_id]?.filename : undefined,
+            label: lbl,
+            labelName: labelToNameMap[lbl] || DEFAULT_LABEL_MAP[lbl] || lbl,
+            code: entry.code || undefined,
+            relationSummary: relNames.slice(0, 3).join(' / '),
+            hasIssue: entry.has_hard_issue || entry.conflict_count > 0,
+            issueLabels: [
+              ...hardLabels,
+              ...(entry.conflict_count > 0 ? [`差异 ${entry.conflict_count}`] : []),
+            ],
+          };
+        });
+        if (relMetaRes) {
+          relationTypeOptions = (relMetaRes.relation_type_counts || []).map((t) => ({
+            value: t.code,
+            label: t.name,
+          }));
+        }
+      } catch {
+        if (extra?.targetRelatedNodeIds?.length) {
+          message.error('加载指定关联节点失败，请重试');
+          return;
+        }
+      }
 
-  const buildSingleNodeAiMeta = (node: NodeTableRow) => {
-    const nodeRels = relationsByNodeId[node.id] || [];
-    const relTypeMap = new Map<string, string>();
-    nodeRels.forEach((r: any) => {
-      const code = String(r.relation_type || '').trim();
-      const name = String(r.relation_name || code).trim();
-      if (code && !relTypeMap.has(code)) relTypeMap.set(code, name);
-    });
-    const relEntries = buildRelatedNodeEntries(node.id, nodeRels, allNodes);
-    return {
-      relationTypeOptions: [...relTypeMap.entries()].map(([value, label]) => ({ value, label })),
-      relatedNodes: toRelatedReviewableNodes(relEntries, docMap, labelToNameMap),
-    };
-  };
-
-  const showAiScope = (
-    nodesToReview: ReviewableNode[],
-    title?: string,
-    extra?: Omit<NodeReviewScope, 'title' | 'nodes'>,
-  ) => {
-    if (!nodesToReview.length) return;
-    setAiReviewScope({
-      title,
-      ...extra,
-      nodes: nodesToReview.map((node) => ({
-        ...node,
-        documentName: node.doc_id ? docMap[node.doc_id]?.filename : undefined,
-      })),
-    });
-  };
+      setAiReviewScope({
+        ...extra,
+        relatedNodes,
+        relationTypeOptions,
+        nodes: [
+          {
+            id: node.id,
+            name: node.name,
+            doc_id: node.doc_id,
+            documentName: node.doc_id ? docMap[node.doc_id]?.filename : undefined,
+          },
+        ],
+      });
+    },
+    [docMap, labelToNameMap],
+  );
 
   const handleInspectNodeFromAi = (node: ReviewableNode) => {
-    const target = allNodes.find((n) => n.id === node.id);
     setAiReviewScope(undefined);
-    if (!target) {
-      message.warning('未找到该节点，请刷新列表后重试');
-      return;
-    }
-    if (drawerOpen) {
-      drillToNode(target);
-    } else {
-      openNodeDrawer(target);
-    }
+    openInlineNodeReview(node.id, node.name);
   };
 
   const handleFillFormProperties = (node: ReviewableNode, patches: PropertyPatchItem[]) => {
     if (!patches.length) return;
-    const target = allNodes.find((n) => n.id === node.id) || (selectedNode?.id === node.id ? selectedNode : null);
-    if (!target) return;
-
-    const isCurrentOpenNode = drawerOpen && selectedNode && selectedNode.id === target.id;
-    const baseProps: { key?: string; value?: string }[] = isCurrentOpenNode
-      ? (drawerForm.getFieldValue('properties') || [])
-      : Object.entries(target.properties || {}).map(([key, value]) => ({ key, value: String(value ?? '') }));
-    const next = [...baseProps];
-    for (const p of patches) {
-      const idx = next.findIndex((item) => item?.key === p.key);
-      if (p.action === 'clear') {
-        if (idx >= 0) next.splice(idx, 1);
-      } else if (idx >= 0) {
-        next[idx] = { ...next[idx], value: p.value };
-      } else {
-        next.push({ key: p.key, value: p.value });
-      }
-    }
-
-    if (isCurrentOpenNode) {
-      drawerForm.setFieldsValue({ properties: next });
-      setDrawerTab('info');
-    } else {
-      if (drawerOpen) {
-        drillToNode(target);
-      } else {
-        openNodeDrawer(target);
-      }
-      drawerForm.setFieldsValue({ properties: next });
-    }
     setAiReviewScope(undefined);
-    message.success(`已回填 ${patches.length} 项属性到「${target.name}」表单，核对后请点「保存」`);
+    if (reviewingNodeId === node.id && activeSection === 'info' && !inlineReviewTarget) {
+      const current = drawerForm.getFieldValue('properties') || [];
+      drawerForm.setFieldValue('properties', applyNodePropertyPatches(current, patches));
+      message.success(`已回填 ${patches.length} 项属性，请核对后保存`);
+      return;
+    }
+    setInlineReviewTarget({ id: node.id, name: node.name, patches });
   };
 
   const handleSaveNodeProperties = async (node: ReviewableNode, patches: PropertyPatchItem[]) => {
     if (!patches.length) return;
-    const target = allNodes.find((n) => n.id === node.id) || (selectedNode?.id === node.id ? selectedNode : null);
-    if (!target) return;
-    const mergedProps: Record<string, string> = {};
-    Object.entries(target.properties || {}).forEach(([k, v]) => {
-      if (k.trim()) mergedProps[k.trim()] = String(v ?? '');
-    });
-    for (const p of patches) {
-      if (p.action === 'clear') {
-        delete mergedProps[p.key];
-      } else {
-        mergedProps[p.key] = p.value;
-      }
-    }
     try {
+      const { node: target } = await getKgNodeDetail(node.id);
+      const fields = Object.entries(target.properties || {}).map(([key, value]) => ({ key, value: String(value ?? '') }));
+      const mergedProps = nodeReviewProperties(applyNodePropertyPatches(fields, patches));
       await updateKgNode(target.id, {
         name: target.name,
         label: target.label,
@@ -721,13 +606,8 @@ export function GraphData() {
         properties: mergedProps,
         ...(target.status === 'pending' ? { status: 'active' } : {}),
       });
-      if (selectedNode && selectedNode.id === target.id) {
-        drawerForm.setFieldsValue({
-          properties: Object.entries(mergedProps).map(([key, value]) => ({ key, value })),
-        });
-      }
       message.success(`已采纳并保存 ${patches.length} 项属性修改`);
-      await fetchData();
+      handleInlineNodeChanged(target.id);
     } catch (err) {
       message.error(`保存属性失败：${errorText(err)}`);
     }
@@ -744,7 +624,7 @@ export function GraphData() {
       message.success(
         `AI 预审完成：节点 ${res.reviewed_nodes}/${res.pending_nodes}，关系 ${res.reviewed_relationships}/${res.pending_relationships}`,
       );
-      await fetchData();
+      bumpAllRefresh();
     } catch (err) {
       message.error(`AI 预审失败：${errorText(err)}`);
     } finally {
@@ -766,7 +646,7 @@ export function GraphData() {
       onOk: async () => {
         const res = await kgReviewBatch({ action, doc_id: filters.docId, only_ai_verdict: action });
         message.success(`已${verb}：节点 ${res.nodes}，关系 ${res.relationships}`);
-        await fetchData();
+        bumpAllRefresh();
       },
     });
   };
@@ -784,51 +664,86 @@ export function GraphData() {
         } else {
           message.success(`已回滚：节点 ${res.nodes}，关系 ${res.relationships}`);
         }
-        await fetchData();
+        bumpAllRefresh();
       },
     });
   };
 
-  // ── 同步到 CDSS / 合并 / 删除 ───────────────────────────────────────────
+  // ── 同步到 CDSS / 合并 / 删除 ────────────────────────────────────────────
+  const executeSync = useCallback(
+    async (nodeIds?: string[]) => {
+      setBizSyncing(true);
+      try {
+        message.loading({ content: '正在同步图谱节点、关系及依据标准/规则到 CDSS 业务库…', key: 'kg_biz_sync', duration: 0 });
+        const res = await syncGraphToBusiness(
+          nodeIds
+            ? { node_ids: nodeIds, include_pending: true, include_rules: true }
+            : { include_pending: true, include_rules: true },
+        );
+        setBizSyncResult(res);
+        message.destroy('kg_biz_sync');
+        const parts = [
+          `节点 +${res.inserted_nodes}/${res.updated_nodes}`,
+          `关系 +${res.inserted_relationships}/${res.updated_relationships}`,
+        ];
+        if (res.standards_sync && res.standards_sync.total > 0) parts.push(`标准 ${res.standards_sync.total}`);
+        if (res.rules_sync && res.rules_sync.total > 0) parts.push(`规则 ${res.rules_sync.total}`);
+        message.success(`同步完成：${parts.join('，')}`);
+        setSelectedMap({});
+        bumpAllRefresh();
+      } catch (err) {
+        message.destroy('kg_biz_sync');
+        message.error(`同步失败：${errorText(err)}`);
+      } finally {
+        setBizSyncing(false);
+      }
+    },
+    [bumpAllRefresh],
+  );
 
-  const executeSync = async (nodeIds?: string[]) => {
-    setBizSyncing(true);
+  const executeSyncFiltered = async () => {
     try {
-      message.loading({ content: '正在同步图谱节点、关系及依据标准/规则到 CDSS 业务库…', key: 'kg_biz_sync', duration: 0 });
-      const res = await syncGraphToBusiness(
-        nodeIds
-          ? { node_ids: nodeIds, include_pending: true, include_rules: true }
-          : { include_pending: true, include_rules: true },
-      );
-      setBizSyncResult(res);
-      message.destroy('kg_biz_sync');
-      const parts = [
-        `节点 +${res.inserted_nodes}/${res.updated_nodes}`,
-        `关系 +${res.inserted_relationships}/${res.updated_relationships}`,
-      ];
-      if (res.standards_sync && res.standards_sync.total > 0) {
-        parts.push(`标准 ${res.standards_sync.total}`);
+      const ids = new Set<string>();
+      const pageSize = 200;
+      for (let page = 1; ; page += 1) {
+        const response = await listKgNodesPage({
+          page,
+          page_size: pageSize,
+          status: filters.status,
+          label: filters.nodeType,
+          doc_id: filters.docId,
+          keyword: debouncedKeyword || undefined,
+          include_summary: false,
+        });
+        response.items.forEach((item) => ids.add(item.id));
+        if (!response.items.length || page * pageSize >= response.total) break;
       }
-      if (res.rules_sync && res.rules_sync.total > 0) {
-        parts.push(`规则 ${res.rules_sync.total}`);
+      if (!ids.size || ids.size !== filteredTotal) {
+        message.warning('筛选结果数量已变化，请重新确认同步范围');
+        setListRefreshKey((key) => key + 1);
+        return;
       }
-      message.success(`同步完成：${parts.join('，')}`);
-      setSelectedRowKeys([]);
-      await fetchData();
+      await executeSync([...ids]);
     } catch (err) {
-      message.destroy('kg_biz_sync');
-      message.error(`同步失败：${errorText(err)}`);
-    } finally {
-      setBizSyncing(false);
+      message.error(`读取同步范围失败：${errorText(err)}`);
     }
   };
 
+  const hasSyncFilters = Boolean(filters.nodeType || filters.docId || filters.status !== 'all' || debouncedKeyword);
+  const syncRangeReady = loadedListQuery === listQuery && filters.keyword.trim() === debouncedKeyword && !listLoading;
   const handleToolbarSync = () =>
-    toolbarSyncConfirm({ selectedRowKeys, filteredNodes, allNodes, executeSync });
+    toolbarSyncConfirm({
+      selectedNodes,
+      filteredTotal,
+      hasFilters: hasSyncFilters,
+      allTotal: counts.all,
+      executeSync,
+      executeSyncFiltered,
+    });
 
-  const openMergeModal = () => {
-    const labels = new Set(selectedNodes.map((n) => n.label));
-    if (selectedNodes.length < 2) {
+  const openMergeWithCandidates = useCallback((candidates: MergeNodeRow[]) => {
+    const labels = new Set(candidates.map((n) => n.label));
+    if (candidates.length < 2) {
       message.warning('请先勾选至少 2 个要合并的节点');
       return;
     }
@@ -836,10 +751,10 @@ export function GraphData() {
       message.warning('只能合并同类型节点（当前勾选包含多种类型）');
       return;
     }
-    setMergeCandidates(selectedNodes);
+    setMergeCandidates(candidates);
     setMergeTargetId('');
     setMergeAlsoSynonym(true);
-  };
+  }, []);
 
   const handleMergeNodes = async () => {
     const sources = mergeCandidates.filter((n) => n.id !== mergeTargetId);
@@ -858,288 +773,326 @@ export function GraphData() {
       message.success(`已合并 ${ok} 个节点（迁移关系 ${migrated} 条${synonymAdded ? '，同义词已记入字典' : ''}）`);
       const mergedIds = new Set(sources.map((s) => s.id));
       setMergeCandidates([]);
-      setSelectedRowKeys((prev) => prev.filter((k) => !mergedIds.has(String(k))));
-      await fetchData();
+      setSelectedMap((prev) => {
+        const next = { ...prev };
+        mergedIds.forEach((id) => delete next[id]);
+        return next;
+      });
+      bumpAllRefresh();
     } catch (err) {
       message.error(`合并失败（已完成 ${ok}/${sources.length}）：${errorText(err)}`);
-      await fetchData();
+      bumpAllRefresh();
     } finally {
       setMerging(false);
     }
   };
 
-  const handleDeleteNode = async (node: NodeTableRow) => {
-    try {
-      const result = await deleteKgNode(node.id);
-      message.success(`节点「${node.name}」已删除（清理 ${result.deleted_kg_relationships} 条关联关系）`);
-      setSelectedRowKeys((prev) => prev.filter((k) => k !== node.id));
-      await fetchData();
-    } catch (err) {
-      message.error(`删除失败：${errorText(err)}`);
-    }
-  };
+  const handleDeleteNode = useCallback(
+    async (node: NodeTableRow) => {
+      try {
+        const result = await deleteKgNode(node.id);
+        message.success(`节点「${node.name}」已删除（清理 ${result.deleted_kg_relationships} 条关联关系）`);
+        setSelectedMap((prev) => {
+          const next = { ...prev };
+          delete next[node.id];
+          return next;
+        });
+        bumpAllRefresh();
+      } catch (err) {
+        message.error(`删除失败：${errorText(err)}`);
+      }
+    },
+    [bumpAllRefresh],
+  );
 
-  const columns = buildNodeTableColumns({
-    labelToNameMap,
-    docMap,
-    relationsByNodeId,
-    openSourceView,
-    openNodeDrawer,
-    openResolveExamBasis,
-    executeSync,
-    handleDeleteNode,
-  });
+  const columns = useMemo(
+    () =>
+      buildNodeTableColumns({
+        labelToNameMap,
+        docMap,
+        openSourceView,
+        openNodeDrawer: openReviewWorkspace,
+        openResolveExamBasis,
+        executeSync,
+        handleDeleteNode,
+      }),
+    [labelToNameMap, docMap, openSourceView, openReviewWorkspace, openResolveExamBasis, executeSync, handleDeleteNode],
+  );
 
   const codedRate = reconcileSummary?.dict_coverage?.coded_rate;
   const outdatedSync = reconcileSummary?.nodes?.outdated_sync ?? 0;
 
   return (
     <>
-      <div className="tpl-main">
-        <div className="tpl-main-header">
-          <div style={{ minWidth: 0 }}>
-            <h2 className="tpl-main-title">图谱节点实例</h2>
-            <div className="tpl-meta-row">
-              <span>节点 {counts.all} · 关系 {relations.length}</span>
-              {counts.pending > 0 && (
-                <Tooltip title="抽取时标记了缺字典码、缺原文等问题的条目；点击筛选查看，点「同步」可直接确认推送">
-                  <span
-                    className="tpl-meta-item"
-                    style={{ color: '#b45309', cursor: 'pointer', fontWeight: 500 }}
-                    onClick={() =>
-                      setFilters((prev) => {
-                        const enteringPending = prev.status !== 'pending';
-                        return {
-                          ...prev,
-                          status: enteringPending ? 'pending' : 'all',
-                          nodeType: enteringPending ? undefined : DEFAULT_FILTERS.nodeType,
-                        };
-                      })
-                    }
-                  >
-                    <span className="tpl-dot tpl-dot-warn" />
-                    <span>有问题 {counts.pending}</span>
+      {reviewingNodeId ? (
+        <NodeReviewWorkspace
+          selectedNode={reviewNode}
+          summary={reviewSummary}
+          detailFailed={detailErrorId === reviewingNodeId}
+          detailReady={loadedDetailId === reviewingNodeId}
+          onRetryDetail={() => {
+            setDetailErrorId(null);
+            setWorkspaceRefreshKey((key) => key + 1);
+          }}
+          activeSection={activeSection}
+          setActiveSection={setActiveSection}
+          refreshKey={workspaceRefreshKey}
+          onExitToList={exitReviewWorkspace}
+          onReviewNode={openInlineNodeReview}
+          onReviewNodeIssue={(issue) => {
+            setInlineReviewTarget({
+              id: issue.target_id,
+              name: issue.name,
+              propertyKey: issue.property_key,
+              focusCode: issue.issues.some((code) => code === 'missing_standard_code' || code === 'basis_no_dict_code'),
+            });
+          }}
+          onRulesChanged={bumpAllRefresh}
+          onMergeNodes={openMergeWithCandidates}
+          savingNode={savingNode}
+          handleSave={() => void saveReviewNode()}
+          onSyncNode={(nodeId) => executeSync([nodeId])}
+          syncingNode={bizSyncing}
+          onAiVerify={(node) => {
+            void openSingleNodeAiReview(node, { initialTab: 'properties', autoStart: true });
+          }}
+          onAiReviewRelatedNodes={(node, opts) => {
+            void openSingleNodeAiReview(node, {
+              initialTab: 'related_nodes',
+              initialRelatedScope: 'selected',
+              targetRelatedNodeIds: opts.targetNodeIds,
+              relatedScopeLabel: opts.scopeLabel,
+              autoStart: true,
+            });
+          }}
+          onAiReviewSingleRelatedNode={(node) => {
+            void openSingleNodeAiReview(node, {
+              initialTab: 'properties',
+              autoStart: true,
+            });
+          }}
+          onAiReviewRelations={(node, opts) => {
+            void openSingleNodeAiReview(node, {
+              initialTab: 'relations',
+              initialRelScope: 'selected',
+              targetRelIds: opts.targetRelIds,
+              relScopeLabel: opts.relScopeLabel,
+              relationTypeOptions: opts.relationTypeOptions,
+              autoStart: true,
+            });
+          }}
+          onAiReviewSingleRelation={(node, rel) => {
+            const other = rel.other_node?.name || (rel.direction === 'outbound' ? rel.end_node_name : rel.start_node_name);
+            void openSingleNodeAiReview(node, {
+              initialTab: 'relations',
+              initialRelScope: 'selected',
+              targetRelIds: [rel.id],
+              relScopeLabel: `单条关系：${other || rel.relation_display_name}`,
+              autoStart: true,
+            });
+          }}
+          onResolveExamBasis={openResolveExamBasis}
+          onEditRelation={setEditingRelation}
+          onDeleteRelationship={(rel) => void handleDeleteRelationship(rel)}
+          onRelationshipCreated={() => bumpAllRefresh()}
+          drawerForm={drawerForm}
+          nodeTypeOptions={nodeTypeOptions}
+          docMap={docMap}
+          labelToNameMap={labelToNameMap}
+          propLabelMap={propLabelMap}
+          relationOptionsFor={relationOptionsFor}
+          openSourceView={openSourceView}
+          onAdoptConflict={handleAdoptConflict}
+          adoptingConflictKey={adoptingConflictKey}
+        />
+      ) : (
+        <div className="tpl-main">
+          <div className="tpl-main-header">
+            <div style={{ minWidth: 0 }}>
+              <h2 className="tpl-main-title">图谱节点实例</h2>
+              <div className="tpl-meta-row">
+                <span>节点 {counts.all} · 关系 {counts.relationships}</span>
+                {counts.pending > 0 && (
+                  <Tooltip title="抽取时标记了缺字典码、缺原文等问题的条目；点击筛选查看，点「同步」可直接确认推送">
+                    <span
+                      className="tpl-meta-item"
+                      style={{ color: '#b45309', cursor: 'pointer', fontWeight: 500 }}
+                      onClick={() => {
+                        setFilters((prev) => {
+                          const enteringPending = prev.status !== 'pending';
+                          return {
+                            ...prev,
+                            status: enteringPending ? 'pending' : 'all',
+                            nodeType: enteringPending ? undefined : DEFAULT_FILTERS.nodeType,
+                          };
+                        });
+                        setPage(1);
+                      }}
+                    >
+                      <span className="tpl-dot tpl-dot-warn" />
+                      <span>有问题 {counts.pending}</span>
+                    </span>
+                  </Tooltip>
+                )}
+                <span className="tpl-meta-item">
+                  <span className="tpl-dot tpl-dot-ok" />
+                  <span>
+                    已同步 {counts.synced}
+                    {outdatedSync > 0 ? `（${outdatedSync} 条变更待重推）` : ''}
                   </span>
-                </Tooltip>
-              )}
-              <span className="tpl-meta-item">
-                <span className="tpl-dot tpl-dot-ok" />
-                <span>
-                  已同步 {counts.synced}
-                  {outdatedSync > 0 ? `（${outdatedSync} 条变更待重推）` : ''}
                 </span>
-              </span>
-              {codedRate != null && (
-                <Tooltip
-                  title={`已挂标准码 ${reconcileSummary?.dict_coverage.coded_nodes} / ${reconcileSummary?.dict_coverage.active_nodes}`}
-                >
-                  <span>字典挂码率 {(codedRate * 100).toFixed(0)}%</span>
-                </Tooltip>
-              )}
+                {codedRate != null && (
+                  <Tooltip
+                    title={`已挂标准码 ${reconcileSummary?.dict_coverage.coded_nodes} / ${reconcileSummary?.dict_coverage.active_nodes}`}
+                  >
+                    <span>字典挂码率 {(codedRate * 100).toFixed(0)}%</span>
+                  </Tooltip>
+                )}
+              </div>
             </div>
+
+            <Space size={8} wrap>
+              <Button icon={<ReloadOutlined />} loading={listLoading} onClick={() => bumpAllRefresh()}>
+                刷新
+              </Button>
+              {selectedNodes.length >= 2 && (
+                <Button icon={<NodeIndexOutlined />} onClick={() => openMergeWithCandidates(selectedNodes)}>
+                  合并 ({selectedNodes.length})
+                </Button>
+              )}
+              {selectedNodes.length > 0 && (
+                <Button
+                  icon={<RobotOutlined />}
+                  onClick={() => {
+                    if (selectedNodes.length === 1) {
+                      void openSingleNodeAiReview(selectedNodes[0]);
+                    } else {
+                      setAiReviewScope({
+                        title: '已选图谱节点',
+                        nodes: selectedNodes.map((node) => ({
+                          id: node.id,
+                          name: node.name,
+                          doc_id: node.doc_id,
+                          documentName: node.doc_id ? docMap[node.doc_id]?.filename : undefined,
+                        })),
+                      });
+                    }
+                  }}
+                >
+                  AI 核对 ({selectedNodes.length})
+                </Button>
+              )}
+              <Tooltip title="同步即确认：直接同步节点、关系以及对应病种的依据标准与组合规则到 CDSS 业务库">
+                <Button
+                  type="primary"
+                  icon={<CloudUploadOutlined />}
+                  loading={bizSyncing}
+                  disabled={counts.all === 0 || (selectedNodes.length === 0 && !syncRangeReady)}
+                  onClick={handleToolbarSync}
+                >
+                  {selectedNodes.length > 0
+                    ? `同步已选 (${selectedNodes.length})`
+                    : hasSyncFilters ? `同步筛选结果 (${syncRangeReady ? filteredTotal : '…'})` : '全量同步到 CDSS'}
+                </Button>
+              </Tooltip>
+            </Space>
           </div>
 
-          <Space size={8} wrap>
-            <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void fetchData()}>
-              刷新
-            </Button>
-            {selectedNodes.length >= 2 && (
-              <Button icon={<NodeIndexOutlined />} onClick={openMergeModal}>
-                合并 ({selectedNodes.length})
-              </Button>
-            )}
-            {selectedNodes.length > 0 && (
-              <Button
-                icon={<RobotOutlined />}
-                onClick={() =>
-                  selectedNodes.length === 1
-                    ? showAiScope(selectedNodes, undefined, buildSingleNodeAiMeta(selectedNodes[0]))
-                    : showAiScope(selectedNodes, '已选图谱节点')
-                }
-              >
-                AI 核对 ({selectedNodes.length})
-              </Button>
-            )}
-            <Tooltip title="同步即确认：直接同步节点、关系以及对应病种的依据标准与组合规则到 CDSS 业务库">
-              <Button
-                type="primary"
-                icon={<CloudUploadOutlined />}
-                loading={bizSyncing}
-                disabled={counts.all === 0}
-                onClick={handleToolbarSync}
-              >
-                {selectedNodes.length > 0
-                  ? `同步已选 (${selectedNodes.length})`
-                  : '同步到 CDSS'}
-              </Button>
-            </Tooltip>
-          </Space>
-        </div>
-
-        <FilterToolbar
-          docs={docs}
-          filters={filters}
-          onChange={setFilters}
-          onReset={() => {
-            setFilters(DEFAULT_FILTERS);
-            setSelectedRowKeys([]);
-          }}
-          nodeTypeOptions={nodeTypeOptions}
-          counts={counts}
-          filteredCount={filteredNodes.length}
-          selectedCount={selectedRowKeys.length}
-          extraRight={
-            filters.status === 'pending' && counts.pending > 0 ? (
-              <Dropdown
-                trigger={['click']}
-                menu={{
-                  items: [
-                    { key: 'run', label: '按所选文档 AI 批量预审', onClick: () => void runPendingAiPrecheck() },
-                    { key: 'approve', label: '采纳 AI 建议确认', onClick: () => applyPendingAiVerdict('approve') },
-                    { key: 'reject', label: '采纳 AI 建议拒绝', danger: true, onClick: () => applyPendingAiVerdict('reject') },
-                    { type: 'divider' },
-                    { key: 'rollback', label: '回滚 AI 批量采纳', danger: true, onClick: rollbackAiAdopted },
-                  ],
-                }}
-              >
-                <Button size="small" loading={aiBatchReviewing}>
-                  AI 批量预审 <DownOutlined />
-                </Button>
-              </Dropdown>
-            ) : null
-          }
-        />
-
-        <div className="tpl-table-wrap">
-          <Table<NodeTableRow>
-            className="borderless-table"
-            size="middle"
-            rowKey="id"
-            loading={loading}
-            columns={columns}
-            dataSource={filteredNodes}
-            rowSelection={{
-              selectedRowKeys,
-              onChange: (keys) => setSelectedRowKeys(keys),
+          <FilterToolbar
+            docs={docs}
+            filters={filters}
+            onChange={(next) => {
+              setFilters(next);
+              if (next.keyword === filters.keyword) setPage(1);
             }}
-            onRow={(row) => ({
-              onDoubleClick: () => openNodeDrawer(row),
-              style: { cursor: 'pointer' },
-            })}
-            pagination={{
-              defaultPageSize: 15,
-              showSizeChanger: true,
-              pageSizeOptions: [15, 30, 50, 100],
-              showTotal: (total) => `共 ${total} 条`,
+            onReset={() => {
+              setFilters(DEFAULT_FILTERS);
+              setDebouncedKeyword('');
+              setPage(1);
+              setSelectedMap({});
             }}
-            locale={{
-              emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    allNodes.length === 0
-                      ? '暂无节点数据，在「文档管理」提取图谱后会出现在这里'
-                      : '当前筛选条件下暂无匹配节点'
-                  }
-                />
-              ),
-            }}
+            nodeTypeOptions={nodeTypeOptions}
+            counts={counts}
+            filteredCount={filteredTotal}
+            selectedCount={selectedRowKeys.length}
+            extraRight={
+              filters.status === 'pending' && counts.pending > 0 ? (
+                <Dropdown
+                  trigger={['click']}
+                  menu={{
+                    items: [
+                      { key: 'run', label: '按所选文档 AI 批量预审', onClick: () => void runPendingAiPrecheck() },
+                      { key: 'approve', label: '采纳 AI 建议确认', onClick: () => applyPendingAiVerdict('approve') },
+                      { key: 'reject', label: '采纳 AI 建议拒绝', danger: true, onClick: () => applyPendingAiVerdict('reject') },
+                      { type: 'divider' },
+                      { key: 'rollback', label: '回滚 AI 批量采纳', danger: true, onClick: rollbackAiAdopted },
+                    ],
+                  }}
+                >
+                  <Button size="small" loading={aiBatchReviewing}>
+                    AI 批量预审 <DownOutlined />
+                  </Button>
+                </Dropdown>
+              ) : null
+            }
           />
-        </div>
-      </div>
 
-      {/* 统一节点审核 / 编辑 / 同步抽屉 */}
-      <NodeReviewDrawer
-        drawerOpen={drawerOpen}
-        onCloseDrawer={closeNodeDrawer}
-        selectedNode={selectedNode}
-        overviewOnly={false}
-        drawerTab={drawerTab}
-        setDrawerTab={setDrawerTab}
-        drawerHistory={drawerHistory}
-        onNavigateBack={navigateDrawerBack}
-        onDrillNode={drillToNode}
-        relatedNodeEntries={relatedNodeEntries}
-        diseaseNodeId={diseaseNodeId}
-        savingDrawer={savingDrawer}
-        handleSave={() => void saveDrawerNode()}
-        onSyncNode={(nodeId) => void executeSync([nodeId])}
-        syncingNode={bizSyncing}
-        onAiVerify={(node, tab, autoStart) => {
-          showAiScope([node], undefined, {
-            ...buildSingleNodeAiMeta(node as NodeTableRow),
-            initialTab: tab || 'properties',
-            autoStart: Boolean(autoStart),
-          });
-        }}
-        onAiReviewRelatedNodes={(node, opts) => {
-          showAiScope([node], undefined, {
-            ...buildSingleNodeAiMeta(node as NodeTableRow),
-            initialTab: 'related_nodes',
-            initialRelatedScope: opts.scope,
-            initialRelatedLabel: opts.labelFilter,
-            targetRelatedNodeIds: opts.targetNodeIds,
-            relatedScopeLabel: opts.scopeLabel,
-            autoStart: true,
-          });
-        }}
-        onAiReviewSingleRelatedNode={(node) => {
-          showAiScope([node], undefined, {
-            ...buildSingleNodeAiMeta(node),
-            initialTab: 'properties',
-            autoStart: true,
-          });
-        }}
-        onAiReviewRelations={(node, opts) => {
-          showAiScope([node], undefined, {
-            ...buildSingleNodeAiMeta(node as NodeTableRow),
-            initialTab: 'relations',
-            initialRelScope: opts.scope,
-            targetRelIds: opts.targetRelIds,
-            relScopeLabel: opts.relScopeLabel,
-            relationTypeOptions: opts.relationTypeOptions,
-            autoStart: true,
-          });
-        }}
-        onAiReviewSingleRelation={(node, rel) => {
-          const other = rel.start_node_id === node.id ? rel.end_node_name : rel.start_node_name;
-          showAiScope([node], undefined, {
-            ...buildSingleNodeAiMeta(node as NodeTableRow),
-            initialTab: 'relations',
-            initialRelScope: 'selected',
-            targetRelIds: [rel.id],
-            relScopeLabel: `单条关系：${other || rel.relation_name}`,
-            autoStart: true,
-          });
-        }}
-        onResolveExamBasis={openResolveExamBasis}
-        docMap={docMap}
-        drawerForm={drawerForm}
-        nodeTypeOptions={nodeTypeOptions}
-        openSourceView={openSourceView}
-        currentRelations={currentRelations}
-        allNodes={allNodes}
-        labelToNameMap={labelToNameMap}
-        definitionForRelation={definitionForRelation}
-        newRelForm={newRelForm}
-        newRelPropertiesForm={newRelPropertiesForm}
-        setNewRelPropertiesOpen={setNewRelPropertiesOpen}
-        newRelTarget={newRelTarget}
-        newRelOptions={newRelOptions}
-        newRelDefinition={newRelDefinition}
-        newRelType={newRelType}
-        newRelDirection={newRelDirection}
-        editRelForm={editRelForm}
-        setEditingRelId={setEditingRelId}
-        handleDeleteRelationship={(rel) => void handleDeleteRelationship(rel)}
-        savingRelationship={savingRelationship}
-        handleAddRelationship={() => void handleAddRelationship()}
-        diseaseKnowledge={diseaseKnowledge}
-        diseaseKnowledgeError={diseaseKnowledgeError}
-        propLabelMap={propLabelMap}
-        onAdoptConflict={handleAdoptConflict}
-        adoptingConflictKey={adoptingConflictKey}
-      />
+          <div className="tpl-table-wrap">
+            <Table<NodeTableRow>
+              className="borderless-table"
+              size="middle"
+              rowKey="id"
+              loading={listLoading}
+              columns={columns}
+              dataSource={pageItems}
+              rowSelection={{
+                selectedRowKeys,
+                preserveSelectedRowKeys: true,
+                onChange: (keys, rows) => {
+                  setSelectedMap((prev) => {
+                    const next: Record<string, NodeTableRow> = {};
+                    const rowById = new Map(rows.filter(Boolean).map((r) => [r.id, r]));
+                    for (const k of keys) {
+                      const id = String(k);
+                      const row = rowById.get(id) || prev[id];
+                      if (row) next[id] = row;
+                    }
+                    return next;
+                  });
+                },
+              }}
+              onRow={(row) => ({
+                onDoubleClick: () => openReviewWorkspace(row),
+                style: { cursor: 'pointer' },
+              })}
+              pagination={{
+                current: page,
+                pageSize,
+                total: filteredTotal,
+                showSizeChanger: true,
+                pageSizeOptions: [DEFAULT_TABLE_PAGE_SIZE, 15, 30, 50, 100],
+                showTotal: (total) => `共 ${total} 条`,
+                onChange: (p, ps) => {
+                  setPage(ps === pageSize ? p : 1);
+                  setPageSize(ps);
+                },
+              }}
+              locale={{
+                emptyText: (
+                  <Empty
+                    image={Empty.PRESENTED_IMAGE_SIMPLE}
+                    description={
+                      counts.all === 0
+                        ? '暂无节点数据，在「文档管理」提取图谱后会出现在这里'
+                        : '当前筛选条件下暂无匹配节点'
+                    }
+                  />
+                ),
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* 统一 AI 审核弹窗（属性修订对照 + 关联节点批量审核 + 关系批量/单条审核） */}
       <NodeAiReviewDialog
@@ -1162,7 +1115,7 @@ export function GraphData() {
         }}
         onFillFormProperties={handleFillFormProperties}
         onSaveNodeProperties={handleSaveNodeProperties}
-        onRelationsApplied={() => void fetchData()}
+        onRelationsApplied={() => bumpAllRefresh()}
         onInspectNode={handleInspectNodeFromAi}
       />
 
@@ -1225,18 +1178,29 @@ export function GraphData() {
         </Form>
       </Modal>
 
-      <NewRelationPropertiesModal
-        newRelPropertiesOpen={newRelPropertiesOpen}
-        setNewRelPropertiesOpen={setNewRelPropertiesOpen}
-        newRelPropertiesForm={newRelPropertiesForm}
-        newRelForm={newRelForm}
-        newRelDefinition={newRelDefinition}
-      />
+      {inlineReviewTarget && (
+        <InlineNodeReviewDrawer
+          key={inlineReviewTarget.id}
+          target={inlineReviewTarget}
+          refreshKey={workspaceRefreshKey}
+          onClose={() => setInlineReviewTarget(undefined)}
+          onChanged={handleInlineNodeChanged}
+          onResolveExamBasis={openResolveExamBasis}
+          onAiVerify={(node) => void openSingleNodeAiReview(node, { initialTab: 'properties', autoStart: true })}
+          nodeTypeOptions={nodeTypeOptions}
+          docMap={docMap}
+          propLabelMap={propLabelMap}
+          openSourceView={openSourceView}
+        />
+      )}
 
       <EditRelationModal
-        editingRelation={editingRelation}
+        editingRelation={editingRelation || undefined}
         editingRelationFields={editingRelationFields}
-        setEditingRelId={setEditingRelId}
+        openSourceView={openSourceView}
+        setEditingRelId={(id) => {
+          if (!id) setEditingRelation(null);
+        }}
         handleUpdateRelationship={handleUpdateRelationship}
         editRelForm={editRelForm}
         savingRelationship={savingRelationship}

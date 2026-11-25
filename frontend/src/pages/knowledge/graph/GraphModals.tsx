@@ -2,43 +2,10 @@ import { CloudUploadOutlined, NodeIndexOutlined } from '@ant-design/icons';
 import { Alert, Button, Form, Input, Modal, Select, Space, Typography } from 'antd';
 import type { FormInstance } from 'antd';
 import { useEffect } from 'react';
-import type { GraphSyncResult } from '../../../api/knowledge';
+import type { GraphSyncResult, KgNodeRelationshipItem } from '../../../api/knowledge';
 import type { RelationPropertyDefinition } from '../../../utils/graphRelationProperties';
-import { RelationPropertyFields, relationPropertyValues, type GraphRelationDefinition, type MergeNodeRow } from './constants';
-
-export function NewRelationPropertiesModal({
-  newRelPropertiesOpen,
-  setNewRelPropertiesOpen,
-  newRelPropertiesForm,
-  newRelForm,
-  newRelDefinition,
-}: {
-  newRelPropertiesOpen: boolean;
-  setNewRelPropertiesOpen: (open: boolean) => void;
-  newRelPropertiesForm: FormInstance;
-  newRelForm: FormInstance;
-  newRelDefinition: GraphRelationDefinition | undefined;
-}) {
-  return (
-    <Modal
-      title="关系属性"
-      open={newRelPropertiesOpen}
-      zIndex={1200}
-      destroyOnClose
-      onCancel={() => setNewRelPropertiesOpen(false)}
-      onOk={() => {
-        newRelForm.setFieldValue('properties', newRelPropertiesForm.getFieldValue('properties') || {});
-        setNewRelPropertiesOpen(false);
-      }}
-      okText="确定"
-      cancelText="取消"
-    >
-      <Form form={newRelPropertiesForm} layout="vertical">
-        <RelationPropertyFields fields={newRelDefinition?.properties || []} />
-      </Form>
-    </Modal>
-  );
-}
+import { extractIssueTags, RelationPropertyFields, relationPropertyValues, type MergeNodeRow } from './constants';
+import { extractRelationEvidence } from './relatedNodes';
 
 export function EditRelationModal({
   editingRelation,
@@ -47,32 +14,34 @@ export function EditRelationModal({
   handleUpdateRelationship,
   editRelForm,
   savingRelationship,
+  openSourceView,
 }: {
-  editingRelation: {
-    id: string;
-    start_node_name?: string;
-    end_node_name?: string;
-    relation_name?: string;
-    relation_type?: string;
-    properties?: Record<string, unknown>;
-  } | undefined;
+  editingRelation: KgNodeRelationshipItem | undefined;
   editingRelationFields: RelationPropertyDefinition[];
   setEditingRelId: (id: string | null) => void;
   handleUpdateRelationship: (relation: { id: string; properties?: Record<string, unknown> }, fields: RelationPropertyDefinition[]) => void;
   editRelForm: FormInstance;
   savingRelationship: boolean;
+  openSourceView: (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => void;
 }) {
   const editingId = editingRelation?.id;
   useEffect(() => {
     if (!editingRelation) return;
     editRelForm.resetFields();
+    const storedName = editingRelation.relation_name?.trim();
+    const customName = storedName !== editingRelation.relation_type ? storedName : undefined;
     editRelForm.setFieldsValue({
-      relation_name: editingRelation.relation_name || editingRelation.relation_type || '',
+      relation_name: customName || editingRelation.relation_display_name || editingRelation.relation_type || '',
       properties: relationPropertyValues(editingRelationFields, editingRelation.properties),
     });
     // 仅在切换要编辑的关系 ID 时重填表单，避免父组件重渲染清空用户输入
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingId]);
+  const evidence = editingRelation && extractRelationEvidence({
+    ...editingRelation,
+    relation_name: editingRelation.relation_display_name,
+  });
+  const issueTags = extractIssueTags(editingRelation?.issue_flags);
 
   return (
     <Modal
@@ -81,10 +50,10 @@ export function EditRelationModal({
       zIndex={1200}
       width={560}
       destroyOnClose
-      onCancel={() => setEditingRelId(null)}
+      onCancel={() => { if (!savingRelationship) setEditingRelId(null); }}
       onOk={() => editingRelation && handleUpdateRelationship(editingRelation, editingRelationFields)}
       confirmLoading={savingRelationship}
-      okText="保存"
+      okText={editingRelation?.status === 'pending' ? '保存并确认' : '保存'}
       cancelText="取消"
     >
       {editingRelation && (
@@ -101,10 +70,24 @@ export function EditRelationModal({
         >
           <b>{editingRelation.start_node_name || '起点'}</b>
           <span style={{ color: '#0891B2', margin: '0 6px' }}>
-            — {editingRelation.relation_name || editingRelation.relation_type} →
+            — {editingRelation.relation_display_name || editingRelation.relation_name || editingRelation.relation_type} →
           </span>
           <b>{editingRelation.end_node_name || '终点'}</b>
         </div>
+      )}
+      {issueTags.length > 0 && (
+        <Alert type="warning" showIcon title={issueTags.map((tag) => tag.label).join('、')} style={{ marginBottom: 12 }} />
+      )}
+      {evidence && (
+        <Alert
+          type="info"
+          title={editingRelation?.doc_title || '原文依据'}
+          description={evidence.quote}
+          style={{ marginBottom: 12 }}
+          action={<Button type="link" size="small" onClick={() => openSourceView(
+            evidence.docId, evidence.chunkIndex, evidence.quote, evidence.page, evidence.section,
+          )}>定位原文</Button>}
+        />
       )}
       <Form form={editRelForm} layout="vertical">
         <Form.Item name="relation_name" label="关系名称" rules={[{ required: true, whitespace: true, message: '请输入关系名称' }]}>

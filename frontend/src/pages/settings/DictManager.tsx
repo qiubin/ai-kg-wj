@@ -1,6 +1,7 @@
 import { CloudDownloadOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { Button, Form, Input, Modal, Popconfirm, Space, Table, Tooltip, Typography, message } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import { api } from '../../api/client';
 import type { DictSourceMeta } from '../../api/knowledge';
 import { tableDetailColumn } from '../../components/TableDetails';
@@ -87,7 +88,7 @@ export function CategoryTermSearch({
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
+  const [pageSize, setPageSize] = useState(DEFAULT_TABLE_PAGE_SIZE);
   const [addOpen, setAddOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [addForm] = Form.useForm();
@@ -236,7 +237,7 @@ export function CategoryTermSearch({
           pageSize,
           total,
           showSizeChanger: true,
-          pageSizeOptions: [20, 50, 100],
+          pageSizeOptions: [DEFAULT_TABLE_PAGE_SIZE, 20, 50, 100],
           showTotal: (t) => `共 ${t.toLocaleString()} 条`,
           onChange: (nextPage, nextSize) => {
             const sizeChanged = nextSize !== pageSize;
@@ -465,7 +466,7 @@ export function DictManager({
           width: 860,
         })]}
         dataSource={visibleSources}
-        pagination={false}
+        pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
         locale={{ emptyText: <Typography.Text type="secondary">该知识包尚未绑定业务字典源</Typography.Text> }}
       />
     </div>

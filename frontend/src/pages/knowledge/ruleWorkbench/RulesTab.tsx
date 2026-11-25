@@ -1,6 +1,7 @@
 import { CheckOutlined } from '@ant-design/icons';
 import { Alert, Button, Empty, Table, message } from 'antd';
 import type { TableColumnType } from 'antd';
+import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
 import { GeneratedRule, approveGeneratedRule } from '../../../api/knowledge';
 import { DiseaseBucket } from './shared';
 
@@ -57,7 +58,7 @@ export function RulesTab(props: {
             columns={ruleColumns}
             dataSource={currentDisease.rules}
             scroll={{ y: 1 }}
-            pagination={{ pageSize: 12, showSizeChanger: false }}
+            pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false }}
           />
         </div>
       )}
