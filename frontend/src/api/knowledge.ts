@@ -554,6 +554,8 @@ export interface GraphSyncResult {
     inserted: number;
     updated: number;
     invalidated?: number;
+    skipped_locked?: number;
+    skipped_items?: { id?: string; item?: string; sync_source?: string; reason?: string }[];
     failed?: { id: string; item?: string; reason: string }[];
     status: string;
   } | null;
@@ -564,6 +566,8 @@ export interface GraphSyncResult {
     updated: number;
     leaves?: number;
     invalidated?: number;
+    skipped_locked?: number;
+    skipped_items?: { id?: string; disease?: string; sync_source?: string; reason?: string }[];
     failed?: { id: string; disease?: string; reason: string }[];
     status: string;
   } | null;
@@ -887,6 +891,8 @@ export interface RuleSyncResult {
   updated?: number;
   leaves?: number;
   invalidated?: number;
+  skipped_locked?: number;
+  skipped_items?: { id?: string; item?: string; disease?: string; sync_source?: string; reason?: string }[];
   failed?: { id?: string; item?: string; disease?: string; reason?: string }[];
   status: string;
   batch_id?: string;

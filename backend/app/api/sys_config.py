@@ -78,6 +78,9 @@ _LLM_KEYS = [
     "graph_relation_candidates_enabled",
     "graph_relation_candidate_max",
     "graph_relation_verify_batch",
+    "graph_basis_candidate_quota",
+    "graph_identify_strategy",
+    "graph_identify_judge_batch",
 ]
 
 

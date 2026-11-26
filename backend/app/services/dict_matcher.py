@@ -11,6 +11,7 @@ resolution — matched nodes carry their standard codes end to end.
 """
 
 
+import bisect
 import json
 import logging
 import re
@@ -20,7 +21,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.services import dict_bindings, dict_local_synonyms
+from app.services import dict_bindings, dict_local_synonyms, exam_basis_dict
 
 # 查询键里视为噪声的字符：空白、连字符、下划线、间隔号、引号。
 # 字典词条写 "D-二聚体"，临床写 "D二聚体"；"β 受体阻滞剂" 也多带空格。
@@ -87,6 +88,105 @@ class DictMatch:
     business_id: str = ""
 
 
+
+# ── 全文扫描（字典先行识别）──────────────────────────────────────────
+# 实测字典里有数千个 1~3 个字符的英文/数字写法（mi、hf、pa、mg、12，其中 12、In、Mg 还是
+# 标准名），全文扫描时会命中剂量单位、化学符号和任意数字：纯英文/数字的写法统一受
+# _scan_alias_allowed 约束，含汉字的写法一律可以。
+_SCAN_ASCII_ALIAS_MIN_LEN = 3
+# 同一写法同时命中多个字典时的保留顺序。症状字典里混入了约一万个疾病名（"高血压"同时有
+# 疾病码和症状码），疾病字典优先于症状字典；本地所见字典（exam_basis）是人工维护的检查所见
+# 名单（束支传导阻滞等同时也是疾病名），它是规则中心的依据端点，优先于疾病字典。
+_SCAN_CATEGORY_PRIORITY: tuple[str, ...] = (
+    "exam_basis", "disease", "drug", "lab_subitem", "lab", "exam", "procedure", "treatment",
+    "symptom", "tcm",
+)
+# 扫描把各切片的归一化文本拼成一串，切片之间用它隔断，避免跨切片误匹配。
+_SCAN_CHUNK_SEPARATOR = "\x00"
+
+
+@dataclass
+class DictHit:
+    """One dictionary term found in a document by :meth:`DictMatcher.scan_chunks`."""
+
+    category: str                 # 字典类别（disease / drug / lab_subitem …）
+    name: str                     # 节点名：标准名（文中出现时）或文中出现最多的写法
+    standard_term: str            # 字典标准名
+    codes: tuple[str, ...]        # 命中的标准编码；多于一个 = 同名多码
+    surfaces: dict[str, int]      # 文中命中的写法（归一化）→ 命中次数
+    mentions: int                 # 出现在多少个切片里
+    first_chunk: int              # 首次出现的切片序号
+    context: str                  # 首次出现处的上下文引句
+    section: str                  # 首次出现处的章节标题
+    chunk_indexes: tuple[int, ...] = ()   # 出现过的切片序号（升序）
+
+    @property
+    def code(self) -> str:
+        """唯一编码；同名多码时为空（不自动挂码，留给字典候选处理）。"""
+        return self.codes[0] if len(self.codes) == 1 else ""
+
+    @property
+    def key(self) -> str:
+        return _norm(self.name)
+
+
+def _scan_category_rank(category: str) -> int:
+    try:
+        return _SCAN_CATEGORY_PRIORITY.index(category)
+    except ValueError:
+        return len(_SCAN_CATEGORY_PRIORITY)
+
+
+def _scan_alias_allowed(key: str, start: int, end: int, text: str) -> bool:
+    """写法是否可以参与全文扫描：纯英文/数字的写法受长度与整词约束，含汉字的写法一律可以。"""
+    if not re.search(r"[\u3400-\u9fff]", key):
+        if not re.search(r"[a-z]", key):
+            return False                                   # 纯数字别名
+        if len(key) < _SCAN_ASCII_ALIAS_MIN_LEN:
+            return False                                   # mi / hf / pa / mg / na …
+    before = text[start - 1] if start > 0 else ""
+    after = text[end + 1] if end + 1 < len(text) else ""
+    if key[0].isascii() and re.fullmatch(r"[a-z0-9]", before):
+        return False                                       # 夹在英文单词/数字中间
+    if key[-1].isascii() and re.fullmatch(r"[a-z0-9]", after):
+        return False
+    return True
+
+
+def _surface_pattern(key: str) -> str:
+    """匹配原文里该写法的正则：字符之间允许夹空白与 _norm 会去掉的噪声符（"ST 段抬高"、"D-二聚体"）。"""
+    return r"[\s\u3000\-_·'\"“”‘’]*".join(re.escape(ch) for ch in key)
+
+
+def _raw_surface(content: str, key: str) -> str:
+    """从（NFKC 后的）原文取回词条的原始写法；找不到时返回空串。
+
+    归一化会去掉换行，所以表格/分栏里被换行拆开的词（"完\\n全闭塞"）也能命中；
+    节点名里不能带换行。
+    """
+    matched = re.search(_surface_pattern(key), content, flags=re.IGNORECASE) if key else None
+    if not matched:
+        return ""
+    return re.sub(r"[\r\n]+", "", matched.group(0)).strip()
+
+
+def _context_around(content: str, key: str, before: int = 50, after: int = 70) -> str:
+    """首次出现处的上下文：向两侧扩到句读符，保留原文（作为识别证据）。"""
+    matched = re.search(_surface_pattern(key), content, flags=re.IGNORECASE) if key else None
+    pos = matched.start() if matched else 0
+    breaks = "。；;！!？?\n"
+    start = pos
+    while start > 0 and pos - start < before and content[start - 1] not in breaks:
+        start -= 1
+    # 至少包住整个词条：词条本身可能跨行，句读符不能把它截断。
+    end = matched.end() if matched else pos
+    while end < len(content) and end - start < before + after and content[end] not in breaks:
+        end += 1
+    if end < len(content) and content[end] in breaks:
+        end += 1
+    return content[start:end].strip()
+
+
 class DictMatcher:
     """AC-automaton entity linker built from the local dictionary mirror.
 
@@ -104,6 +204,8 @@ class DictMatcher:
         self._terms: list[DictTerm] = []
         self._alias_to_idx: dict[str, list[int]] = {}
         self._name_to_idx: dict[str, int] = {}
+        self._term_norms: list[str] = []
+        self._term_categories: set[str] = set()
         self._built_key: tuple = (-1, "", (-1, ""))
 
     def invalidate(self) -> None:
@@ -119,6 +221,11 @@ class DictMatcher:
         # category_to_label + dict_identity 两个代码常量）。空串 = 该
         # category 不参与匹配：exam_basis 走本地所见字典，tcm 字典未接入。
         category_codes = dict_bindings.category_dict_code(self._db)
+        # 本地所见字典（exam_basis）没有业务码表，但它是正式的字典类别：字典先行的
+        # 全文扫描与 ExamBasis 节点的精确锚定都需要它的词条进自动机（码 = canonical
+        # 所见码，与 ExamBasisDict.lookup 同源）。
+        if not category_codes.get("exam_basis"):
+            category_codes["exam_basis"] = exam_basis_dict.DICT_TYPE
 
         terms: list[DictTerm] = []
         alias_cache: dict[int, list[str]] = {}
@@ -209,6 +316,35 @@ class DictMatcher:
         self._alias_cache = alias_cache
         return terms
 
+    def signature(self) -> tuple[int, str, Any, Any]:
+        """字典内容指纹（不构建自动机）：词条数、最近更新时间、类绑定与同义词指纹。
+
+        字典先行的识别结果取决于字典内容，抽取缓存键必须带上它，否则导入字典
+        或补充同义词之后重抽仍会命中旧结果。
+        """
+        with self._db.connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nlp_lexicon_terms'"
+            ).fetchone()
+            if exists:
+                # 缓存键带上 MAX(updated_at)：补同义词是 UPDATE，行数不变；
+                # 只按行数判断会让常驻实例永远用旧词典。
+                count, latest = conn.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM nlp_lexicon_terms"
+                ).fetchone()
+            else:
+                count, latest = 0, ""
+        return (
+            int(count or 0),
+            str(latest or ""),
+            dict_bindings.current_signature(self._db),
+            dict_local_synonyms.fingerprint(self._db),
+        )
+
+    def categories(self) -> set[str]:
+        """自动机里实际有词条的字典类别（未导入字典的类别不在其中）。"""
+        return set(self._term_categories)
+
     def _ensure_built(self) -> bool:
         if not _AHO_AVAILABLE:
             # 静默降级曾让线上 3 个版本的抽取编码全空（tier1 索引也为空），
@@ -220,25 +356,27 @@ class DictMatcher:
                     "(pip install pyahocorasick and restart)"
                 )
             return False
-        with self._db.connect() as conn:
-            # 缓存键带上 MAX(updated_at)：补同义词是 UPDATE，行数不变；
-            # 只按行数判断会让常驻实例永远用旧词典。
-            count, latest = conn.execute(
-                "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM nlp_lexicon_terms"
-            ).fetchone()
-        build_key = (
-            int(count),
-            str(latest or ""),
-            dict_bindings.current_signature(self._db),
-            dict_local_synonyms.fingerprint(self._db),
-        )
+        build_key = self.signature()
         if self._automaton is not None and build_key == self._built_key:
             return True
         with self._lock:
             if self._automaton is not None and build_key == self._built_key:
                 return True
             started = time.perf_counter()
+            with self._db.connect() as conn:
+                mirror_exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nlp_lexicon_terms'"
+                ).fetchone()
+            if not mirror_exists:
+                # 镜像表尚未建立（空库）：没有词条可匹配，等同字典未导入。
+                self._terms, self._term_norms, self._term_categories = [], [], set()
+                self._alias_to_idx, self._name_to_idx = {}, {}
+                self._automaton = None
+                self._built_key = build_key
+                return False
             self._terms = self._load_terms()
+            self._term_norms = [_norm(entry.term) for entry in self._terms]
+            self._term_categories = {entry.category for entry in self._terms}
             self._alias_to_idx = {}
             self._name_to_idx = {}
             automaton = ahocorasick.Automaton()
@@ -364,7 +502,9 @@ class DictMatcher:
                     stripped = _strip_lab_direction_suffix(name)
                     if stripped and _norm(stripped) != key:
                         _try_exact_or_alias(_norm(stripped))
-                if not match.matched and not match.conflict and built and surface_counts:
+                if not match.matched and not match.conflict and built and surface_counts and want_category != "exam_basis":
+                    # 检查依据只认本地所见字典的精确名/别名（ExamBasisDict 同口径），
+                    # 不做子串挂码——"弓背"不能因此挂上"ST段抬高(弓背向上)"。
                     # 2) 名称是某标准词的子串且该词在文档中出现（变体→标准），
                     #    同类别内取最长标准词（去空白比对）。
                     best_indices, best_len = [], 0
@@ -390,6 +530,146 @@ class DictMatcher:
                         self._name_to_idx.get(_norm(match.standard_term), -1), 0
                     )
             results[node["id"]] = match
+        return results
+
+    def scan_chunks(
+        self, chunks: list[dict[str, Any]], *, category_whitelist: set[str] | None = None,
+    ) -> list[DictHit]:
+        """Dictionary-first scan: every dictionary term that occurs in the document.
+
+        返回自带标准编码的候选词条（标准名或别名命中），带出现切片数、首次出现的
+        章节与上下文引句。零 LLM 成本，结果只取决于字典内容与文档。
+
+        噪声规则（实测字典里有数千个 1~3 个字符的英文/数字别名）：
+        - 数字别名与不足 3 个字符的纯英文别名不参与扫描，较长的英文别名要求整词；
+        - 被更长词条完全包含的命中不计（"肾实质性高血压"里的"高血压"）；
+        - 同一写法命中多个字典时只留优先级最高的类别；
+        - 同一写法连到同一字典的多个编码时合并成一个候选（``codes`` 多于一个即
+          不自动挂码，交给字典候选处理）。
+        """
+        if not chunks or not self._ensure_built():
+            return []
+        pieces: list[str] = []
+        starts: list[int] = []
+        offset = 0
+        for chunk in chunks:
+            piece = _norm(str(chunk.get("content") or ""))
+            starts.append(offset)
+            pieces.append(piece)
+            offset += len(piece) + 1
+        joined = _SCAN_CHUNK_SEPARATOR.join(pieces)
+
+        hits: list[tuple[int, int, int, str]] = []        # (start, end, idx, key)
+        for end, (key, _idx) in self._automaton.iter(joined):
+            start = end - len(key) + 1
+            if not _scan_alias_allowed(key, start, end, joined):
+                continue                                   # 纯英文/数字写法的噪声规则
+            # 自动机同一个写法只存一个值；该写法的全部词条（各字典同名 + 共用别名）在 _alias_to_idx。
+            for idx in self._alias_to_idx.get(key, []):
+                if category_whitelist is None or self._terms[idx].category in category_whitelist:
+                    hits.append((start, end, idx, key))
+        if not hits:
+            return []
+
+        # 同一区间只留优先级最高的字典；被更长命中完全包含的区间整组丢弃。
+        hits.sort(key=lambda hit: (hit[0], -hit[1], hit[2]))
+        spans: list[tuple[int, int, int, str]] = []
+        cover_end = -1
+        position = 0
+        total = len(hits)
+        while position < total:
+            start, end = hits[position][0], hits[position][1]
+            group_end = position
+            while group_end < total and hits[group_end][0] == start and hits[group_end][1] == end:
+                group_end += 1
+            group = hits[position:group_end]
+            position = group_end
+            if end <= cover_end:
+                continue
+            best = min(_scan_category_rank(self._terms[hit[2]].category) for hit in group)
+            spans.extend(hit for hit in group if _scan_category_rank(self._terms[hit[2]].category) == best)
+            cover_end = end
+
+        # 每个词条：命中的写法 → 次数、出现的切片
+        per_term: dict[int, dict[str, Any]] = {}
+        first_chunk_of: dict[tuple[int, str], int] = {}      # (词条, 写法) → 首次出现的切片
+        for start, _end, idx, key in spans:
+            info = per_term.setdefault(idx, {"surfaces": {}, "chunks": set()})
+            info["surfaces"][key] = info["surfaces"].get(key, 0) + 1
+            index = bisect.bisect_right(starts, start) - 1
+            info["chunks"].add(index)
+            first_chunk_of.setdefault((idx, key), index)
+
+        # 同一字典里共享写法或标准名的词条属于同一个概念（"替罗非班"是两个制品的别名）→ 并查集合并。
+        parent: dict[int, int] = {idx: idx for idx in per_term}
+
+        def find(node: int) -> int:
+            while parent[node] != node:
+                parent[node] = parent[parent[node]]
+                node = parent[node]
+            return node
+
+        first_by_term: dict[tuple[str, str], int] = {}
+        first_by_surface: dict[tuple[str, str], int] = {}
+        for idx, info in per_term.items():
+            category = self._terms[idx].category
+            shared_keys = [(first_by_term, (category, self._term_norms[idx]))]
+            shared_keys += [(first_by_surface, (category, key)) for key in info["surfaces"]]
+            for seen, shared in shared_keys:
+                if shared in seen:
+                    parent[find(idx)] = find(seen[shared])
+                else:
+                    seen[shared] = idx
+
+        groups: dict[int, list[int]] = {}
+        for idx in per_term:
+            groups.setdefault(find(idx), []).append(idx)
+        raw_chunks = [unicodedata.normalize("NFKC", str(chunk.get("content") or "")) for chunk in chunks]
+        results: list[DictHit] = []
+        for members in groups.values():
+            surfaces: dict[str, int] = {}
+            chunk_set: set[int] = set()
+            codes: list[str] = []
+            for idx in members:
+                for key, count in per_term[idx]["surfaces"].items():
+                    surfaces[key] = surfaces.get(key, 0) + count
+                chunk_set |= per_term[idx]["chunks"]
+                code = self._terms[idx].code
+                if code and code not in codes:
+                    codes.append(code)
+            lead = min(members, key=lambda i: (min(per_term[i]["chunks"]), self._term_norms[i]))
+            # 节点名：标准名在文中出现就用出现最多的标准名，否则用出现最多的写法（保持原文形式）
+            present = [i for i in members if self._term_norms[i] in surfaces]
+            if present:
+                anchor = max(present, key=lambda i: (surfaces[self._term_norms[i]], -len(self._term_norms[i])))
+                name, name_key = self._terms[anchor].term, self._term_norms[anchor]
+                standard_term = self._terms[anchor].term
+            else:
+                name_key = max(surfaces, key=lambda key: (surfaces[key], -len(key)))
+                standard_term = self._terms[lead].term
+                name = ""
+            first_chunk = min(chunk_set)
+            # 引句与原文写法取自"节点名对应写法"首次出现的切片，而不是任意别名最早出现的切片
+            # （别名常先于标准名出现，否则引句会落到一个与词条无关的句子）。
+            name_chunk = min(
+                (first_chunk_of[(idx, name_key)] for idx in members if (idx, name_key) in first_chunk_of),
+                default=first_chunk,
+            )
+            if not name:
+                name = _raw_surface(raw_chunks[name_chunk], name_key) or name_key
+            results.append(DictHit(
+                category=self._terms[lead].category,
+                name=name,
+                standard_term=standard_term,
+                codes=tuple(codes),
+                surfaces=dict(sorted(surfaces.items(), key=lambda item: (-item[1], item[0]))),
+                mentions=len(chunk_set),
+                first_chunk=first_chunk,
+                context=_context_around(raw_chunks[name_chunk], name_key)[:200],
+                section=str(chunks[name_chunk].get("section_title") or "").strip()[:100],
+                chunk_indexes=tuple(sorted(chunk_set)),
+            ))
+        results.sort(key=lambda hit: (-hit.mentions, hit.category, hit.name))
         return results
 
 

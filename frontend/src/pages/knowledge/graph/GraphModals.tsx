@@ -134,12 +134,14 @@ export function SyncResultModal({ bizSyncResult, setBizSyncResult }: {
                 {bizSyncResult.standards_sync && (
                   <div style={{ marginTop: 4 }}>
                     依据标准（KG_STANDARDS）：共 {bizSyncResult.standards_sync.total} 条（新增 {bizSyncResult.standards_sync.inserted} / 更新 {bizSyncResult.standards_sync.updated}
+                    {bizSyncResult.standards_sync.skipped_locked ? ` / 业务已改跳过 ${bizSyncResult.standards_sync.skipped_locked}` : ''}
                     {bizSyncResult.standards_sync.invalidated ? ` / 失效 ${bizSyncResult.standards_sync.invalidated}` : ''}）
                   </div>
                 )}
                 {bizSyncResult.rules_sync && (
                   <div style={{ marginTop: 4 }}>
                     组合规则（KG_RULES）：共 {bizSyncResult.rules_sync.total} 条（新增 {bizSyncResult.rules_sync.inserted} / 更新 {bizSyncResult.rules_sync.updated}
+                    {bizSyncResult.rules_sync.skipped_locked ? ` / 业务已改跳过 ${bizSyncResult.rules_sync.skipped_locked}` : ''}
                     {typeof bizSyncResult.rules_sync.leaves === 'number' ? ` / 叶子 ${bizSyncResult.rules_sync.leaves}` : ''}）
                   </div>
                 )}

@@ -1,10 +1,13 @@
 """GraphExtractionMixin：图谱 LLM 链路（识别→批量抽取→关系候选→验证→合并）。"""
 
+import asyncio
 import hashlib
 import json
 import logging
 import re
+import unicodedata
 from contextvars import ContextVar
+from dataclasses import asdict
 from typing import Any, Callable
 
 from app.clients.llm_client import LLMProviderError, LLMTransientError
@@ -21,6 +24,8 @@ from app.services.knowledge_center.normalization import (
     normalize_graph_output,
 )
 from app.templating import SchemaValidator, compile_graph_schema
+from app.templating.v3_graph_schema import basis_relation_codes
+from app.services.knowledge_center.graph_plans import PLAN_CLASS, PlanSection
 from app.templating.graph_relation_properties import (
     relation_fields_for_edge,
     relation_property_schema,
@@ -29,6 +34,10 @@ from app.templating.graph_relation_properties import (
 )
 
 logger = logging.getLogger("zoe-cdss")
+
+# 字典先行：相关性判断调用失败（或模型漏答某条）时的兜底——出现在这么多个切片以上的
+# 字典词条默认保留，其余丢弃。
+DICT_DEFAULT_KEEP_MENTIONS = 3
 
 
 class GraphExtractionMixin:
@@ -55,7 +64,11 @@ class GraphExtractionMixin:
             f"batch={self._get_config('llm_graph_batch_size', 4)}:"
             f"mode={self._get_config('llm_entity_identify_mode', 'auto')}:"
             f"relcand={self._get_config('graph_relation_candidates_enabled', True)}:"
-            f"relmax={self._get_config('graph_relation_candidate_max', 80)}"
+            f"relmax={self._get_config('graph_relation_candidate_max', 200)}:"
+            f"bq={self._get_config('graph_basis_candidate_quota', 40)}:"
+            f"strategy={self._get_config('graph_identify_strategy', 'dictionary')}:"
+            f"judge={self._get_config('graph_identify_judge_batch', 40)}:"
+            f"dict={self._dictionary_signature()}"
         )
         clean_focus = sorted(normalize_focus_diseases(focus_diseases))
         if clean_focus:
@@ -87,6 +100,7 @@ class GraphExtractionMixin:
             parsed = await self._llm_extract_graph(
                 doc_id, text, payload, model, progress=progress,
                 focus_diseases=clean_focus or None,
+                title=title, pack_categories=pack_categories,
             )
             self._cache_put(cache_key, parsed)
         # Attach identification evidence/section/confidence to merged nodes so
@@ -141,6 +155,8 @@ class GraphExtractionMixin:
         self, doc_id: str, text: str, payload: dict[str, Any], model: str,
         progress: Callable[..., None] | None = None,
         focus_diseases: list[str] | None = None,
+        title: str = "",
+        pack_categories: list[str] | None = None,
     ) -> dict[str, Any]:
         """Retrieval-first graph extraction with batching and relation pruning.
 
@@ -161,9 +177,19 @@ class GraphExtractionMixin:
         doc_layout = layout_info.get("layout", "single_entity_focus")
         retriever = EvidenceRetriever(chunks)
 
-        entities = await self._identify_graph_entities(
-            text, node_classes, model, doc_layout=doc_layout, focus_diseases=clean_focus or None
-        )
+        plan_context: dict[str, Any] = {}
+        if str(self._get_config("graph_identify_strategy", "dictionary")).strip().lower() == "dictionary":
+            if progress:
+                progress("scanning dictionary terms", 12)
+            entities = await self._identify_entities_from_dictionary(
+                doc_id, title, text, node_classes, model, chunks,
+                pack_categories=pack_categories, focus_diseases=clean_focus or None,
+                progress=progress, plan_context=plan_context,
+            )
+        else:
+            entities = await self._identify_graph_entities(
+                text, node_classes, model, doc_layout=doc_layout, focus_diseases=clean_focus or None
+            )
         dictionary_entities = [
             item for item in entities if item.get("candidate_category")
         ]
@@ -351,6 +377,12 @@ class GraphExtractionMixin:
         if not results:
             raise RuntimeError("图谱实体抽取全部失败（不降级）")
         merged = self._merge_graph(results)
+        if plan_context.get("plans") is not None:
+            # 字典先行下治疗方案只来自章节标题：丢弃 LLM 自己造的方案节点，
+            # 挂上按章节确定的"方案→成员""疾病→方案"关系。
+            self._apply_plan_structure(
+                merged, chunks, plan_context["plans"], plan_context["hits"], relation_templates,
+            )
         if progress:
             progress("verifying graph relations", 75)
         # Phase 2 relation candidate pipeline: locally propose type-closured,
@@ -453,6 +485,11 @@ class GraphExtractionMixin:
                 logger.info("orphan disease rescue doc=%s recovered %d disease(s)", doc_id, rescued)
         except Exception as exc:
             logger.warning("orphan disease rescue skipped (non-fatal): %s", exc)
+        if plan_context.get("plans") is not None:
+            # 孤立疾病补抽也会带进 LLM 造的节点：补抽之后再按章节规则清一遍、补一遍关系。
+            self._apply_plan_structure(
+                merged, chunks, plan_context["plans"], plan_context["hits"], relation_templates,
+            )
         if focus_ctx is not None:
             merged = self._scope_focused_graph(merged, chunks, focus_ctx)
         # 识别证据快照进 parsed：外层抽取缓存命中后 _graph_entity_info 已被
@@ -477,7 +514,9 @@ class GraphExtractionMixin:
             return {"nodes": [], "relationships": []}
 
         def normalized(text: str) -> str:
-            return re.sub(r"\s+", "", text).casefold()
+            # 先 NFKC 归一再去空白：按章节生成的引句取自归一化后的原文（全角标点已折成半角），
+            # 不归一就在原文里定位不到，整条边会被当成"无出处"丢掉。
+            return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).casefold()
 
         source_texts = [str(chunk.get("content") or "") for chunk in chunks]
         passages = [normalized(source) for source in source_texts]
@@ -547,7 +586,9 @@ class GraphExtractionMixin:
             remaining = []
             for edge, start, end, locations in supporting_edges:
                 evidence = locations & continuations.get(start, set())
-                if labels[start] in detail_classes and labels[end] != "Disease" and evidence:
+                # 按章节确定的"方案→成员"关系已有章节归属作依据，不要求与前一条边的引句同在一个切片。
+                chapter_based = edge.get("structural") == "plan_chapter" and start in kept
+                if labels[start] in detail_classes and labels[end] != "Disease" and (evidence or chapter_based):
                     edges.append(edge)
                     kept.add(end)
                     continuations.setdefault(end, set()).update(evidence)
@@ -576,6 +617,237 @@ class GraphExtractionMixin:
             if name and matches_focus_disease(name, focus_ctx, code=code, strict=True):
                 matches.add(name)
         return matches
+
+    def _dictionary_signature(self) -> str:
+        """字典内容指纹：字典先行的识别结果取决于字典与类绑定，必须进抽取缓存键。"""
+        import sqlite3
+
+        from app.services.dict_matcher import get_dict_matcher
+
+        try:
+            signature = get_dict_matcher(self.db).signature()
+        except sqlite3.Error:
+            # 字典镜像异常不在算缓存键这一步中断抽取：识别阶段会回退 LLM。
+            return "unavailable"
+        return hashlib.md5(
+            json.dumps(signature, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()[:12]
+
+    async def _identify_entities_from_dictionary(
+        self,
+        doc_id: str,
+        title: str,
+        text: str,
+        node_classes: list[dict[str, Any]],
+        model: str,
+        chunks: list[dict[str, Any]],
+        *,
+        pack_categories: list[str] | None = None,
+        focus_diseases: list[str] | None = None,
+        progress: Callable[..., None] | None = None,
+        plan_context: dict[str, Any] | None = None,
+    ) -> list[dict[str, str]]:
+        """Dictionary-first identification.
+
+        1. 字典匹配器扫全文（零 LLM）得到自带标准编码的词条清单；
+        2. LLM 逐条判断词条是否为本文档的知识点，并从其字典类别绑定的节点类里选类型
+           —— 模型只做判断，不再自己起名，所以字典词天然带码；
+        3. 治疗方案按"治疗类章节标题"确定性生成（见 graph_plans.py）；其余没有字典的类
+           （剂量方案、评估表单…）仍由 LLM 自由识别。
+        字典里一个词条都没有（未导入字典）时整体回退到 LLM 自由识别。
+        """
+        from app.services import dict_bindings, dict_sources
+        from app.services.dict_matcher import get_dict_matcher
+
+        def class_code(nc: dict[str, Any]) -> str:
+            return str(nc.get("classCode") or nc.get("code") or nc.get("label") or "").strip()
+
+        bindings = dict_bindings.load_bindings(self.db)
+        labels_by_category: dict[str, list[str]] = {}
+        for nc in node_classes:
+            binding = bindings.get(class_code(nc))
+            if binding is not None and binding.enabled:
+                labels_by_category.setdefault(binding.category, []).append(class_code(nc))
+
+        matcher = get_dict_matcher(self.db)
+        try:
+            hits = matcher.scan_chunks(
+                chunks, category_whitelist=set(pack_categories) if pack_categories else None,
+            )
+            available = matcher.categories()
+        except Exception as exc:
+            # 字典镜像不可用（表未建、驱动缺失…）：与未导入字典同样处理，回退 LLM 识别。
+            logger.warning("graph dictionary scan failed doc=%s: %s", doc_id, exc)
+            hits, available = [], set()
+        # 只把自动机里真有词条、且在包字典域内的字典类别算作"有字典"；其余类别交给 LLM 识别
+        # （与旧行为一致：白名单外的类照常由 LLM 列出，只是不挂码）。
+        pack_set = set(pack_categories) if pack_categories else None
+        labels_by_category = {
+            category: labels for category, labels in labels_by_category.items()
+            if category in available and (pack_set is None or category in pack_set)
+        }
+        doc_layout = self._detect_document_layout(chunks, text).get("layout", "single_entity_focus")
+        if not labels_by_category:
+            logger.warning(
+                "graph identify doc=%s: no dictionary terms available, falling back to LLM identification",
+                doc_id,
+            )
+            return await self._identify_graph_entities(
+                text, node_classes, model, doc_layout=doc_layout, focus_diseases=focus_diseases,
+            )
+
+        from app.services.dict_matcher import _context_around, _norm
+
+        category_labels = dict_sources.category_labels()
+        # 治疗方案 = 治疗类章节标题，不再由 LLM 列名：LLM 会把 PCI、搭桥这类手术操作当成方案，
+        # 而真正的方案名（溶栓治疗、抗栓治疗）又因为在治疗字典里被归成了治疗项目。
+        plans = (
+            self._plan_sections(doc_id, chunks)
+            if any(class_code(nc) == PLAN_CLASS for nc in node_classes) else []
+        )
+        plan_by_key = {plan.key: plan for plan in plans}
+
+        def plan_of(hit) -> PlanSection | None:
+            """既是治疗字典词、又是章节标题的词 → 归治疗方案，而不是治疗项目。"""
+            if hit.category != "treatment" or not plan_by_key:
+                return None
+            # 只认节点名和标准名：共用同一个别名的其它词条（可能本来就是治疗项目）不受影响。
+            keys = [hit.key, _norm(hit.standard_term)]
+            return next((plan_by_key[key] for key in keys if key in plan_by_key), None)
+
+        candidates: list[dict[str, Any]] = []
+        plan_entities: list[dict[str, str]] = []
+        for hit in hits:
+            plan = plan_of(hit)
+            if plan is not None:
+                plan_entities.append({
+                    "label": PLAN_CLASS, "name": plan.name,
+                    "evidence": hit.context[:200], "section": hit.section[:100],
+                    "scan_mentions": hit.mentions,
+                })
+                continue
+            labels = labels_by_category.get(hit.category) or []
+            if labels:      # 模板没有这个字典类别的节点类（如中医模板里的西药）→ 不入图
+                candidates.append({
+                    "hit": hit, "labels": labels,
+                    "category_label": category_labels.get(hit.category, hit.category),
+                })
+        covered = {entity["name"] for entity in plan_entities}
+        for plan in plans:
+            if plan.name in covered:       # 已由同名的治疗字典词建出
+                continue
+            content = str(chunks[plan.first_chunk].get("content") or "") if plan.first_chunk < len(chunks) else ""
+            plan_entities.append({
+                "label": PLAN_CLASS, "name": plan.name,
+                "evidence": _context_around(unicodedata.normalize("NFKC", content), "")[:200],
+                "section": plan.title[:100], "scan_mentions": len(plan.chunks),
+            })
+        bound_classes = {code for labels in labels_by_category.values() for code in labels}
+        unbound_classes = [
+            nc for nc in node_classes
+            if class_code(nc) not in bound_classes and class_code(nc) != PLAN_CLASS
+        ]
+        # 文档里没有任何无字典类的实体是正常情况，不能让整次抽取失败。
+        identified = await self._identify_graph_entities(
+            text, unbound_classes, model, doc_layout=doc_layout,
+            focus_diseases=focus_diseases, allow_empty=True,
+        )
+        entities: list[dict[str, str]] = [*plan_entities, *identified]
+        if not unbound_classes:
+            # 模板的类全部有字典：这一遍只为收集检验标本 / 临床术语类字典候选（dictionary_mentions），
+            # 模型顺手列出的其它实体不入图——这些类只认字典词。
+            entities = [*plan_entities] + [item for item in identified if item.get("candidate_category")]
+
+        kept_count = 0
+        dropped = 0
+        if candidates:
+            batch_size = max(1, int(self._get_config("graph_identify_judge_batch", 40)))
+            batches = [candidates[i:i + batch_size] for i in range(0, len(candidates), batch_size)]
+            if progress:
+                progress(f"dictionary scan found {len(candidates)} terms, judging relevance", 15)
+            identify_model = self.llm.light_model() or model
+            max_tokens = max(1024, 48 * batch_size)
+
+            async def judge_batch(batch: list[dict[str, Any]]) -> dict[int, dict[str, Any]] | None:
+                try:
+                    system, prompt = self.prompt_service.build_graph_dictionary_judge_prompt(
+                        title,
+                        [{**asdict(cand["hit"]), "labels": cand["labels"],
+                          "category_label": cand["category_label"]} for cand in batch],
+                        focus_diseases,
+                    )
+                    async with self._llm_gate:
+                        try:
+                            result_text = await self.llm._chat(
+                                prompt, system=system, model=identify_model, temperature=0.0,
+                                max_tokens=max_tokens, json_mode=True, allow_partial=True,
+                            )
+                        except LLMTransientError:
+                            self._llm_gate.on_failure()
+                            raise
+                    self._llm_gate.on_success()
+                    try:
+                        data = SchemaValidator.parse_llm_json(result_text)
+                    except ValueError:
+                        data = self._salvage_truncated_identify_json(result_text)
+                        if data is None:
+                            raise
+                except Exception as exc:
+                    logger.warning(
+                        "graph dictionary judge batch failed (%d terms): %s", len(batch), exc,
+                    )
+                    return None
+                verdicts: dict[int, dict[str, Any]] = {}
+                items = data.get("items") if isinstance(data, dict) else None
+                for item in items or []:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        index = int(item.get("index")) - 1
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= index < len(batch):
+                        verdicts[index] = item      # 幻觉序号一律丢弃
+                return verdicts
+
+            judged = await self._gather_bounded(
+                [judge_batch(batch) for batch in batches],
+                self._get_config("llm_extract_max_concurrency", 8),
+            )
+            for batch, verdicts in zip(batches, judged):
+                for index, cand in enumerate(batch):
+                    verdict = verdicts.get(index) if isinstance(verdicts, dict) else None
+                    if verdict is None:
+                        # 调用失败或模型漏答：出现次数多的词条默认保留。
+                        keep = cand["hit"].mentions >= DICT_DEFAULT_KEEP_MENTIONS
+                    else:
+                        keep = bool(verdict.get("keep"))
+                    if not keep:
+                        dropped += 1
+                        continue
+                    label = str(verdict.get("label") or "").strip() if verdict else ""
+                    if label not in cand["labels"]:
+                        label = cand["labels"][0]
+                    hit = cand["hit"]
+                    entities.append({
+                        "label": label, "name": hit.name,
+                        "evidence": hit.context[:200], "section": hit.section[:100],
+                        "scan_mentions": hit.mentions,
+                    })
+                    kept_count += 1
+
+        if plan_context is not None:
+            plan_context["plans"], plan_context["hits"] = plans, hits
+        logger.info(
+            "graph dictionary identify doc=%s scan=%d candidates=%d kept=%d dropped=%d plans=%d "
+            "unbound_classes=%d unbound_entities=%d",
+            doc_id, len(hits), len(candidates), kept_count, dropped, len(plan_entities),
+            len(unbound_classes), len(entities) - kept_count - len(plan_entities),
+        )
+        if not entities:
+            raise RuntimeError("图谱实体识别结果为空（不降级，请检查字典导入与文档内容）")
+        return entities
+
     async def _identify_graph_entities(
         self,
         text: str,
@@ -583,6 +855,7 @@ class GraphExtractionMixin:
         model: str,
         doc_layout: str = "single_entity_focus",
         focus_diseases: list[str] | None = None,
+        allow_empty: bool = False,
     ) -> list[dict[str, str]]:
         """List distinct entity names per node class across segments in parallel.
 
@@ -822,7 +1095,12 @@ class GraphExtractionMixin:
 
         entities: list[dict[str, str]] = list(merged.values())
 
-        if not any(not item.get("candidate_category") for item in entities) and (not focus_diseases or not results or any(result is None for result in results)):
+        all_segments_failed = bool(results) and all(result is None for result in results)
+        if (
+            (not allow_empty or all_segments_failed)   # 整批切片都失败时，即使允许为空也不能把残缺结果当成功
+            and not any(not item.get("candidate_category") for item in entities)
+            and (not focus_diseases or not results or any(result is None for result in results))
+        ):
             raise RuntimeError("LLM 图谱实体识别结果为空（不降级，请检查文档与提示词）")
         return entities
 
@@ -1010,14 +1288,18 @@ class GraphExtractionMixin:
             if key not in merged:
                 merged[key] = {"label": label, "name": name,
                                "evidence": str(cand.get("evidence") or ""),
-                               "section": str(cand.get("section") or "")}
+                               "section": str(cand.get("section") or ""),
+                               "scan_mentions": int(cand.get("scan_mentions") or 0)}
 
         for key, cand in merged.items():
             name_key = key[1]
             hit_sections = {
                 sections[i] for i, t in enumerate(texts) if name_key and name_key in t
             }
-            cand["mentions"] = sum(1 for t in texts if name_key and name_key in t)
+            # 字典先行的词条按标准名/别名在全切片里计过出现数，取两者较大值。
+            cand["mentions"] = max(
+                sum(1 for t in texts if name_key and name_key in t), int(cand.get("scan_mentions") or 0)
+            )
             cand["section_count"] = len({s for s in hit_sections if s})
             coverage = cand.pop("_coverage", None)
             if coverage is not None:
@@ -1175,28 +1457,40 @@ class GraphExtractionMixin:
                         "shared": len(shared),
                     })
         candidates.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
-        cap = int(self._get_config("graph_relation_candidate_max", 80))
-        if cap > 0 and len(candidates) > cap:
-            # 按关系类型均衡截断：全局 top-N 会被高频关系（疾病->症状 110 条）
-            # 挤占，低频关系（疾病->治疗方案、方案->药品）整类出局，产出结构性
-            # 缺失。每个关系类型先保底配额，再按原排序补满总配额。
-            by_type: dict[str, list[dict[str, Any]]] = {}
-            for cand in candidates:
-                by_type.setdefault(cand["type"], []).append(cand)
-            per_type_quota = max(1, cap // max(1, len(by_type)))
-            kept: list[dict[str, Any]] = []
-            rest: list[dict[str, Any]] = []
-            for group in by_type.values():
+        cap = int(self._get_config("graph_relation_candidate_max", 200))
+        basis_quota = int(self._get_config("graph_basis_candidate_quota", 40))
+        if cap <= 0 and basis_quota <= 0:
+            return candidates
+        by_type: dict[str, list[dict[str, Any]]] = {}
+        for cand in candidates:
+            by_type.setdefault(cand["type"], []).append(cand)
+        # 依据边是规则中心的数据源：每种依据关系单独配额，不与高频的疾病→症状/用药
+        # 关系抢名额（原来 57 种关系类型均分 80 条，依据边每种只保底 1 条）。
+        basis_types = basis_relation_codes()
+        other_types = [rel_type for rel_type in by_type if rel_type not in basis_types]
+        per_type_quota = max(1, cap // max(1, len(other_types))) if cap > 0 else 0
+        kept: list[dict[str, Any]] = []
+        rest: list[dict[str, Any]] = []
+        for rel_type, group in by_type.items():
+            if rel_type in basis_types:
+                kept.extend(group[:basis_quota] if basis_quota > 0 else group)
+            elif cap <= 0:
+                kept.extend(group)
+            else:
+                # 每个关系类型先保底配额，再按原排序补满总配额：全局 top-N 会让
+                # 低频关系（疾病→治疗方案、方案→药品）整类出局。
                 kept.extend(group[:per_type_quota])
                 rest.extend(group[per_type_quota:])
-            rest.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
-            kept.extend(rest[: max(0, cap - len(kept))])
-            kept.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
-            logger.info(
-                "relation candidates capped: %d -> %d (types=%d, per-type floor=%d)",
-                len(candidates), len(kept), len(by_type), per_type_quota,
-            )
-            candidates = kept
+        rest.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
+        other_kept = sum(1 for cand in kept if cand["type"] not in basis_types)
+        kept.extend(rest[: max(0, cap - other_kept)])
+        kept.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
+        logger.info(
+            "relation candidates capped: %d -> %d (basis=%d, other=%d, per-type floor=%d)",
+            len(candidates), len(kept),
+            sum(1 for cand in kept if cand["type"] in basis_types), other_kept, per_type_quota,
+        )
+        candidates = kept
         return candidates
 
     async def _verify_relation_candidates(

@@ -171,14 +171,20 @@ export default function RuleWorkbench() {
         syncRulesToBusiness(diseaseCode ? { disease_code: diseaseCode } : {}),
       ]);
       const allFailed = [...(stdRes.failed || []), ...(ruleRes.failed || [])];
+      const skippedStd = stdRes.skipped_locked || 0;
+      const skippedRule = ruleRes.skipped_locked || 0;
       if (allFailed.length > 0) {
         Modal.warning({
           title: '部分规则同步失败',
           content: allFailed.slice(0, 5).map((f) => `${f.id}：${f.reason}`).join('；'),
         });
       } else {
+        const skipHint =
+          skippedStd > 0 || skippedRule > 0
+            ? `（已按业务库为准跳过业务已改项：标准 ${skippedStd} 条、规则 ${skippedRule} 条）`
+            : '';
         message.success(
-          `同步成功：已发布 ${stdRes.total} 条单项指标标准、${ruleRes.total} 条组合规则到 CDSS`,
+          `同步成功：单项标准新增 ${stdRes.inserted || 0} / 更新 ${stdRes.updated || 0}，组合规则新增 ${ruleRes.inserted || 0} / 更新 ${ruleRes.updated || 0}${skipHint}`,
         );
       }
     } catch (e) {

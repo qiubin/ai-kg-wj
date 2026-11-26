@@ -800,9 +800,11 @@ class GraphBasisMixin:
             # 不会带病发布。
             if label == "LabBasis":
                 try:
-                    from app.services.dict_matcher import DictMatcher
+                    from app.services.dict_matcher import get_dict_matcher
 
-                    matcher = DictMatcher(self.db)
+                    # 共享匹配器：原来每个无边的检验依据节点都新建 DictMatcher，
+                    # 一次抽取里自动机（11 万词条，约 2.3 秒）被重建几十次。
+                    matcher = get_dict_matcher(self.db)
                     dm = matcher.match_nodes(
                         [{"id": name, "label": "LabBasis", "name": name}], ""
                     ).get(name)

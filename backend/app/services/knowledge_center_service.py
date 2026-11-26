@@ -17,6 +17,7 @@
 from app.services.knowledge_center.assets import AssetsMixin
 from app.services.knowledge_center.graph_basis import GraphBasisMixin
 from app.services.knowledge_center.graph_extract import GraphExtractionMixin
+from app.services.knowledge_center.graph_plans import GraphPlanMixin
 from app.services.knowledge_center.graph_persist import GraphPersistMixin
 from app.services.knowledge_center.graph_queries import GraphQueryMixin
 from app.services.knowledge_center.graph_schema import GraphSchemaMixin
@@ -29,6 +30,7 @@ class KnowledgeCenterService(
     KnowledgeExtractionMixin,
     GraphSchemaMixin,
     GraphBasisMixin,
+    GraphPlanMixin,
     GraphExtractionMixin,
     GraphPersistMixin,
     AssetsMixin,

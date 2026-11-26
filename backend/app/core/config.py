@@ -207,6 +207,12 @@ class Settings(BaseSettings):
     # Entity identification mode: "auto" (adaptively select strategy based on document structure),
     # "core_only" (focus strictly on main primary entities covered in detail), or "all" (recall-first, list all entities).
     llm_entity_identify_mode: str = "auto"
+    # 图谱实体识别策略："dictionary"（默认，字典先行）先用字典匹配器扫全文得到
+    # 自带标准编码的词条清单，再让 LLM 逐条判断是否为本文档的知识点；只有模板里
+    # 没有绑定字典的类仍走 LLM 自由识别。"llm" 保留旧的全量 LLM 识别。
+    graph_identify_strategy: str = "dictionary"
+    # 字典先行：每次相关性判断送入 LLM 的词条数。
+    graph_identify_judge_batch: int = 40
     # NOTE: the deprecated llm_graph_max_entities knob was removed — the
     # graph pipeline is bounded by graph_section_candidate_limit /
     # graph_candidate_budget below (same default cap of 40 per section).
@@ -251,8 +257,12 @@ class Settings(BaseSettings):
     # Relation candidate pipeline (phase 2): locally generate candidate pairs
     # (co-occurrence + type closure + trigger words) and LLM-verify them.
     graph_relation_candidates_enabled: bool = True
-    # Max relation candidates verified per document (cost fuse).
-    graph_relation_candidate_max: int = 80
+    # Max non-basis relation candidates verified per document (cost fuse); 0 = unlimited.
+    graph_relation_candidate_max: int = 200
+    # 依据边（DISEASE_HAS_LAB_BASIS / DISEASE_HAS_EXAM_BASIS）候选的独立配额：
+    # 每种依据关系最多送验这么多条，不与其它关系类型抢上面的总配额；0 = 不限。
+    # 两个键互相独立：总配额为 0 时只表示非依据关系不限。
+    graph_basis_candidate_quota: int = 40
     # Candidates per verification LLM call.
     graph_relation_verify_batch: int = 12
     # Number of documents allowed to run LLM extraction concurrently.

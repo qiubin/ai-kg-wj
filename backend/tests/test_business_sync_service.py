@@ -799,3 +799,59 @@ class RulesStandardsSyncTest(unittest.TestCase):
             self.assertEqual(result["status"], "preview")
             self.assertEqual(result["preview"][0]["min_hit"], 2)
             self.assertEqual(len(result["preview"][0]["leaves"]), 2)
+
+    def test_sync_standards_skips_biz_override_and_manual(self):
+        """以业务库为主：已在业务端修改（BIZ_OVERRIDE）或手工维护（MANUAL）的标准同步时必须跳过覆盖。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+            self.seed_rule_and_standard(db)
+
+            fake = FakeOracleConn(
+                fetchone_results=[("bstd_r1", "BIZ_OVERRIDE")],
+                fetchall_results=[[]],
+            )
+            with patch.object(service, "_connect", return_value=fake):
+                result = service.sync_standards()
+            self.assertEqual(result["inserted"], 0)
+            self.assertEqual(result["updated"], 0)
+            self.assertEqual(result["skipped_locked"], 1)
+            self.assertEqual(result["skipped_items"][0]["sync_source"], "BIZ_OVERRIDE")
+            sqls = [s for s, _ in fake.cursor_obj.executed]
+            self.assertFalse(any("UPDATE ZYCDSS.KG_STANDARDS SET DISEASE_CODE" in s for s in sqls))
+            self.assertTrue(any("NOT EXISTS" in s and "KG_RULE_LEAVES" in s for s in sqls))
+
+    def test_sync_rules_skips_biz_override_without_touching_leaves(self):
+        """以业务库为主：业务端已修改/停用的组合规则（BIZ_OVERRIDE）同步时不覆写头表、不删叶子。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+            self.seed_rule_and_standard(db)
+
+            fake = FakeOracleConn(
+                fetchone_results=[("kgrule_1", "BIZ_OVERRIDE")],
+                fetchall_results=[[]],
+            )
+            with patch.object(service, "_connect", return_value=fake):
+                result = service.sync_rules()
+            self.assertEqual(result["inserted"], 0)
+            self.assertEqual(result["updated"], 0)
+            self.assertEqual(result["leaves"], 0)
+            self.assertEqual(result["skipped_locked"], 1)
+            sqls = [s for s, _ in fake.cursor_obj.executed]
+            self.assertFalse(any("UPDATE ZYCDSS.KG_RULES SET DISEASE_CODE" in s for s in sqls))
+            self.assertFalse(any("DELETE FROM ZYCDSS.KG_RULE_LEAVES" in s for s in sqls))
+
+    def test_invalidate_standards_and_rules_respects_sync_source_platform(self):
+        """删除文档级联失效业务库时，只能失效 SYNC_SOURCE='PLATFORM' 的行，不伤业务已改/手工行。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+            fake = FakeOracleConn()
+            with patch.object(service, "_connect", return_value=fake):
+                service.invalidate_standards_and_rules(["std_1"], ["rule_1"])
+            sqls = [s for s, _ in fake.cursor_obj.executed]
+            std_upd = next(s for s in sqls if "UPDATE ZYCDSS.KG_STANDARDS" in s)
+            rule_upd = next(s for s in sqls if "UPDATE ZYCDSS.KG_RULES" in s)
+            leaf_upd = next(s for s in sqls if "UPDATE ZYCDSS.KG_RULE_LEAVES" in s)
+            self.assertIn("NVL(SYNC_SOURCE, 'PLATFORM') = 'PLATFORM'", std_upd)
+            self.assertIn("NOT EXISTS", std_upd)
+            self.assertIn("NVL(SYNC_SOURCE, 'PLATFORM') = 'PLATFORM'", rule_upd)
+            self.assertIn("NVL(r.SYNC_SOURCE, 'PLATFORM') = 'PLATFORM'", leaf_upd)

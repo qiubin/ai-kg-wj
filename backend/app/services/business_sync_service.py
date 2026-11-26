@@ -623,9 +623,18 @@ class BusinessSyncService:
                 for i in range(0, len(s_ids), 500):
                     chunk = s_ids[i:i + 500]
                     binds = {f"s{j}": v for j, v in enumerate(chunk)}
+                    # 以业务库为主：仅失效 SYNC_SOURCE='PLATFORM' 且未被业务端手工/接管规则引用的标准
                     cur.execute(
                         f"UPDATE ZYCDSS.KG_STANDARDS SET VALID_FLAG = 0, MODIFY_TIME = SYSDATE "
-                        f"WHERE ID IN ({','.join(':' + k for k in binds)}) AND VALID_FLAG = 1",
+                        f"WHERE ID IN ({','.join(':' + k for k in binds)}) "
+                        f"AND VALID_FLAG = 1 AND NVL(SYNC_SOURCE, 'PLATFORM') = 'PLATFORM' "
+                        f"AND NOT EXISTS ("
+                        f"  SELECT 1 FROM ZYCDSS.KG_RULE_LEAVES l "
+                        f"  JOIN ZYCDSS.KG_RULES r ON r.ID = l.RULE_ID "
+                        f"  WHERE l.STANDARD_ID = ZYCDSS.KG_STANDARDS.ID "
+                        f"    AND l.VALID_FLAG = 1 AND r.VALID_FLAG = 1 "
+                        f"    AND NVL(r.SYNC_SOURCE, 'PLATFORM') <> 'PLATFORM'"
+                        f")",
                         binds,
                     )
                     result["invalidated_standards"] += cur.rowcount or 0
@@ -636,14 +645,20 @@ class BusinessSyncService:
                     in_clause = ",".join(":" + k for k in binds)
                     cur.execute(
                         f"UPDATE ZYCDSS.KG_RULES SET VALID_FLAG = 0, MODIFY_TIME = SYSDATE "
-                        f"WHERE ID IN ({in_clause}) AND VALID_FLAG = 1",
+                        f"WHERE ID IN ({in_clause}) AND VALID_FLAG = 1 "
+                        f"AND NVL(SYNC_SOURCE, 'PLATFORM') = 'PLATFORM'",
                         binds,
                     )
                     result["invalidated_rules"] += cur.rowcount or 0
                     try:
                         cur.execute(
                             f"UPDATE ZYCDSS.KG_RULE_LEAVES SET VALID_FLAG = 0 "
-                            f"WHERE RULE_ID IN ({in_clause}) AND VALID_FLAG = 1",
+                            f"WHERE RULE_ID IN ({in_clause}) AND VALID_FLAG = 1 "
+                            f"AND EXISTS ("
+                            f"  SELECT 1 FROM ZYCDSS.KG_RULES r "
+                            f"  WHERE r.ID = ZYCDSS.KG_RULE_LEAVES.RULE_ID "
+                            f"    AND NVL(r.SYNC_SOURCE, 'PLATFORM') = 'PLATFORM'"
+                            f")",
                             binds,
                         )
                     except Exception:
@@ -1197,12 +1212,16 @@ class BusinessSyncService:
         if auto_approved_nodes or auto_approved_relationships:
             msg_parts.append(f"自动确认 {auto_approved_nodes} 节点 / {auto_approved_relationships} 关系")
         if standards_sync and standards_sync.get("total", 0) > 0:
+            skip_s = int(standards_sync.get("skipped_locked") or 0)
+            skip_note = f" / 业务已改跳过 {skip_s}" if skip_s else ""
             msg_parts.append(
-                f"依据标准 {standards_sync['total']}（新增 {standards_sync['inserted']} / 更新 {standards_sync['updated']}）"
+                f"依据标准 {standards_sync['total']}（新增 {standards_sync['inserted']} / 更新 {standards_sync['updated']}{skip_note}）"
             )
         if rules_sync and rules_sync.get("total", 0) > 0:
+            skip_r = int(rules_sync.get("skipped_locked") or 0)
+            skip_note = f" / 业务已改跳过 {skip_r}" if skip_r else ""
             msg_parts.append(
-                f"组合规则 {rules_sync['total']}（新增 {rules_sync['inserted']} / 更新 {rules_sync['updated']}）"
+                f"组合规则 {rules_sync['total']}（新增 {rules_sync['inserted']} / 更新 {rules_sync['updated']}{skip_note}）"
             )
         return self._graph_result(
             total_nodes=len(nodes), inserted_nodes=inserted_nodes, updated_nodes=updated_nodes,
@@ -1305,6 +1324,7 @@ class BusinessSyncService:
             standards_summary = {
                 "target": "zycdss.kg_standards",
                 "total": 0, "inserted": 0, "updated": 0, "invalidated": 0,
+                "skipped_locked": 0, "skipped_items": [],
                 "failed": [], "status": "success",
             }
             for dcode in scopes:
@@ -1314,6 +1334,8 @@ class BusinessSyncService:
                     standards_summary["inserted"] += int(res.get("inserted") or 0)
                     standards_summary["updated"] += int(res.get("updated") or 0)
                     standards_summary["invalidated"] += int(res.get("invalidated") or 0)
+                    standards_summary["skipped_locked"] += int(res.get("skipped_locked") or 0)
+                    standards_summary["skipped_items"].extend(res.get("skipped_items") or [])
                     standards_summary["failed"].extend(res.get("failed") or [])
                 except Exception as exc:
                     logger.warning("bundled sync_standards(%s) failed: %s", dcode, exc)
@@ -1325,6 +1347,7 @@ class BusinessSyncService:
             rules_summary = {
                 "target": "zycdss.kg_rules / zycdss.kg_rule_leaves",
                 "total": 0, "inserted": 0, "updated": 0, "leaves": 0, "invalidated": 0,
+                "skipped_locked": 0, "skipped_items": [],
                 "failed": [], "status": "success",
             }
             for dcode in scopes:
@@ -1335,6 +1358,8 @@ class BusinessSyncService:
                     rules_summary["updated"] += int(res.get("updated") or 0)
                     rules_summary["leaves"] += int(res.get("leaves") or 0)
                     rules_summary["invalidated"] += int(res.get("invalidated") or 0)
+                    rules_summary["skipped_locked"] += int(res.get("skipped_locked") or 0)
+                    rules_summary["skipped_items"].extend(res.get("skipped_items") or [])
                     rules_summary["failed"].extend(res.get("failed") or [])
                 except Exception as exc:
                     logger.warning("bundled sync_rules(%s) failed: %s", dcode, exc)
@@ -2394,6 +2419,16 @@ class BusinessSyncService:
             valid_rows.append(row)
         return valid_rows
 
+    @staticmethod
+    def _extract_sync_source(row: Any) -> str:
+        """从 SELECT ID, SYNC_SOURCE 返回行解析业务库归属（兼容单列测试桩默认 PLATFORM）。"""
+        if isinstance(row, dict):
+            raw = row.get("SYNC_SOURCE") if "SYNC_SOURCE" in row else row.get("sync_source")
+            return str(raw or "PLATFORM").strip().upper() or "PLATFORM"
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            return str(row[1] or "PLATFORM").strip().upper() or "PLATFORM"
+        return "PLATFORM"
+
     def _invalidate_missing(
         self,
         cur: Any,
@@ -2401,15 +2436,31 @@ class BusinessSyncService:
         active_ids: set[str],
         disease_code: str | None = None,
     ) -> int:
-        """Oracle 中平台同步过、但本地已不 active 的行置 VALID_FLAG=0（支持按病种限定范围）。"""
+        """Oracle 中平台同步过、但本地已不 active 的行置 VALID_FLAG=0（支持按病种限定范围）。
+
+        以业务库为主：
+        - 仅处理 SYNC_SOURCE = 'PLATFORM' 的行，不触碰 BIZ_OVERRIDE / MANUAL；
+        - 失效 KG_STANDARDS 前保护仍被有效业务接管/手工规则引用的标准。
+        """
+        extra_guard = ""
+        if table.upper() == "KG_STANDARDS":
+            extra_guard = (
+                " AND NOT EXISTS ("
+                "SELECT 1 FROM ZYCDSS.KG_RULE_LEAVES l "
+                "JOIN ZYCDSS.KG_RULES r ON r.ID = l.RULE_ID "
+                "WHERE l.STANDARD_ID = ZYCDSS.KG_STANDARDS.ID "
+                "AND l.VALID_FLAG = 1 AND r.VALID_FLAG = 1 "
+                "AND NVL(r.SYNC_SOURCE, 'PLATFORM') <> 'PLATFORM')"
+            )
         if disease_code:
             cur.execute(
-                f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM' AND DISEASE_CODE = :1",
+                f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM' "
+                f"AND DISEASE_CODE = :1{extra_guard}",
                 (disease_code,),
             )
         else:
             cur.execute(
-                f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM'"
+                f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM'{extra_guard}"
             )
         rows = cur.fetchall() or []
         invalidated = 0
@@ -2418,7 +2469,8 @@ class BusinessSyncService:
             if str(row_id) in active_ids:
                 continue
             cur.execute(
-                f"UPDATE ZYCDSS.{table} SET VALID_FLAG = 0, MODIFY_TIME = SYSDATE WHERE ID = :1",
+                f"UPDATE ZYCDSS.{table} SET VALID_FLAG = 0, MODIFY_TIME = SYSDATE "
+                f"WHERE ID = :1 AND NVL(SYNC_SOURCE, 'PLATFORM') = 'PLATFORM'",
                 (row_id,),
             )
             invalidated += 1
@@ -2430,7 +2482,7 @@ class BusinessSyncService:
         disease_code: str | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """依据标准 → ZYCDSS.KG_STANDARDS（幂等 upsert + 按范围安全失效传播）。"""
+        """依据标准 → ZYCDSS.KG_STANDARDS（幂等 upsert + 业务库接管保护 + 按范围安全失效传播）。"""
         standards = self._load_active_standards(standard_ids, disease_code=disease_code)
         if dry_run:
             return {
@@ -2450,6 +2502,7 @@ class BusinessSyncService:
             }
         batch_id = str(uuid.uuid4())
         inserted = updated = 0
+        skipped_locked: list[dict[str, str]] = []
         failed: list[dict[str, str]] = []
         log_entries: list[tuple[str, str, str]] = []
         conn = self._connect()
@@ -2462,9 +2515,18 @@ class BusinessSyncService:
                     self._judgment_columns(judgment)
                 )
                 try:
-                    cur.execute("SELECT ID FROM ZYCDSS.KG_STANDARDS WHERE ID = :1", (s["id"],))
+                    cur.execute("SELECT ID, SYNC_SOURCE FROM ZYCDSS.KG_STANDARDS WHERE ID = :1", (s["id"],))
                     exists = cur.fetchone()
                     if exists:
+                        sync_source = self._extract_sync_source(exists)
+                        if sync_source != "PLATFORM":
+                            skipped_locked.append({
+                                "id": s["id"],
+                                "item": str(s.get("item_name") or ""),
+                                "sync_source": sync_source,
+                                "reason": "已在业务库人工修改或维护，以业务库为准跳过覆盖",
+                            })
+                            continue
                         cur.execute(
                             "UPDATE ZYCDSS.KG_STANDARDS SET DISEASE_CODE = :1, DISEASE_NAME = :2, "
                             "ITEM_KIND = :3, ITEM_CODE = :4, ITEM_NAME = :5, JUDGMENT_KIND = :6, "
@@ -2517,6 +2579,8 @@ class BusinessSyncService:
             "inserted": inserted,
             "updated": updated,
             "invalidated": invalidated,
+            "skipped_locked": len(skipped_locked),
+            "skipped_items": skipped_locked,
             "failed": failed,
             "batch_id": batch_id,
             "status": "success" if not failed else "partial",
@@ -2529,7 +2593,7 @@ class BusinessSyncService:
         disease_code: str | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """组合规则 + 叶子（判定参数已展开）→ ZYCDSS.KG_RULES / KG_RULE_LEAVES。"""
+        """组合规则 + 叶子（判定参数已展开）→ ZYCDSS.KG_RULES / KG_RULE_LEAVES（尊重业务库接管）。"""
         rules = self._load_active_rules(rule_ids, doc_id, disease_code=disease_code)
         if dry_run:
             return {
@@ -2553,6 +2617,7 @@ class BusinessSyncService:
         batch_id = str(uuid.uuid4())
         inserted = updated = 0
         leaf_count = 0
+        skipped_locked: list[dict[str, str]] = []
         failed: list[dict[str, str]] = []
         log_entries: list[tuple[str, str, str]] = []
         conn = self._connect()
@@ -2576,8 +2641,22 @@ class BusinessSyncService:
                 head_is_insert = False
                 rule_leaf_base = leaf_count
                 try:
-                    cur.execute("SELECT ID FROM ZYCDSS.KG_RULES WHERE ID = :1", (rule["id"],))
+                    cur.execute("SELECT ID, SYNC_SOURCE FROM ZYCDSS.KG_RULES WHERE ID = :1", (rule["id"],))
                     exists = cur.fetchone()
+                    if exists:
+                        sync_source = self._extract_sync_source(exists)
+                        if sync_source != "PLATFORM":
+                            skipped_locked.append({
+                                "id": rule["id"],
+                                "disease": str(rule.get("disease_name") or ""),
+                                "sync_source": sync_source,
+                                "reason": "已在业务库人工修改或停用，以业务库为准跳过覆盖",
+                            })
+                            try:
+                                cur.execute("RELEASE SAVEPOINT sp_rule")
+                            except Exception:  # noqa: BLE001
+                                pass
+                            continue
                     values = (
                         rule["disease_code"], rule["disease_name"], rule.get("condition_text"),
                         int(rule["min_hit"]), len(leaves),
@@ -2687,6 +2766,8 @@ class BusinessSyncService:
             "updated": updated,
             "leaves": leaf_count,
             "invalidated": invalidated,
+            "skipped_locked": len(skipped_locked),
+            "skipped_items": skipped_locked,
             "failed": failed,
             "batch_id": batch_id,
             "status": status,
