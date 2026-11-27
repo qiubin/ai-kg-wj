@@ -7,6 +7,7 @@ from app.schemas.knowledge import (
     AiReviewRequest,
     KgAiAdoptRollbackRequest,
     KgReviewBatchRequest,
+    KgReviewRestoreRequest,
     NodeRelationsAiReviewRequest,
     ResolveExamBasisRequest,
     StandardizeNodesRequest,
@@ -146,6 +147,17 @@ def kg_review_batch(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/kg/review-restore")
+def kg_review_restore(
+    payload: KgReviewRestoreRequest,
+    service: AiReviewService = Depends(get_ai_review_service),
+):
+    """撤销驳回：被驳回的节点 / 关系退回待审，节点按挂靠规则重算。"""
+    if not payload.node_ids and not payload.rel_ids:
+        raise HTTPException(status_code=400, detail="node_ids / rel_ids 至少给一个")
+    return service.restore_reviewed(node_ids=payload.node_ids, rel_ids=payload.rel_ids)
 
 
 @router.post("/kg/ai-adopt-rollback")

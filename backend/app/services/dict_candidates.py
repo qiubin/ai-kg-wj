@@ -137,7 +137,7 @@ def resolve_lab_matches(db, matches, evidence_info, samples, doc_text):
 
 
 def reuse_reviewed_matches(db, doc_id, matches, evidence_info, samples, categories=None):
-    """Reuse an explicit match for the same source document and dictionary context."""
+    """复用已发布的明确绑定：任何文档里同类别、同写法、同标本作用域的无码节点都直接挂上人定的编码。"""
     if not any(not match.matched for match in matches.values()):
         return
     bindings = dict_bindings.load_bindings(db)
@@ -145,11 +145,11 @@ def reuse_reviewed_matches(db, doc_id, matches, evidence_info, samples, categori
         ensure_tables(conn)
         reviewed = conn.execute(
             "SELECT DISTINCT c.category,c.normalized,c.scope,t.business_id,t.code,t.term FROM dict_candidates c "
-            "JOIN dict_candidate_sources s ON s.candidate_id=c.id "
-            "JOIN nlp_lexicon_terms t ON t.category=c.category AND t.code=json_extract(c.decision_json,'$.target_code') "
+            "JOIN nlp_lexicon_terms t ON t.category=c.category "
+            "AND t.code=json_extract(c.decision_json,'$.target_code') "
             "AND t.business_id=json_extract(c.decision_json,'$.target_id') "
-            "WHERE s.doc_id=? AND c.publish_status='published' "
-            "AND json_extract(c.decision_json,'$.action') IN ('bind','resolve_business')", (doc_id,),
+            "WHERE c.publish_status='published' "
+            "AND json_extract(c.decision_json,'$.action') IN ('bind','resolve_business')",
         ).fetchall()
     if not reviewed:
         return
@@ -274,6 +274,7 @@ def collect_document(
             evidence = node.get("evidence") or json.loads(node.get("evidence_json") or "{}")
             if isinstance(evidence, str):
                 evidence = {"mention": {"quote": evidence}}
+            suggested = evidence.get("dictionary_suggestions") or [] if isinstance(evidence, dict) else []
             preferred = (evidence.get("mention") or {}).get("quote", "")
             name = node.get("name", "")
             for raw in dict.fromkeys([name, *(evidence.get("aliases") or [])]):
@@ -297,7 +298,12 @@ def collect_document(
                 chunk, quote = located
                 source = dict(doc_id=doc_id, page_no=chunk["page_no"], section=chunk["section_title"],
                               quote=quote, node_id=node.get("id", ""), label=label)
-                options = hits or code_index[(category, code)]
+                # 字典里有包含该名称的更长词条（匹配器只提示、不自动挂码）：作为可绑定的选项交给人工
+                options = hits or code_index[(category, code)] or [
+                    {"business_id": str(s.get("business_id") or ""), "code": str(s.get("code") or ""),
+                     "term": str(s.get("term") or ""), "metadata": {}}
+                    for s in suggested if isinstance(s, dict) and s.get("code")
+                ]
                 if code and hits and all(hit["code"] != code for hit in hits):
                     options = [*hits, *code_index[(category, code)]]
                 kind = ("ambiguous" if len(options) > 1 or (code and hits and hits[0]["code"] != code)

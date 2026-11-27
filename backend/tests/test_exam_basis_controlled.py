@@ -186,6 +186,55 @@ class AliasWritebackTest(unittest.TestCase):
         self.assertIn("K_DICT_MAPPING_WORDS", update_sql)
         conn.close()
 
+    def test_local_exam_basis_synonyms_are_published_too(self):
+        """同义词页给检查所见补的本地别名是审过的，一并发布；停用的和别的类别的不发。"""
+        mod = _load_service()
+        svc = mod.BusinessSyncService.__new__(mod.BusinessSyncService)
+
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp())
+        conn = _make_db(tmp)
+        conn.execute(
+            "INSERT INTO nlp_lexicon_terms(id, code, term, synonyms_json, category, created_at, updated_at) "
+            "VALUES ('t1', 'st段抬高', 'ST段抬高', '[]', 'exam_basis', 'now', 'now')",
+        )
+        conn.execute(
+            "CREATE TABLE dict_synonyms (category TEXT, target_code TEXT, synonym TEXT, enabled INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO dict_synonyms VALUES (?, ?, ?, ?)",
+            [
+                ("exam_basis", "st段抬高", "ST段弓背向上", 1),
+                ("exam_basis", "st段抬高", "已停用的写法", 0),
+                ("lab_subitem", "S100423", "不属于检查所见", 1),
+            ],
+        )
+        conn.commit()
+        svc.db = _DbStub(conn)
+
+        calls: list[tuple[str, tuple]] = []
+
+        class Cur:
+            def execute(self, sql, params=None):
+                calls.append((sql, params))
+                return None
+
+            def fetchone(self):
+                return None
+
+        stats = svc._sync_exam_basis_aliases(
+            Cur(), [{"label": "ExamBasis", "name": "ST段抬高", "dict_term_code": "st段抬高", "evidence_json": "{}"}],
+        )
+        self.assertEqual(stats, {"codes": 1, "inserted": 1, "updated": 0, "written": 1})
+        written = " ".join(
+            str(p) for s, p in calls if s.startswith(("INSERT", "UPDATE")) for p in (p or ())
+        )
+        self.assertIn("ST段弓背向上", written)
+        self.assertNotIn("已停用的写法", written)
+        self.assertNotIn("不属于检查所见", written)
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

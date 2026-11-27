@@ -1,4 +1,4 @@
-import { Space, Tag, Tooltip, Typography } from 'antd';
+import { Tag, Tooltip, Typography } from 'antd';
 import { STATUS_META, reviewSource } from './shared';
 
 interface ReviewNoteProps {
@@ -17,8 +17,8 @@ export function ReviewNote({ status, reviewedBy, blockingReasons = [], pill }: R
   const source = reviewSource(reviewedBy);
   const tagStyle = pill ? { margin: 0, borderRadius: 99 } : { margin: 0 };
   return (
-    <Space orientation="vertical" size={2}>
-      <Space size={4} wrap>
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
         <Tag color={STATUS_META[status]?.color || 'default'} bordered={pill} style={tagStyle}>
           {STATUS_META[status]?.label || status}
         </Tag>
@@ -27,14 +27,17 @@ export function ReviewNote({ status, reviewedBy, blockingReasons = [], pill }: R
             {source.label}
           </Tag>
         )}
-      </Space>
+      </div>
       {blockingReasons.map((reason) => (
-        <Tooltip key={reason} title="同步时不会自动通过，也不会推送到业务库；人工通过后才会推送">
-          <Typography.Text type="warning" style={{ fontSize: 12 }}>
-            待人工确认：{reason}
-          </Typography.Text>
-        </Tooltip>
+        // 外层 div 撑满单元格，原因文字才能换行而不是被裁掉
+        <div key={reason} style={{ width: '100%' }}>
+          <Tooltip title="同步时不会自动通过，也不会推送到业务库；人工通过后才会推送">
+            <Typography.Text type="warning" style={{ fontSize: 12, lineHeight: 1.3 }}>
+              待人工确认：{reason}
+            </Typography.Text>
+          </Tooltip>
+        </div>
       ))}
-    </Space>
+    </div>
   );
 }

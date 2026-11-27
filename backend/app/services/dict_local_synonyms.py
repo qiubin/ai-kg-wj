@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
@@ -240,6 +241,41 @@ def list_synonyms(
     }
 
 
+_MIRROR_SURFACE_CACHE: dict[tuple, dict[str, tuple[str, str]]] = {}
+
+
+def _mirror_surfaces(db: Any, conn: Any, category: str) -> dict[str, tuple[str, str]]:
+    """镜像字典里某一类别的全部写法（标准名 + 别名）→ (编码, 标准名)，按镜像指纹缓存。
+
+    新写的同义词如果已经是字典里另一个编码的标准名或别名，不能在本表里把它改指别处：
+    匹配时标准名优先，这种行等于白写，表里看到的映射和实际挂码还对不上。
+    """
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nlp_lexicon_terms'").fetchone():
+        return {}
+    count, latest = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM nlp_lexicon_terms"
+    ).fetchone()
+    key = (str(db.path), category, int(count or 0), str(latest or ""))
+    cached = _MIRROR_SURFACE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    surfaces: dict[str, tuple[str, str]] = {}
+    for code, term, synonyms_json in conn.execute(
+        "SELECT code, term, synonyms_json FROM nlp_lexicon_terms WHERE category = ?", (category,)
+    ):
+        try:
+            aliases = json.loads(synonyms_json or "[]")
+        except (TypeError, ValueError):
+            aliases = []
+        for surface in (term, *aliases):
+            norm = normalize_synonym(surface)
+            if len(norm) >= 2:
+                surfaces.setdefault(norm, (str(code or ""), str(term or "")))
+    _MIRROR_SURFACE_CACHE.clear()  # 只留最新的一份
+    _MIRROR_SURFACE_CACHE[key] = surfaces
+    return surfaces
+
+
 def add_synonyms(
     db: Any,
     *,
@@ -276,10 +312,20 @@ def add_synonyms(
     conflicts: list[dict[str, str]] = []
 
     with db.connect() as conn:
+        mirror = _mirror_surfaces(db, conn, cat)
         for syn in candidates:
             nsyn = normalize_synonym(syn)
             if not nsyn or nsyn == term_norm:
                 skipped.append(syn)
+                continue
+            # 已经是镜像里别的编码的标准名或别名：不改指，报冲突
+            mirror_hit = mirror.get(nsyn)
+            if mirror_hit is not None and mirror_hit[0] != tcode:
+                conflicts.append({
+                    "synonym": syn,
+                    "existing_code": mirror_hit[0],
+                    "existing_term": mirror_hit[1],
+                })
                 continue
             existing = conn.execute(
                 f"SELECT id, target_code, target_term, synonym FROM {TABLE} "

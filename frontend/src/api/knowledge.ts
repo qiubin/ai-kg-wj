@@ -208,6 +208,7 @@ export interface KgNodesCounts {
   synced: number;
   unsynced: number;
   relationships: number;
+  rejected?: number;
 }
 
 export interface KgLabelCount {
@@ -1171,6 +1172,15 @@ export async function kgReviewBatch(payload: {
   only_ai_verdict?: 'approve' | 'reject' | 'uncertain';
 }): Promise<{ nodes: number; relationships: number }> {
   const { data } = await api.post('/knowledge/kg/review-batch', payload);
+  return data;
+}
+
+// 撤销驳回：被驳回的节点 / 关系退回待审，节点按挂靠规则重算。
+export async function kgReviewRestore(payload: {
+  node_ids?: string[];
+  rel_ids?: string[];
+}): Promise<{ nodes: number; relationships: number; activated_nodes: number; unattached: string[] }> {
+  const { data } = await api.post('/knowledge/kg/review-restore', payload);
   return data;
 }
 

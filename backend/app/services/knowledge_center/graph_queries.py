@@ -31,6 +31,7 @@ IGNORED_INFO_FLAGS = frozenset({
     "name_only_class",
     "non_codable",
     "multi_doc_conflict",
+    "dict_suggested",
 })
 
 # 模板未定义中文名时的兜底中文映射（图谱模板 relation_templates 优先）
@@ -291,12 +292,19 @@ class GraphQueryMixin:
 
         with self.db.connect() as conn:
             node_sync, _ = self._load_sync_maps(conn)
-            raw_nodes = [
+            rows_in_library = [
                 dict(r)
                 for r in conn.execute(
                     "SELECT * FROM kg_nodes WHERE status IN ('active', 'pending')"
                 ).fetchall()
             ]
+            # 已驳回的条目只在「已驳回」视图里出现；该视图下顶部统计仍按在库的 active / pending 算
+            rejected_view = status_norm == "rejected"
+            raw_nodes = (
+                [dict(r) for r in conn.execute("SELECT * FROM kg_nodes WHERE status = 'rejected'").fetchall()]
+                if rejected_view
+                else rows_in_library
+            )
             total_rels = 0
             if include_summary:
                 total_rels = int(
@@ -306,23 +314,28 @@ class GraphQueryMixin:
                 )
 
             counts = {
-                "all": len(raw_nodes),
+                "all": len(rows_in_library),
                 "active": 0,
                 "pending": 0,
                 "synced": 0,
                 "unsynced": 0,
+                "rejected": 0,
                 "relationships": total_rels,
             }
+            if include_summary:
+                counts["rejected"] = int(
+                    conn.execute("SELECT COUNT(*) FROM kg_nodes WHERE status = 'rejected'").fetchone()[0]
+                )
             label_counter: dict[str, int] = {}
             matched: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
-            for raw in raw_nodes:
+            for raw in ([*rows_in_library, *raw_nodes] if rejected_view else raw_nodes):
                 nid = str(raw.get("id") or "")
                 n_status = str(raw.get("status") or "active")
                 n_label = str(raw.get("label") or "")
                 is_synced = nid in node_sync
 
-                if include_summary:
+                if n_status != "rejected" and include_summary:
                     if n_status == "pending":
                         counts["pending"] += 1
                     else:
@@ -333,6 +346,9 @@ class GraphQueryMixin:
                         counts["unsynced"] += 1
                     if n_label:
                         label_counter[n_label] = label_counter.get(n_label, 0) + 1
+
+                if rejected_view != (n_status == "rejected"):
+                    continue
 
                 if excl_norm and nid == excl_norm:
                     continue

@@ -94,6 +94,25 @@ class DictLocalSynonymsTest(unittest.TestCase):
         deleted = dict_local_synonyms.delete_synonym(self.db, syn_id)
         self.assertEqual(deleted["deleted"], syn_id)
 
+    def test_mirror_standard_name_of_another_code_is_a_conflict(self):
+        """「血钾」在字典里是别的编码的标准名：不能在本表里把它改指「钾」。"""
+        _seed_mirror_terms(self.db, [("t4", "S100733", "血钾", "lab_subitem"), ("t5", "3245", "钾", "lab_subitem")])
+        res = dict_local_synonyms.add_synonyms(
+            self.db,
+            category="lab_subitem",
+            target_code="3245",
+            target_term="钾",
+            synonyms=["血钾", "血清 K", "钾离子"],
+        )
+        self.assertEqual(res["added"], 2)
+        self.assertEqual(len(res["conflicts"]), 1)
+        self.assertEqual(res["conflicts"][0]["existing_code"], "S100733")
+        self.assertEqual(res["conflicts"][0]["existing_term"], "血钾")
+        with self.db.connect() as conn:
+            stored = [r[0] for r in conn.execute("SELECT synonym FROM dict_synonyms")]
+        self.assertNotIn("血钾", stored)
+
+
     def test_dict_matcher_overlays_local_synonyms_immediately(self):
         matcher = DictMatcher(self.db)
         # 初始镜像不含 cTnI，匹配不上

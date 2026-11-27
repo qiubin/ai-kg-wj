@@ -237,6 +237,13 @@ class KgReviewBatchRequest(BaseModel):
     only_ai_verdict: str | None = None  # approve | reject | uncertain
 
 
+class KgReviewRestoreRequest(BaseModel):
+    """撤销驳回：被驳回的节点 / 关系退回待审。"""
+
+    node_ids: list[str] | None = None
+    rel_ids: list[str] | None = None
+
+
 class KgAiAdoptRollbackRequest(BaseModel):
     """回滚 AI 采纳：不传任何范围则回滚全部 AI 血缘的 active 行。"""
 

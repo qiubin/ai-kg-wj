@@ -63,6 +63,26 @@ export function buildNodeTableColumns({
         const aiNote = r.ai_verdict
           ? `${AI_VERDICT_LABEL[r.ai_verdict] || r.ai_verdict}${r.ai_reason ? `：${r.ai_reason}` : ''}`
           : '';
+        if (r.status === 'rejected') {
+          return (
+            <Tooltip title="已被驳回，不再出现在实例列表；在「已驳回」视图里可以撤销驳回">
+              <span className="tpl-meta-item" style={{ color: '#b91c1c', fontSize: 13 }}>
+                <span className="tpl-dot tpl-dot-err" />
+                <span>已驳回</span>
+              </span>
+            </Tooltip>
+          );
+        }
+        if (r.status === 'pending') {
+          return (
+            <Tooltip title={aiNote || '待确认：补上字典码或关系后可确认，也可以在「有问题」里批量确认；尚未同步'}>
+              <span className="tpl-meta-item" style={{ color: '#b45309', fontSize: 13 }}>
+                <span className="tpl-dot tpl-dot-warn" />
+                <span>待确认</span>
+              </span>
+            </Tooltip>
+          );
+        }
         if (r.is_synced) {
           return (
             <Tooltip title={aiNote || '已同步到 CDSS 业务库'}>
@@ -293,25 +313,31 @@ export function buildNodeTableColumns({
       align: 'right' as const,
       render: (_, row) => {
         const canResolveBasis = row.label === 'ExamBasis' && !row.dict_term_code;
+        // 已驳回的条目不能审核或同步，只能删除或撤销驳回
+        const rejected = row.status === 'rejected';
         return (
           <Space size={2}>
-            <Button type="link" size="small" onClick={() => openNodeDrawer(row)}>
-              审核
-            </Button>
-            {canResolveBasis && (
-              <Button type="link" size="small" onClick={() => openResolveExamBasis(row)}>
-                补字典
-              </Button>
+            {!rejected && (
+              <>
+                <Button type="link" size="small" onClick={() => openNodeDrawer(row)}>
+                  审核
+                </Button>
+                {canResolveBasis && (
+                  <Button type="link" size="small" onClick={() => openResolveExamBasis(row)}>
+                    补字典
+                  </Button>
+                )}
+                <Popconfirm
+                  title={`同步「${row.name}」到 CDSS？`}
+                  description="将直接确认并同步该节点、关联关系，以及对应病种的依据标准与组合规则"
+                  okText="同步"
+                  cancelText="取消"
+                  onConfirm={() => executeSync([row.id])}
+                >
+                  <Button type="link" size="small">同步</Button>
+                </Popconfirm>
+              </>
             )}
-            <Popconfirm
-              title={`同步「${row.name}」到 CDSS？`}
-              description="将直接确认并同步该节点、关联关系，以及对应病种的依据标准与组合规则"
-              okText="同步"
-              cancelText="取消"
-              onConfirm={() => executeSync([row.id])}
-            >
-              <Button type="link" size="small">同步</Button>
-            </Popconfirm>
             <Popconfirm
               title={`删除节点「${row.name}」？`}
               description="将同时清理关联关系与向量索引"

@@ -503,6 +503,70 @@ class GraphSchemaMixin:
             logger.exception("detached candidate collection skipped for doc=%s", doc_id)
             return 0
 
+    def release_basis_gate(self, conn: Any, node_ids: set[str]) -> dict[str, int]:
+        """节点补上字典码后，放行原先只因为缺码被卡住的依据节点和依据边。
+
+        - 节点：去掉 basis_no_dict_code；挂得上主病种的转 active；
+        - 依据边：终点已补码的边去掉 basis_endpoint_no_code；没有其他告警且起点已入图的转 active。
+        """
+        if not node_ids:
+            return {"nodes": 0, "relationships": 0}
+        now = utc_now()
+        ph = ",".join("?" * len(node_ids))
+        params = sorted(node_ids)
+        doc_by_node: dict[str, str] = {}
+        for row in conn.execute(
+            f"SELECT id, doc_id, quality_flags FROM kg_nodes "
+            f"WHERE id IN ({ph}) AND status IN ('active', 'pending')", params,
+        ).fetchall():
+            flags = self.db.json_loads(row["quality_flags"], [])
+            if not isinstance(flags, list) or "basis_no_dict_code" not in flags:
+                continue
+            conn.execute(
+                "UPDATE kg_nodes SET quality_flags = ?, updated_at = ? WHERE id = ?",
+                (self.db.json_dumps([flag for flag in flags if flag != "basis_no_dict_code"]), now, row["id"]),
+            )
+            doc_by_node[str(row["id"])] = str(row["doc_id"] or "")
+        relationships = 0
+        for rel in conn.execute(
+            f"SELECT r.id, r.quality_flags, s.status AS start_status FROM kg_relationships r "
+            f"LEFT JOIN kg_nodes s ON s.id = r.start_node_id "
+            f"WHERE r.end_node_id IN ({ph}) AND r.status = 'pending' "
+            f"AND r.relation_type IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS')", params,
+        ).fetchall():
+            flags = self.db.json_loads(rel["quality_flags"], [])
+            if not isinstance(flags, list) or "basis_endpoint_no_code" not in flags:
+                continue
+            flags = [flag for flag in flags if flag != "basis_endpoint_no_code"]
+            if not flags and str(rel["start_status"] or "") == "active":
+                conn.execute(
+                    "UPDATE kg_relationships SET status = 'active', quality_flags = ?, "
+                    "reviewed_by = 'human', updated_at = ? WHERE id = ?",
+                    (self.db.json_dumps(flags), now, rel["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE kg_relationships SET quality_flags = ?, updated_at = ? WHERE id = ?",
+                    (self.db.json_dumps(flags), now, rel["id"]),
+                )
+            relationships += 1
+        nodes = 0
+        attached_cache: dict[str, set[str]] = {}
+        for node_id, doc_id in doc_by_node.items():
+            status = conn.execute("SELECT status FROM kg_nodes WHERE id = ?", (node_id,)).fetchone()
+            if not status or status[0] != "pending":
+                continue
+            attached = attached_cache.setdefault(
+                doc_id, self._graph_attached_ids(conn, doc_id) if doc_id else set(),
+            )
+            if node_id in attached:
+                conn.execute(
+                    "UPDATE kg_nodes SET status = 'active', reviewed_by = 'human', updated_at = ? WHERE id = ?",
+                    (now, node_id),
+                )
+                nodes += 1
+        return {"nodes": nodes, "relationships": relationships}
+
     def _refresh_graph_attachment(self, doc_id: str, conn=None, keep_ids: set[str] | None = None) -> int:
         """按挂靠规则重算节点 status，返回状态变化数。
 

@@ -19,7 +19,7 @@ export function FilterToolbar({
   onChange: (next: typeof DEFAULT_FILTERS) => void;
   onReset: () => void;
   nodeTypeOptions: { value: string; label: string }[];
-  counts: { all: number; pending: number; unsynced: number; synced: number };
+  counts: { all: number; pending: number; unsynced: number; synced: number; rejected?: number };
   filteredCount: number;
   selectedCount: number;
   extraRight?: React.ReactNode;
@@ -43,6 +43,7 @@ export function FilterToolbar({
             { value: 'unsynced', label: `待同步 (${counts.unsynced})` },
             { value: 'synced', label: `已同步 (${counts.synced})` },
             { value: 'pending', label: `有问题 (${counts.pending})` },
+            { value: 'rejected', label: `已驳回 (${counts.rejected || 0})` },
           ]}
         />
         <Select

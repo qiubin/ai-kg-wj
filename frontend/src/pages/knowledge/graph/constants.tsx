@@ -150,6 +150,7 @@ export const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
   no_code: '没有标准编码',
   non_codable: '该类别无标准编码体系（无需编码）',
   dict_conflict: '名称匹配到多个不同字典码，需人工指定标准编码',
+  dict_suggested: '名称是字典里某个更长词条的一部分（如「心电图」之于「动态心电图」），不自动挂码，由字典补充审核确认',
   invalid_entity_name: '实体名称格式异常或为泛化短语',
   basis_no_dict_code: '缺少标准字典编码（需补字典码或补充同义词）',
   basis_endpoint_no_code: '关联依据节点缺少标准字典编码',
@@ -210,7 +211,7 @@ const SHORT_ISSUE_META: Record<string, { label: string; severity: 'error' | 'war
   unattached: { label: '未挂接主病种', severity: 'warn' },
 };
 
-const IGNORED_INFO_FLAGS = new Set(['name_only_class', 'non_codable', 'multi_doc_conflict']);
+const IGNORED_INFO_FLAGS = new Set(['name_only_class', 'non_codable', 'multi_doc_conflict', 'dict_suggested']);
 
 export function parseQualityFlags(raw?: unknown): string[] {
   if (!raw) return [];
@@ -276,7 +277,7 @@ export function CatPill({ value, labelMap }: { value: string; labelMap?: Record<
 export const DEFAULT_FILTERS = {
   keyword: '',
   nodeType: 'Disease' as string | undefined,
-  status: 'all' as 'all' | 'pending' | 'unsynced' | 'synced',
+  status: 'all' as 'all' | 'pending' | 'unsynced' | 'synced' | 'rejected',
   docId: undefined as string | undefined,
 };
 // 质量分单一事实来源：后端 _graph_node_quality 落库时算好的存储分

@@ -452,6 +452,10 @@ class GraphPersistMixin:
                 if dm is not None and getattr(dm, "conflict", False):
                     # 同一写法命中多个标准码：没有自动挂码，显式标记待人工确认
                     quality_flags.append("dict_conflict")
+                if dm is not None and getattr(dm, "suggestions", None) and not dict_term_code:
+                    # 名称是字典里某个更长词条的一部分：匹配器只提示不挂码（「心电图」≠「动态心电图」），
+                    # 相近词条留给字典补充审核
+                    quality_flags.append("dict_suggested")
 
                 # 入图状态：未知类/空壳/孤立别名直接拒；其余先 pending，
                 # 关系落库后按“主干有出边、叶子挂主干”统一激活。
@@ -521,6 +525,8 @@ class GraphPersistMixin:
                     # 同义归并的别名记录（抽取期自动归并 / 人工合并都会写这里），
                     # 审核页展示"已合并：xxx"用，同步侧不消费。
                     evidence_payload["aliases"] = merged_aliases
+                if dm is not None and getattr(dm, "suggestions", None):
+                    evidence_payload["dictionary_suggestions"] = dm.suggestions
                 if mention_quote:
                     evidence_payload["mention"] = {
                         "quote": mention_quote,

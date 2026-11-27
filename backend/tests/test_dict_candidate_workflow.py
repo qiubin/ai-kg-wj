@@ -238,3 +238,113 @@ def test_document_delete_removes_orphan_candidates(tmp_path):
     with db.connect() as conn:
         remaining = {r[0] for r in conn.execute("SELECT raw FROM dict_candidates")}
     assert remaining == {"审过的候选"}
+
+
+def test_suggested_longer_terms_become_bind_candidates(tmp_path):
+    """匹配器只提示不挂码的名称：相近词条作为可绑定的选项进入候选，由人决定。"""
+    from app.services import dict_bindings
+
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    dict_bindings.ensure_table(db)
+    seed_terms(db, "disease", ("D1", "I61.801", "间脑出血", {}))
+    with db.connect() as conn:
+        conn.execute("UPDATE chunks SET content=?", ("影像提示脑出血。",))
+        dict_candidates.ensure_tables(conn)
+        node = dict(
+            id="n1", label="Disease", name="脑出血", dict_term_code="",
+            evidence={"mention": {"quote": "影像提示脑出血。"},
+                      "dictionary_suggestions": [{"code": "I61.801", "term": "间脑出血",
+                                                  "business_id": "D1", "dict_code": "ICD10_DICT"}]},
+        )
+        assert dict_candidates.collect_document(db, "doc", nodes=[node], conn=conn) == 1
+        row = dict_candidates.candidate_view(conn.execute("SELECT * FROM dict_candidates").fetchone())
+    assert row["kind"] == "bind"
+    assert [option["term"] for option in row["options"]] == ["间脑出血"]
+
+
+def test_published_bind_is_reused_for_any_document(tmp_path):
+    """人定过「某写法 = 某编码」之后，别的文档里同类别同写法的无码节点直接挂上这个码。"""
+    from app.services import dict_bindings
+    from app.services.dict_matcher import DictMatch
+
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    dict_bindings.ensure_table(db)
+    seed_terms(db, "disease", ("D1", "I61.801", "间脑出血", {}))
+    with db.connect() as conn:
+        dict_candidates.ensure_tables(conn)
+        cand = dict_candidates.add_candidate(conn, "disease", "missing", "脑出血", dict(doc_id="doc", quote="脑出血"))
+        conn.execute(
+            "UPDATE dict_candidates SET review_status='approved', publish_status='published', decision_json=? "
+            "WHERE id=?",
+            (json.dumps({"action": "bind", "target_code": "I61.801", "target_id": "D1"}), cand),
+        )
+    matches = {"Disease|脑出血": DictMatch(name="脑出血")}
+    dict_candidates.reuse_reviewed_matches(db, "another-doc", matches, {}, [])
+    assert matches["Disease|脑出血"].matched
+    assert matches["Disease|脑出血"].term_code == "I61.801"
+
+
+def test_publish_rematch_recodes_active_nodes_and_releases_basis_gate(tmp_path):
+    """发布候选后，已入图的无码节点也回写编码；原先只因为缺码卡在待审的节点和依据边一并放行。"""
+    from app.core.config import Settings
+    from app.services import dict_bindings, dict_candidate_publication, dict_mirror
+    from app.services.knowledge_center_service import KnowledgeCenterService
+
+    db = Database(tmp_path / "test.db")
+    kc = KnowledgeCenterService(db, Settings(sqlite_path=db.path, data_dir=tmp_path,
+                                            upload_dir=tmp_path / "uploads", parsed_dir=tmp_path / "parsed"))
+    dict_bindings.ensure_table(db)
+    seed_document(db)
+    with db.connect() as conn:
+        dict_mirror.update_mirror(conn, "exam_basis", [
+            dict(business_id="ST", code="ST段抬高", term="ST段抬高", aliases=[], metadata={}),
+        ], partial=False)
+        dict_candidates.ensure_tables(conn)
+        now = utc_now()
+        conn.execute(
+            "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
+            "VALUES ('n_d', 'doc', 'Disease', '急性心肌梗死', 'I21.0', '{}', 'active', ?, ?)", (now, now),
+        )
+        conn.execute(
+            "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, quality_flags, "
+            "created_at, updated_at) VALUES ('n_e', 'doc', 'ExamBasis', 'ST段抬高', '', '{}', 'pending', ?, ?, ?)",
+            (json.dumps(["basis_no_dict_code"]), now, now),
+        )
+        conn.execute(
+            "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
+            "relation_type, relation_name, properties_json, status, quality_flags, created_at, updated_at) "
+            "VALUES ('r_e', 'doc', 'n_d', '急性心肌梗死', 'n_e', 'ST段抬高', 'DISEASE_HAS_EXAM_BASIS', '检查依据', "
+            "'{}', 'pending', ?, ?, ?)", (json.dumps(["basis_endpoint_no_code"]), now, now),
+        )
+        conn.execute(
+            "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
+            "VALUES ('n_c', 'doc', 'ExamBasis', '另一个所见', '', '{}', 'active', ?, ?)", (now, now),
+        )
+        cand = dict_candidates.add_candidate(
+            conn, "exam_basis", "missing", "ST段抬高", dict(doc_id="doc", quote="ST段抬高", node_id="n_e"),
+        )
+        other = dict_candidates.add_candidate(
+            conn, "exam_basis", "missing", "另一个所见", dict(doc_id="doc", quote="x", node_id="n_c"),
+        )
+        result = dict_candidate_publication._rematch_sources(
+            conn, {"id": cand}, "ST段抬高", "EXAM_BASIS", "ST", db=db,
+        )
+        # 已入图的无码节点也回写
+        result_other = dict_candidate_publication._rematch_sources(
+            conn, {"id": other}, "另一个所见", "EXAM_BASIS", "", db=db,
+        )
+    assert result["updated_nodes"] == 1
+    assert (result["released_nodes"], result["released_relationships"]) == (1, 1)
+    assert result_other["updated_nodes"] == 1
+    with db.connect() as conn:
+        node = dict(conn.execute(
+            "SELECT status, dict_term_code, quality_flags, reviewed_by FROM kg_nodes WHERE id='n_e'",
+        ).fetchone())
+        rel = dict(conn.execute("SELECT status, quality_flags FROM kg_relationships WHERE id='r_e'").fetchone())
+        coded = dict(conn.execute("SELECT status, dict_term_code FROM kg_nodes WHERE id='n_c'").fetchone())
+    assert (node["status"], node["dict_term_code"]) == ("active", "ST段抬高")
+    assert node["quality_flags"] == "[]" and node["reviewed_by"] == "human"
+    assert (rel["status"], rel["quality_flags"]) == ("active", "[]")
+    assert (coded["status"], coded["dict_term_code"]) == ("active", "另一个所见")

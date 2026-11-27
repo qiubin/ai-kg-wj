@@ -1585,6 +1585,56 @@ class AiReviewService:
                 BasisStandardService.invalidate_for_graph_entities(conn, rejected_nodes, rejected_rels)
         return result
 
+    def restore_reviewed(self, node_ids: list[str] | None = None, rel_ids: list[str] | None = None) -> dict[str, Any]:
+        """撤销驳回：被驳回的节点 / 关系退回待审，节点再按挂靠规则重算。
+
+        挂得上主病种的节点直接恢复为已入图；挂不上的留在待审，在「有问题」里补关系。
+        """
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        result: dict[str, Any] = {"nodes": 0, "relationships": 0, "activated_nodes": 0, "unattached": []}
+        restored_nodes: list[str] = []
+        docs: set[str] = set()
+        with self.db.connect() as conn:
+            if node_ids:
+                ph = ",".join("?" * len(node_ids))
+                rows = conn.execute(
+                    f"SELECT id, doc_id FROM kg_nodes WHERE id IN ({ph}) AND status = 'rejected'", node_ids
+                ).fetchall()
+                restored_nodes = [str(r["id"]) for r in rows]
+                docs = {str(r["doc_id"] or "") for r in rows if r["doc_id"]}
+                if restored_nodes:
+                    ph = ",".join("?" * len(restored_nodes))
+                    conn.execute(
+                        f"UPDATE kg_nodes SET status = 'pending', reviewed_by = 'human', updated_at = ? "
+                        f"WHERE id IN ({ph}) AND status = 'rejected'",
+                        (now, *restored_nodes),
+                    )
+                result["nodes"] = len(restored_nodes)
+            if rel_ids:
+                ph = ",".join("?" * len(rel_ids))
+                result["relationships"] = conn.execute(
+                    f"UPDATE kg_relationships SET status = 'pending', reviewed_by = 'human', updated_at = ? "
+                    f"WHERE id IN ({ph}) AND status = 'rejected'",
+                    (now, *rel_ids),
+                ).rowcount or 0
+            if restored_nodes:
+                from app.core.config import get_settings
+                from app.services.knowledge_center_service import KnowledgeCenterService
+
+                center = KnowledgeCenterService(self.db, get_settings(), run_schema=False)
+                for doc_id in docs:
+                    if doc_id:
+                        center._refresh_graph_attachment(doc_id, conn, keep_ids=set(restored_nodes))
+                ph = ",".join("?" * len(restored_nodes))
+                still_pending = [
+                    r[0] for r in conn.execute(
+                        f"SELECT id FROM kg_nodes WHERE id IN ({ph}) AND status = 'pending'", restored_nodes
+                    ).fetchall()
+                ]
+                result["activated_nodes"] = len(restored_nodes) - len(still_pending)
+                result["unattached"] = still_pending
+        return result
+
     def rollback_ai_adopted(
         self,
         doc_id: str | None = None,

@@ -1,9 +1,12 @@
 import {
+  CheckOutlined,
   CloudUploadOutlined,
   DownOutlined,
   NodeIndexOutlined,
   ReloadOutlined,
   RobotOutlined,
+  StopOutlined,
+  UndoOutlined,
 } from '@ant-design/icons';
 import {
   Button,
@@ -32,6 +35,7 @@ import {
   getSyncReconcileSummary,
   kgAiAdoptRollback,
   kgReviewBatch,
+  kgReviewRestore,
   listExamBasisTerms,
   listKgNodeRelatedNodes,
   listKgNodeRelationships,
@@ -86,6 +90,7 @@ const EMPTY_COUNTS: KgNodesCounts = {
   synced: 0,
   unsynced: 0,
   relationships: 0,
+  rejected: 0,
 };
 
 /**
@@ -669,6 +674,47 @@ export function GraphData() {
     });
   };
 
+  // ── 批量人审：只作用于选中的待确认条目；被驳回的可以在「已驳回」视图里撤销 ──
+  const reviewSelected = (action: 'approve' | 'reject') => {
+    const ids = selectedRowKeys.filter((id) => selectedMap[id]?.status === 'pending');
+    if (!ids.length) {
+      message.warning('选中的条目里没有待确认的节点');
+      return;
+    }
+    const run = async () => {
+      const res = await kgReviewBatch({ action, node_ids: ids });
+      message.success(action === 'approve' ? `已确认 ${res.nodes} 个节点` : `已驳回 ${res.nodes} 个节点`);
+      setSelectedMap({});
+      bumpAllRefresh();
+    };
+    if (action === 'approve') {
+      void run();
+      return;
+    }
+    Modal.confirm({
+      title: `驳回选中的 ${ids.length} 个节点？`,
+      content: '驳回后不再出现在实例列表，依赖它们的标准和规则退回待审；之后可以在「已驳回」里恢复。',
+      okText: '驳回',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: run,
+    });
+  };
+
+  const restoreSelected = async () => {
+    const ids = selectedRowKeys.filter((id) => selectedMap[id]?.status === 'rejected');
+    if (!ids.length) return;
+    const res = await kgReviewRestore({ node_ids: ids });
+    const unattached = res.unattached?.length || 0;
+    message.success(
+      unattached
+        ? `已恢复 ${res.activated_nodes} 个，${unattached} 个还没有生效的挂靠关系，留在「有问题」里`
+        : `已恢复 ${res.activated_nodes} 个节点`,
+    );
+    setSelectedMap({});
+    bumpAllRefresh();
+  };
+
   // ── 同步到 CDSS / 合并 / 删除 ────────────────────────────────────────────
   const executeSync = useCallback(
     async (nodeIds?: string[]) => {
@@ -913,7 +959,7 @@ export function GraphData() {
               <div className="tpl-meta-row">
                 <span>节点 {counts.all} · 关系 {counts.relationships}</span>
                 {counts.pending > 0 && (
-                  <Tooltip title="抽取时标记了缺字典码、缺原文等问题的条目；点击筛选查看，点「同步」可直接确认推送">
+                  <Tooltip title="抽取时标记了缺字典码、缺原文等问题的条目；点击筛选查看，可以批量确认或驳回，也可以点「同步」直接确认推送">
                     <span
                       className="tpl-meta-item"
                       style={{ color: '#b45309', cursor: 'pointer', fontWeight: 500 }}
@@ -982,12 +1028,29 @@ export function GraphData() {
                   AI 核对 ({selectedNodes.length})
                 </Button>
               )}
-              <Tooltip title="同步即确认：直接同步节点、关系以及对应病种的依据标准与组合规则到 CDSS 业务库">
+              {filters.status === 'pending' && selectedNodes.length > 0 && (
+                <>
+                  <Button icon={<CheckOutlined />} onClick={() => reviewSelected('approve')}>
+                    确认已选 ({selectedNodes.length})
+                  </Button>
+                  <Button danger icon={<StopOutlined />} onClick={() => reviewSelected('reject')}>
+                    驳回已选 ({selectedNodes.length})
+                  </Button>
+                </>
+              )}
+              {filters.status === 'rejected' && selectedNodes.length > 0 && (
+                <Button icon={<UndoOutlined />} onClick={() => void restoreSelected()}>
+                  撤销驳回 ({selectedNodes.length})
+                </Button>
+              )}
+              <Tooltip title={filters.status === 'rejected'
+                ? '已驳回的条目不能同步；先撤销驳回'
+                : '同步即确认：直接同步节点、关系以及对应病种的依据标准与组合规则到 CDSS 业务库'}>
                 <Button
                   type="primary"
                   icon={<CloudUploadOutlined />}
                   loading={bizSyncing}
-                  disabled={counts.all === 0 || (selectedNodes.length === 0 && !syncRangeReady)}
+                  disabled={counts.all === 0 || filters.status === 'rejected' || (selectedNodes.length === 0 && !syncRangeReady)}
                   onClick={handleToolbarSync}
                 >
                   {selectedNodes.length > 0

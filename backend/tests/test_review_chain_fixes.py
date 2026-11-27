@@ -128,3 +128,47 @@ def test_review_batch_empty_ids_is_noop(env):
     assert service.review_batch("approve", node_ids=[], only_ai_verdict="approve") == {
         "nodes": 0, "relationships": 0,
     }
+
+
+def test_rejected_node_is_listed_in_its_own_view_and_can_be_restored(env):
+    """批量驳回后条目从实例列表消失、在「已驳回」里可见；撤销驳回后挂得上的直接恢复已入图。"""
+    service, kcs, db = env
+    now = utc_now()
+    # n1 是疾病节点，r1 是它到 n2 的依据边：补上 n2 并让 r1 生效，n1 才有 active 出边
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO kg_nodes(id, doc_id, label, name, properties_json, status, created_at, updated_at) "
+            "VALUES ('n2','d1','LabBasis','cTn','{}','active',?,?)", (now, now),
+        )
+        conn.execute("UPDATE kg_relationships SET status='active' WHERE id='r1'")
+
+    assert service.review_batch("reject", node_ids=["n1"]) == {"nodes": 1, "relationships": 0}
+    page = kcs.list_kg_nodes_page(doc_id="d1")
+    assert [n["id"] for n in page["items"]] == ["n2"]
+    assert page["counts"]["rejected"] == 1
+    rejected = kcs.list_kg_nodes_page(doc_id="d1", status="rejected")
+    assert [n["id"] for n in rejected["items"]] == ["n1"]
+    # 「已驳回」视图下，顶部统计仍按在库的 active / pending 算
+    assert (rejected["counts"]["all"], rejected["counts"]["rejected"]) == (1, 1)
+
+    result = service.restore_reviewed(node_ids=["n1"])
+    assert (result["nodes"], result["activated_nodes"], result["unattached"]) == (1, 1, [])
+    with db.connect() as conn:
+        row = conn.execute("SELECT status, reviewed_by FROM kg_nodes WHERE id='n1'").fetchone()
+    assert (row["status"], row["reviewed_by"]) == ("active", "human")
+    assert [n["id"] for n in kcs.list_kg_nodes_page(doc_id="d1")["items"]] == ["n1", "n2"]
+
+
+def test_restored_node_without_attachment_stays_pending(env):
+    """没有关系可挂的节点撤销驳回后留在待审，不会假装已入图。"""
+    service, _kcs, db = env
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO kg_nodes(id, doc_id, label, name, properties_json, status, created_at, updated_at) "
+            "VALUES ('n9','d1','Symptom','胸痛','{}','rejected',?,?)", (utc_now(), utc_now()),
+        )
+    result = service.restore_reviewed(node_ids=["n9", "missing"])
+    assert (result["nodes"], result["activated_nodes"], result["unattached"]) == (1, 0, ["n9"])
+    with db.connect() as conn:
+        status = conn.execute("SELECT status FROM kg_nodes WHERE id='n9'").fetchone()[0]
+    assert status == "pending"

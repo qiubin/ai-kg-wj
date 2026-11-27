@@ -80,7 +80,7 @@ export function buildStdColumns(handlers: {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 210,
+      width: 230,
       render: (st: string, s: BasisStandard) => (
         <ReviewNote status={st} reviewedBy={s.reviewed_by} blockingReasons={s.blocking_reasons} />
       ),

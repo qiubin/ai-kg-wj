@@ -1515,7 +1515,8 @@ class BusinessSyncService:
         别名后 UPDATE；没有的 INSERT。失败不阻断同步（调用方 catch）。
         """
         code_aliases: dict[str, set[str]] = {}
-        # 只从已有的检查所见标准词表发布。抽取证据中的写法由字典补充审核发布。
+        # 检查所见的全部写法都发布：标准名、镜像别名、同义词页补的本地别名。
+        # 抽取证据里的写法由字典补充审核发布。
         if not any(node.get("label") == "ExamBasis" for node in nodes):
             return {"codes": 0, "inserted": 0, "updated": 0, "written": 0}
         try:
@@ -1524,6 +1525,16 @@ class BusinessSyncService:
                     "SELECT code, term, synonyms_json FROM nlp_lexicon_terms "
                     "WHERE category = 'exam_basis' AND code != ''"
                 ).fetchall()
+                # 同义词页给检查所见补的本地别名也要让 CDSS 的 NLP 认得，一并发布
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dict_synonyms'"
+                ).fetchone():
+                    for code, synonym in conn.execute(
+                        "SELECT target_code, synonym FROM dict_synonyms "
+                        "WHERE category = 'exam_basis' AND enabled = 1"
+                    ):
+                        if str(code or "").strip() and str(synonym or "").strip():
+                            code_aliases.setdefault(str(code).strip(), set()).add(str(synonym).strip())
             for code, term, synonyms_json in rows:
                 entry = code_aliases.setdefault(str(code), set())
                 if str(term or "").strip():

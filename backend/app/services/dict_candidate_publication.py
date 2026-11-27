@@ -207,38 +207,64 @@ def _publish_alias(cur, category, raw, decision):
     return dict(business_id=str(row[0]), code=code, dict_code=dict_code)
 
 
-def _rematch_sources(conn, candidate, code, dict_code, business_id):
+def _rematch_sources(conn, candidate, code, dict_code, business_id, *, db=None):
+    """把审核发布的编码回写到这个候选的来源节点（已入图的无码节点也回写）。
+
+    节点原先只因为缺字典码被卡在待审的，补码后一并放行，依据边同理。
+    """
     if not code or not dict_code:
         return {"updated_nodes": 0, "conflicts": []}
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "kg_nodes" not in tables:
         return {"updated_nodes": 0, "conflicts": []}
     changed, conflicts = 0, []
-    nodes = conn.execute("SELECT DISTINCT n.id,n.label,n.dict_term_code,n.status FROM kg_nodes n "
-                         "JOIN dict_candidate_sources s ON s.node_id=n.id WHERE s.candidate_id=?", (candidate["id"],))
-    for node in nodes.fetchall():
+    identity = json.dumps({"code": code, "dict_code": dict_code, "business_id": business_id})
+    now = utc_now()
+    recoded: set[str] = set()
+    nodes = conn.execute(
+        "SELECT DISTINCT n.id, n.label, n.dict_term_code, n.status, n.quality_flags FROM kg_nodes n "
+        "JOIN dict_candidate_sources s ON s.node_id = n.id "
+        "WHERE s.candidate_id = ? AND n.status IN ('active', 'pending')",
+        (candidate["id"],),
+    ).fetchall()
+    for node in nodes:
         if node["dict_term_code"] == code:
             continue
-        if node["dict_term_code"] or node["status"] != "pending" or conn.execute(
+        if node["dict_term_code"] or conn.execute(
             "SELECT 1 FROM kg_nodes WHERE label=? AND dict_term_code=? AND id<>? AND status<>'rejected'",
             (node["label"], code, node["id"]),
         ).fetchone():
             conflicts.append(node["id"])
             continue
-        identity = json.dumps({"code": code, "dict_code": dict_code, "business_id": business_id})
-        now = utc_now()
-        conn.execute("UPDATE kg_nodes SET dict_term_code=?,dict_code=?,updated_at=?, "
-                     "evidence_json=json_set(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, "
-                     "'$.dictionary',json(?)) WHERE id=?", (code, dict_code, now, identity, node["id"]))
+        conn.execute(
+            "UPDATE kg_nodes SET dict_term_code=?, dict_code=?, updated_at=?, "
+            "evidence_json=json_set(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, "
+            "'$.dictionary', json(?)) WHERE id=?",
+            (code, dict_code, now, identity, node["id"]),
+        )
         if "kg_node_sources" in tables:
-            conn.execute("UPDATE kg_node_sources SET dict_term_code=?,dict_code=?,updated_at=?, "
-                         "evidence_json=json_set(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, "
-                         "'$.dictionary',json(?)) WHERE node_id=? "
-                         "AND dict_term_code='' AND status='pending' AND doc_id IN (SELECT doc_id "
-                         "FROM dict_candidate_sources WHERE candidate_id=? AND node_id=?)",
-                         (code, dict_code, now, identity, node["id"], candidate["id"], node["id"]))
+            conn.execute(
+                "UPDATE kg_node_sources SET dict_term_code=?, dict_code=?, updated_at=?, "
+                "evidence_json=json_set(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, "
+                "'$.dictionary', json(?)) WHERE node_id=? AND dict_term_code='' "
+                "AND doc_id IN (SELECT doc_id FROM dict_candidate_sources WHERE candidate_id=? AND node_id=?)",
+                (code, dict_code, now, identity, node["id"], candidate["id"], node["id"]),
+            )
         changed += 1
-    return {"updated_nodes": changed, "conflicts": conflicts}
+        recoded.add(str(node["id"]))
+    released = {"nodes": 0, "relationships": 0}
+    if recoded and db is not None:
+        from app.core.config import get_settings
+        from app.services.knowledge_center_service import KnowledgeCenterService
+
+        # 不在建表：publish 已开着事务，另开连接写库会锁住
+        released = KnowledgeCenterService(db, get_settings(), run_schema=False).release_basis_gate(conn, recoded)
+    return {
+        "updated_nodes": changed,
+        "conflicts": conflicts,
+        "released_nodes": released["nodes"],
+        "released_relationships": released["relationships"],
+    }
 
 
 def publish(db, candidate_id, *, import_source):
@@ -316,7 +342,7 @@ def publish(db, candidate_id, *, import_source):
             conn.execute("BEGIN IMMEDIATE")
             dict_code = identity.get("dict_code") or ("EXAM_BASIS" if category == "exam_basis" else "")
             business_id = decision.get("target_id") or (result.get("business_id") if action == "create_business" else "")
-            result.update(_rematch_sources(conn, candidate, code, dict_code, business_id))
+            result.update(_rematch_sources(conn, candidate, code, dict_code, business_id, db=db))
             conn.execute("UPDATE dict_candidates SET publish_status='published',result_json=?,error='', "
                          "published_at=?,updated_at=? WHERE id=?", (json.dumps(result, ensure_ascii=False), utc_now(), utc_now(), candidate_id))
     except Exception as exc:

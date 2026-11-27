@@ -86,6 +86,9 @@ class DictMatch:
     aliases: list[str] = field(default_factory=list)
     doc_frequency: int = 0         # 词在文档正文中的出现次数（证据强度）
     business_id: str = ""
+    # 名称是文档中某个更长标准词的一部分（「心电图」之于「动态心电图」）：相近词条，
+    # 只供字典补充审核参考，不自动挂码
+    suggestions: list[dict[str, str]] = field(default_factory=list)
 
 
 
@@ -431,8 +434,8 @@ class DictMatcher:
         category when the label maps to one (unmapped labels such as
         VITAL_SIGNS / Alias get no code rather than a cross-dictionary one):
         1. exact standard name or alias hit (unique) → high confidence
-        2. name is substring of a document hit in the same category →
-           linked, exact=False
+        2. name is a substring of a document hit → NOT linked; the closest
+           longer terms are returned as `suggestions` for dictionary review
         """
         results: dict[str, DictMatch] = {}
         if not nodes:
@@ -505,26 +508,26 @@ class DictMatcher:
                 if not match.matched and not match.conflict and built and surface_counts and want_category != "exam_basis":
                     # 检查依据只认本地所见字典的精确名/别名（ExamBasisDict 同口径），
                     # 不做子串挂码——"弓背"不能因此挂上"ST段抬高(弓背向上)"。
-                    # 2) 名称是某标准词的子串且该词在文档中出现（变体→标准），
-                    #    同类别内取最长标准词（去空白比对）。
-                    best_indices, best_len = [], 0
-                    for idx, count in surface_counts.items():
-                        if not _accept(idx):
+                    # 2) 名称是文档中出现的某个更长标准词的一部分（「心电图」之于「动态心电图」）。
+                    #    真实数据里约四成是错挂（负荷超声心动图、低分子量肝素钠、间脑出血…），
+                    #    所以不自动挂码，只把相近词条留给字典补充审核，由人决定绑不绑。
+                    seen_codes: set[str] = set()
+                    for idx in sorted(surface_counts, key=lambda i: len(_norm(self._terms[i].term))):
+                        entry = self._terms[idx]
+                        standard = _norm(entry.term)
+                        code_key = entry.business_id or entry.code
+                        if not _accept(idx) or surface_counts[idx] <= 0 or not key or key not in standard:
                             continue
-                        standard = _norm(self._terms[idx].term)
-                        if key and key in standard and len(standard) >= best_len and count > 0:
-                            if len(standard) > best_len:
-                                best_indices, best_len = [], len(standard)
-                            best_indices.append(idx)
-                    if len({self._terms[i].business_id or self._terms[i].code for i in best_indices}) > 1:
-                        match.conflict = True
-                    elif best_indices:
-                        entry = self._terms[best_indices[0]]
-                        match.matched = True
-                        match.dict_code = entry.dict_code
-                        match.term_code = entry.code
-                        match.standard_term = entry.term
-                        match.business_id = entry.business_id
+                        if code_key in seen_codes:
+                            continue
+                        seen_codes.add(code_key)
+                        match.suggestions.append({
+                            "dict_code": entry.dict_code,
+                            "code": entry.code,
+                            "term": entry.term,
+                            "business_id": entry.business_id,
+                        })
+                    match.suggestions = match.suggestions[:5]
                 if match.matched:
                     match.doc_frequency = surface_counts.get(
                         self._name_to_idx.get(_norm(match.standard_term), -1), 0

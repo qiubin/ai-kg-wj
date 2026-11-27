@@ -63,7 +63,7 @@ export function buildRuleColumns(handlers: {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 210,
+      width: 230,
       render: (st: string, r: GeneratedRule) => (
         <ReviewNote status={st} reviewedBy={r.reviewed_by} blockingReasons={r.blocking_reasons} />
       ),

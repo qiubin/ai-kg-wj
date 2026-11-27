@@ -68,10 +68,16 @@ class DictMatcherTest(unittest.TestCase):
         self.assertEqual(m.term_code, "N18")
         self.assertEqual(m.standard_term, "慢性肾脏病")
 
-    def test_variant_substring_links_when_doc_mentions_standard(self):
-        # '高血压急症' 不是词条也不是别名，但文档提到标准词时子串变体可归一。
+    def test_exact_name_still_links_when_doc_mentions_it(self):
         m = self._match("高血压", "文中多次出现高血压")
         self.assertTrue(m.matched)
+        self.assertTrue(m.exact)
+
+    def test_substring_of_longer_term_is_only_a_suggestion(self):
+        """「肾脏病」之于「慢性肾脏病」：不自动挂码，只把相近词条作为建议返回（真实数据里约四成是错挂）。"""
+        m = self._match("肾脏病", "慢性肾脏病 CKD")
+        self.assertFalse(m.matched)
+        self.assertEqual([s["term"] for s in m.suggestions], ["慢性肾脏病"])
 
     def test_unmatched_when_absent(self):
         m = self._match("不存在的病名", "")
