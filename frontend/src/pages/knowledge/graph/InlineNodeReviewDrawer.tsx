@@ -4,7 +4,7 @@ import { getKgNodeDetail, updateKgNode } from '../../../api/knowledge';
 import type { PropertyPatchItem } from '../NodeAiReview';
 import { errorText } from './constants';
 import { NodeInfoSection } from './NodeInfoSection';
-import { applyNodePropertyPatches, nodeReviewProperties, populateNodeReviewForm } from './nodeReviewForm';
+import { adoptedAiPatchKeys, applyNodePropertyPatches, nodeReviewProperties, populateNodeReviewForm } from './nodeReviewForm';
 import type { NodeTableRow } from './nodeTableColumns';
 
 export interface InlineNodeReviewTarget {
@@ -91,11 +91,14 @@ export function InlineNodeReviewDrawer({
       const values = await form.validateFields();
       const properties = nodeReviewProperties(values.properties);
       if (conflict) properties[conflict.key] = conflict.value;
+      // 回填后没被人工改动的 AI 建议字段：记 AI 血缘（多文档差异采纳不算）
+      const adoptedAiFields = conflict ? [] : adoptedAiPatchKeys(patches, properties);
       await updateKgNode(id, {
         name: values.name,
         label: values.label,
         code: values.code,
         properties,
+        ...(adoptedAiFields.length ? { ai_adopted_fields: adoptedAiFields } : {}),
         ...(conflict ? {
           resolved_conflict_keys: [conflict.key],
           ...(conflict.sourceId ? { adopted_property_sources: { [conflict.key]: conflict.sourceId } } : {}),

@@ -168,6 +168,8 @@ class KgNodeUpdate(BaseModel):
     status: str | None = None
     resolved_conflict_keys: list[str] | None = None
     adopted_property_sources: dict[str, str] | None = None
+    # 采纳单节点 AI 核对的属性建议时带上这些建议的字段键，后端据此记 AI 血缘
+    ai_adopted_fields: list[str] | None = None
 
 
 class KgRelationshipUpdate(BaseModel):
@@ -242,6 +244,20 @@ class KgReviewRestoreRequest(BaseModel):
 
     node_ids: list[str] | None = None
     rel_ids: list[str] | None = None
+
+
+class AiRelationApplyItem(BaseModel):
+    """一条关系 AI 审核建议的采纳：keep / update / delete。"""
+
+    rel_id: str
+    action: str
+    properties: dict[str, Any] | None = None
+    reason: str = ""
+    end_node_name: str = ""
+
+
+class AiRelationApplyRequest(BaseModel):
+    items: list[AiRelationApplyItem]
 
 
 class KgAiAdoptRollbackRequest(BaseModel):

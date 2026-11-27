@@ -6,6 +6,8 @@ export interface LocalSynonymItem {
   category_label: string;
   target_code: string;
   target_term: string;
+  /** 目标标准词在同一字典里另有的编码（同一概念挂两套编码） */
+  alt_codes: LocalSynonymAltCode[];
   synonym: string;
   norm_synonym: string;
   source: 'manual' | 'ai' | string;
@@ -28,18 +30,34 @@ export interface LocalSynonymListPayload {
   disease_options?: string[];
 }
 
+/** 同一概念在字典里挂着的另一套编码（标准名相同、编码不同） */
+export interface LocalSynonymAltCode {
+  code: string;
+  term: string;
+}
+
 export interface LocalSynonymConflict {
   synonym: string;
   existing_code: string;
   existing_term: string;
 }
 
+/** AI 建议的新词：采纳后转为字典补充审核的候选，没进镜像 */
+export interface LocalSynonymDeferredTerm {
+  term: string;
+  /** 本次因此跳过、发布后再补的同义词 */
+  synonyms: string[];
+}
+
 export interface LocalSynonymCreateResult {
   added: number;
-  new_terms?: number;
   skipped: string[];
   conflicts: LocalSynonymConflict[];
   items?: LocalSynonymItem[];
+  alt_codes?: LocalSynonymAltCode[];
+  deferred_synonyms?: LocalSynonymDeferredTerm[];
+  /** 没写进去的条目及原因 */
+  errors?: { synonym: string; reason: string }[];
 }
 
 export interface LocalSynonymAiSuggestion {

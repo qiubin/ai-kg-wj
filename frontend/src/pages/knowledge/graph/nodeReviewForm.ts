@@ -38,3 +38,23 @@ export function applyNodePropertyPatches(fields: PropertyField[], patches: Prope
   }
   return next;
 }
+
+/**
+ * 回填到表单后保存时，哪些字段的值仍是 AI 建议的原值。
+ * 人工改过的不算采纳；建议清空的字段，保存结果里没有这个键才算采纳。
+ */
+export function adoptedAiPatchKeys(
+  patches: PropertyPatchItem[] | undefined,
+  saved: Record<string, unknown>,
+): string[] {
+  if (!patches?.length) return [];
+  const keys: string[] = [];
+  for (const patch of patches) {
+    if (patch.action === 'clear') {
+      if (!(patch.key in saved)) keys.push(patch.key);
+      continue;
+    }
+    if (String(saved[patch.key] ?? '') === String(patch.value ?? '')) keys.push(patch.key);
+  }
+  return keys;
+}

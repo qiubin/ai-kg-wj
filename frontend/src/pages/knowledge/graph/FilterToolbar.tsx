@@ -1,5 +1,5 @@
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
-import { Button, Input, Select, Space, Typography } from 'antd';
+import { Button, Checkbox, Input, Select, Space, Typography } from 'antd';
 import type { DocumentItem } from '../../../types';
 import { DEFAULT_FILTERS } from './constants';
 
@@ -19,7 +19,7 @@ export function FilterToolbar({
   onChange: (next: typeof DEFAULT_FILTERS) => void;
   onReset: () => void;
   nodeTypeOptions: { value: string; label: string }[];
-  counts: { all: number; pending: number; unsynced: number; synced: number; rejected?: number };
+  counts: { all: number; pending: number; unsynced: number; synced: number; rejected?: number; ai_uncertain?: number };
   filteredCount: number;
   selectedCount: number;
   extraRight?: React.ReactNode;
@@ -28,7 +28,8 @@ export function FilterToolbar({
     filters.status !== DEFAULT_FILTERS.status
     || filters.nodeType !== DEFAULT_FILTERS.nodeType
     || filters.docId
-    || filters.keyword.trim(),
+    || filters.keyword.trim()
+    || filters.aiUncertain,
   );
 
   return (
@@ -37,7 +38,7 @@ export function FilterToolbar({
         <Select
           style={{ width: 165 }}
           value={filters.status}
-          onChange={(val) => onChange({ ...filters, status: val })}
+          onChange={(val) => onChange({ ...filters, status: val, aiUncertain: false })}
           options={[
             { value: 'all', label: `全部状态 (${counts.all})` },
             { value: 'unsynced', label: `待同步 (${counts.unsynced})` },
@@ -46,6 +47,14 @@ export function FilterToolbar({
             { value: 'rejected', label: `已驳回 (${counts.rejected || 0})` },
           ]}
         />
+        {filters.status === 'pending' && (counts.ai_uncertain || 0) > 0 && (
+          <Checkbox
+            checked={Boolean(filters.aiUncertain)}
+            onChange={(e) => onChange({ ...filters, aiUncertain: e.target.checked })}
+          >
+            只看 AI 存疑 ({counts.ai_uncertain})
+          </Checkbox>
+        )}
         <Select
           placeholder="全部节点类型"
           style={{ width: 175 }}

@@ -86,6 +86,7 @@ def list_kg_nodes(
     keyword: str | None = None,
     exclude_id: str | None = None,
     include_summary: bool = True,
+    ai_verdict: str | None = None,
     service: KnowledgeCenterService = Depends(get_knowledge_center_service),
 ):
     """图谱节点实例分页列表（轻量查询，不含无关知识段落；兼作关系目标节点远程搜索）。"""
@@ -98,6 +99,7 @@ def list_kg_nodes(
         keyword=keyword,
         exclude_id=exclude_id,
         include_summary=include_summary,
+        ai_verdict=ai_verdict,
     )
 
 
@@ -238,6 +240,7 @@ def update_kg_node(
             status=payload.status,
             resolved_conflict_keys=payload.resolved_conflict_keys,
             adopted_property_sources=payload.adopted_property_sources,
+            ai_adopted_fields=payload.ai_adopted_fields,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

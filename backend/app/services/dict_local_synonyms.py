@@ -30,6 +30,9 @@ _NOISE_RE = re.compile(r"[\s\-_·'\"“”‘’]")
 _SPLIT_RE = re.compile(r"[,，;；、|\n\r]+")
 _VALID_SOURCES = {"manual", "ai"}
 _mutation_seq = 0
+# 同义词页 AI 建议的新词候选没有文档出处：来源记在候选 decision_json 的 origin 里，
+# 删文档清理候选时据此跳过（knowledge_center/assets.py 的 delete_document_cascade）。
+AI_NEW_TERM_ORIGIN = "ai_new_term"
 
 
 def _bump_seq() -> None:
@@ -136,7 +139,20 @@ def load_enabled_rows(db: Any, category: str | None = None) -> list[dict[str, st
         return []
 
 
-def _row_out(row: Any, cat_labels: dict[str, str]) -> dict[str, Any]:
+def _alt_codes(standard_codes: dict[str, dict[str, str]], code: str, term: str) -> list[dict[str, str]]:
+    """同一类别里标准名（归一后）与 ``term`` 相同、编码却不是 ``code`` 的其它编码。"""
+    return [
+        {"code": alt_code, "term": alt_term}
+        for alt_code, alt_term in (standard_codes.get(normalize_synonym(term)) or {}).items()
+        if alt_code != code
+    ]
+
+
+def _row_out(
+    row: Any,
+    cat_labels: dict[str, str],
+    standard_codes: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
     cat = str(row["category"] or "")
     return {
         "id": str(row["id"]),
@@ -144,6 +160,7 @@ def _row_out(row: Any, cat_labels: dict[str, str]) -> dict[str, Any]:
         "category_label": cat_labels.get(cat, cat),
         "target_code": str(row["target_code"] or ""),
         "target_term": str(row["target_term"] or ""),
+        "alt_codes": _alt_codes(standard_codes or {}, str(row["target_code"] or ""), str(row["target_term"] or "")),
         "synonym": str(row["synonym"] or ""),
         "norm_synonym": str(row["norm_synonym"] or ""),
         "source": str(row["source"] or "manual"),
@@ -192,6 +209,10 @@ def list_synonyms(
             f"SELECT * FROM {TABLE} {where} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
             [*params, max(1, min(limit, 500)), max(0, offset)],
         ).fetchall()
+        # 每行带出目标标准词在同一类别里的其它编码：同一概念挂两套编码时同义词会分散，规则按编码匹配会漏
+        standard_codes = {
+            cat: _mirror_standard_codes(db, conn, cat) for cat in {str(r["category"]) for r in rows}
+        }
         stat_rows = conn.execute(
             f"SELECT category, source, enabled, COUNT(*) AS n FROM {TABLE} "
             f"GROUP BY category, source, enabled"
@@ -228,7 +249,7 @@ def list_synonyms(
 
     return {
         "total": total,
-        "items": [_row_out(r, cat_labels) for r in rows],
+        "items": [_row_out(r, cat_labels, standard_codes[str(r["category"])]) for r in rows],
         "stats": {
             "total": total_all,
             "enabled": enabled_all,
@@ -242,6 +263,17 @@ def list_synonyms(
 
 
 _MIRROR_SURFACE_CACHE: dict[tuple, dict[str, tuple[str, str]]] = {}
+_MIRROR_CODE_CACHE: dict[tuple, dict[str, dict[str, str]]] = {}
+
+
+def _mirror_key(db: Any, conn: Any, category: str) -> tuple | None:
+    """镜像索引的缓存键 (库路径, 类别, 镜像行数, 镜像最新更新时间)；镜像表还没建时返回 None。"""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nlp_lexicon_terms'").fetchone():
+        return None
+    count, latest = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM nlp_lexicon_terms"
+    ).fetchone()
+    return (str(db.path), category, int(count or 0), str(latest or ""))
 
 
 def _mirror_surfaces(db: Any, conn: Any, category: str) -> dict[str, tuple[str, str]]:
@@ -250,12 +282,9 @@ def _mirror_surfaces(db: Any, conn: Any, category: str) -> dict[str, tuple[str, 
     新写的同义词如果已经是字典里另一个编码的标准名或别名，不能在本表里把它改指别处：
     匹配时标准名优先，这种行等于白写，表里看到的映射和实际挂码还对不上。
     """
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nlp_lexicon_terms'").fetchone():
+    key = _mirror_key(db, conn, category)
+    if key is None:
         return {}
-    count, latest = conn.execute(
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM nlp_lexicon_terms"
-    ).fetchone()
-    key = (str(db.path), category, int(count or 0), str(latest or ""))
     cached = _MIRROR_SURFACE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -274,6 +303,30 @@ def _mirror_surfaces(db: Any, conn: Any, category: str) -> dict[str, tuple[str, 
     _MIRROR_SURFACE_CACHE.clear()  # 只留最新的一份
     _MIRROR_SURFACE_CACHE[key] = surfaces
     return surfaces
+
+
+def _mirror_standard_codes(db: Any, conn: Any, category: str) -> dict[str, dict[str, str]]:
+    """镜像字典某一类别的标准名（归一后）→ {编码: 标准名}，缓存口径同 _mirror_surfaces。
+
+    一个标准名下有多个编码，就是同一概念在字典里挂了两套编码（如 钾 3245 / 血钾 S100733）。
+    """
+    key = _mirror_key(db, conn, category)
+    if key is None:
+        return {}
+    cached = _MIRROR_CODE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    codes: dict[str, dict[str, str]] = {}
+    for code, term in conn.execute(
+        "SELECT code, term FROM nlp_lexicon_terms WHERE category = ? AND code != '' AND TRIM(term) != ''",
+        (category,),
+    ):
+        norm = normalize_synonym(term)
+        if norm:
+            codes.setdefault(norm, {}).setdefault(str(code), str(term).strip())
+    _MIRROR_CODE_CACHE.clear()  # 只留最新的一份
+    _MIRROR_CODE_CACHE[key] = codes
+    return codes
 
 
 def add_synonyms(
@@ -313,6 +366,7 @@ def add_synonyms(
 
     with db.connect() as conn:
         mirror = _mirror_surfaces(db, conn, cat)
+        alt_codes = _alt_codes(_mirror_standard_codes(db, conn, cat), tcode, tterm)
         for syn in candidates:
             nsyn = normalize_synonym(syn)
             if not nsyn or nsyn == term_norm:
@@ -358,7 +412,9 @@ def add_synonyms(
         "added": len(added_items),
         "skipped": skipped,
         "conflicts": conflicts,
-        "items": added_items,
+        "items": [{**item, "alt_codes": alt_codes} for item in added_items],
+        # 目标标准词在同一类别里另有编码：同义词会分散到两套编码上，前端据此提示先统一编码
+        "alt_codes": alt_codes,
     }
 
 
@@ -403,8 +459,9 @@ def update_synonym(
             (new_syn, new_norm, new_enabled, now, syn_id),
         )
         updated = conn.execute(f"SELECT * FROM {TABLE} WHERE id = ?", (syn_id,)).fetchone()
+        standard_codes = _mirror_standard_codes(db, conn, str(updated["category"]))
     _bump_seq()
-    return _row_out(updated, cat_labels)
+    return _row_out(updated, cat_labels, standard_codes)
 
 
 def delete_synonym(db: Any, syn_id: str) -> dict[str, str]:
@@ -863,34 +920,38 @@ async def ai_suggest_from_pending(
     }
 
 
-def ensure_local_exam_basis_term(db: Any, code: str, term: str) -> bool:
-    """在确认写入 AI 推荐的新检查所见时，幂等补入本地 exam_basis 标准词条。"""
-    norm_code = str(code or "").strip() or normalize_synonym(term)
+def defer_new_term_candidate(db: Any, *, term: str) -> dict[str, Any]:
+    """AI 建议、镜像里还没有的检查所见新词：不写镜像，改为生成一条字典补充审核的待审候选。
+
+    候选没有文档出处（dict_candidate_sources.doc_id 有外键，不能造假），所以不走
+    dict_candidates.add_candidate，直接写表；来源记在 decision_json 的 origin 里，
+    否则删文档时会被当成无出处的僵尸候选清掉。人审核通过并发布（create_local）后才进镜像。
+
+    返回 ``deferred=True, created=是否新建``（同词重复采纳不重复建候选）；
+    若这个词已经审核发布进了镜像，返回 ``deferred=False`` 和镜像里的真实编码与标准名，
+    由调用方把同义词挂上去。
+    """
+    from app.services import dict_candidates  # 延迟导入：dict_matcher 依赖本模块
+
     clean_term = str(term or "").strip()
-    if not norm_code or not clean_term:
-        return False
+    norm = normalize_synonym(clean_term)
+    if len(norm) < 2:
+        raise ValueError("新词至少需要两个字符")
     now = utc_now()
     with db.connect() as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS nlp_lexicon_terms ("
-            "id TEXT PRIMARY KEY, code TEXT NOT NULL DEFAULT '', "
-            "term TEXT NOT NULL, synonyms_json TEXT NOT NULL DEFAULT '[]', "
-            "category TEXT NOT NULL, icd_category TEXT NOT NULL DEFAULT '', "
-            "is_core INTEGER NOT NULL DEFAULT 0, "
-            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-        )
-        exists = conn.execute(
-            "SELECT id FROM nlp_lexicon_terms WHERE category = 'exam_basis' AND (code = ? OR term = ?)",
-            (norm_code, clean_term),
-        ).fetchone()
-        if exists:
-            return False
-        conn.execute(
-            "INSERT INTO nlp_lexicon_terms(id, code, term, synonyms_json, category, icd_category, is_core, created_at, updated_at) "
-            "VALUES (?, ?, ?, '[]', 'exam_basis', '', 1, ?, ?)",
-            (f"exam_basis_{uuid.uuid4().hex[:12]}", norm_code, clean_term, now, now),
-        )
-        return True
+        dict_candidates.ensure_tables(conn)
+        published = _mirror_standard_codes(db, conn, "exam_basis").get(norm) or {}
+        if published:
+            target_code, target_term = next(iter(published.items()))
+            return {"deferred": False, "target_code": target_code, "target_term": target_term}
+        created = conn.execute(
+            "INSERT INTO dict_candidates(id, raw, normalized, category, kind, scope, options_json, "
+            "review_status, publish_status, decision_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'exam_basis', 'missing', '', '[]', 'pending', 'none', ?, ?, ?) "
+            "ON CONFLICT(category, normalized, kind, scope) DO NOTHING RETURNING id",
+            (uuid.uuid4().hex, clean_term, norm, json.dumps({"origin": AI_NEW_TERM_ORIGIN}), now, now),
+        ).fetchone() is not None
+    return {"deferred": True, "created": created}
 
 
 _AI_SUGGEST_SYSTEM = (

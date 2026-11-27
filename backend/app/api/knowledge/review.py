@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from app.api.knowledge.providers import get_ai_review_service, get_knowledge_center_service
 from app.schemas.knowledge import (
     AiReviewRequest,
+    AiRelationApplyRequest,
     KgAiAdoptRollbackRequest,
     KgReviewBatchRequest,
     KgReviewRestoreRequest,
@@ -115,6 +116,18 @@ async def ai_review_node_relations(
         raise HTTPException(status_code=404, detail="节点不存在或当前状态不支持关系 AI 审核") from exc
     except NodeReviewUnavailable as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/kg/nodes/{node_id}/ai-review-apply-relations")
+def ai_review_apply_relations(
+    node_id: str,
+    payload: AiRelationApplyRequest,
+    service: AiReviewService = Depends(get_ai_review_service),
+):
+    """采纳单节点关系 AI 审核的建议：记 AI 血缘；建议删除的改为驳回，可撤销。"""
+    if not payload.items:
+        raise HTTPException(status_code=422, detail="items 不能为空")
+    return service.apply_relation_review(node_id, [item.model_dump() for item in payload.items])
 
 
 @router.post("/kg/standardize-nodes")

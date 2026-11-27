@@ -579,7 +579,7 @@ class GraphSchemaMixin:
                 return self._refresh_graph_attachment(doc_id, own, keep_ids)
         attached = self._graph_attached_ids(conn, doc_id)
         rows = conn.execute(
-            "SELECT id, status FROM kg_nodes WHERE doc_id = ? AND status IN ('active', 'pending')",
+            "SELECT id, status, quality_flags FROM kg_nodes WHERE doc_id = ? AND status IN ('active', 'pending')",
             (doc_id,),
         ).fetchall()
         changed = 0
@@ -588,9 +588,12 @@ class GraphSchemaMixin:
         for row in rows:
             if row["id"] in attached:
                 if row["status"] != "active":
+                    # 重新挂上后去掉「未挂接」标记；其余告警保留，留给对应的问题处理入口
+                    flags = self.db.json_loads(row["quality_flags"], [])
+                    cleaned = [flag for flag in flags if flag != "unattached"] if isinstance(flags, list) else None
                     conn.execute(
-                        "UPDATE kg_nodes SET status = 'active', updated_at = ? WHERE id = ?",
-                        (now, row["id"]),
+                        "UPDATE kg_nodes SET status = 'active', quality_flags = ?, updated_at = ? WHERE id = ?",
+                        (self.db.json_dumps(cleaned) if cleaned is not None else row["quality_flags"], now, row["id"]),
                     )
                     changed += 1
             elif row["status"] == "active" and row["id"] not in (keep_ids or set()):

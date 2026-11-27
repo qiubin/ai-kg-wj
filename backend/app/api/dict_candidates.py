@@ -94,8 +94,13 @@ def list_sources(candidate_id: str, db: Database = Depends(get_db)):
         )]}
 
 
+ReviewAction = Literal[
+    "bind", "alias_local", "alias_business", "create_local", "create_business", "maintenance", "resolve_business", "reject",
+]
+
+
 class ReviewIn(BaseModel):
-    action: Literal["bind", "alias_local", "alias_business", "create_local", "create_business", "maintenance", "resolve_business", "reject"]
+    action: ReviewAction
     reviewer: str = Field(min_length=1, max_length=80, pattern=r"\S")
     target_id: str = Field(default="", max_length=200)
     target_code: str = Field(default="", max_length=200)
@@ -104,6 +109,30 @@ class ReviewIn(BaseModel):
     class_id: str = Field(default="", max_length=200)
     term_code_rule: str = Field(default="", max_length=100)
     note: str = Field(default="", max_length=500)
+
+
+class ReviewBatchIn(BaseModel):
+    ids: list[str]
+    action: ReviewAction
+    reviewer: str = Field(min_length=1, max_length=80, pattern=r"\S")
+    target_id: str = Field(default="", max_length=200)
+    target_code: str = Field(default="", max_length=200)
+    note: str = Field(default="", max_length=500)
+    # create_local 专用：逐条正式编码 {候选 id: 编码}；检查所见的编码是人工给的 canonical 码
+    codes: dict[str, str] = Field(default_factory=dict)
+
+
+class PublishBatchIn(BaseModel):
+    ids: list[str]
+
+
+REVIEW_BATCH_LIMIT = 200
+PUBLISH_BATCH_LIMIT = 50
+
+
+def _import_source(db: Database):
+    """单条、批量发布共用：按业务字典码刷新本地镜像。"""
+    return lambda code: import_from_oracle(dict_code=code, limit=0, db=db)
 
 
 @router.post("/{candidate_id}/review")
@@ -120,10 +149,31 @@ def review_candidate(candidate_id: str, payload: ReviewIn, db: Database = Depend
 @router.post("/{candidate_id}/publish")
 def publish_candidate(candidate_id: str, db: Database = Depends(get_db)):
     try:
-        return dict_candidate_publication.publish(
-            db, candidate_id, import_source=lambda code: import_from_oracle(dict_code=code, limit=0, db=db),
-        )
+        return dict_candidate_publication.publish(db, candidate_id, import_source=_import_source(db))
     except KeyError as exc:
         raise HTTPException(404, "找不到候选") from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/review-batch")
+def review_batch(payload: ReviewBatchIn, db: Database = Depends(get_db)):
+    """批量审核：选中的候选用同一个审核结论，逐条沿用单条审核的校验，单条失败不影响其它条。"""
+    if not payload.ids:
+        raise HTTPException(422, "请先选择要审核的候选")
+    if len(payload.ids) > REVIEW_BATCH_LIMIT:
+        raise HTTPException(422, f"一次最多审核 {REVIEW_BATCH_LIMIT} 条候选，请减少选择")
+    decision = {key: value.strip() for key, value in payload.model_dump(
+        exclude={"ids", "reviewer", "codes"}).items()}
+    codes = {key: value.strip() for key, value in payload.codes.items()}
+    return dict_candidate_publication.review_batch(db, payload.ids, decision, payload.reviewer.strip(), codes)
+
+
+@router.post("/publish-batch")
+def publish_batch(payload: PublishBatchIn, db: Database = Depends(get_db)):
+    """批量发布：只发布已审核通过且尚未发布的候选，其余逐条标失败并写明原因。"""
+    if not payload.ids:
+        raise HTTPException(422, "请先选择要发布的候选")
+    if len(payload.ids) > PUBLISH_BATCH_LIMIT:
+        raise HTTPException(422, f"一次最多发布 {PUBLISH_BATCH_LIMIT} 条候选，请减少选择")
+    return dict_candidate_publication.publish_batch(db, ids=payload.ids, import_source=_import_source(db))

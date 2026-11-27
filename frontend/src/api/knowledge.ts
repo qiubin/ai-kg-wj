@@ -209,6 +209,7 @@ export interface KgNodesCounts {
   unsynced: number;
   relationships: number;
   rejected?: number;
+  ai_uncertain?: number;
 }
 
 export interface KgLabelCount {
@@ -333,6 +334,7 @@ export async function listKgNodesPage(
     keyword?: string;
     exclude_id?: string;
     include_summary?: boolean;
+    ai_verdict?: string;
   } = {},
   signal?: AbortSignal,
 ): Promise<KgNodesPage> {
@@ -450,6 +452,8 @@ export async function updateKgNode(
     status?: string;
     resolved_conflict_keys?: string[];
     adopted_property_sources?: Record<string, string>;
+    /** 采纳单节点 AI 核对的属性建议时带上建议的字段键，后端据此记 AI 血缘 */
+    ai_adopted_fields?: string[];
   },
 ) {
   const { data } = await api.put('/knowledge/kg/nodes/' + nodeId, payload);
@@ -1094,6 +1098,7 @@ export async function aiReviewPending(
   rounds?: number;
   remaining_nodes?: number;
   remaining_relationships?: number;
+  failed_batches?: number;
 }> {
   const { data } = await api.post('/knowledge/ai-review', {
     doc_id: docId,
@@ -1181,6 +1186,32 @@ export async function kgReviewRestore(payload: {
   rel_ids?: string[];
 }): Promise<{ nodes: number; relationships: number; activated_nodes: number; unattached: string[] }> {
   const { data } = await api.post('/knowledge/kg/review-restore', payload);
+  return data;
+}
+
+export interface AiRelationApplyItem {
+  rel_id: string;
+  action: 'keep' | 'update' | 'delete' | 'uncertain';
+  properties?: Record<string, unknown>;
+  reason?: string;
+  end_node_name?: string;
+}
+
+// 采纳单节点关系 AI 审核的建议：记 AI 血缘；建议删除的改为驳回（可撤销），不物理删除。
+export async function kgAiReviewApplyRelations(payload: {
+  node_id: string;
+  items: AiRelationApplyItem[];
+}): Promise<{
+  confirmed: number;
+  rejected: number;
+  failed: { rel_id: string; name: string; error: string }[];
+  applied: { rel_id: string; action: string }[];
+  detached_nodes: string[];
+}> {
+  const { data } = await api.post(
+    `/knowledge/kg/nodes/${encodeURIComponent(payload.node_id)}/ai-review-apply-relations`,
+    { items: payload.items },
+  );
   return data;
 }
 

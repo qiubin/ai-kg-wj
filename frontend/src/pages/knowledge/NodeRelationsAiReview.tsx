@@ -3,9 +3,8 @@ import { Alert, Button, Checkbox, Empty, Popconfirm, Segmented, Select, Space, S
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   aiReviewNodeRelations,
-  deleteKgRelationship,
+  kgAiReviewApplyRelations,
   standardizeKgNodes,
-  updateKgRelationship,
   type NodeRelationsReviewReport,
   type RelationReviewItem,
 } from '../../api/knowledge';
@@ -227,35 +226,30 @@ export function NodeRelationsAiReview({
     const stdNodeIdsToRun = new Set<string>();
 
     try {
+      // 一次提交：后端记 AI 血缘；建议删除的改为驳回（可撤销），不物理删除
+      const outcome = await kgAiReviewApplyRelations({
+        node_id: nodeId,
+        items: selectedItems.map((it) => ({
+          rel_id: it.rel_id,
+          action: it.action,
+          reason: it.reason,
+          end_node_name: it.end_node_name,
+          ...(it.action === 'update'
+            ? { properties: { ...it.current_properties, ...it.suggested_properties } }
+            : {}),
+        })),
+      });
+      okKeep = outcome.applied.filter((a) => a.action === 'keep').length;
+      okUpdate = outcome.applied.filter((a) => a.action === 'update').length;
+      okDelete = outcome.rejected;
+      const detachedCount = outcome.detached_nodes?.length || 0;
+      for (const f of outcome.failed) failed.push(`${f.name || f.rel_id}：${f.error}`);
+      const failedIds = new Set(outcome.failed.map((f) => f.rel_id));
       for (const it of selectedItems) {
-        try {
-          if (it.action === 'delete') {
-            await deleteKgRelationship(it.rel_id);
-            okDelete += 1;
-          } else if (it.action === 'update') {
-            const mergedProps = { ...it.current_properties, ...it.suggested_properties };
-            await updateKgRelationship(it.rel_id, {
-              properties: mergedProps,
-              status: 'active',
-              clear_review_flags: true,
-            });
-            okUpdate += 1;
-            if (it.endpoint_standardization && !standardizedNodeIds.has(it.endpoint_standardization.node_id)) {
-              stdNodeIdsToRun.add(it.endpoint_standardization.node_id);
-            }
-          } else if (it.action === 'keep') {
-            await updateKgRelationship(it.rel_id, {
-              status: 'active',
-              clear_review_flags: true,
-            });
-            okKeep += 1;
-            if (it.endpoint_standardization && !standardizedNodeIds.has(it.endpoint_standardization.node_id)) {
-              stdNodeIdsToRun.add(it.endpoint_standardization.node_id);
-            }
-          }
-          newlyApplied.push(it.rel_id);
-        } catch (err) {
-          failed.push(`${it.end_node_name || it.rel_id}：${errorText(err)}`);
+        if (failedIds.has(it.rel_id)) continue;
+        newlyApplied.push(it.rel_id);
+        if (it.action !== 'delete' && it.endpoint_standardization && !standardizedNodeIds.has(it.endpoint_standardization.node_id)) {
+          stdNodeIdsToRun.add(it.endpoint_standardization.node_id);
         }
       }
       if (stdNodeIdsToRun.size > 0) {
@@ -279,8 +273,9 @@ export function NodeRelationsAiReview({
       const parts = [
         okKeep ? `确认 ${okKeep} 条` : '',
         okUpdate ? `修订 ${okUpdate} 条` : '',
-        okDelete ? `删除 ${okDelete} 条` : '',
+        okDelete ? `驳回 ${okDelete} 条（可撤销）` : '',
         okStd ? `词典归并 ${okStd} 个端点` : '',
+        detachedCount ? `${detachedCount} 个端点节点退回待审` : '',
       ].filter(Boolean);
       if (parts.length > 0) {
         message.success(`已应用关系审核结果：${parts.join('，')}`);

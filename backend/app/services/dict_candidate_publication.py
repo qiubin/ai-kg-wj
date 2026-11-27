@@ -1,6 +1,7 @@
 """Publish reviewed dictionary changes through CDSS, then reconcile the local mirror."""
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -359,3 +360,67 @@ def _publish_local_alias(db, category, raw, decision):
                                               target_term=decision["target_term"], synonyms=[raw])
     if outcome["conflicts"]:
         raise ValueError("本地同义词已有其他归属")
+
+
+logger = logging.getLogger("zoe-cdss")
+
+
+def _batch_failure(candidate_id, exc):
+    """把单条的异常转成页面能看懂的失败原因；意外异常记日志，不静默成成功。"""
+    if isinstance(exc, KeyError):
+        return {"id": candidate_id, "ok": False, "error": "找不到候选"}
+    if isinstance(exc, ValueError):
+        return {"id": candidate_id, "ok": False, "error": str(exc) or "审核未通过"}
+    logger.exception("批量处理字典候选 %s 失败", candidate_id)
+    return {"id": candidate_id, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _batch_summary(results):
+    ok = sum(1 for result in results if result["ok"])
+    return {"results": results, "ok": ok, "failed": len(results) - ok}
+
+
+def review_batch(db, ids, decision, reviewer, codes=None):
+    """批量审核：逐条调用 review，保留单条的全部校验；一条失败不影响其它条。"""
+    results = []
+    for candidate_id in dict.fromkeys(ids):
+        item_decision = dict(decision)
+        # 检查所见新增本地词条必须逐条给正式编码（review 会校验）
+        if item_decision["action"] == "create_local" and (codes or {}).get(candidate_id):
+            item_decision["new_code"] = codes[candidate_id]
+        try:
+            review(db, candidate_id, item_decision, reviewer)
+            results.append({"id": candidate_id, "ok": True})
+        except Exception as exc:
+            results.append(_batch_failure(candidate_id, exc))
+    return _batch_summary(results)
+
+
+PUBLISH_BATCH_SKIP = {"published": "已发布，无需重复发布", "publishing": "已有发布正在进行"}
+
+
+def publish_batch(db, ids, *, import_source):
+    """批量发布：只处理已审核通过、尚未发布的候选（none / queued / failed），逐条调用 publish。"""
+    results = []
+    for candidate_id in dict.fromkeys(ids):
+        try:
+            with db.connect() as conn:
+                dict_candidates.ensure_tables(conn)
+                row = conn.execute("SELECT review_status,publish_status FROM dict_candidates WHERE id=?",
+                                   (candidate_id,)).fetchone()
+            if not row:
+                results.append({"id": candidate_id, "ok": False, "error": "找不到候选"})
+                continue
+            if row["review_status"] != "approved":
+                results.append({"id": candidate_id, "ok": False, "error": "尚未审核通过，请先审核"})
+                continue
+            if row["publish_status"] not in {"none", "queued", "failed"}:
+                results.append({"id": candidate_id, "ok": False, "error": PUBLISH_BATCH_SKIP[row["publish_status"]]})
+                continue
+            # publish 内部把异常记在候选的 error 字段上，这里读出来作为失败原因
+            candidate = publish(db, candidate_id, import_source=import_source)
+            results.append({"id": candidate_id, "ok": True} if candidate["publish_status"] == "published"
+                           else {"id": candidate_id, "ok": False, "error": candidate["error"] or "发布未成功"})
+        except Exception as exc:
+            results.append(_batch_failure(candidate_id, exc))
+    return _batch_summary(results)

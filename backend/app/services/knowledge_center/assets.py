@@ -903,17 +903,21 @@ class AssetsMixin:
                         deleted_rule_ids,
                     )
             # 字典候选：出处随文档一起删；删完没有任何出处、也没审过或发布过的候选一并清掉，
-            # 不给审核队列留无法核对的僵尸行。
+            # 不给审核队列留无法核对的僵尸行。同义词页 AI 建议的新词候选本来就没有文档出处，
+            # 靠 decision_json 里的来源标记认出来并跳过，否则删任何一篇文档都会把它们带走。
             d_candidates = 0
             try:
                 from app.services.dict_candidates import ensure_tables
+                from app.services.dict_local_synonyms import AI_NEW_TERM_ORIGIN
 
                 ensure_tables(conn)
                 conn.execute("DELETE FROM dict_candidate_sources WHERE doc_id = ?", (doc_id,))
                 d_candidates = conn.execute(
                     "DELETE FROM dict_candidates WHERE NOT EXISTS ("
                     "SELECT 1 FROM dict_candidate_sources s WHERE s.candidate_id = dict_candidates.id) "
-                    "AND review_status = 'pending' AND publish_status = 'none'"
+                    "AND review_status = 'pending' AND publish_status = 'none' "
+                    "AND json_extract(decision_json, '$.origin') IS NOT ?",
+                    (AI_NEW_TERM_ORIGIN,),
                 ).rowcount or 0
             except Exception:
                 logger.exception("dict candidate cleanup skipped for document %s", doc_id)
@@ -1122,6 +1126,7 @@ class AssetsMixin:
         status: str | None = None,
         resolved_conflict_keys: list[str] | None = None,
         adopted_property_sources: dict[str, str] | None = None,
+        ai_adopted_fields: list[str] | None = None,
     ) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM kg_nodes WHERE id = ?", (node_id,)).fetchone()
@@ -1140,6 +1145,10 @@ class AssetsMixin:
             new_reviewed_by = row["reviewed_by"]
             if new_status == "active" and row["status"] == "pending" and not (new_reviewed_by or "").strip():
                 new_reviewed_by = "human"
+            # 采纳单节点 AI 核对的属性建议后保存：血缘记 'ai'（可用「回滚 AI 批量采纳」整批撤回）
+            adopted_fields = [str(k).strip()[:60] for k in (ai_adopted_fields or []) if str(k or "").strip()][:20]
+            if adopted_fields and new_status == "active":
+                new_reviewed_by = "ai"
 
             curr_props = self.db.json_loads(row["properties_json"], {}) or {}
             if properties is not None:
@@ -1255,6 +1264,11 @@ class AssetsMixin:
                     (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status,
                      effective_reviewer, quality_score, self.db.json_dumps(quality_flags),
                      self.db.json_dumps(score_detail), dict_term, dict_code, now, node_id),
+                )
+            if adopted_fields and "ai_verdict" in node_cols:
+                conn.execute(
+                    "UPDATE kg_nodes SET ai_verdict = 'approve', ai_reason = ?, ai_reviewed_at = ? WHERE id = ?",
+                    (f"采纳单节点 AI 核对的属性建议：{', '.join(adopted_fields)}"[:500], now, node_id),
                 )
             if new_name != old_name:
                 conn.execute(

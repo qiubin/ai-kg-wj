@@ -413,27 +413,35 @@ def batch_create_local_synonyms(
     db: Database = Depends(get_db),
 ) -> dict[str, Any]:
     total_added = 0
-    new_terms_created = 0
     all_skipped: list[str] = []
     all_conflicts: list[dict[str, str]] = []
+    # AI 建议的新词 → 本次没加的同义词（没带同义词的新词也给一个空位，页面才知道它转成了候选）。
+    # 新词不直接进镜像，先在字典补充审核里生成候选，人审核通过并发布后再来补同义词
+    deferred: dict[str, list[str]] = {}
+    errors: list[dict[str, str]] = []
     for item in payload.items:
-        created_term = False
+        target_code, target_term = item.target_code, item.target_term
         if item.is_new_term and item.category == EXAM_BASIS_CATEGORY:
-            created_term = dict_local_synonyms.ensure_local_exam_basis_term(
-                db, item.target_code, item.target_term
-            )
-            if created_term:
-                new_terms_created += 1
-            if dict_local_synonyms.normalize_synonym(item.synonym) == dict_local_synonyms.normalize_synonym(
-                item.target_term
-            ):
+            try:
+                new_term = dict_local_synonyms.defer_new_term_candidate(db, term=item.target_term)
+            except ValueError as exc:
+                errors.append({"synonym": item.synonym, "reason": str(exc)})
                 continue
+            if new_term["deferred"]:
+                skipped_synonyms = deferred.setdefault(item.target_term, [])
+                if dict_local_synonyms.normalize_synonym(item.synonym) != dict_local_synonyms.normalize_synonym(
+                    item.target_term
+                ):
+                    skipped_synonyms.append(item.synonym)
+                continue
+            # 这个词已经审核发布进了镜像：同义词挂到镜像里的真实编码上
+            target_code, target_term = new_term["target_code"], new_term["target_term"]
         try:
             res = dict_local_synonyms.add_synonyms(
                 db,
                 category=item.category,
-                target_code=item.target_code,
-                target_term=item.target_term,
+                target_code=target_code,
+                target_term=target_term,
                 synonyms=[item.synonym],
                 source=item.source,
                 enabled=True,
@@ -441,16 +449,16 @@ def batch_create_local_synonyms(
             total_added += res["added"]
             all_skipped.extend(res["skipped"])
             all_conflicts.extend(res["conflicts"])
-        except ValueError:
-            if not created_term:
-                all_skipped.append(item.synonym)
-    if total_added > 0 or new_terms_created > 0:
+        except ValueError as exc:
+            errors.append({"synonym": item.synonym, "reason": str(exc)})
+    if total_added > 0:
         _invalidate_all_matchers(db)
     return {
         "added": total_added,
-        "new_terms": new_terms_created,
         "skipped": all_skipped,
         "conflicts": all_conflicts,
+        "deferred_synonyms": [{"term": term, "synonyms": syns} for term, syns in deferred.items()],
+        "errors": errors,
     }
 
 

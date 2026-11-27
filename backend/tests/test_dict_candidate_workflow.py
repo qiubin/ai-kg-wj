@@ -348,3 +348,93 @@ def test_publish_rematch_recodes_active_nodes_and_releases_basis_gate(tmp_path):
     assert node["quality_flags"] == "[]" and node["reviewed_by"] == "human"
     assert (rel["status"], rel["quality_flags"]) == ("active", "[]")
     assert (coded["status"], coded["dict_term_code"]) == ("active", "另一个所见")
+
+
+def _seed_candidates(db, *rows):
+    """rows: (category, raw, kind)；返回 {raw: id}。"""
+    seed_document(db)
+    with db.connect() as conn:
+        dict_candidates.ensure_tables(conn)
+        return {raw: dict_candidates.add_candidate(conn, category, kind, raw, dict(doc_id="doc", quote=raw))
+                for category, raw, kind in rows}
+
+
+def _candidate_row(db, candidate_id):
+    with db.connect() as conn:
+        return dict(conn.execute("SELECT review_status,publish_status,decision_json FROM dict_candidates WHERE id=?",
+                                 (candidate_id,)).fetchone())
+
+
+def test_review_batch_reports_each_candidate_and_keeps_single_validations(tmp_path):
+    """批量审核逐条沿用单条校验：合法的那条通过，非法的那条带着原因失败，互不影响。"""
+    db = Database(tmp_path / "test.db")
+    seed_terms(db, "exam_basis", ("ST", "ST段抬高", "ST段抬高", {}))
+    ids = _seed_candidates(db, ("exam_basis", "新出现象", "missing"), ("disease", "脑出血", "missing"),
+                           ("exam_basis", "缺编码", "missing"))
+    client = make_client(db)
+
+    response = client.post("/dict/candidates/review-batch", json={
+        "ids": [ids["新出现象"], ids["脑出血"], "不存在"], "action": "create_local",
+        "reviewer": "reviewer", "codes": {ids["新出现象"]: "NEW1"},
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["ok"], body["failed"]) == (1, 2)
+    assert body["results"][0] == {"id": ids["新出现象"], "ok": True}
+    assert body["results"][1]["ok"] is False and body["results"][1]["error"] == "此类词条由业务字典维护"
+    assert body["results"][2]["error"] == "找不到候选"
+    approved = _candidate_row(db, ids["新出现象"])
+    assert (approved["review_status"], approved["publish_status"]) == ("approved", "queued")
+    assert json.loads(approved["decision_json"])["new_code"] == "NEW1"
+    assert _candidate_row(db, ids["脑出血"])["review_status"] == "pending"
+    # 批量和单条一样拦住不合规的请求
+    assert client.post("/dict/candidates/review-batch", json={"ids": [], "action": "reject", "reviewer": "r"}).status_code == 422
+    assert client.post("/dict/candidates/review-batch", json={
+        "ids": [ids["缺编码"]], "action": "create_local", "reviewer": "r",
+    }).json()["results"][0]["error"] == "请填写正式编码"
+
+
+def test_publish_batch_only_publishes_approved_candidates(tmp_path):
+    """批量发布只动已审核通过的；没审过、已驳回的标失败并写原因，状态不变。"""
+    db = Database(tmp_path / "test.db")
+    seed_terms(db, "exam_basis", ("ST", "ST段抬高", "ST段抬高", {}))
+    ids = _seed_candidates(db, ("exam_basis", "新出现象", "missing"), ("exam_basis", "没审的", "missing"),
+                           ("exam_basis", "被驳回", "missing"))
+    client = make_client(db)
+    reviewed = {**ids, "不存在": "不存在"}
+    assert client.post("/dict/candidates/review-batch", json={
+        "ids": [ids["新出现象"], ids["被驳回"]], "action": "create_local", "reviewer": "reviewer",
+        "codes": {ids["新出现象"]: "NEW1"},
+    }).json()["failed"] == 1
+    assert client.post(f"/dict/candidates/{ids['被驳回']}/review",
+                       json={"action": "reject", "reviewer": "reviewer"}).status_code == 200
+
+    response = client.post("/dict/candidates/publish-batch",
+                           json={"ids": [ids["新出现象"], ids["没审的"], ids["被驳回"], "不存在"]})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["ok"], body["failed"]) == (1, 3)
+    assert body["results"][0]["ok"] is True
+    assert body["results"][1]["error"] == "尚未审核通过，请先审核"
+    assert body["results"][2]["error"] == "尚未审核通过，请先审核"
+    assert body["results"][3]["error"] == "找不到候选"
+    assert _candidate_row(db, ids["新出现象"])["publish_status"] == "published"
+    assert _candidate_row(db, ids["没审的"])["review_status"] == "pending"
+    assert _candidate_row(db, ids["被驳回"])["publish_status"] == "none"
+    # 已发布的再发一次标失败，不重复发布
+    again = client.post("/dict/candidates/publish-batch", json={"ids": [ids["新出现象"]]}).json()
+    assert (again["ok"], again["failed"]) == (0, 1)
+    assert again["results"][0]["error"] == "已发布，无需重复发布"
+
+
+def test_batch_endpoints_reject_empty_and_oversized_batches(tmp_path):
+    db = Database(tmp_path / "test.db")
+    client = make_client(db)
+    review = {"action": "maintenance", "reviewer": "r"}
+    assert client.post("/dict/candidates/review-batch", json={**review, "ids": []}).status_code == 422
+    assert client.post("/dict/candidates/review-batch", json={**review, "ids": [f"id{i}" for i in range(201)]}).status_code == 422
+    assert client.post("/dict/candidates/publish-batch", json={"ids": []}).status_code == 422
+    assert client.post("/dict/candidates/publish-batch", json={"ids": [f"id{i}" for i in range(51)]}).status_code == 422
+    assert client.post("/dict/candidates/review-batch", json={**review, "ids": ["不存在"]}).status_code == 200

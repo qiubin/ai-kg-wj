@@ -280,6 +280,7 @@ class GraphQueryMixin:
         keyword: str | None = None,
         exclude_id: str | None = None,
         include_summary: bool = True,
+        ai_verdict: str | None = None,
     ) -> dict[str, Any]:
         """图谱节点实例主表后端分页查询（兼作新建关系的目标节点远程检索）。"""
         safe_page = max(1, int(page or 1))
@@ -321,6 +322,7 @@ class GraphQueryMixin:
                 "unsynced": 0,
                 "rejected": 0,
                 "relationships": total_rels,
+                "ai_uncertain": 0,
             }
             if include_summary:
                 counts["rejected"] = int(
@@ -338,6 +340,8 @@ class GraphQueryMixin:
                 if n_status != "rejected" and include_summary:
                     if n_status == "pending":
                         counts["pending"] += 1
+                        if str(raw.get("ai_verdict") or "") == "uncertain":
+                            counts["ai_uncertain"] += 1
                     else:
                         counts["active"] += 1
                     if is_synced:
@@ -353,6 +357,8 @@ class GraphQueryMixin:
                 if excl_norm and nid == excl_norm:
                     continue
                 if status_norm == "pending" and n_status != "pending":
+                    continue
+                if ai_verdict and str(raw.get("ai_verdict") or "").lower() != ai_verdict.strip().lower():
                     continue
                 if status_norm == "synced" and not is_synced:
                     continue

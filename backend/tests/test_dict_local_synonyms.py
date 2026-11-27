@@ -320,17 +320,21 @@ class DictLocalSynonymsTest(unittest.TestCase):
                 },
             )
             self.assertEqual(batch.status_code, 200, batch.text)
-            self.assertEqual(batch.json()["added"], 2)
-            self.assertEqual(batch.json()["new_terms"], 2)
-            # 新收录的检查所见及其同义词立即可被 ExamBasisDict 命中
-            self.assertEqual(ExamBasisDict.lookup(self.db, "LBBB"), ("左束支传导阻滞", "左束支传导阻滞"))
+            body = batch.json()
+            # 新词不再直接进镜像：只写已有标准词的同义词，新词转成字典补充审核的候选并列出跳过的同义词
+            self.assertEqual(body["added"], 1)
+            self.assertEqual(body["errors"], [])
             self.assertEqual(
-                ExamBasisDict.lookup(self.db, "室壁节段性运动异常"),
-                ("室壁节段性运动异常", "室壁节段性运动异常"),
+                body["deferred_synonyms"],
+                [
+                    {"term": "左束支传导阻滞", "synonyms": ["LBBB"]},
+                    {"term": "室壁节段性运动异常", "synonyms": []},
+                ],
             )
+            self.assertIsNone(ExamBasisDict.lookup(self.db, "LBBB"))
 
             listed = client.get("/api/dict/synonyms", params={"category": "exam_basis"}).json()
-            self.assertEqual(listed["total"], 2)
+            self.assertEqual(listed["total"], 1)
             syn_id = listed["items"][0]["id"]
 
             upd = client.put(f"/api/dict/synonyms/{syn_id}", json={"enabled": False})
@@ -339,7 +343,7 @@ class DictLocalSynonymsTest(unittest.TestCase):
 
             dele = client.delete(f"/api/dict/synonyms/{syn_id}")
             self.assertEqual(dele.status_code, 200)
-            self.assertEqual(client.get("/api/dict/synonyms", params={"category": "exam_basis"}).json()["total"], 1)
+            self.assertEqual(client.get("/api/dict/synonyms", params={"category": "exam_basis"}).json()["total"], 0)
 
             # 回归：/synonyms/ai-suggest 必须先于 /synonyms/{syn_id} 注册，绝不能返回 405；
             # 并覆盖 category（向后兼容）、disease、pending 三种模式
@@ -379,6 +383,116 @@ class DictLocalSynonymsTest(unittest.TestCase):
                 self.assertEqual(ai_pen.status_code, 200, ai_pen.text)
                 self.assertEqual(ai_pen.json()["mode"], "pending")
                 mock_pending.assert_awaited_once()
+
+    def test_new_term_adoption_creates_candidate_instead_of_mirror_term(self):
+        """采纳 AI 建议的新词：镜像不新增标准词，改为一条无出处的待审候选；想一起加的同义词跳过。"""
+        app = FastAPI()
+        app.include_router(dict_router, prefix="/api")
+        app.dependency_overrides[get_db] = lambda: self.db
+        items = [
+            {
+                "category": "exam_basis",
+                "target_code": "冠状动脉狭窄",
+                "target_term": "冠状动脉狭窄",
+                "synonym": "冠脉狭窄",
+                "source": "ai",
+                "is_new_term": True,
+            },
+            {
+                "category": "exam_basis",
+                "target_code": "冠状动脉狭窄",
+                "target_term": "冠状动脉狭窄",
+                "synonym": "冠状动脉狭窄",
+                "source": "ai",
+                "is_new_term": True,
+            },
+        ]
+        with TestClient(app) as client:
+            body = client.post("/api/dict/synonyms/batch", json={"items": items}).json()
+            self.assertEqual(body["added"], 0)
+            self.assertEqual(body["errors"], [])
+            self.assertEqual(
+                body["deferred_synonyms"], [{"term": "冠状动脉狭窄", "synonyms": ["冠脉狭窄"]}]
+            )
+            with self.db.connect() as conn:
+                candidates = conn.execute(
+                    "SELECT raw, category, kind, options_json, review_status, publish_status, decision_json "
+                    "FROM dict_candidates"
+                ).fetchall()
+                mirror_terms = [
+                    r[0] for r in conn.execute("SELECT term FROM nlp_lexicon_terms WHERE category = 'exam_basis'")
+                ]
+                source_count = conn.execute("SELECT COUNT(*) FROM dict_candidate_sources").fetchone()[0]
+            self.assertEqual(
+                [tuple(r) for r in candidates],
+                [("冠状动脉狭窄", "exam_basis", "missing", "[]", "pending", "none", '{"origin": "ai_new_term"}')],
+            )
+            self.assertEqual(mirror_terms, ["ST段压低"])
+            self.assertEqual(source_count, 0)
+            self.assertEqual(dict_local_synonyms.load_enabled_rows(self.db, "exam_basis"), [])
+            self.assertIsNone(ExamBasisDict.lookup(self.db, "冠脉狭窄"))
+
+            # 重复采纳不重复建候选；候选还没发布，同义词仍然不写
+            again = client.post("/api/dict/synonyms/batch", json={"items": items}).json()
+            self.assertEqual((again["added"], again["deferred_synonyms"]), (body["added"], body["deferred_synonyms"]))
+            with self.db.connect() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM dict_candidates").fetchone()[0], 1)
+
+            # 审核发布之后新词在镜像里有了真实编码：再采纳时同义词挂到真实编码上
+            with self.db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO nlp_lexicon_terms(id, code, term, synonyms_json, category, icd_category, "
+                    "is_core, created_at, updated_at) VALUES ('t9', 'EXAM001', '冠状动脉狭窄', '[]', "
+                    "'exam_basis', '', 1, '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z')"
+                )
+            published = client.post("/api/dict/synonyms/batch", json={"items": items}).json()
+            self.assertEqual(published["added"], 1)
+            self.assertEqual(published["deferred_synonyms"], [])
+            row = dict_local_synonyms.list_synonyms(self.db, category="exam_basis")["items"][0]
+            self.assertEqual(
+                (row["target_code"], row["target_term"], row["synonym"]),
+                ("EXAM001", "冠状动脉狭窄", "冠脉狭窄"),
+            )
+
+    def test_add_and_list_report_alternate_codes_of_same_concept(self):
+        """同一概念挂两套编码：新增的返回和列表每一行都带出目标标准词的其它编码。"""
+        # 同名多码：三碘甲状腺原氨酸 8179 / S100177；名字不同的两套编码（钾 / 血钾）不在比对范围内
+        _seed_mirror_terms(
+            self.db,
+            [
+                ("t4", "3245", "钾", "lab_subitem"),
+                ("t5", "S100733", "血钾", "lab_subitem"),
+                ("t6", "8179", "三碘甲状腺原氨酸", "lab_subitem"),
+                ("t7", "S100177", " 三碘甲状腺原氨酸 ", "lab_subitem"),
+            ],
+        )
+        res = dict_local_synonyms.add_synonyms(
+            self.db, category="lab_subitem", target_code="S100177", target_term="三碘甲状腺原氨酸", synonyms="T3"
+        )
+        self.assertEqual(res["added"], 1)
+        self.assertEqual(res["alt_codes"], [{"code": "8179", "term": "三碘甲状腺原氨酸"}])
+        self.assertEqual(res["items"][0]["alt_codes"], res["alt_codes"])
+
+        # 名字唯一的编码不报
+        plain = dict_local_synonyms.add_synonyms(
+            self.db, category="lab_subitem", target_code="S100473", target_term="肌钙蛋白I", synonyms="cTnI"
+        )
+        self.assertEqual(plain["alt_codes"], [])
+        other_name = dict_local_synonyms.add_synonyms(
+            self.db, category="lab_subitem", target_code="S100733", target_term="血钾", synonyms="K+"
+        )
+        self.assertEqual(other_name["alt_codes"], [])
+
+        # 列表每一行都带 alt_codes
+        by_target = {r["target_term"]: r["alt_codes"] for r in dict_local_synonyms.list_synonyms(self.db)["items"]}
+        self.assertEqual(
+            by_target,
+            {
+                "三碘甲状腺原氨酸": [{"code": "8179", "term": "三碘甲状腺原氨酸"}],
+                "肌钙蛋白I": [],
+                "血钾": [],
+            },
+        )
 
 
 if __name__ == "__main__":

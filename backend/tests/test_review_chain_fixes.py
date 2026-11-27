@@ -1,5 +1,7 @@
 """审核链评审缺陷回归：陈旧建议、回滚、status 枚举、confidence=0、空 ids。"""
 
+import asyncio
+import json
 import tempfile
 from pathlib import Path
 
@@ -172,3 +174,151 @@ def test_restored_node_without_attachment_stays_pending(env):
     with db.connect() as conn:
         status = conn.execute("SELECT status FROM kg_nodes WHERE id='n9'").fetchone()[0]
     assert status == "pending"
+
+
+def _seed_pair(env, *, active=False):
+    """n1（疾病）--r1--> n2（检验依据）；r1 原先带一条采纳后会清掉的告警。"""
+    _service, _kcs, db = env
+    now = utc_now()
+    status = "active" if active else "pending"
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, quality_flags, "
+            "created_at, updated_at) VALUES ('n2','d1','LabBasis','肌钙蛋白','S100423','{}',?, '[]', ?, ?)",
+            (status, now, now),
+        )
+        conn.execute("UPDATE kg_nodes SET status='active' WHERE id='n1'")
+        conn.execute(
+            "UPDATE kg_relationships SET end_node_name='肌钙蛋白', status=?, properties_json=?, quality_flags=? "
+            "WHERE id='r1'",
+            (status, json.dumps({"evidence_text": "肌钙蛋白升高提示心肌损伤", "role": "DIAGNOSTIC",
+                                 "direction": "HIGH"}), json.dumps(["basis_evidence_mismatch"])),
+        )
+
+
+def _row(db, table, row_id):
+    with db.connect() as conn:
+        return dict(conn.execute(f"SELECT * FROM {table} WHERE id = ?", (row_id,)).fetchone())
+
+
+def test_adopting_relation_review_records_ai_lineage_and_rolls_back(env):
+    """采纳关系 AI 审核：关系生效、告警清掉、血缘记 ai，可用「回滚 AI 批量采纳」撤回。"""
+    service, _kcs, db = env
+    _seed_pair(env)
+    result = service.apply_relation_review("n1", [{"rel_id": "r1", "action": "keep", "reason": "原文支持"}])
+    assert (result["confirmed"], result["rejected"], result["failed"]) == (1, 0, [])
+    rel = _row(db, "kg_relationships", "r1")
+    assert (rel["status"], rel["reviewed_by"], rel["ai_verdict"]) == ("active", "ai", "approve")
+    assert rel["quality_flags"] == "[]"
+    # 依据边生效后，端点节点挂得上主病种，随之入图
+    assert _row(db, "kg_nodes", "n2")["status"] == "active"
+
+    assert service.rollback_ai_adopted(rel_ids=["r1"])["relationships"] == 1
+    rel = _row(db, "kg_relationships", "r1")
+    assert (rel["status"], rel["reviewed_by"]) == ("pending", None)
+
+
+def test_relation_review_delete_is_soft_and_keeps_endpoint(env):
+    """AI 建议删除的关系改为驳回而不是物理删除；失去挂靠的端点退回待审，不连带删除。"""
+    service, _kcs, db = env
+    _seed_pair(env, active=True)
+    result = service.apply_relation_review(
+        "n1", [{"rel_id": "r1", "action": "delete", "reason": "原文是鉴别诊断", "end_node_name": "肌钙蛋白"}],
+    )
+    assert result["rejected"] == 1
+    assert result["detached_nodes"] == ["n2"]
+    rel = _row(db, "kg_relationships", "r1")
+    assert (rel["status"], rel["reviewed_by"], rel["ai_verdict"]) == ("rejected", "ai", "reject")
+    node = _row(db, "kg_nodes", "n2")
+    assert node["status"] == "pending"
+    assert "unattached" in node["quality_flags"]
+
+    # 在「已驳回」里撤销：关系回到待审
+    assert service.restore_reviewed(rel_ids=["r1"])["relationships"] == 1
+    assert _row(db, "kg_relationships", "r1")["status"] == "pending"
+
+
+def test_relation_review_apply_reports_failures_without_touching_others(env):
+    service, _kcs, db = env
+    _seed_pair(env)
+    now = utc_now()
+    with db.connect() as conn:
+        # 一条不属于该节点、一条动作为空
+        conn.execute(
+            "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
+            "relation_type, relation_name, properties_json, status, created_at, updated_at) "
+            "VALUES ('r9','d1','n2','肌钙蛋白','n1','急性心肌梗死','DISEASE_HAS_LAB_BASIS','依据','{}','pending',?,?)",
+            (now, now),
+        )
+    result = service.apply_relation_review(
+        "n1", [{"rel_id": "r9", "action": "keep"}, {"rel_id": "missing", "action": "keep"}],
+    )
+    assert (result["confirmed"], result["rejected"]) == (0, 0)
+    assert [f["rel_id"] for f in result["failed"]] == ["r9", "missing"]
+    assert _row(db, "kg_relationships", "r9")["status"] == "pending"
+    assert _row(db, "kg_relationships", "r1")["status"] == "pending"
+
+
+def test_node_saved_with_adopted_ai_fields_records_ai_lineage(env):
+    """采纳单节点 AI 核对的属性建议并保存：血缘记 ai，可整批回滚。"""
+    service, kcs, db = env
+    kcs.update_kg_node(
+        "n1", name="急性心肌梗死", label="Disease", properties={"definition": "心肌的缺血性坏死"},
+        status="active", ai_adopted_fields=["definition"],
+    )
+    node = _row(db, "kg_nodes", "n1")
+    assert (node["status"], node["reviewed_by"], node["ai_verdict"]) == ("active", "ai", "approve")
+    assert "definition" in node["ai_reason"]
+    assert service.rollback_ai_adopted(node_ids=["n1"])["nodes"] == 1
+    assert _row(db, "kg_nodes", "n1")["status"] == "pending"
+
+
+def test_failed_precheck_batches_are_counted(env, monkeypatch):
+    """模型调用失败时不再静默：响应里带上失败的批次数。"""
+    service, _kcs, _db = env
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(service.llm, "_chat", boom)
+    stats = asyncio.run(service.review_pending("d1"))
+    assert stats["failed_batches"] == 2  # 节点一批、关系一批
+    assert (stats["reviewed_nodes"], stats["reviewed_relationships"]) == (0, 0)
+
+
+def test_list_filters_nodes_by_ai_verdict(env):
+    service, kcs, db = env
+    with db.connect() as conn:
+        conn.execute("UPDATE kg_nodes SET ai_verdict='uncertain' WHERE id='n1'")
+    page = kcs.list_kg_nodes_page(status="pending", ai_verdict="uncertain")
+    assert [n["id"] for n in page["items"]] == ["n1"]
+    assert page["counts"]["ai_uncertain"] == 1
+    assert kcs.list_kg_nodes_page(status="pending", ai_verdict="approve")["items"] == []
+
+
+def test_reattached_node_drops_unattached_flag(env):
+    """重新挂上主病种的节点入图时去掉「未挂接」，其余告警保留。"""
+    _service, kcs, db = env
+    _seed_pair(env, active=True)
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE kg_nodes SET status='pending', quality_flags=? WHERE id='n2'",
+            (json.dumps(["unattached", "basis_no_direction"]),),
+        )
+    kcs._refresh_graph_attachment("d1")
+    node = _row(db, "kg_nodes", "n2")
+    assert node["status"] == "active"
+    assert node["quality_flags"] == '["basis_no_direction"]'
+
+
+def test_single_node_review_prompts_are_editable(env):
+    from app.services.prompt_service import PromptService
+
+    service, _kcs, db = env
+    prompts = PromptService(db)
+    default_node = service._node_review_prompt()
+    assert default_node and service._relation_review_prompt()
+    prompts.save_config("ai_review_node_system", "自定义的节点审核指令")
+    assert service._node_review_prompt() == "自定义的节点审核指令"
+    assert "ai_review_node_system" in prompts.DEFAULTS
+    assert "ai_review_relation_system" in prompts.DEFAULTS

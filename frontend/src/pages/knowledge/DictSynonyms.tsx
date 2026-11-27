@@ -33,6 +33,7 @@ import {
   searchDictTermsForSynonym,
   updateLocalSynonym,
   type DictTermOption,
+  type LocalSynonymAltCode,
   type LocalSynonymAiSuggestResult,
   type LocalSynonymAiSuggestion,
   type LocalSynonymItem,
@@ -47,6 +48,11 @@ function formatTime(value?: string): string {
 function errDetail(err: unknown, fallback: string): string {
   const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
   return detail || fallback;
+}
+
+function altCodeHint(altCodes: LocalSynonymAltCode[]): string {
+  const codes = altCodes.map((alt) => `${alt.code}（${alt.term}）`).join('、');
+  return `该标准词在字典里还有编码 ${codes}，同义词会分散到两套编码上，建议先统一编码`;
 }
 
 const DEFAULT_CATEGORY_LABELS: Record<string, string> = {
@@ -219,6 +225,9 @@ export function DictSynonyms() {
       } else {
         message.info('没有新增条目（均已存在或与标准词相同）');
       }
+      if (res.alt_codes?.length) {
+        message.warning(altCodeHint(res.alt_codes), 8);
+      }
       setAddOpen(false);
       setPage(1);
       await reload(1, pageSize);
@@ -360,12 +369,24 @@ export function DictSynonyms() {
       );
       const parts: string[] = [];
       if (res.added > 0) parts.push(`写入 ${res.added} 条同义词`);
-      if ((res.new_terms ?? 0) > 0) parts.push(`同步收录 ${res.new_terms} 项新检查所见`);
-      if (parts.length === 0) {
-        message.info('没有新增条目（均已存在）');
-      } else {
+      const deferred = res.deferred_synonyms ?? [];
+      if (parts.length > 0) {
         message.success(
           `已${parts.join('，')}${res.conflicts.length ? `（跳过 ${res.conflicts.length} 条冲突）` : ''}`,
+        );
+      } else if (deferred.length === 0) {
+        message.info('没有新增条目（均已存在）');
+      }
+      if (deferred.length > 0) {
+        message.warning(
+          `新词已转为字典补充审核的候选，发布后再补同义词：${deferred.map((d) => d.term).join('、')}`,
+          8,
+        );
+      }
+      if (res.errors?.length) {
+        message.error(
+          `${res.errors.length} 条未写入：${res.errors.map((e) => `「${e.synonym}」${e.reason}`).join('；')}`,
+          8,
         );
       }
       setAiOpen(false);
@@ -392,7 +413,28 @@ export function DictSynonyms() {
       width: 280,
       render: (_: unknown, row: LocalSynonymItem) => (
         <div>
-          <div style={{ color: '#0f172a', fontSize: 13.5 }}>{row.target_term}</div>
+          <Space size={6} wrap>
+            <span style={{ color: '#0f172a', fontSize: 13.5 }}>{row.target_term}</span>
+            {row.alt_codes?.length > 0 && (
+              <Tooltip
+                title={
+                  <div>
+                    <div>该标准词在字典里还挂着别的编码，同义词会分散到多套编码上：</div>
+                    {row.alt_codes.map((alt) => (
+                      <div key={alt.code}>{alt.code}（{alt.term}）</div>
+                    ))}
+                  </div>
+                }
+              >
+                <span
+                  className="tpl-pill"
+                  style={{ background: '#fffbeb', color: '#b45309', borderColor: '#fde68a', cursor: 'help' }}
+                >
+                  同概念另有编码
+                </span>
+              </Tooltip>
+            )}
+          </Space>
           <div className="tpl-code" style={{ marginTop: 2 }}>{row.target_code}</div>
         </div>
       ),
@@ -785,7 +827,7 @@ export function DictSynonyms() {
               <>
                 围绕「<strong style={{ color: '#0f172a' }}>{aiResult.disease_name}</strong>」匹配到{' '}
                 {aiResult.lab_matched_terms ?? 0} 项检验指标、{aiResult.exam_matched_terms ?? 0} 项已有检查所见
-                {(aiResult.new_exam_terms ?? 0) > 0 ? `、${aiResult.new_exam_terms} 项新检查所见` : ''}，共生成{' '}
+                {(aiResult.new_exam_terms ?? 0) > 0 ? `、${aiResult.new_exam_terms} 项新检查所见（采纳后转为审核候选）` : ''}，共生成{' '}
                 <strong style={{ color: '#0f172a' }}>{aiSuggestions.length}</strong> 条去重无冲突建议
                 {aiResult.unmatched_lab && aiResult.unmatched_lab.length > 0 && (
                   <Tooltip title={`未在本地检验项目指标字典中命中：${aiResult.unmatched_lab.join('、')}`}>
@@ -831,7 +873,7 @@ export function DictSynonyms() {
                 <Space size={6}>
                   <span style={{ fontWeight: 500, color: '#0f172a' }}>{v}</span>
                   {row.is_new_term && v === row.target_term && (
-                    <span style={{ fontSize: 11.5, color: '#0f766e' }}>（收录为标准所见）</span>
+                    <span style={{ fontSize: 11.5, color: '#0f766e' }}>（新词，采纳后转为审核候选）</span>
                   )}
                 </Space>
               ),
@@ -847,7 +889,7 @@ export function DictSynonyms() {
                       className="tpl-pill"
                       style={{ background: '#ecfdf5', color: '#047857', borderColor: '#a7f3d0' }}
                     >
-                      同步收录新所见
+                      新词 · 转审核候选
                     </span>
                   )}
                 </Space>

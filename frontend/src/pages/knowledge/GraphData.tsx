@@ -76,7 +76,7 @@ import { FilterToolbar } from './graph/FilterToolbar';
 import { EditRelationModal, MergeNodesModal, SyncResultModal } from './graph/GraphModals';
 import { InlineNodeReviewDrawer, type InlineNodeReviewTarget } from './graph/InlineNodeReviewDrawer';
 import { NodeReviewWorkspace, type ReviewSectionKey } from './graph/NodeReviewWorkspace';
-import { applyNodePropertyPatches, nodeReviewProperties, populateNodeReviewForm } from './graph/nodeReviewForm';
+import { adoptedAiPatchKeys, applyNodePropertyPatches, nodeReviewProperties, populateNodeReviewForm } from './graph/nodeReviewForm';
 import { SourceViewModal, useSourceView } from './graph/SourceViewModal';
 import { buildNodeTableColumns, type NodeTableRow } from './graph/nodeTableColumns';
 import type { RelatedReviewableNode } from './graph/relatedNodes';
@@ -121,7 +121,7 @@ export function GraphData() {
   const [pageSize, setPageSize] = useState(DEFAULT_TABLE_PAGE_SIZE);
   const [listLoading, setListLoading] = useState(false);
   const [loadedListQuery, setLoadedListQuery] = useState('');
-  const listQuery = JSON.stringify([filters.status, filters.nodeType, filters.docId, debouncedKeyword]);
+  const listQuery = JSON.stringify([filters.status, filters.nodeType, filters.docId, debouncedKeyword, filters.aiUncertain]);
   const [pageItems, setPageItems] = useState<NodeTableRow[]>([]);
   const [filteredTotal, setFilteredTotal] = useState(0);
   const [counts, setCounts] = useState<KgNodesCounts>(EMPTY_COUNTS);
@@ -232,6 +232,7 @@ export function GraphData() {
         label: filters.nodeType,
         doc_id: filters.docId,
         keyword: debouncedKeyword || undefined,
+        ai_verdict: filters.aiUncertain ? 'uncertain' : undefined,
       },
       ctrl.signal,
     )
@@ -331,20 +332,27 @@ export function GraphData() {
   };
 
   // ── 保存节点 & 采纳多文档属性差异 ────────────────────────────────────────
+  // 记住回填到工作台表单的 AI 建议，保存时据此判断哪些字段仍是 AI 建议的原值
+  const aiFilledPatchesRef = useRef<Record<string, PropertyPatchItem[]>>({});
   const saveReviewNode = async () => {
     if (!reviewNode || loadedDetailId !== reviewNode.id || savingNode) return;
     try {
       setSavingNode(true);
       const values = await drawerForm.validateFields();
       const wasPending = reviewNode.status === 'pending';
+      const properties = nodeReviewProperties(values.properties);
+      // 回填后没被人工改动的 AI 建议字段：记 AI 血缘
+      const adoptedAiFields = adoptedAiPatchKeys(aiFilledPatchesRef.current[reviewNode.id], properties);
 
       await updateKgNode(reviewNode.id, {
         name: values.name,
         label: values.label,
         code: values.code,
-        properties: nodeReviewProperties(values.properties),
+        properties,
         ...(wasPending ? { status: 'active' } : {}),
+        ...(adoptedAiFields.length ? { ai_adopted_fields: adoptedAiFields } : {}),
       });
+      delete aiFilledPatchesRef.current[reviewNode.id];
 
       handleInlineNodeChanged(reviewNode.id);
       message.success(wasPending ? '已保存并确认' : '保存成功');
@@ -588,6 +596,7 @@ export function GraphData() {
 
   const handleFillFormProperties = (node: ReviewableNode, patches: PropertyPatchItem[]) => {
     if (!patches.length) return;
+    aiFilledPatchesRef.current[node.id] = patches;
     setAiReviewScope(undefined);
     if (reviewingNodeId === node.id && activeSection === 'info' && !inlineReviewTarget) {
       const current = drawerForm.getFieldValue('properties') || [];
@@ -609,6 +618,7 @@ export function GraphData() {
         label: target.label,
         code: String(target.dict_term_code || '').trim() || String(target.properties?.code || '') || '',
         properties: mergedProps,
+        ai_adopted_fields: patches.map((p) => p.key),
         ...(target.status === 'pending' ? { status: 'active' } : {}),
       });
       message.success(`已采纳并保存 ${patches.length} 项属性修改`);
@@ -629,6 +639,9 @@ export function GraphData() {
       message.success(
         `AI 预审完成：节点 ${res.reviewed_nodes}/${res.pending_nodes}，关系 ${res.reviewed_relationships}/${res.pending_relationships}`,
       );
+      if ((res.failed_batches || 0) > 0) {
+        message.warning(`有 ${res.failed_batches} 批预审没有得到模型结果，这些条目仍未预审，可以稍后重试`);
+      }
       bumpAllRefresh();
     } catch (err) {
       message.error(`AI 预审失败：${errorText(err)}`);
@@ -637,19 +650,24 @@ export function GraphData() {
     }
   };
 
-  const applyPendingAiVerdict = (action: 'approve' | 'reject') => {
+  // verdict 与 action 不同时，是把「存疑」的条目按人的决定批量确认或驳回
+  const applyPendingAiVerdict = (
+    action: 'approve' | 'reject',
+    verdict: 'approve' | 'reject' | 'uncertain' = action,
+  ) => {
     if (!filters.docId) {
       message.warning('请先选择「来源文档」后再批量采纳 AI 建议');
       return;
     }
-    const verb = action === 'approve' ? '确认' : '拒绝';
+    const verb = action === 'approve' ? '确认' : '驳回';
+    const scope = verdict === 'uncertain' ? 'AI 存疑' : 'AI 建议确认';
     Modal.confirm({
-      title: `确认按 AI 预审建议批量${verb}？`,
-      content: `将处理所选文档中 AI 建议${verb}的问题节点与关系。`,
+      title: `确认批量${verb}${scope}的问题节点与关系？`,
+      content: `将处理所选文档中${verdict === 'uncertain' ? 'AI 判断为存疑' : 'AI 建议确认'}的条目。`,
       okText: `确认${verb}`,
       okButtonProps: action === 'reject' ? { danger: true } : undefined,
       onOk: async () => {
-        const res = await kgReviewBatch({ action, doc_id: filters.docId, only_ai_verdict: action });
+        const res = await kgReviewBatch({ action, doc_id: filters.docId, only_ai_verdict: verdict });
         message.success(`已${verb}：节点 ${res.nodes}，关系 ${res.relationships}`);
         bumpAllRefresh();
       },
@@ -970,6 +988,7 @@ export function GraphData() {
                             ...prev,
                             status: enteringPending ? 'pending' : 'all',
                             nodeType: enteringPending ? undefined : DEFAULT_FILTERS.nodeType,
+                            aiUncertain: false,
                           };
                         });
                         setPage(1);
@@ -1087,6 +1106,8 @@ export function GraphData() {
                       { key: 'run', label: '按所选文档 AI 批量预审', onClick: () => void runPendingAiPrecheck() },
                       { key: 'approve', label: '采纳 AI 建议确认', onClick: () => applyPendingAiVerdict('approve') },
                       { key: 'reject', label: '采纳 AI 建议拒绝', danger: true, onClick: () => applyPendingAiVerdict('reject') },
+                      { key: 'uncertain-approve', label: 'AI 存疑的批量确认', onClick: () => applyPendingAiVerdict('approve', 'uncertain') },
+                      { key: 'uncertain-reject', label: 'AI 存疑的批量驳回', danger: true, onClick: () => applyPendingAiVerdict('reject', 'uncertain') },
                       { type: 'divider' },
                       { key: 'rollback', label: '回滚 AI 批量采纳', danger: true, onClick: rollbackAiAdopted },
                     ],

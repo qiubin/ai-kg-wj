@@ -278,6 +278,7 @@ export const DEFAULT_FILTERS = {
   keyword: '',
   nodeType: 'Disease' as string | undefined,
   status: 'all' as 'all' | 'pending' | 'unsynced' | 'synced' | 'rejected',
+  aiUncertain: false,
   docId: undefined as string | undefined,
 };
 // 质量分单一事实来源：后端 _graph_node_quality 落库时算好的存储分
