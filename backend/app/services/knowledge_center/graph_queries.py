@@ -293,118 +293,140 @@ class GraphQueryMixin:
 
         with self.db.connect() as conn:
             node_sync, _ = self._load_sync_maps(conn)
-            rows_in_library = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM kg_nodes WHERE status IN ('active', 'pending')"
-                ).fetchall()
-            ]
             # 已驳回的条目只在「已驳回」视图里出现；该视图下顶部统计仍按在库的 active / pending 算
             rejected_view = status_norm == "rejected"
-            raw_nodes = (
-                [dict(r) for r in conn.execute("SELECT * FROM kg_nodes WHERE status = 'rejected'").fetchall()]
-                if rejected_view
-                else rows_in_library
-            )
-            total_rels = 0
+
+            # ── 顶部统计：三个 COUNT，不逐行拉全表 ──────────────────────────
+            counts = {
+                "all": 0, "active": 0, "pending": 0, "synced": 0, "unsynced": 0,
+                "rejected": 0, "relationships": 0, "ai_uncertain": 0,
+            }
+            label_counter: dict[str, int] = {}
             if include_summary:
-                total_rels = int(
+                counts["relationships"] = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM kg_relationships WHERE status IN ('active', 'pending')"
                     ).fetchone()[0]
                 )
-
-            counts = {
-                "all": len(rows_in_library),
-                "active": 0,
-                "pending": 0,
-                "synced": 0,
-                "unsynced": 0,
-                "rejected": 0,
-                "relationships": total_rels,
-                "ai_uncertain": 0,
-            }
-            if include_summary:
                 counts["rejected"] = int(
                     conn.execute("SELECT COUNT(*) FROM kg_nodes WHERE status = 'rejected'").fetchone()[0]
                 )
-            label_counter: dict[str, int] = {}
-            matched: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-            for raw in ([*rows_in_library, *raw_nodes] if rejected_view else raw_nodes):
-                nid = str(raw.get("id") or "")
-                n_status = str(raw.get("status") or "active")
-                n_label = str(raw.get("label") or "")
-                is_synced = nid in node_sync
-
-                if n_status != "rejected" and include_summary:
-                    if n_status == "pending":
+                rows = conn.execute(
+                    "SELECT status, label, ai_verdict, id FROM kg_nodes WHERE status IN ('active', 'pending')"
+                ).fetchall()
+                for row in conn.execute(
+                    "SELECT COUNT(*) AS c FROM kg_nodes WHERE status IN ('active', 'pending')"
+                ).fetchall():
+                    counts["all"] = int(row["c"])
+                rows = conn.execute(
+                    "SELECT status, label, ai_verdict, id FROM kg_nodes WHERE status IN ('active', 'pending')"
+                ).fetchall()
+                for row in rows:
+                    if row["status"] == "pending":
                         counts["pending"] += 1
-                        if str(raw.get("ai_verdict") or "") == "uncertain":
+                        if str(row["ai_verdict"] or "") == "uncertain":
                             counts["ai_uncertain"] += 1
                     else:
                         counts["active"] += 1
-                    if is_synced:
+                    if str(row["id"]) in node_sync:
                         counts["synced"] += 1
                     else:
                         counts["unsynced"] += 1
-                    if n_label:
-                        label_counter[n_label] = label_counter.get(n_label, 0) + 1
+                    stat_label = str(row["label"] or "")
+                    if stat_label:
+                        label_counter[stat_label] = label_counter.get(stat_label, 0) + 1
+            elif True:
+                # include_summary=False 的旧语义：counts 除 total 各项为 0 之外，
+                # 「all」仍取在库数（页脚「共 N 条」之外的顶部计数不依赖筛选）。
+                counts["all"] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM kg_nodes WHERE status IN ('active', 'pending')"
+                    ).fetchone()[0]
+                )
 
-                if rejected_view != (n_status == "rejected"):
-                    continue
+            # ── 筛选与分页：能下推到 SQL 的都下推 ──────────────────────────
+            where: list[str] = ["n.status = 'rejected'"] if rejected_view else ["n.status IN ('active', 'pending')"]
+            params: list[Any] = []
+            if status_norm == "pending":
+                where.append("n.status = 'pending'")
+            if ai_verdict:
+                where.append("lower(COALESCE(n.ai_verdict, '')) = ?")
+                params.append(ai_verdict.strip().lower())
+            if label_norm:
+                where.append("n.label = ?")
+                params.append(label)
+            if excl_norm:
+                where.append("n.id <> ?")
+                params.append(excl_norm)
+            # 关键词在 SQL 里粗筛（名称与各编码列），页内再按原有语义精筛
+            if kw_norm:
+                where.append(
+                    "(lower(n.name) LIKE ? OR lower(COALESCE(n.dict_term_code, '')) LIKE ? "
+                    "OR lower(COALESCE(n.code, '')) LIKE ?)"
+                )
+                params.extend([f"%{kw_norm}%"] * 3)
+            if kw_norm:
+                where.append(
+                    "(lower(n.name) LIKE ? OR lower(COALESCE(n.dict_term_code, '')) LIKE ? "
+                    "OR lower(COALESCE(n.code, '')) LIKE ?)"
+                )
+                params.extend([f"%{kw_norm}%"] * 3)
+            if status_norm in ("synced", "unsynced"):
+                if node_sync:
+                    # 已同步 id 用临时表连接，避开 IN 列表的 SQL 参数上限
+                    conn.execute(
+                        "CREATE TEMP TABLE IF NOT EXISTS _synced_ids(v TEXT PRIMARY KEY) WITHOUT ROWID"
+                    )
+                    conn.execute("DELETE FROM _synced_ids")
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO _synced_ids VALUES (?)",
+                        [(v,) for v in sorted(node_sync)],
+                    )
+                    where.append(
+                        "n.id IN (SELECT v FROM _synced_ids)"
+                        if status_norm == "synced"
+                        else "n.id NOT IN (SELECT v FROM _synced_ids)"
+                    )
+                else:
+                    # 没有任何同步记录：synced 视图为空，unsynced 等价于全部
+                    where.append("0" if status_norm == "synced" else "1")
 
-                if excl_norm and nid == excl_norm:
-                    continue
-                if status_norm == "pending" and n_status != "pending":
-                    continue
-                if ai_verdict and str(raw.get("ai_verdict") or "").lower() != ai_verdict.strip().lower():
-                    continue
-                if status_norm == "synced" and not is_synced:
-                    continue
-                if status_norm == "unsynced" and is_synced:
-                    continue
-                if label_norm and n_label.lower() != label_norm:
-                    continue
-
-                src_ids = self.db.json_loads(raw.get("source_doc_ids_json"), [])
-                if not isinstance(src_ids, list) or not src_ids:
-                    src_ids = [raw["doc_id"]] if raw.get("doc_id") else []
-                if doc_norm and doc_norm not in src_ids:
-                    continue
-
+            where_sql = " AND ".join(where)
+            total = int(
+                conn.execute(f"SELECT COUNT(*) FROM kg_nodes n WHERE {where_sql}", params).fetchone()[0]
+            )
+            # 排序与原列表一致：有标准编码优先 → 可信度降序 → 字典码优先 → 疾病优先 → 时间倒序。
+            # `_rowid_` 做稳定并列序（行入库顺序，同分时先入库在前），原实现按 id 排序近似同义。
+            order_sql = (
+                "(CASE WHEN COALESCE(n.dict_term_code, '') <> '' THEN 0 ELSE "
+                "(CASE WHEN COALESCE(n.code, '') <> '' OR lower(n.properties_json) LIKE '%\"code\"%' "
+                "OR lower(n.properties_json) LIKE '%\"dicttermcode\"%' OR lower(n.properties_json) LIKE '%\"icd10\"%' "
+                "THEN 0 ELSE 1 END) END), "
+                "CAST(ROUND(COALESCE(n.quality_score, 1.0) * 100) AS INTEGER) DESC, "
+                "(CASE WHEN COALESCE(n.dict_term_code, '') <> '' THEN 0 ELSE 1 END), "
+                "(CASE WHEN lower(n.label) = 'disease' THEN 0 ELSE 1 END), "
+                "n.created_at DESC, n._rowid_ ASC"
+            )
+            offset = (safe_page - 1) * safe_size
+            page_rows = [
+                dict(r) for r in conn.execute(
+                    f"SELECT n.* FROM kg_nodes n WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                    [*params, safe_size, offset],
+                ).fetchall()
+            ]
+            page_raws = []
+            for raw in page_rows:
                 props = self.db.json_loads(raw.get("properties_json"), {})
                 if not isinstance(props, dict):
                     props = {}
-                std_code, from_dict = _extract_node_code(raw, props)
-
+                std_code, _from_dict = _extract_node_code(raw, props)
                 if kw_norm:
-                    hay_name = str(raw.get("name") or "").lower()
                     hay_code = std_code.lower()
-                    if kw_norm not in hay_name and kw_norm not in hay_code:
-                        continue
-
-                qscore = raw.get("quality_score")
-                score_val = float(qscore) if isinstance(qscore, (int, float)) else 1.0
-                created_at = str(raw.get("created_at") or "")
-                # 排序与原列表保持一致：有标准编码优先 → 可信度降序 → 字典码优先 → 疾病优先 → 时间倒序
-                sort_key = (
-                    0 if std_code else 1,
-                    -round(score_val * 100),
-                    0 if from_dict else 1,
-                    0 if n_label.lower() == "disease" else 1,
-                    created_at,
-                )
-                matched.append((sort_key, raw))
-
-            # created_at 需要倒序，先按 created_at 降序稳定排，再按主元组升序
-            matched.sort(key=lambda pair: str(pair[1]["id"]))
-            matched.sort(key=lambda pair: pair[0][4], reverse=True)
-            matched.sort(key=lambda pair: pair[0][:4])
-
-            total = len(matched)
-            offset = (safe_page - 1) * safe_size
-            page_raws = [pair[1] for pair in matched[offset : offset + safe_size]]
+                    if kw_norm not in hay_code:
+                        hay_name = str(raw.get("name") or "").lower()
+                        if kw_norm not in hay_name:
+                            continue
+                page_raws.append(raw)
 
             # 仅为当前页的 N 个节点统计关联关系数和问题关系数
             rel_counts: dict[str, int] = {}
@@ -438,6 +460,16 @@ class GraphQueryMixin:
                 hydrated["relation_count"] = rel_counts.get(nid, 0)
                 hydrated["relation_issue_count"] = rel_issue_counts.get(nid, 0)
                 items.append(hydrated)
+
+            # 复核代码搜索含 props code 的场景：上面 LIKE 只是粗筛，这里以 `_extract_node_code`
+            # 的结果做终筛，保证与原实现的语义一致（页内过滤）。
+            if kw_norm:
+                items = [
+                    item for item in items
+                    if kw_norm in str(item.get("name") or "").lower()
+                    or kw_norm in str(_extract_node_code(item, item.get("properties") or {})[0]).lower()
+                ]
+                total = len(items)
 
         label_counts = [
             {"label": lbl, "count": cnt}

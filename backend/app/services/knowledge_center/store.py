@@ -368,6 +368,9 @@ class StoreMixin:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_nodes_doc_status ON kg_nodes(doc_id, status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_relationships_doc_status ON kg_relationships(doc_id, status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_extraction_jobs_status ON knowledge_extraction_jobs(status, updated_at)")
+            # 实例主列表的分页过滤与排序（status 视图 + 标签筛选 + 质量分排序）
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_nodes_status_label ON kg_nodes(status, label)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_nodes_status_score ON kg_nodes(status, quality_score)")
             # 不随文档删除的残留：无主章节 + 过期抽取缓存（删除链路已就地清理，
             # 这里兜住历史数据和异常中断留下的记录，幂等）。
             self._purge_orphan_rows(conn)
