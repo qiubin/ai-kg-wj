@@ -361,6 +361,22 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
                     (rid, end_id, end_name, rtype, json.dumps(props, ensure_ascii=False), flags, now, now),
                 )
 
+            # 规则叶子引用的两条单项标准（待审；规则能否自动通过要看它们有没有被质量闸拦下）
+            for sid, edge, kind, code, name, judgment, evidence in (
+                ("bstd_r-ctn", "r-ctn", "lab", "S100423", "肌钙蛋白",
+                 {"kind": "percentile", "percentile": 99}, "肌钙蛋白高于参考上限第99百分位"),
+                ("bstd_r-st", "r-st", "exam", "ST段抬高(弓背向上)", "ST段抬高(弓背向上)",
+                 {"kind": "direction", "direction": "POS"}, "至少2个相邻导联出现ST段弓背向上抬高"),
+            ):
+                conn.execute(
+                    "INSERT INTO basis_standards(id, edge_id, doc_id, disease_code, disease_name, "
+                    "item_kind, item_code, item_name, judgment_json, evidence_text, source_name, "
+                    "status, content_hash, created_at, updated_at) "
+                    "VALUES (?, ?, 'doc-1', 'I21.300x004', '急性ST段抬高型心肌梗死', ?, ?, ?, ?, ?, "
+                    "'STEMI诊断指南', 'pending', ?, ?, ?)",
+                    (sid, edge, kind, code, name, json.dumps(judgment), evidence, f"h-{sid}", now, now),
+                )
+
             # 组合规则：
             # - rule-stemi-pending: STEMI pending 规则（应自动确认并推送）
             # - rule-stemi-rejected: STEMI 已拒绝规则（绝不复活、不推送）
@@ -486,6 +502,46 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
             self.assertTrue(any("INSERT INTO ZYCDSS.KG_STANDARDS" in s.upper() for s in sqls))
             self.assertTrue(any("INSERT INTO ZYCDSS.KG_RULES" in s.upper() for s in sqls))
             self.assertTrue(any("INSERT INTO ZYCDSS.KG_RULE_LEAVES" in s.upper() for s in sqls))
+
+    def test_sync_auto_confirm_skips_blocked_rules(self):
+        """同步前的自动确认要过质量闸：说明写「任一」、结构却是全部满足的规则留在待审，不推送。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self._setup_fixture(tmp)
+            now = utc_now()
+            with db.connect() as conn:
+                cond = json.dumps({"type": "and", "logic_mode": "k_of_n", "min_hit": 2, "leaves": [
+                    {"lab_code": "X1", "lab_name": "指标甲", "edge_id": "r-ctn", "standard_id": "bstd_r-ctn",
+                     "item_kind": "lab", "judgment": {"kind": "percentile", "percentile": 99}},
+                    {"lab_code": "X2", "lab_name": "指标乙", "edge_id": "r-st", "standard_id": "bstd_r-st",
+                     "item_kind": "exam", "judgment": {"kind": "direction", "direction": "POS"}},
+                ]}, ensure_ascii=False)
+                conn.execute(
+                    "INSERT INTO generated_rules(id, doc_id, disease_code, disease_name, rule_type, "
+                    "condition_json, min_hit, dedup_key, source_edge_ids, evidence_texts, llm_reason, "
+                    "test_case_json, status, content_hash, created_at, updated_at) "
+                    "VALUES ('rule-stemi-or', 'doc-1', 'I21.300x004', '急性ST段抬高型心肌梗死', "
+                    "'combination', ?, 2, 'dk-or', '[]', '[]', '任一阳性即可确诊', 'null', 'pending', 'h-or', ?, ?)",
+                    (cond, now, now),
+                )
+            fake_conn = _SmartFakeOracleConn(
+                dict_lookup={"I21.300x004": ("D_STEMI", "急性ST段抬高型心肌梗死"),
+                             "S100423": ("L_CTN", "肌钙蛋白")},
+            )
+            with patch.object(service, "_connect", return_value=fake_conn):
+                res = service.sync_graph(node_ids=["n-stemi"], include_pending=True, include_rules=True)
+            # 过闸的规则自动通过并记 auto，被拦的留在待审
+            self.assertEqual(res["rules_sync"]["auto_confirmed"], 1)
+            self.assertEqual(res["rules_sync"]["auto_blocked"], 1)
+            self.assertEqual(res["rules_sync"]["inserted"], 1)
+            with db.connect() as conn:
+                rows = {
+                    r["id"]: (r["status"], r["reviewed_by"])
+                    for r in conn.execute("SELECT id, status, reviewed_by FROM generated_rules")
+                }
+            self.assertEqual(rows["rule-stemi-pending"], ("active", "auto"))
+            self.assertEqual(rows["rule-stemi-or"], ("pending", ""))
+            self.assertEqual(rows["rule-stemi-rejected"], ("rejected", ""))
+
 
     def test_sync_graph_default_python_flags_keep_backward_compatibility(self):
         """Python 层默认 include_pending=False, include_rules=False 不破坏既有单测契约。"""

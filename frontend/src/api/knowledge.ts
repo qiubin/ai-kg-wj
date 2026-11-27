@@ -665,6 +665,13 @@ export interface GeneratedRule {
   test_case?: Record<string, unknown> | null;
   status: 'pending' | 'active' | 'rejected' | 'stale';
   human_locked?: number;
+  /** 质量标记与自动确认的拦截原因（待审且未人工锁定时返回） */
+  quality_flags?: string[];
+  flag_labels?: string[];
+  blocking_reasons?: string[];
+  /** 审核血缘：auto = 同步时系统自动通过，human = 人工通过 */
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
   reject_reason?: string | null;
   updated_at: string;
 }
@@ -837,6 +844,11 @@ export interface BasisStandard {
   source_name?: string | null;
   status: 'pending' | 'active' | 'rejected' | 'stale';
   human_locked?: number;
+  quality_flags?: string[];
+  flag_labels?: string[];
+  blocking_reasons?: string[];
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
   updated_at: string;
 }
 

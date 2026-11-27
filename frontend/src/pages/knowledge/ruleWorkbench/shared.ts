@@ -7,6 +7,15 @@ export const STATUS_META: Record<string, { color: string; label: string }> = {
   rejected: { color: 'default', label: '不采用' },
 };
 
+export const REVIEW_SOURCE_LABELS: Record<string, { color: string; label: string }> = {
+  auto: { color: 'cyan', label: '系统自动通过' },
+  human: { color: 'geekblue', label: '人工通过' },
+};
+
+export function reviewSource(reviewedBy?: string | null) {
+  return REVIEW_SOURCE_LABELS[reviewedBy || ''] || null;
+}
+
 export const KIND_META: Record<string, { color: string; label: string }> = {
   lab: { color: 'geekblue', label: '检验' },
   exam: { color: 'cyan', label: '检查' },

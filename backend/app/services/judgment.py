@@ -1,4 +1,4 @@
-"""判定口径（judgment）的单一实现：识别、展示文本、校验。
+"""判定口径（judgment）的单一实现：识别、展示文本、校验、质量标记。
 
 四种口径（覆盖指南真实表述）：
     direction       方向型：HIGH/LOW/POS/NEG（依据边本身的方向语义）
@@ -13,10 +13,14 @@
 - 校验只有一个入口 `validate_judgment`。数值归属纪律：
   方向/百分位/倍数型的判定基数 = 患者当次 LIS 自带参考上限，运行时算，
   本系统不存参考范围数值；只有绝对值型的数值属于指南知识、随标准存储。
+- 阈值必须和指标绑定：只认「含指标名的那一个分句」里的数值。整句首个
+  数字是别的事（心梗定义句里的「99 百分位」说的是肌钙蛋白、统计句的
+  P<0.05、纳入标准的年龄）时一律不取，回落方向型。
 """
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 DIRECTIONS = {"HIGH", "LOW", "POS", "NEG"}
@@ -25,25 +29,157 @@ DIRECTION_LABELS = {"HIGH": "升高", "LOW": "降低", "POS": "阳性", "NEG": "
 JUDGMENT_KINDS = {"direction", "percentile", "uln_multiplier", "absolute"}
 OPERATORS = {">", ">=", "<", "<="}
 ULN_RANGE = set(range(2, 11))
+# 检查所见是定性指标：百分位和倍数是化验项目相对参考上限的概念，不适用于检查
+EXAM_ALLOWED_KINDS = {"direction", "absolute"}
 
-# 引句口径识别：百分位 → 倍数 → 绝对值（优先级从具体到一般）
+# 质量标记（依据标准）。硬标记会拦住同步时的自动确认，留在待审。
+FLAG_JUDGMENT_KIND_MISMATCH = "judgment_kind_mismatch"
+FLAG_QUOTE_IS_TITLE = "quote_is_title"
+FLAG_QUOTE_IS_FRAGMENT = "quote_is_fragment"
+FLAG_ATTRIBUTION_UNCERTAIN = "attribution_uncertain"
+STANDARD_HARD_FLAGS = (FLAG_JUDGMENT_KIND_MISMATCH, FLAG_QUOTE_IS_TITLE, FLAG_ATTRIBUTION_UNCERTAIN)
+STANDARD_FLAG_LABELS = {
+    FLAG_JUDGMENT_KIND_MISMATCH: "口径与指标类型不符",
+    FLAG_QUOTE_IS_TITLE: "原文依据是标题行",
+    FLAG_QUOTE_IS_FRAGMENT: "原文依据过短",
+    FLAG_ATTRIBUTION_UNCERTAIN: "引句提到别的病种人群，归属待确认",
+}
+
+# 分句：阈值要和指标名落在同一分句里才算这个指标的
+_CLAUSE_SPLIT = re.compile(r"[，,；;。！？、\n]")
+# 口径识别：百分位 → 倍数 → 绝对值（优先级从具体到一般）
 _PERCENTILE_PATTERN = re.compile(r"([5-9][0-9])\s*百分位")
-_ULN_PATTERN = re.compile(r"(?:超过|大于等于|大于|升至|达)[^0-9]{0,4}([2-9]|10)(?:\s*倍)")
+_ULN_PATTERNS = (
+    re.compile(r"(?:超过|大于等于|大于|升至|达)[^0-9，,；;。！？]{0,6}([2-9]|10)\s*倍"),
+    # 「诊断标准值至少应是正常上限值的 2 倍」
+    re.compile(r"上限(?:值)?[的之]?\s*([2-9]|10)\s*倍"),
+)
+# 绝对值：排除统计显著性（P<0.05）和年龄等纳入条件（≥18岁）
 _ABSOLUTE_PATTERN = re.compile(
-    r"[（(]?\s*(>=|<=|≥|≤|>|<)\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Zμ/%·]{1,12})?\s*[）)]?"
+    r"(?<![PpＰｐ]\s)(?<![PpＰｐ])\s*(>=|<=|≥|≤|>|<)\s*(?![0-9]*\s*(?:岁|周岁))([0-9]+(?:\.[0-9]+)?)"
+    r"\s*([a-zA-Zμ/%·]{1,12})?"
+)
+
+_CLAUSE_PUNCT = re.compile(r"[，。；：！？,.:;!?]")
+_TITLE_MARKERS = re.compile(
+    r"(?:指南|共识|建议|标准|规范|定义)[（(]\s*\d{4}|[（(]\s*\d{4}\s*[）)]|第[一二三四五六七八九十\d]+版"
+    r"|\d{4}\s*版|(?:指南|共识|建议|标准|规范)\s*\d{4}|编写|起草|修订"
+)
+_TITLE_TAIL = re.compile(r"(?:指南|共识|建议|标准|规范|解读)$")
+_FRAGMENT_VERB_CUES = (
+    "提示", "诊断", "表现", "出现", "可见", "伴有", "常伴", "导致", "考虑", "为", "是", "有",
+    "升高", "降低", "增加", "下降", "减低", "增高", "阳性", "阴性", "≥", "≤", ">", "<", "倍", "百分位",
+    "应", "需", "可", "常", "多",
+)
+_PATIENT_PHRASE = re.compile(r"([\u4e00-\u9fa5A-Za-z0-9（）()·\-]{2,16}?)患者")
+# 这些词后面的「患者」是在描述人群入组方式，不是在说归属病种
+_NON_DISEASE_WORDS = (
+    "所有", "全部", "本组", "该组", "本", "该", "例", "入选", "入组", "纳入", "排除", "老年", "成年",
+    "成人", "儿童", "住院", "门诊", "就诊", "研究", "对照", "试验", "高危", "中危", "低危", "既往",
+    "符合", "满足", "疑似", "疑诊", "确诊", "上述", "此类", "这类", "以下", "以上", "治疗", "观察",
 )
 
 
-def judge_from_quote(evidence_text: str, direction: str) -> dict[str, Any]:
-    """从指南引句识别判定口径；识别不出回落方向型（边的方向语义）。"""
+def norm_text(value: Any) -> str:
+    """比较用归一：NFKC 折叠、去空白和常见连接符、转小写。"""
+    text = unicodedata.normalize("NFKC", str(value or "")).lower()
+    return re.sub(r"[\s\-_·“”\"'‘’（）()]+", "", text)
+
+
+def _name_keys(item_name: str, aliases=()) -> set[str]:
+    return {k for k in (norm_text(item_name), *(norm_text(a) for a in aliases or ())) if len(k) >= 2}
+
+
+# 紧跟在指标分句后面、仍在说同一指标的延续分句（「…增高，且至少 1 次高于…99 百分位」）
+_CONTINUATION = re.compile(r"^\s*(?:且|并|或|至少|其|该|上述|此|超过|高于|大于|不低于|达到|达|升至)")
+# 阈值触发词及其前面那段话里的通用词；剩下的实词如果是别的指标，阈值就不属于本指标
+_THRESHOLD_TRIGGER = re.compile(r"超过|高于|大于|达|升至|[5-9][0-9]\s*百分位|≥|≤|>=|<=|>|<")
+_GENERIC_WORDS = re.compile(
+    r"且|并|或|至少|其|该|也|仍|均|应|需|须|可|约|常|多|时|者|患者|水平|浓度|血清|血浆|测定|检测|结果"
+    r"|正常|参考值|参考|上限|下限|范围|的|了|在|为|是|有|[0-9.\s次倍个项]"
+)
+
+
+def _mentions(clause_norm: str, key: str) -> bool:
+    """指标名出现在分句里，且后面没跟着别的亚型标记（「肌钙蛋白I」不算提到「肌钙蛋白」）。"""
+    start = 0
+    while (pos := clause_norm.find(key, start)) >= 0:
+        end = pos + len(key)
+        if end == len(clause_norm) or not re.match(r"[a-z0-9]", clause_norm[end]):
+            return True
+        start = pos + 1
+    return False
+
+
+def _other_subject(clause: str, keys: set[str]) -> bool:
+    """延续分句里的阈值是不是在说另一项指标（「且肌酐超过 2 倍上限」里的肌酐）。"""
+    m = _THRESHOLD_TRIGGER.search(clause)
+    if not m:
+        return False
+    leftover = _GENERIC_WORDS.sub("", norm_text(clause[: m.start()]))
+    return bool(re.search(r"[\u4e00-\u9fa5a-z]{2,}", leftover)) and not any(k in leftover or leftover in k for k in keys)
+
+
+def scoped_quote(evidence_text: str, item_name: str = "", aliases=()) -> tuple[str, bool]:
+    """阈值识别的文本范围：含指标名（或别名）的分句，以及紧随其后仍在说它的延续分句。
+
+    指标名不在引句里时退回整句。返回 (识别范围, 指标名是否出现)；
+    没给指标名时保持整句识别（兼容只传引句的调用）。
+    """
     quote = str(evidence_text or "")
-    m = _PERCENTILE_PATTERN.search(quote)
-    if m:
-        return {"kind": "percentile", "percentile": int(m.group(1))}
-    m = _ULN_PATTERN.search(quote)
-    if m and int(m.group(1)) in ULN_RANGE:
-        return {"kind": "uln_multiplier", "multiplier": int(m.group(1))}
-    m = _ABSOLUTE_PATTERN.search(quote)
+    keys = _name_keys(item_name, aliases)
+    if not keys:
+        return quote, True
+    clauses = [clause for clause in _CLAUSE_SPLIT.split(quote) if clause.strip()]
+    named = [any(_mentions(norm_text(clause), k) for k in keys) for clause in clauses]
+    hit: list[str] = []
+    for idx, clause in enumerate(clauses):
+        if not named[idx]:
+            continue
+        hit.append(clause)
+        nxt = clauses[idx + 1] if idx + 1 < len(clauses) else ""
+        if nxt and not named[idx + 1] and _CONTINUATION.match(nxt) and not _other_subject(nxt, keys):
+            hit.append(nxt)
+    return ("，".join(hit), True) if hit else (quote, False)
+
+
+def _match_uln(text: str) -> re.Match | None:
+    for pattern in _ULN_PATTERNS:
+        m = pattern.search(text)
+        if m and int(m.group(1)) in ULN_RANGE:
+            return m
+    return None
+
+
+def judge_from_quote(
+    evidence_text: str,
+    direction: str,
+    *,
+    item_name: str = "",
+    item_kind: str = "",
+    aliases=(),
+) -> dict[str, Any]:
+    """从指南引句识别判定口径；识别不出回落方向型（边的方向语义）。
+
+    - 百分位 / 倍数：指标名必须出现在同一分句（它们描述的是该项化验相对参考上限的程度）。
+    - 检查所见（item_kind='exam'）不识别百分位 / 倍数。
+    - 绝对值：指标名不在引句里时，整句只能有一个不同的阈值才采信。
+    """
+    quote = str(evidence_text or "")
+    scope, named = scoped_quote(quote, item_name, aliases)
+    if item_kind != "exam" and named:
+        m = _PERCENTILE_PATTERN.search(scope)
+        if m:
+            return {"kind": "percentile", "percentile": int(m.group(1))}
+        m = _match_uln(scope)
+        if m:
+            return {"kind": "uln_multiplier", "multiplier": int(m.group(1))}
+    hits = list(_ABSOLUTE_PATTERN.finditer(scope))
+    m = hits[0] if hits else None
+    if m and not named:
+        distinct = {(h.group(1), h.group(2), (h.group(3) or "").strip()) for h in hits}
+        if len(distinct) > 1:
+            m = None
     if m:
         op = m.group(1)
         return {
@@ -70,11 +206,16 @@ def judgment_text(judgment: dict[str, Any]) -> str:
     return kind
 
 
-def validate_judgment(judgment: dict[str, Any]) -> str | None:
-    """校验并就地归一化判定口径；返回错误文案（None=通过）。"""
+def validate_judgment(judgment: dict[str, Any], item_kind: str | None = None) -> str | None:
+    """校验并就地归一化判定口径；返回错误文案（None=通过）。
+
+    传入 item_kind 时按指标类型约束口径：检查所见只能是方向型或绝对值型。
+    """
     kind = str(judgment.get("kind") or "")
     if kind not in JUDGMENT_KINDS:
         return f"判定类型仅支持 {'/'.join(sorted(JUDGMENT_KINDS))}"
+    if item_kind == "exam" and kind not in EXAM_ALLOWED_KINDS:
+        return "检查所见只支持方向型或绝对值型判定"
     if kind == "direction":
         direction = str(judgment.get("direction") or "").upper()
         if direction not in DIRECTIONS:
@@ -107,6 +248,51 @@ def validate_judgment(judgment: dict[str, Any]) -> str | None:
             return "数值必须为正数"
         judgment["value"] = v
     return None
+
+
+def _attribution_uncertain(quote: str, disease_name: str, disease_aliases=()) -> bool:
+    """引句以「X 患者」描述另一病种人群时，这条依据归属到当前病种存疑。
+
+    例：「非ST段抬高的稳定性心绞痛患者约30% cTnI 升高」被挂到不稳定型心绞痛。
+    人群词（所有 / 本组 / 入选…）和当前病种（含别名）不算。
+    """
+    names = {k for k in (norm_text(disease_name), *(norm_text(a) for a in disease_aliases or ())) if len(k) >= 2}
+    for m in _PATIENT_PHRASE.finditer(quote):
+        core = m.group(1)
+        for word in _NON_DISEASE_WORDS:
+            core = core.replace(word, "")
+        core = norm_text(core)
+        if len(core) < 2 or any(k in core or core in k for k in names):
+            continue
+        return True
+    return False
+
+
+def standard_quality_flags(
+    evidence_text: str,
+    item_name: str,
+    judgment: dict[str, Any],
+    item_kind: str | None,
+    *,
+    disease_name: str = "",
+    item_aliases=(),
+    disease_aliases=(),
+) -> list[str]:
+    """依据标准的质量标记。硬标记（STANDARD_HARD_FLAGS）拦自动确认，其余只提示。"""
+    quote = str(evidence_text or "").strip()
+    flat = norm_text(quote)
+    kind = str((judgment or {}).get("kind") or "")
+    flags: list[str] = []
+    if item_kind == "exam" and kind not in EXAM_ALLOWED_KINDS:
+        flags.append(FLAG_JUDGMENT_KIND_MISMATCH)
+    prose = bool(_CLAUSE_PUNCT.search(quote))
+    if quote and not prose and len(flat) <= 45 and (_TITLE_MARKERS.search(quote) or _TITLE_TAIL.search(quote)):
+        flags.append(FLAG_QUOTE_IS_TITLE)
+    elif quote and not prose and len(flat) < 12 and not any(cue in quote for cue in _FRAGMENT_VERB_CUES):
+        flags.append(FLAG_QUOTE_IS_FRAGMENT)
+    if quote and disease_name and _attribution_uncertain(quote, disease_name, disease_aliases):
+        flags.append(FLAG_ATTRIBUTION_UNCERTAIN)
+    return flags
 
 
 def evaluate_judgment(judgment: dict[str, Any], finding: dict[str, Any] | None) -> dict[str, Any]:
@@ -230,4 +416,3 @@ def infer_lab_reference_range(item_name: str, evidence_text: str = "") -> str:
         if any(k in norm for k in keywords):
             return ref_range
     return ""
-

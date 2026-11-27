@@ -185,3 +185,56 @@ def test_new_business_specimen_uses_cdss_save_and_oracle_readback(monkeypatch):
         result = publication._new_business(Cursor(), "lab_sample", {"name": "枸橼酸血浆", "new_code": "S001"})
         assert result == {"business_id": "B1", "code": "S001", "dict_code": "KNOWLEDGE_LAB_SAMPLE"}
     assert written == [{"validFlag": "1", "name": "枸橼酸血浆", "code": "S001"}]
+
+
+def test_transaction_scoped_collection_uses_only_explicit_nodes(tmp_path):
+    """未入图节点被清除前，在事务内把名称落成候选；已落库的节点这一遍不重复收集。"""
+    from app.services import dict_bindings
+
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    dict_bindings.ensure_table(db)
+    seed_terms(db, "disease", ("D1", "I21.900", "急性心肌梗死", {}))
+    with db.connect() as conn:
+        conn.execute("UPDATE chunks SET content=?", ("诊断为别写病名。库里已有点。",))
+        for table, key in (("kg_nodes", "id"), ("kg_node_sources", "node_id")):
+            conn.execute(f"CREATE TABLE {table} ({key} TEXT, doc_id TEXT, label TEXT, name TEXT, "
+                         "status TEXT, dict_term_code TEXT, evidence_json TEXT)")
+            conn.execute(f"INSERT INTO {table} VALUES ('persisted','doc','Disease','库里已有点','pending','','{{}}')")
+        dict_candidates.ensure_tables(conn)
+        detached = [dict(id="detached", label="Disease", name="别写病名", dict_term_code="", evidence="诊断为别写病名。")]
+        assert dict_candidates.collect_document(db, "doc", nodes=detached, conn=conn, include_persisted=False) == 1
+    with db.connect() as conn:
+        rows = [dict_candidates.candidate_view(r) for r in conn.execute("SELECT * FROM dict_candidates")]
+        sources = [r[0] for r in conn.execute("SELECT node_id FROM dict_candidate_sources")]
+    assert [(r["raw"], r["kind"], r["review_status"]) for r in rows] == [("别写病名", "missing", "pending")]
+    assert sources == ["detached"]
+    # 默认路径会并入已落库节点
+    assert dict_candidates.collect_document(db, "doc") == 1
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM dict_candidates").fetchone()[0] == 2
+
+
+def test_document_delete_removes_orphan_candidates(tmp_path):
+    """删文档时候选的出处一起没了：没审过、没发布过的候选清掉，审过的留作记录。"""
+    from app.core.config import Settings
+    from app.services.knowledge_center_service import KnowledgeCenterService
+
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    kc = KnowledgeCenterService(db, Settings(sqlite_path=db.path, data_dir=tmp_path,
+                                            upload_dir=tmp_path / "uploads", parsed_dir=tmp_path / "parsed"))
+    with db.connect() as conn:
+        dict_candidates.ensure_tables(conn)
+        dict_candidates.add_candidate(conn, "disease", "missing", "有出处的候选", dict(doc_id="doc", quote="有出处的候选"))
+        orphan = dict_candidates.add_candidate(conn, "disease", "missing", "无出处的候选", dict(doc_id="doc", quote="x"))
+        reviewed = dict_candidates.add_candidate(conn, "disease", "missing", "审过的候选", dict(doc_id="doc", quote="y"))
+        conn.execute("DELETE FROM dict_candidate_sources WHERE candidate_id IN (?, ?)", (orphan, reviewed))
+        conn.execute("UPDATE dict_candidates SET review_status='approved' WHERE id=?", (reviewed,))
+
+    stats = kc.delete_document_cascade("doc")
+
+    assert stats["deleted_dict_candidates"] == 2
+    with db.connect() as conn:
+        remaining = {r[0] for r in conn.execute("SELECT raw FROM dict_candidates")}
+    assert remaining == {"审过的候选"}

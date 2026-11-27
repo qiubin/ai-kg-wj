@@ -32,6 +32,7 @@ import json
 import logging
 import re
 import uuid
+import unicodedata
 from typing import Any
 
 from app.clients.llm_client import LLMClient
@@ -59,6 +60,90 @@ _LLM_TIMEOUT = 60
 
 # 只认 role=DIAGNOSTIC 的边参与组合（MONITOR/SUPPORT 是随访/佐证，不构成组合判定）
 _REQUIRED_ROLE = "DIAGNOSTIC"
+
+# 规则质量标记：命中任一条，同步时的自动确认就跳过这条规则，留在待审
+FLAG_OR_INTENT_MISMATCH = "or_intent_mismatch"
+FLAG_UPSTREAM_EDGE_MISSING = "upstream_edge_missing"
+FLAG_UPSTREAM_EDGE_INACTIVE = "upstream_edge_inactive"
+FLAG_UPSTREAM_EDGE_NOT_DIAGNOSTIC = "upstream_edge_not_diagnostic"
+FLAG_LEAF_STANDARD_MISSING = "leaf_standard_missing"
+FLAG_LEAF_STANDARD_REJECTED = "leaf_standard_rejected"
+FLAG_LEAF_STANDARD_BLOCKED = "leaf_standard_blocked"
+RULE_GATE_FLAGS = {
+    FLAG_OR_INTENT_MISMATCH, FLAG_UPSTREAM_EDGE_MISSING, FLAG_UPSTREAM_EDGE_INACTIVE,
+    FLAG_UPSTREAM_EDGE_NOT_DIAGNOSTIC, FLAG_LEAF_STANDARD_MISSING, FLAG_LEAF_STANDARD_REJECTED,
+    FLAG_LEAF_STANDARD_BLOCKED,
+}
+RULE_FLAG_LABELS = {
+    FLAG_OR_INTENT_MISMATCH: "说明写的是任一满足，规则却是全部满足",
+    FLAG_UPSTREAM_EDGE_MISSING: "依据边已删除",
+    FLAG_UPSTREAM_EDGE_INACTIVE: "依据边未入图",
+    FLAG_UPSTREAM_EDGE_NOT_DIAGNOSTIC: "依据边不是诊断依据",
+    FLAG_LEAF_STANDARD_MISSING: "引用的单项标准已不存在",
+    FLAG_LEAF_STANDARD_REJECTED: "引用的单项标准已被驳回",
+    FLAG_LEAF_STANDARD_BLOCKED: "引用的单项标准被质量闸拦下",
+}
+# 模型说明里的「任一 / 或」：互替关系没有落成分组时，规则结构和模型意图相反
+_OR_INTENT = re.compile(r"任一|任意|任何一|其中之一|或")
+_DIRECTION_TAILS = set("上下高低增减升降")
+_SUFFIX_WORDS = re.compile(r"(增高|升高|降低|下降|减低|增加|减少|阳性|阴性|偏高|偏低|异常)+$")
+
+
+def _json_object(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    try:
+        loaded = json.loads(value or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _json_list(value: Any) -> list[Any]:
+    if isinstance(value, list):
+        return value
+    try:
+        loaded = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return []
+    return loaded if isinstance(loaded, list) else []
+
+
+def _alt_stem(name: str) -> str:
+    stem = re.sub(r"[\s\-_·（）()\"'“”]+", "", unicodedata.normalize("NFKC", str(name or "")).lower())
+    return _SUFFIX_WORDS.sub("", stem)
+
+
+def _alternatives(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """两项是不是同一指标的替代表述（肌钙蛋白 / 肌钙蛋白I / 肌钙蛋白T）。
+
+    同类型、名字同干；尾部是方向词的不算（ST段抬高弓背向上 / 弓背向下是相反的所见）。
+    """
+    if a.get("item_kind") != b.get("item_kind"):
+        return False
+    sa, sb = _alt_stem(a.get("lab_name")), _alt_stem(b.get("lab_name"))
+    if not sa or not sb or sa == sb:
+        return False
+    if sa.startswith(sb) or sb.startswith(sa):
+        shorter, longer = sorted((sa, sb), key=len)
+        tail = longer[len(shorter):]
+        return len(shorter) >= 3 and len(tail) <= 6 and not (set(tail) & _DIRECTION_TAILS)
+    common = 0
+    for ca, cb in zip(sa, sb):
+        if ca != cb:
+            break
+        common += 1
+    ascii_pair = sa.isascii() and sb.isascii()
+    if common < 4 and not (ascii_pair and common >= 3 and len(sa) - common == 1 and len(sb) - common == 1):
+        return False
+    tails = sa[common:] + sb[common:]
+    return len(sa) - common <= 4 and len(sb) - common <= 4 and not (set(tails) & _DIRECTION_TAILS)
+
+
+def _flag_label(flag: str) -> str:
+    from app.services.judgment import STANDARD_FLAG_LABELS
+
+    return RULE_FLAG_LABELS.get(flag) or STANDARD_FLAG_LABELS.get(flag) or flag
 
 def _normalize_term_code(name: str) -> str:
     """节点名 → 归一化码：去空白/全角括号内容保留、转小写。
@@ -183,6 +268,13 @@ class RuleGenerationService:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(generated_rules)").fetchall()}
             if "human_locked" not in cols:
                 conn.execute("ALTER TABLE generated_rules ADD COLUMN human_locked INTEGER NOT NULL DEFAULT 0")
+            for column, decl in (
+                ("quality_flags", "TEXT NOT NULL DEFAULT '[]'"),
+                ("reviewed_by", "TEXT NOT NULL DEFAULT ''"),
+                ("reviewed_at", "TEXT"),
+            ):
+                if column not in cols:
+                    conn.execute(f"ALTER TABLE generated_rules ADD COLUMN {column} {decl}")
 
     # ── 数据加载：依据边与核心症状候选 ─────────────────────────────────
 
@@ -522,10 +614,29 @@ class RuleGenerationService:
                     "judgment": judgment,
                 }
             )
-        distinct_groups = len(set(parsed_groups))
-        logic_mode = "all_groups" if (distinct_groups >= 2 and distinct_groups < len(leaves)) else "k_of_n"
+
+        # 同族的替代指标（肌钙蛋白 / 肌钙蛋白I / 肌钙蛋白T）必须落在同一组（组内 OR）：
+        # 分散在不同组会让规则要求同时查几种互替的指标，而医院通常只查其中一种。
+        for i in range(len(picked)):
+            for k in range(i + 1, len(picked)):
+                if parsed_groups[i] != parsed_groups[k] and _alternatives(picked[i], picked[k]):
+                    keep, drop = min(parsed_groups[i], parsed_groups[k]), max(parsed_groups[i], parsed_groups[k])
+                    parsed_groups = [keep if g == drop else g for g in parsed_groups]
+        order: dict[int, int] = {}
+        for pos, group_no in enumerate(parsed_groups):
+            order.setdefault(group_no, len(order) + 1)
+            leaves[pos]["group_no"] = order[group_no]
+        distinct_groups = len(order)
+        if distinct_groups < 2:
+            return None  # 叶子全是同一项指标的替代表述：这是单项判断，不是组合规则
+        logic_mode = "all_groups" if distinct_groups < len(leaves) else "k_of_n"
+        min_hit_final = distinct_groups if logic_mode == "all_groups" else mh
         norm_tier = "early" if str(tier or "").lower() == "early" else "confirm"
         boost_score = 25 if norm_tier == "early" else 35
+
+        flags: list[str] = []
+        if logic_mode == "k_of_n" and min_hit_final >= len(leaves) and _OR_INTENT.search(str(reason or "")):
+            flags.append(FLAG_OR_INTENT_MISMATCH)
 
         evidence_texts = [e["evidence_text"] for e in picked if e["evidence_text"]]
         doc_ids = {e["doc_id"] for e in picked if e["doc_id"]}
@@ -538,15 +649,17 @@ class RuleGenerationService:
             "tier": norm_tier,
             "boost_score": boost_score,
             "leaves": leaves,
-            "min_hit": distinct_groups if logic_mode == "all_groups" else mh,
+            "min_hit": min_hit_final,
             "source_edge_ids": [e["edge_id"] for e in picked],
             "evidence_texts": evidence_texts,
             "llm_reason": str(reason or "").strip()[:500] or None,
+            "quality_flags": flags,
             "test_case": self._build_test_case(disease, leaves),
         }
 
+    @staticmethod
     def _build_test_case(
-        self, disease: dict[str, Any], leaves: list[dict[str, Any]]
+        disease: dict[str, Any], leaves: list[dict[str, Any]]
     ) -> dict[str, Any]:
         """生成可真实通过 evaluate_judgment 校验的阳性试算基线值。"""
         findings = []
@@ -599,7 +712,7 @@ class RuleGenerationService:
     def _persist(
         self, rule: dict[str, Any]
     ) -> str:
-        """Idempotent insert/update; preserves human_locked rules."""
+        """幂等落库。人工锁定（审批、修改、驳回过）的规则一律不动：结论归人，模型重跑不覆盖。"""
         now = _utc_now()
         leaves = rule["leaves"]
         logic_mode = rule.get("logic_mode") or "k_of_n"
@@ -613,24 +726,30 @@ class RuleGenerationService:
         }
         dedup = _dedup_key(rule["disease_code"], leaves)
         content = _content_hash(leaves, rule["min_hit"], rule["evidence_texts"], logic_mode)
+        flags_json = json.dumps(rule.get("quality_flags") or [], ensure_ascii=False)
         with self.db.connect() as conn:
             existing = conn.execute(
-                "SELECT id, status, content_hash, human_locked FROM generated_rules WHERE dedup_key = ?",
+                "SELECT * FROM generated_rules WHERE dedup_key = ?",
                 (dedup,),
             ).fetchone()
             if existing:
-                if existing["human_locked"] and existing["status"] in ("pending", "active", "rejected"):
+                if existing["human_locked"]:
                     return "skipped"
                 if existing["content_hash"] == content and existing["status"] in (
                     "pending",
                     "active",
                 ):
+                    if (existing["quality_flags"] or "[]") != flags_json:
+                        conn.execute(
+                            "UPDATE generated_rules SET quality_flags = ? WHERE id = ?",
+                            (flags_json, existing["id"]),
+                        )
                     return "skipped"
                 conn.execute(
                     "UPDATE generated_rules SET condition_json = ?, min_hit = ?, "
                     "evidence_texts = ?, llm_reason = ?, test_case_json = ?, "
-                    "source_edge_ids = ?, status = 'stale', content_hash = ?, "
-                    "updated_at = ? WHERE id = ?",
+                    "source_edge_ids = ?, status = 'stale', content_hash = ?, quality_flags = ?, "
+                    "reviewed_by = '', updated_at = ? WHERE id = ?",
                     (
                         json.dumps(condition, ensure_ascii=False),
                         rule["min_hit"],
@@ -639,6 +758,7 @@ class RuleGenerationService:
                         json.dumps(rule["test_case"], ensure_ascii=False),
                         json.dumps(rule["source_edge_ids"], ensure_ascii=False),
                         content,
+                        flags_json,
                         now,
                         existing["id"],
                     ),
@@ -648,8 +768,8 @@ class RuleGenerationService:
                 "INSERT INTO generated_rules(id, doc_id, disease_code, disease_name, "
                 "rule_type, condition_json, min_hit, dedup_key, source_edge_ids, "
                 "evidence_texts, llm_reason, test_case_json, status, content_hash, "
-                "human_locked, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, ?, ?)",
+                "human_locked, quality_flags, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, ?, ?, ?)",
                 (
                     f"kgrule_{uuid.uuid4().hex[:12]}",
                     rule["doc_id"],
@@ -664,6 +784,7 @@ class RuleGenerationService:
                     rule["llm_reason"],
                     json.dumps(rule["test_case"], ensure_ascii=False),
                     content,
+                    flags_json,
                     now,
                     now,
                 ),
@@ -932,6 +1053,12 @@ class RuleGenerationService:
                     edge_quote_map[er["id"]] = str(eprops.get("evidence_text") or "").strip()
                     edge_ref_map[er["id"]] = str(eprops.get("reference_range") or "").strip()
 
+            gate_by_id: dict[str, list[str]] = {}
+            for item in parsed_rows:
+                item["_stored_flags"] = _json_list(item.pop("quality_flags", None))
+                if item["status"] in ("pending", "stale") and not item.get("human_locked"):
+                    gate_by_id[item["id"]] = self._gate_reasons(conn, item)
+
         items = []
         for item in parsed_rows:
             item["source_edge_ids"] = json.loads(item.pop("source_edge_ids") or "[]")
@@ -963,6 +1090,16 @@ class RuleGenerationService:
                 leaf.setdefault("group_no", pos)
                 leaf["judgment_text"] = judgment_text(leaf.get("judgment") or {})
             item["condition_text"] = format_condition_text(cond)
+            flags = list(item.pop("_stored_flags", []))
+            for extra in (*self.own_flags(item, flags), *gate_by_id.get(item["id"], [])):
+                if extra not in flags:
+                    flags.append(extra)
+            item["quality_flags"] = flags
+            item["flag_labels"] = [_flag_label(flag) for flag in flags]
+            item["blocking_reasons"] = (
+                [_flag_label(flag) for flag in flags if flag in RULE_GATE_FLAGS]
+                if item["status"] in ("pending", "stale") and not item.get("human_locked") else []
+            )
             items.append(item)
         return {"total": total, "page": page, "page_size": page_size, "items": items}
 
@@ -1036,18 +1173,31 @@ class RuleGenerationService:
 
     @staticmethod
     def _activate_referenced_standards(conn: Any, leaves: list[dict[str, Any]], now: str) -> int:
+        """规则获批时连带激活它引用的待审标准。
+
+        标准不加锁：它的口径仍由系统按指南原文维护，原文变化可以自动刷新；
+        刷新改了口径时，引用它的规则会退回待审（见标准服务的级联）。
+        """
         std_ids = [str(l["standard_id"]) for l in leaves if l.get("standard_id")]
         if not std_ids:
             return 0
         ph = ",".join("?" * len(std_ids))
-        return (
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(basis_standards)").fetchall()}
+        if "reviewed_by" in cols:
+            conn.execute(
+                f"UPDATE basis_standards SET status = 'active', "
+                f"reviewed_by = CASE WHEN COALESCE(reviewed_by, '') = '' THEN 'human' ELSE reviewed_by END, "
+                f"reviewed_at = COALESCE(reviewed_at, ?), updated_at = ? "
+                f"WHERE id IN ({ph}) AND status IN ('pending', 'stale')",
+                [now, now, *std_ids],
+            )
+        else:
             conn.execute(
                 f"UPDATE basis_standards SET status = 'active', updated_at = ? "
                 f"WHERE id IN ({ph}) AND status IN ('pending', 'stale')",
                 [now, *std_ids],
-            ).rowcount
-            or 0
-        )
+            )
+        return len(std_ids)
 
     def save_rule(
         self, payload: dict[str, Any], rule_id: str | None = None
@@ -1156,7 +1306,8 @@ class RuleGenerationService:
                 conn.execute(
                     "UPDATE generated_rules SET condition_json = ?, min_hit = ?, dedup_key = ?, "
                     "source_edge_ids = ?, evidence_texts = ?, llm_reason = ?, test_case_json = ?, "
-                    "status = ?, content_hash = ?, human_locked = 1, updated_at = ? WHERE id = ?",
+                    "status = ?, content_hash = ?, human_locked = 1, quality_flags = '[]', "
+                    "reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?",
                     (
                         json.dumps(condition, ensure_ascii=False),
                         mh,
@@ -1167,6 +1318,8 @@ class RuleGenerationService:
                         json.dumps(test_case, ensure_ascii=False),
                         target_status,
                         content,
+                        "human" if approve_now else "",
+                        now if approve_now else None,
                         now,
                         rule_id,
                     ),
@@ -1183,8 +1336,8 @@ class RuleGenerationService:
                     "INSERT INTO generated_rules(id, doc_id, disease_code, disease_name, "
                     "rule_type, condition_json, min_hit, dedup_key, source_edge_ids, "
                     "evidence_texts, llm_reason, test_case_json, status, content_hash, "
-                    "human_locked, created_at, updated_at) "
-                    "VALUES (?, NULL, ?, ?, 'combination', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                    "human_locked, quality_flags, reviewed_by, reviewed_at, created_at, updated_at) "
+                    "VALUES (?, NULL, ?, ?, 'combination', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?, ?, ?)",
                     (
                         saved_id,
                         disease_code,
@@ -1198,6 +1351,8 @@ class RuleGenerationService:
                         json.dumps(test_case, ensure_ascii=False),
                         target_status,
                         content,
+                        "human" if approve_now else "",
+                        now if approve_now else None,
                         now,
                         now,
                     ),
@@ -1256,11 +1411,11 @@ class RuleGenerationService:
             mh = max(MIN_LEAVES, min(mh, len(leaves)))
             condition["leaves"] = leaves
             condition["min_hit"] = mh
-            human_locked = 1 if (edited or row["human_locked"]) else 0
             conn.execute(
                 "UPDATE generated_rules SET condition_json = ?, min_hit = ?, "
-                "status = 'active', human_locked = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(condition, ensure_ascii=False), mh, human_locked, now, rule_id),
+                "status = 'active', human_locked = 1, reviewed_by = 'human', reviewed_at = ?, "
+                "updated_at = ? WHERE id = ?",
+                (json.dumps(condition, ensure_ascii=False), mh, now, now, rule_id),
             )
             activated_standards = self._activate_referenced_standards(conn, leaves, now)
         return {"ok": True, "activated_standards": activated_standards}
@@ -1270,8 +1425,107 @@ class RuleGenerationService:
         with self.db.connect() as conn:
             updated = conn.execute(
                 "UPDATE generated_rules SET status = 'rejected', reject_reason = ?, "
-                "human_locked = 1, updated_at = ? "
+                "human_locked = 1, reviewed_by = 'human', reviewed_at = ?, updated_at = ? "
                 "WHERE id = ? AND status IN ('pending', 'stale', 'active')",
-                (reason.strip()[:500], now, rule_id),
+                (reason.strip()[:500], now, now, rule_id),
             ).rowcount or 0
         return {"ok": bool(updated)}
+
+    # ── 自动确认的质量闸 ──────────────────────────────────────────────
+
+    @staticmethod
+    def own_flags(rule: dict[str, Any], stored: list[str] | None = None) -> list[str]:
+        """规则自身的质量标记：落库的 ∪ 按说明和结构现算的（存量规则没存标记也能被识别）。"""
+        cond = rule.get("condition")
+        if not isinstance(cond, dict):
+            cond = _json_object(rule.get("condition_json"))
+        leaves = (cond or {}).get("leaves") or []
+        min_hit = int(rule.get("min_hit") or (cond or {}).get("min_hit") or 0)
+        requires_all = (cond or {}).get("logic_mode", "k_of_n") != "all_groups" and min_hit >= len(leaves) > 0
+        flags = list(stored if stored is not None else _json_list(rule.get("quality_flags")))
+        if requires_all and _OR_INTENT.search(str(rule.get("llm_reason") or "")):
+            if FLAG_OR_INTENT_MISMATCH not in flags:
+                flags.append(FLAG_OR_INTENT_MISMATCH)
+        return flags
+
+    @classmethod
+    def _gate_reasons(cls, conn: Any, rule: dict[str, Any]) -> list[str]:
+        """自动确认前对单条规则把关，返回拦截标记（空 = 可以自动通过）。
+
+        规则自身、上游依据边（存在、已入图、是诊断依据）、引用的单项标准任一有问题就不放行。
+        """
+        reasons = [flag for flag in cls.own_flags(rule) if flag in RULE_GATE_FLAGS]
+        cond = rule.get("condition")
+        if not isinstance(cond, dict):
+            cond = _json_object(rule.get("condition_json"))
+        raw_edges = rule.get("source_edge_ids")
+        edge_ids = raw_edges if isinstance(raw_edges, list) else _json_list(raw_edges)
+        edge_ids = [str(e) for e in edge_ids if str(e or "").strip()]
+        std_ids = [str(lf.get("standard_id")) for lf in (cond or {}).get("leaves") or [] if lf.get("standard_id")]
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if edge_ids and "kg_relationships" in tables:
+            ph = ",".join("?" * len(edge_ids))
+            edges = {
+                str(r["id"]): r for r in conn.execute(
+                    f"SELECT id, status, relation_type, properties_json FROM kg_relationships WHERE id IN ({ph})",
+                    edge_ids,
+                )
+            }
+            for eid in edge_ids:
+                edge = edges.get(eid)
+                if edge is None:
+                    reasons.append(FLAG_UPSTREAM_EDGE_MISSING)
+                elif str(edge["status"] or "") != "active":
+                    reasons.append(FLAG_UPSTREAM_EDGE_INACTIVE)
+                elif str(edge["relation_type"] or "").upper().endswith("_BASIS"):
+                    props = _json_object(edge["properties_json"])
+                    if str(props.get("role") or "").strip().upper() != _REQUIRED_ROLE:
+                        reasons.append(FLAG_UPSTREAM_EDGE_NOT_DIAGNOSTIC)
+        if std_ids and "basis_standards" in tables:
+            from app.services.basis_standard_service import BasisStandardService
+
+            ph = ",".join("?" * len(std_ids))
+            found = {
+                str(r["id"]): r for r in conn.execute(
+                    f"SELECT * FROM basis_standards WHERE id IN ({ph})", std_ids
+                )
+            }
+            for sid in std_ids:
+                standard = found.get(sid)
+                if standard is None:
+                    reasons.append(FLAG_LEAF_STANDARD_MISSING)
+                elif str(standard["status"] or "") == "rejected":
+                    reasons.append(FLAG_LEAF_STANDARD_REJECTED)
+                elif BasisStandardService.blocking_reasons(dict(standard)):
+                    reasons.append(FLAG_LEAF_STANDARD_BLOCKED)
+        return list(dict.fromkeys(reasons))
+
+    def blocking_reasons(self, rule: dict[str, Any]) -> list[str]:
+        """单条规则的自动确认拦截标记。"""
+        with self.db.connect() as conn:
+            return self._gate_reasons(conn, rule)
+
+    @classmethod
+    def auto_confirm(cls, conn: Any, disease_codes: set[str] | None, now: str) -> dict[str, int]:
+        """图谱同步前的自动确认：范围内待审/待重新确认的规则，过质量闸的置 active 并记 auto。
+
+        人工锁定（human_locked）的规则只认人的结论，自动确认不碰。
+        """
+        where = ["status IN ('pending', 'stale')", "human_locked = 0"]
+        params: list[Any] = []
+        if disease_codes is not None:
+            where.append(f"disease_code IN ({','.join('?' * len(disease_codes))})")
+            params.extend(sorted(disease_codes))
+        rows = conn.execute(f"SELECT * FROM generated_rules WHERE {' AND '.join(where)}", params).fetchall()
+        confirmed = blocked = 0
+        for row in rows:
+            if cls._gate_reasons(conn, dict(row)):
+                blocked += 1
+                continue
+            conn.execute(
+                "UPDATE generated_rules SET status = 'active', reviewed_by = 'auto', reviewed_at = ?, "
+                "updated_at = ? WHERE id = ?",
+                (now, now, row["id"]),
+            )
+            confirmed += 1
+        return {"confirmed": confirmed, "blocked": blocked}

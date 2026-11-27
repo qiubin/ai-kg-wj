@@ -53,7 +53,8 @@ class BasisStandardServiceTest(unittest.TestCase):
         self.assertEqual(item["judgment_text"], "> 参考上限第 99 百分位")
 
     def test_uln_multiplier_recognized(self):
-        _seed_basis_edge(self.db, rel_id="r1", evidence="BNP 超过3倍正常上限提示心衰", standard_status=None)
+        _seed_basis_edge(self.db, rel_id="r1", lab_code="BNP", lab_name="BNP",
+                         evidence="BNP 超过3倍正常上限提示心衰", standard_status=None)
         self.svc.generate_from_edges()
         item = self.svc.list_standards()["items"][0]
         self.assertEqual(item["judgment"]["kind"], "uln_multiplier")
@@ -117,6 +118,137 @@ class BasisStandardServiceTest(unittest.TestCase):
         self.assertEqual(first["created"], 1)
         self.assertEqual(second["skipped"], 1)
         self.assertEqual(self.svc.list_standards()["total"], 1)
+
+
+AMI_DEFINITION = (
+    "根据第四版'全球心肌梗死定义'标准，心肌梗死是指急性心肌损伤［血清肌钙蛋白增高和（或）回落，"
+    "且至少 1 次高于正常参考值上限的 99 百分位］，同时有急性心肌缺血的证据，包括：①心肌缺血症状；"
+    "②新发的缺血性心电图改变；③新出现病理性 Q 波；④影像学证据。"
+)
+
+
+class StandardQualityGateTest(unittest.TestCase):
+    """口径归属、质量标记、人工锁与同步前的自动确认。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = _make_db(self._tmp.name)
+        self.svc = BasisStandardService(self.db)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _seed_exam_edge(self, rel_id, lab_code, lab_name, evidence, direction="POS"):
+        now = utc_now()
+        with self.db.connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO kg_nodes(id, doc_id, label, name, code, properties_json, status, created_at, updated_at) "
+                "VALUES (?, 'doc1', 'ExamBasis', ?, ?, '{}', 'active', ?, ?)",
+                (f"node_{rel_id}_end", lab_name, lab_code, now, now),
+            )
+            conn.execute(
+                "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, "
+                "relation_type, relation_name, properties_json, status, created_at, updated_at) "
+                "VALUES (?, 'doc1', 'node_I21.0', '急性心肌梗死', ?, ?, 'DISEASE_HAS_EXAM_BASIS', '疾病有检查依据', ?, 'active', ?, ?)",
+                (rel_id, f"node_{rel_id}_end", lab_name,
+                 json.dumps({"polarity": direction, "role": "DIAGNOSTIC", "strength": 0.9,
+                             "evidence_text": evidence, "source_name": "测试指南"}, ensure_ascii=False),
+                 now, now),
+            )
+
+    def _items(self):
+        return {item["edge_id"]: item for item in self.svc.list_standards()["items"]}
+
+    def _auto_confirm(self):
+        with self.db.connect() as conn:
+            return BasisStandardService.auto_confirm(conn, None, utc_now())
+
+    def test_exam_item_keeps_direction_from_definition_sentence(self):
+        _seed_basis_edge(self.db, rel_id="disease")  # 疾病起点节点
+        self._seed_exam_edge("qw", "QW", "病理性Q波", AMI_DEFINITION)
+        self.svc.generate_from_edges()
+        item = self._items()["qw"]
+        self.assertEqual(item["item_kind"], "exam")
+        self.assertEqual(item["judgment"], {"kind": "direction", "direction": "POS"})
+        self.assertEqual(item["quality_flags"], [])
+        # 人工也不能把检查所见设成百分位
+        error = self.svc.update_judgment(item["id"], {"kind": "percentile", "percentile": 99})["error"]
+        self.assertIn("检查所见", error)
+
+    def test_multiplier_bound_to_named_item_and_noise_ignored(self):
+        _seed_basis_edge(self.db, rel_id="ckmb", lab_code="CK-MB", lab_name="CK-MB",
+                         evidence="CK-MB和总CK 作为诊断依据时，其诊断标准值至少应是正常上限值的2 倍。",
+                         standard_status=None)
+        _seed_basis_edge(self.db, rel_id="age", lab_code="CTN", lab_name="肌钙蛋白",
+                         evidence="年龄≥18岁且肌钙蛋白升高，差异有统计学意义(P<0.05)", standard_status=None)
+        self.svc.generate_from_edges()
+        items = {item["item_code"]: item for item in self._items().values()}
+        self.assertEqual(items["CK-MB"]["judgment"], {"kind": "uln_multiplier", "multiplier": 2})
+        self.assertEqual(items["CTN"]["judgment"], {"kind": "direction", "direction": "HIGH"})
+
+    def test_auto_confirm_passes_gate_and_records_lineage(self):
+        _seed_basis_edge(self.db, rel_id="title", lab_code="ST", lab_name="ST段抬高", direction="POS",
+                         evidence="急性ST段抬高型心肌梗死诊断和治疗指南（2019）", standard_status=None)
+        _seed_basis_edge(self.db, rel_id="pop", lab_code="CTNI", lab_name="肌钙蛋白I",
+                         disease_code="I20.000", disease_name="不稳定型心绞痛",
+                         evidence="非ST段抬高的稳定性心绞痛患者约30%肌钙蛋白I 升高", standard_status=None)
+        _seed_basis_edge(self.db, rel_id="ok", lab_code="MYO", lab_name="肌红蛋白",
+                         evidence="肌红蛋白超过3倍正常上限", standard_status=None)
+        self.svc.generate_from_edges()
+        items = self._items()
+        self.assertEqual(items["title"]["quality_flags"], ["quote_is_title"])
+        self.assertEqual(items["pop"]["quality_flags"], ["attribution_uncertain"])
+        self.assertEqual(items["pop"]["blocking_reasons"], ["引句提到别的病种人群，归属待确认"])
+        self.assertEqual(items["ok"]["quality_flags"], [])
+        self.assertEqual(self._auto_confirm(), {"confirmed": 1, "blocked": 2})
+        items = self._items()
+        self.assertEqual((items["ok"]["status"], items["ok"]["reviewed_by"]), ("active", "auto"))
+        self.assertTrue(items["ok"]["reviewed_at"])
+        self.assertEqual((items["title"]["status"], items["title"]["reviewed_by"]), ("pending", ""))
+        self.assertEqual((items["pop"]["status"], items["pop"]["reviewed_by"]), ("pending", ""))
+
+    def test_human_locked_standard_survives_redraft(self):
+        _seed_basis_edge(self.db, rel_id="r1", evidence="肌钙蛋白升高", standard_status=None)
+        self.svc.generate_from_edges()
+        sid = self._items()["r1"]["id"]
+        updated = self.svc.update_judgment(sid, {"kind": "uln_multiplier", "multiplier": 3}, approve_immediately=True)
+        self.assertTrue(updated["ok"])
+        item = self._items()["r1"]
+        self.assertEqual((item["status"], item["human_locked"], item["reviewed_by"]), ("active", 1, "human"))
+
+        # 原文变了、自动识别出不同口径：人工口径不动，已生效的退回待审，锁还在
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE kg_relationships SET properties_json = ? WHERE id = 'r1'",
+                (json.dumps({"direction": "HIGH", "role": "DIAGNOSTIC", "strength": 0.9,
+                             "evidence_text": "肌钙蛋白高于参考值上限的99百分位",
+                             "source_name": "测试指南"}, ensure_ascii=False),),
+            )
+        self.assertEqual(self.svc.generate_from_edges()["staled"], 1)
+        item = self._items()["r1"]
+        self.assertEqual(item["status"], "stale")
+        self.assertEqual(item["judgment"], {"kind": "uln_multiplier", "multiplier": 3})
+        self.assertEqual(item["human_locked"], 1)
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0})
+        self.assertTrue(self.svc.approve(sid)["ok"])
+        self.assertEqual(self._items()["r1"]["status"], "active")
+
+    def test_quote_from_another_document_does_not_restale(self):
+        """多篇文档共享同一条依据边：口径没变就不改写引句，也不反复置 stale。"""
+        _seed_basis_edge(self.db, rel_id="r1", evidence="肌钙蛋白升高", standard_status=None)
+        self.svc.generate_from_edges()
+        with self.db.connect() as conn:
+            conn.execute("UPDATE basis_standards SET status = 'active', reviewed_by = 'auto'")
+            conn.execute(
+                "UPDATE kg_relationships SET properties_json = ? WHERE id = 'r1'",
+                (json.dumps({"direction": "HIGH", "role": "DIAGNOSTIC", "strength": 0.9,
+                             "evidence_text": "血清肌钙蛋白升高", "source_name": "测试指南"}, ensure_ascii=False),),
+            )
+        stats = self.svc.generate_from_edges()
+        self.assertEqual((stats["skipped"], stats["staled"]), (1, 0))
+        item = self._items()["r1"]
+        self.assertEqual((item["status"], item["evidence_text"], item["reviewed_by"]),
+                         ("active", "肌钙蛋白升高", "auto"))
 
 
 if __name__ == "__main__":

@@ -57,12 +57,14 @@ export function RuleDetailDrawer(props: {
       const findings = leaves.map((leaf, i) => {
         const inp = simInputs[leafKey(leaf, i)];
         const parsed = parseReferenceRange(leaf.reference_range);
+        // 化验项偏高 / 偏低只发真实的参考上限：没有区间时由后端按化验单自带的方向标记判定，不发假上限
+        const isLabDirection = leaf.judgment?.kind === 'direction' && leaf.item_kind === 'lab';
         return {
           code: leaf.lab_code,
           available: inp ? inp.available : false,
           dir: inp?.dir || 'POS',
           value: Number(inp?.value ?? 0),
-          ref_upper: Number(inp?.refUpper ?? parsed?.upper ?? 0),
+          ref_upper: isLabDirection ? Number(parsed?.upper ?? 0) : Number(inp?.refUpper ?? parsed?.upper ?? 0),
           ref_lower: Number(parsed?.lower ?? 0),
           unit: inp?.unit || '',
         };

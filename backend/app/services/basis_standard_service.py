@@ -14,9 +14,12 @@ from typing import Any
 
 from app.db.schema import ensure_once
 from app.services.judgment import (
+    STANDARD_FLAG_LABELS,
+    STANDARD_HARD_FLAGS,
     infer_lab_reference_range,
     judge_from_quote,
     judgment_text,
+    standard_quality_flags,
     validate_judgment,
 )
 
@@ -33,7 +36,9 @@ def _judgment_hash(judgment: dict[str, Any], evidence_text: str = "") -> str:
     """标准内容指纹 = 判定口径 + 引句。
 
     引句是判定的出处：引句变了（即使口径值不变），审核人必须重新核对
-    "指南是否还这么写"——所以引句纳入指纹，变化即置 stale。
+    "指南是否还这么写"——所以引句纳入指纹，变化即置 stale。多篇文档共享
+    同一条依据边时，口径没变就不改写引句（见 generate_from_edges），
+    不会因为后处理的那篇文档而反复置 stale。
     """
     payload = {"judgment": judgment, "evidence": str(evidence_text or "").strip()}
     return hashlib.sha256(
@@ -45,6 +50,95 @@ def _source_hash(evidence_text: str = "", direction: str = "") -> str:
     """上游依据边指纹 = 引句 + 方向（区分人工改口径与指南原文变更）。"""
     raw = f"{str(evidence_text or '').strip()}|{str(direction or '').strip().upper()}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _load_flags(value: Any) -> list[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value or "[]")
+        except (TypeError, ValueError):
+            return []
+    return [str(flag) for flag in (value or []) if flag]
+
+
+def _alias_list(props: dict[str, Any]) -> list[str]:
+    aliases = props.get("aliases")
+    if isinstance(aliases, str):
+        aliases = [aliases]
+    return [str(a).strip() for a in (aliases or []) if str(a or "").strip()] if isinstance(aliases, list) else []
+
+
+def _backfill_fields(
+    row: dict[str, Any], src_hash: str, ref_range: str, flags_json: str
+) -> dict[str, Any]:
+    """起草不覆盖已有标准时仍要补的字段：出处指纹、缺失的参考区间、变化的质量标记。"""
+    fields: dict[str, Any] = {}
+    if not row.get("source_hash") or row["source_hash"] != src_hash:
+        fields["source_hash"] = src_hash
+    if not row.get("reference_range") and ref_range:
+        fields["reference_range"] = ref_range
+    if set(_load_flags(row.get("quality_flags"))) != set(_load_flags(flags_json)):
+        fields["quality_flags"] = flags_json
+    return fields
+
+
+def _apply_backfill(conn: Any, standard_id: str, fields: dict[str, Any]) -> None:
+    if not fields:
+        return
+    assignments = ", ".join(f"{key} = ?" for key in fields)
+    conn.execute(
+        f"UPDATE basis_standards SET {assignments} WHERE id = ?", (*fields.values(), standard_id)
+    )
+
+
+def _rule_derived_fields(
+    conn: Any, rule: Any, cond: dict[str, Any]
+) -> tuple[list[str], dict[str, Any], str]:
+    """按叶子当前的出处重算规则的引句、试算基线和内容指纹（口径变了它们必须跟着变）。"""
+    from app.services.rule_generation_service import RuleGenerationService, _content_hash
+
+    leaves = cond.get("leaves") or []
+    std_quotes: dict[str, str] = {}
+    edge_quotes: dict[str, str] = {}
+    std_ids = [str(lf.get("standard_id")) for lf in leaves if lf.get("standard_id")]
+    edge_ids = [str(lf.get("edge_id")) for lf in leaves if lf.get("edge_id")]
+    if std_ids:
+        ph = ",".join("?" * len(std_ids))
+        std_quotes = {
+            r[0]: str(r[1] or "") for r in conn.execute(
+                f"SELECT id, evidence_text FROM basis_standards WHERE id IN ({ph})", std_ids
+            )
+        }
+    has_edges = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_relationships'"
+    ).fetchone()
+    if edge_ids and has_edges:
+        ph = ",".join("?" * len(edge_ids))
+        for row in conn.execute(
+            f"SELECT id, properties_json, evidence_json FROM kg_relationships WHERE id IN ({ph})", edge_ids
+        ):
+            try:
+                props = json.loads(row[1] or "{}")
+                ev = json.loads(row[2] or "{}") if row[2] else {}
+            except (TypeError, ValueError):
+                props, ev = {}, {}
+            quote = str(props.get("evidence_text") or "").strip()
+            if not quote and isinstance(ev, dict):
+                quote = str(ev.get("quote") or "").strip()
+            edge_quotes[row[0]] = quote
+    evidence_texts = []
+    for lf in leaves:
+        quote = std_quotes.get(str(lf.get("standard_id") or "")) or edge_quotes.get(str(lf.get("edge_id") or ""), "")
+        if quote:
+            evidence_texts.append(quote)
+    test_case = RuleGenerationService._build_test_case(
+        {"disease_code": rule["disease_code"], "disease_name": rule["disease_name"]}, leaves
+    )
+    content = _content_hash(
+        leaves, int(rule["min_hit"] or cond.get("min_hit") or 2), evidence_texts,
+        cond.get("logic_mode") or "k_of_n",
+    )
+    return evidence_texts, test_case, content
 
 
 class BasisStandardService:
@@ -95,12 +189,25 @@ class BasisStandardService:
                 conn.execute("ALTER TABLE basis_standards ADD COLUMN source_hash TEXT NOT NULL DEFAULT ''")
             if "human_locked" not in cols:
                 conn.execute("ALTER TABLE basis_standards ADD COLUMN human_locked INTEGER NOT NULL DEFAULT 0")
+            for column, decl in (
+                ("quality_flags", "TEXT NOT NULL DEFAULT '[]'"),
+                ("reviewed_by", "TEXT NOT NULL DEFAULT ''"),
+                ("reviewed_at", "TEXT"),
+            ):
+                if column not in cols:
+                    conn.execute(f"ALTER TABLE basis_standards ADD COLUMN {column} {decl}")
 
     # ── 口径识别（引句 → 判定口径）────────────────────────────────────
 
     def _judge_from_quote(self, edge: dict[str, Any]) -> dict[str, Any]:
-        """从引句识别判定口径（共享实现，禁止本地另写一套）。"""
-        return judge_from_quote(edge.get("evidence_text") or "", edge.get("direction") or "")
+        """从引句识别判定口径（共享实现，禁止本地另写一套）；阈值只认含指标名的分句。"""
+        return judge_from_quote(
+            edge.get("evidence_text") or "",
+            edge.get("direction") or "",
+            item_name=edge.get("lab_name") or "",
+            item_kind=edge.get("item_kind") or "",
+            aliases=edge.get("item_aliases") or (),
+        )
 
     @staticmethod
     def _cascade_to_rules(
@@ -110,7 +217,11 @@ class BasisStandardService:
         mark_stale: bool,
         new_item_code: str | None = None,
     ) -> int:
-        """同步更新引用该标准的组合规则叶子快照（含编码纠正）；上游回退待审/拒绝时置关联规则为 stale。"""
+        """同步更新引用该标准的组合规则叶子快照（含编码纠正）；上游回退待审/拒绝时置关联规则为 stale。
+
+        叶子口径真的变了，已生效的规则一律退回待审（哪怕标准是被「保存即通过」改的）；
+        规则的引句、试算基线和内容指纹一并重算，避免叶子已是新口径而基线还是旧模板。
+        """
         has_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='generated_rules'"
         ).fetchone()
@@ -121,32 +232,39 @@ class BasisStandardService:
         # 回归：规则量增长后全表扫描变慢；先用 LIKE 预过滤疑似行再在内存精确判断
         # （standard_id 以独立 JSON 字段存于 condition_json，LIKE 只是粗筛，行为不变）。
         rows = conn.execute(
-            "SELECT id, status, condition_json FROM generated_rules "
-            "WHERE condition_json LIKE ?",
+            "SELECT id, status, disease_code, disease_name, min_hit, condition_json "
+            "FROM generated_rules WHERE condition_json LIKE ?",
             (f"%{standard_id}%",),
         ).fetchall()
         for r in rows:
             cond = json.loads(r["condition_json"] or "{}")
             leaves = cond.get("leaves") or []
             touched = False
+            leaf_changed = False
             for leaf in leaves:
                 if leaf.get("standard_id") == standard_id:
                     touched = True
-                    if new_judgment is not None:
+                    if new_judgment is not None and leaf.get("judgment") != new_judgment:
                         leaf["judgment"] = new_judgment
-                    if new_item_code:
+                        leaf_changed = True
+                    if new_item_code and leaf.get("lab_code") != new_item_code:
                         if "lab_code" in leaf:
                             leaf["lab_code"] = new_item_code
                         if "code" in leaf:
                             leaf["code"] = new_item_code
+                        leaf_changed = True
             if not touched:
                 continue
             next_status = r["status"]
-            if mark_stale and r["status"] == "active":
+            if r["status"] == "active" and (mark_stale or leaf_changed):
                 next_status = "stale"
+            evidence_texts, test_case, content = _rule_derived_fields(conn, r, cond)
             conn.execute(
-                "UPDATE generated_rules SET condition_json = ?, status = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(cond, ensure_ascii=False), next_status, now, r["id"]),
+                "UPDATE generated_rules SET condition_json = ?, status = ?, evidence_texts = ?, "
+                "test_case_json = ?, content_hash = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cond, ensure_ascii=False), next_status,
+                 json.dumps(evidence_texts, ensure_ascii=False),
+                 json.dumps(test_case, ensure_ascii=False), content, now, r["id"]),
             )
             affected += 1
         return affected
@@ -265,49 +383,79 @@ class BasisStandardService:
         now = _utc_now()
         with self.db.connect() as conn:
             for e in edges:
-                judgment = self._judge_from_quote(e)
-                quote = e.get("evidence_text") or ""
                 is_lab = e.get("relation_type", "").endswith("LAB_BASIS")
+                item_kind = "lab" if is_lab else "exam"
+                judgment = self._judge_from_quote({**e, "item_kind": item_kind})
+                quote = str(e.get("evidence_text") or "").strip()
                 ref_range = str(e.get("reference_range") or "").strip()
                 if is_lab and not ref_range:
                     ref_range = infer_lab_reference_range(e.get("lab_name") or "", quote)
+                flags_json = json.dumps(standard_quality_flags(
+                    quote, e.get("lab_name") or "", judgment, item_kind,
+                    disease_name=e.get("disease_name") or "",
+                    item_aliases=e.get("item_aliases") or (),
+                    disease_aliases=e.get("disease_aliases") or (),
+                ), ensure_ascii=False)
                 content = _judgment_hash(judgment, quote)
                 src_hash = _source_hash(quote, e.get("direction") or "")
                 existing = conn.execute(
-                    "SELECT id, status, disease_code, disease_name, item_code, "
-                    "content_hash, source_hash, human_locked, reference_range "
-                    "FROM basis_standards WHERE edge_id = ?",
-                    (e["edge_id"],),
+                    "SELECT * FROM basis_standards WHERE edge_id = ?", (e["edge_id"],)
                 ).fetchone()
                 if existing:
-                    old_src = existing["source_hash"] or ""
-                    old_ref = existing["reference_range"] or ""
+                    row = dict(existing)
+                    old_judgment = json.loads(row.get("judgment_json") or "{}")
+                    old_quote = str(row.get("evidence_text") or "")
+                    old_ref = str(row.get("reference_range") or "")
+                    old_src = str(row.get("source_hash") or "")
                     code_drifted = (
-                        str(existing["disease_code"] or "") != str(e["disease_code"] or "")
-                        or str(existing["item_code"] or "") != str(e["lab_code"] or "")
+                        str(row.get("disease_code") or "") != str(e["disease_code"] or "")
+                        or str(row.get("item_code") or "") != str(e["lab_code"] or "")
                     )
-                    if existing["human_locked"] and not code_drifted and (not old_src or old_src == src_hash):
-                        if not old_src or (not old_ref and ref_range):
+                    if row.get("human_locked"):
+                        # 人工定过口径：起草只校正编码、刷新出处，不改人工的判定和引句。
+                        # 原文变了且自动识别出不同口径，才把已生效的退回待审（锁保留，等人重新确认）。
+                        locked_flags = json.dumps(standard_quality_flags(
+                            old_quote, row.get("item_name") or "", old_judgment, row.get("item_kind"),
+                            disease_name=row.get("disease_name") or "",
+                        ), ensure_ascii=False)
+                        backfill = _backfill_fields(row, src_hash, ref_range, locked_flags)
+                        if code_drifted:
                             conn.execute(
-                                "UPDATE basis_standards SET source_hash = ?, reference_range = ? WHERE id = ?",
-                                (src_hash, old_ref or ref_range, existing["id"]),
+                                "UPDATE basis_standards SET disease_code = ?, disease_name = ?, "
+                                "item_code = ?, item_name = ? WHERE id = ?",
+                                (e["disease_code"], e["disease_name"], e["lab_code"], e["lab_name"], row["id"]),
                             )
+                        _apply_backfill(conn, row["id"], backfill)
+                        source_changed = bool(old_src) and old_src != src_hash and old_judgment != judgment
+                        if source_changed and row["status"] == "active":
+                            conn.execute(
+                                "UPDATE basis_standards SET status = 'stale', updated_at = ? WHERE id = ?",
+                                (now, row["id"]),
+                            )
+                            self._cascade_to_rules(conn, row["id"], None, mark_stale=True)
+                            result["staled"] += 1
+                        else:
+                            result["skipped"] += 1
+                        continue
+                    backfill = _backfill_fields(row, src_hash, ref_range, flags_json)
+                    if (
+                        not code_drifted
+                        and old_judgment == judgment
+                        and (old_quote or not quote)
+                        and row["status"] in ("pending", "active")
+                    ):
+                        # 口径没变：只是另一篇文档的引句后到，保留原引句，不反复置 stale。
+                        _apply_backfill(conn, row["id"], backfill)
                         result["skipped"] += 1
                         continue
-                    if not code_drifted and existing["content_hash"] == content and existing["status"] in ("pending", "active"):
-                        if not old_src or (not old_ref and ref_range):
-                            conn.execute(
-                                "UPDATE basis_standards SET source_hash = ?, reference_range = ? WHERE id = ?",
-                                (src_hash, old_ref or ref_range, existing["id"]),
-                            )
-                        result["skipped"] += 1
-                        continue
-                    next_status = "pending" if existing["status"] == "pending" else "stale"
+                    next_status = "pending" if row["status"] == "pending" else "stale"
                     conn.execute(
                         "UPDATE basis_standards SET disease_code = ?, disease_name = ?, "
                         "item_code = ?, item_name = ?, judgment_json = ?, reference_range = ?, "
                         "evidence_text = ?, source_name = ?, status = ?, content_hash = ?, "
-                        "source_hash = ?, human_locked = 0, updated_at = ? WHERE edge_id = ?",
+                        "source_hash = ?, human_locked = 0, quality_flags = ?, "
+                        "reviewed_by = CASE WHEN ? = 'stale' THEN '' ELSE reviewed_by END, "
+                        "updated_at = ? WHERE edge_id = ?",
                         (
                             e["disease_code"],
                             e["disease_name"],
@@ -318,28 +466,28 @@ class BasisStandardService:
                             quote,
                             e.get("source_name") or "",
                             next_status,
-                            content, src_hash, now, e["edge_id"],
+                            content, src_hash, flags_json, next_status, now, e["edge_id"],
                         ),
                     )
                     self._cascade_to_rules(
-                        conn, existing["id"], judgment, mark_stale=True, new_item_code=e["lab_code"]
+                        conn, row["id"], judgment, mark_stale=True, new_item_code=e["lab_code"]
                     )
                     result["staled"] += 1
                     continue
                 conn.execute(
                     "INSERT INTO basis_standards(id, edge_id, doc_id, disease_code, disease_name, "
                     "item_kind, item_code, item_name, judgment_json, reference_range, evidence_text, source_name, "
-                    "status, content_hash, source_hash, human_locked, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?)",
+                    "status, content_hash, source_hash, human_locked, quality_flags, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?)",
                     (
                         f"bstd_{uuid.uuid4().hex[:12]}", e["edge_id"], e.get("doc_id"),
                         e["disease_code"], e["disease_name"],
-                        "lab" if is_lab else "exam",
+                        item_kind,
                         e["lab_code"], e["lab_name"],
                         json.dumps(judgment, ensure_ascii=False),
                         ref_range,
                         quote, e.get("source_name") or "",
-                        content, src_hash, now, now,
+                        content, src_hash, flags_json, now, now,
                     ),
                 )
                 result["created"] += 1
@@ -425,9 +573,12 @@ class BasisStandardService:
                         "lab_code": lab_code,
                         "lab_name": str(rel.get("lab_name") or lab_code),
                         "direction": direction,
+                        "item_kind": "lab" if rel["relation_type"].endswith("LAB_BASIS") else "exam",
                         "reference_range": str(props.get("reference_range") or eprops.get("reference_range") or "").strip(),
                         "evidence_text": str(props.get("evidence_text") or "").strip(),
                         "source_name": str(props.get("source_name") or "").strip(),
+                        "item_aliases": _alias_list(eprops),
+                        "disease_aliases": _alias_list(sprops),
                     }
                 )
         return rows
@@ -472,6 +623,11 @@ class BasisStandardService:
             if not ref_r and item.get("item_kind") == "lab":
                 ref_r = infer_lab_reference_range(item.get("item_name") or "", item.get("evidence_text") or "")
             item["reference_range"] = ref_r
+            item["quality_flags"] = self.effective_flags(item)
+            item["flag_labels"] = [STANDARD_FLAG_LABELS.get(flag, flag) for flag in item["quality_flags"]]
+            item["blocking_reasons"] = [
+                STANDARD_FLAG_LABELS[flag] for flag in STANDARD_HARD_FLAGS if flag in item["quality_flags"]
+            ]
             items.append(item)
         return {"total": total, "items": items}
 
@@ -484,18 +640,19 @@ class BasisStandardService:
         approve_immediately: bool = False,
         reference_range: str | None = None,
     ) -> dict[str, Any]:
-        """人工编辑判定口径与参考区间。"""
-        err = self._validate_judgment(judgment)
-        if err:
-            return {"ok": False, "error": err}
-        now = _utc_now()
+        """人工编辑判定口径与参考区间；口径类型必须与指标类型相符。"""
         with self.db.connect() as conn:
             row = conn.execute(
-                "SELECT edge_id, evidence_text, source_hash, reference_range FROM basis_standards WHERE id = ?",
+                "SELECT edge_id, item_kind, item_name, disease_name, evidence_text, source_hash, "
+                "reference_range FROM basis_standards WHERE id = ?",
                 (standard_id,),
             ).fetchone()
             if not row:
                 return {"ok": False, "error": "标准条目未找到"}
+            err = self._validate_judgment(judgment, row["item_kind"])
+            if err:
+                return {"ok": False, "error": err}
+            now = _utc_now()
             src_hash = row["source_hash"] or ""
             if not src_hash and row["edge_id"]:
                 rel = conn.execute(
@@ -514,11 +671,17 @@ class BasisStandardService:
                 else str(row["reference_range"] or "")
             )
             content = _judgment_hash(judgment, row["evidence_text"] or "")
+            flags_json = json.dumps(standard_quality_flags(
+                row["evidence_text"] or "", row["item_name"] or "", judgment, row["item_kind"],
+                disease_name=row["disease_name"] or "",
+            ), ensure_ascii=False)
             next_status = "active" if approve_immediately else "pending"
             updated = conn.execute(
                 "UPDATE basis_standards SET judgment_json = ?, reference_range = ?, status = ?, "
-                "content_hash = ?, source_hash = ?, human_locked = 1, updated_at = ? WHERE id = ?",
-                (json.dumps(judgment, ensure_ascii=False), next_ref, next_status, content, src_hash, now, standard_id),
+                "content_hash = ?, source_hash = ?, human_locked = 1, quality_flags = ?, "
+                "reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(judgment, ensure_ascii=False), next_ref, next_status, content, src_hash, flags_json,
+                 "human" if approve_immediately else "", now if approve_immediately else None, now, standard_id),
             ).rowcount or 0
             affected_rules = self._cascade_to_rules(
                 conn, standard_id, judgment, mark_stale=not approve_immediately
@@ -526,23 +689,26 @@ class BasisStandardService:
         return {"ok": bool(updated), "affected_rules": affected_rules}
 
     @staticmethod
-    def _validate_judgment(judgment: dict[str, Any]) -> str | None:
-        return validate_judgment(judgment)
+    def _validate_judgment(judgment: dict[str, Any], item_kind: str | None = None) -> str | None:
+        return validate_judgment(judgment, item_kind)
 
     def approve(self, standard_id: str) -> dict[str, Any]:
+        """人工通过：加锁并记血缘；之后自动起草和同步时的自动确认都不再改动它。"""
+        now = _utc_now()
         with self.db.connect() as conn:
             updated = conn.execute(
-                "UPDATE basis_standards SET status = 'active', updated_at = ? "
-                "WHERE id = ? AND status IN ('pending', 'stale')",
-                (_utc_now(), standard_id),
+                "UPDATE basis_standards SET status = 'active', human_locked = 1, reviewed_by = 'human', "
+                "reviewed_at = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'stale')",
+                (now, now, standard_id),
             ).rowcount or 0
         return {"ok": bool(updated)}
 
     def batch_approve(
         self, standard_ids: list[str] | None = None, disease_code: str | None = None
     ) -> dict[str, Any]:
+        now = _utc_now()
         where = ["status IN ('pending', 'stale')"]
-        params: list[Any] = [_utc_now()]
+        params: list[Any] = [now, now]
         if standard_ids:
             where.append(f"id IN ({','.join('?' * len(standard_ids))})")
             params.extend(standard_ids)
@@ -553,7 +719,8 @@ class BasisStandardService:
             return {"ok": False, "error": "请指定 disease_code 或 standard_ids"}
         with self.db.connect() as conn:
             count = conn.execute(
-                f"UPDATE basis_standards SET status = 'active', updated_at = ? WHERE {' AND '.join(where)}",
+                f"UPDATE basis_standards SET status = 'active', human_locked = 1, reviewed_by = 'human', "
+                f"reviewed_at = ?, updated_at = ? WHERE {' AND '.join(where)}",
                 params,
             ).rowcount or 0
         return {"ok": True, "approved": count}
@@ -563,10 +730,58 @@ class BasisStandardService:
         with self.db.connect() as conn:
             updated = conn.execute(
                 "UPDATE basis_standards SET status = 'rejected', reject_reason = ?, "
-                "human_locked = 1, updated_at = ? "
+                "human_locked = 1, reviewed_by = 'human', reviewed_at = ?, updated_at = ? "
                 "WHERE id = ? AND status IN ('pending', 'stale', 'active')",
-                (str(reason)[:300], now, standard_id),
+                (str(reason)[:300], now, now, standard_id),
             ).rowcount or 0
             if updated:
                 self._cascade_to_rules(conn, standard_id, None, mark_stale=True)
         return {"ok": bool(updated)}
+
+    # ── 自动确认的质量闸 ──────────────────────────────────────────────
+
+    @staticmethod
+    def effective_flags(standard: dict[str, Any]) -> list[str]:
+        """标准的质量标记：落库的标记 ∪ 按当前数据现算的标记（存量行没存标记也能被识别）。"""
+        raw_judgment = standard.get("judgment_json")
+        if isinstance(raw_judgment, str):
+            judgment = json.loads(raw_judgment or "{}")
+        else:
+            judgment = standard.get("judgment") or {}
+        live = standard_quality_flags(
+            standard.get("evidence_text") or "", standard.get("item_name") or "",
+            judgment, standard.get("item_kind"), disease_name=standard.get("disease_name") or "",
+        )
+        merged = set(_load_flags(standard.get("quality_flags"))) | set(live)
+        ordered = [flag for flag in STANDARD_HARD_FLAGS if flag in merged]
+        return ordered + sorted(merged - set(STANDARD_HARD_FLAGS))
+
+    @classmethod
+    def blocking_reasons(cls, standard: dict[str, Any]) -> list[str]:
+        """同步时自动确认的拦截原因：命中硬标记的留待人工处理，其余可以自动通过。"""
+        return [flag for flag in STANDARD_HARD_FLAGS if flag in cls.effective_flags(standard)]
+
+    @classmethod
+    def auto_confirm(cls, conn: Any, disease_codes: set[str] | None, now: str) -> dict[str, int]:
+        """图谱同步前的自动确认：范围内待审/待重新确认的标准，过质量闸的置 active 并记 auto。
+
+        人工锁定（human_locked）的标准只认人的结论，自动确认不碰。
+        """
+        where = ["status IN ('pending', 'stale')", "human_locked = 0"]
+        params: list[Any] = []
+        if disease_codes is not None:
+            where.append(f"disease_code IN ({','.join('?' * len(disease_codes))})")
+            params.extend(sorted(disease_codes))
+        rows = conn.execute(f"SELECT * FROM basis_standards WHERE {' AND '.join(where)}", params).fetchall()
+        confirmed = blocked = 0
+        for row in rows:
+            if cls.blocking_reasons(dict(row)):
+                blocked += 1
+                continue
+            conn.execute(
+                "UPDATE basis_standards SET status = 'active', reviewed_by = 'auto', reviewed_at = ?, "
+                "updated_at = ? WHERE id = ?",
+                (now, now, row["id"]),
+            )
+            confirmed += 1
+        return {"confirmed": confirmed, "blocked": blocked}

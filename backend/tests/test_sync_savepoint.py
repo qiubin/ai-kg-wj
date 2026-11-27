@@ -164,7 +164,9 @@ class SyncRulesSavepointTest(unittest.TestCase):
                 for s, p in log_sql))
             self.assertEqual(fake.commits, 1)
 
-    def test_success_releases_savepoint(self):
+    def test_success_keeps_savepoint_without_release(self):
+        """成功写入后不再执行 RELEASE SAVEPOINT（oracledb thin 模式下该语句每次都报 ORA-00900）：
+        同名 SAVEPOINT 在下一条规则前重建、事务提交时都会自动释放，不需要单独释放。"""
         with tempfile.TemporaryDirectory() as tmp:
             db, service = self.make_seeded_service(tmp)
             fake = SavepointOracleConn(fetchone_results=[None, None], fetchall_results=[[]])
@@ -174,7 +176,7 @@ class SyncRulesSavepointTest(unittest.TestCase):
             self.assertEqual(result["inserted"], 2)
             all_sql = [s for s, _ in fake.cursor_obj.executed]
             self.assertEqual(all_sql.count("SAVEPOINT sp_rule"), 2)
-            self.assertEqual(sum("RELEASE SAVEPOINT sp_rule" in s for s in all_sql), 2)
+            self.assertEqual(sum("RELEASE SAVEPOINT" in s for s in all_sql), 0)
             self.assertEqual(sum("ROLLBACK TO SAVEPOINT" in s for s in all_sql), 0)
 
 

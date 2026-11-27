@@ -144,7 +144,7 @@ class GraphExtractionMixin:
         try:
             from app.services.dict_candidates import collect_document
 
-            candidate_nodes = parsed.get("_dictionary_entities") or []
+            candidate_nodes = (parsed.get("_dictionary_entities") or []) + (parsed.get("_detached_entities") or [])
             await asyncio.to_thread(collect_document, self.db, doc_id, nodes=candidate_nodes,
                                     job_id=candidate_job_id, categories=set(pack_categories or []))
         except Exception:

@@ -12,6 +12,7 @@ import {
   type GeneratedRule,
 } from '../../../api/knowledge';
 import { RuleDetailDrawer } from '../ruleWorkbench/RuleDetailDrawer';
+import { ReviewNote } from '../ruleWorkbench/ReviewNote';
 import { useRuleReviewEditors } from '../ruleWorkbench/useRuleReviewEditors';
 import type { DocumentItem } from '../../../types';
 import { useReviewViewState } from './reviewViewState';
@@ -23,9 +24,17 @@ const STATUS_LABELS: Record<string, { text: string; color: string }> = {
   active: { text: '已通过', color: 'green' },
 };
 
-function StatusTag({ status }: { status?: string }) {
-  const meta = (status && STATUS_LABELS[status]) || { text: status || '未知', color: 'default' };
-  return <Tag color={meta.color} bordered={false} style={{ borderRadius: 99 }}>{meta.text}</Tag>;
+function StatusTag({
+  status,
+  reviewedBy,
+  blockingReasons,
+}: {
+  status?: string;
+  reviewedBy?: string | null;
+  blockingReasons?: string[];
+}) {
+  if (!status) return <Tag color="default" bordered={false} style={{ borderRadius: 99 }}>未知</Tag>;
+  return <ReviewNote status={status} reviewedBy={reviewedBy} blockingReasons={blockingReasons} pill />;
 }
 
 export function DiseaseRulesSection({
@@ -221,7 +230,9 @@ export function DiseaseRulesSection({
             {
               title: '状态',
               width: 96,
-              render: (_, row) => <StatusTag status={row.status} />,
+              render: (_, row) => (
+                <StatusTag status={row.status} reviewedBy={row.reviewed_by} blockingReasons={row.blocking_reasons} />
+              ),
             },
             {
               title: '来源与依据',
@@ -286,7 +297,9 @@ export function DiseaseRulesSection({
             {
               title: '状态',
               width: 96,
-              render: (_, row) => <StatusTag status={row.status} />,
+              render: (_, row) => (
+                <StatusTag status={row.status} reviewedBy={row.reviewed_by} blockingReasons={row.blocking_reasons} />
+              ),
             },
             {
               title: '来源',

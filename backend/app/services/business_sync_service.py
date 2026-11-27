@@ -1276,7 +1276,9 @@ class BusinessSyncService:
         except Exception as exc:
             logger.warning("bundled basis standard refresh skipped: %s", exc)
 
-        # 2) 自动确认范围内的 pending/stale 依据标准与组合规则（已拒绝的绝不复活）
+        # 2) 自动确认范围内的待审 / 待重新确认依据标准与组合规则（已拒绝的绝不复活）。
+        #    只放行通过质量闸的并记 reviewed_by='auto'；人工锁定和被拦截的保持原状、不推送。
+        confirm_stats: dict[str, dict[str, int]] = {}
         with self.db.connect() as conn:
             tables = {
                 r[0]
@@ -1285,35 +1287,20 @@ class BusinessSyncService:
             has_standards = "basis_standards" in tables
             has_rules = "generated_rules" in tables
             if auto_confirm:
+                from app.services.basis_standard_service import BasisStandardService
+                from app.services.rule_generation_service import RuleGenerationService
+
+                # 两个服务各构造一次，确保表上已带上审核血缘列
+                BasisStandardService(self.db)
+                RuleGenerationService(self.db)
                 now_ts = utc_now()
+                scope = None if full_scope else set(disease_codes)
+                # 先标准后规则：规则的闸要看它引用的标准有没有被拦
                 if has_standards:
-                    if full_scope:
-                        conn.execute(
-                            "UPDATE basis_standards SET status = 'active', updated_at = ? "
-                            "WHERE status IN ('pending', 'stale')",
-                            (now_ts,),
-                        )
-                    elif disease_codes:
-                        ph = ",".join("?" * len(disease_codes))
-                        conn.execute(
-                            f"UPDATE basis_standards SET status = 'active', updated_at = ? "
-                            f"WHERE status IN ('pending', 'stale') AND disease_code IN ({ph})",
-                            [now_ts, *sorted(disease_codes)],
-                        )
+                    confirm_stats["standards"] = BasisStandardService.auto_confirm(conn, scope, now_ts)
                 if has_rules:
-                    if full_scope:
-                        conn.execute(
-                            "UPDATE generated_rules SET status = 'active', updated_at = ? "
-                            "WHERE status IN ('pending', 'stale')",
-                            (now_ts,),
-                        )
-                    elif disease_codes:
-                        ph = ",".join("?" * len(disease_codes))
-                        conn.execute(
-                            f"UPDATE generated_rules SET status = 'active', updated_at = ? "
-                            f"WHERE status IN ('pending', 'stale') AND disease_code IN ({ph})",
-                            [now_ts, *sorted(disease_codes)],
-                        )
+                    confirm_stats["rules"] = RuleGenerationService.auto_confirm(conn, scope, now_ts)
+                logger.info("auto confirm before sync: %s", confirm_stats)
 
         # 3) 推送依据标准与组合规则到 Oracle
         standards_summary: dict[str, Any] | None = None
@@ -1367,6 +1354,11 @@ class BusinessSyncService:
             if rules_summary["failed"]:
                 rules_summary["status"] = "partial"
 
+        if auto_confirm:
+            for summary, key in ((standards_summary, "standards"), (rules_summary, "rules")):
+                if summary is not None:
+                    summary["auto_confirmed"] = confirm_stats.get(key, {}).get("confirmed", 0)
+                    summary["auto_blocked"] = confirm_stats.get(key, {}).get("blocked", 0)
         return standards_summary, rules_summary
 
     def _refresh_term_center_snapshot(self) -> bool | None:
@@ -2631,11 +2623,13 @@ class BusinessSyncService:
             txn_broken_reason = ""
             for rule in rules:
                 leaves = rule["condition"].get("leaves", [])
-                # 回归 2026-11 评审：一条规则 = 头 INSERT/UPDATE + DELETE 叶子
-                # + N 叶 INSERT 的多语句序列；原先逐条 try/catch 但末尾统一
-                # commit，叶 INSERT 失败后已执行的头写入/DELETE 仍落库，Oracle
-                # 出现缺叶规则。改为每条规则前 SAVEPOINT，异常时回滚到该点，
-                # 成功后 RELEASE，保证单条规则的原子性。
+            # 回归 2026-11 评审：一条规则 = 头 INSERT/UPDATE + DELETE 叶子
+            # + N 叶 INSERT 的多语句序列；原先逐条 try/catch 但末尾统一
+            # commit，叶 INSERT 失败后已执行的头写入/DELETE 仍落库，Oracle
+            # 出现缺叶规则。改为每条规则前 SAVEPOINT，异常时回滚到该点，
+            # 保证单条规则的原子性。成功后不显式 RELEASE：oracledb thin 模式下
+            # 该语句每次都报 ORA-00900，而同名 SAVEPOINT 在下一条规则前重建、
+            # 以及事务提交时都会自动释放，不需要单独释放。
                 cur.execute("SAVEPOINT sp_rule")
                 # 异常回滚时用于回退计数的基线（在 try 外初始化，避免部分失败路径 NameError）
                 head_is_insert = False
@@ -2652,10 +2646,6 @@ class BusinessSyncService:
                                 "sync_source": sync_source,
                                 "reason": "已在业务库人工修改或停用，以业务库为准跳过覆盖",
                             })
-                            try:
-                                cur.execute("RELEASE SAVEPOINT sp_rule")
-                            except Exception:  # noqa: BLE001
-                                pass
                             continue
                     values = (
                         rule["disease_code"], rule["disease_name"], rule.get("condition_text"),
@@ -2733,11 +2723,6 @@ class BusinessSyncService:
                     leaf_count = rule_leaf_base
                     logger.exception("sync rule %s failed", rule.get("id"))
                     failed.append({"id": rule["id"], "disease": rule.get("disease_name"), "reason": str(exc)})
-                else:
-                    try:
-                        cur.execute("RELEASE SAVEPOINT sp_rule")
-                    except Exception:  # noqa: BLE001
-                        logger.exception("release savepoint failed for rule %s", rule.get("id"))
             invalidated = 0
             if txn_broken:
                 conn.rollback()

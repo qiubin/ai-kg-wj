@@ -149,31 +149,41 @@ class RuleGenerationServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(listing["total"], 1)
 
     async def test_standard_change_stales_approved_rule(self):
-        """已批规则 + 依据标准判定变化（方向→99百分位）→ 重新生成时置 stale。
+        """已批规则 + 依据标准判定变化（方向→99百分位）→ 规则退回待审。
 
-        判定权威源是依据标准：标准变了，引用它的规则必须复审。
+        判定权威源是依据标准：标准的口径一变（重起草 / 人工改口径），引用它的规则必须复审。
+        人工批过的规则，模型重跑出别的内容也不覆盖——结论归人。
         """
         self._seed_two_edges()
         llm = _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"组合"}]}'])
         service = RuleGenerationService(self.db, llm)
         await service.generate_all()
         rule = service.list_rules()["items"][0]
-        self.assertTrue(service.approve_rule(rule["id"])["ok"])
+        approved = service.approve_rule(rule["id"])
+        self.assertTrue(approved["ok"])
+        self.assertEqual(service.list_rules()["items"][0]["human_locked"], 1)
 
-        # 标准判定变化：r1 的判定从 HIGH 改为 percentile 99（并保持 active）
-        now = utc_now()
+        # 依据边原文出现「99百分位」→ 标准重起草出口径变化 → 关联规则置 stale，叶子同步为新口径
         with self.db.connect() as conn:
             conn.execute(
-                "UPDATE basis_standards SET judgment_json = ?, content_hash = ?, updated_at = ? "
-                "WHERE edge_id = 'r1'",
-                (json.dumps({"kind": "percentile", "percentile": 99}), "hash_changed", now),
+                "UPDATE kg_relationships SET properties_json = ? WHERE id = 'r1'",
+                (json.dumps({
+                    "direction": "HIGH", "role": "DIAGNOSTIC", "strength": 0.9,
+                    "evidence_text": "肌钙蛋白高于正常参考值上限的99百分位", "source_name": "测试指南",
+                }, ensure_ascii=False),),
             )
-
-        llm2 = _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"组合"}]}'])
-        stats = await RuleGenerationService(self.db, llm2).generate_all()
-        self.assertEqual(stats["staled"], 1)
+        std_stats = BasisStandardService(self.db).generate_from_edges()
+        self.assertEqual(std_stats["staled"], 1)
         item = RuleGenerationService(self.db, None).list_rules()["items"][0]
         self.assertEqual(item["status"], "stale")
+        ctn_leaf = next(leaf for leaf in item["condition"]["leaves"] if leaf["lab_code"] == "CTN")
+        self.assertEqual(ctn_leaf["judgment"]["kind"], "percentile")
+
+        # 人工批过的规则：模型重跑出不同的门槛和分级也不覆盖
+        llm2 = _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"tier":"early","reason":"换个说法"}]}'])
+        stats = await RuleGenerationService(self.db, llm2).generate_all()
+        self.assertEqual(stats["skipped"], 1)
+        self.assertEqual(stats["staled"], 0)
 
     async def test_hallucinated_leaf_rejected(self):
         """硬闸：叶子序号越界（幻觉出不存在的边）→ 候选被丢弃，不落库。"""
@@ -235,6 +245,136 @@ class RuleGenerationServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(service.approve_rule(rule_id)["ok"])
         item = service.list_rules()["items"][0]
         self.assertEqual(item["status"], "active")
+
+
+class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
+    """同族替代指标归组、同步前自动确认的质量闸、审核血缘。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(_make_settings(Path(self._tmp.name)).sqlite_path)
+        KnowledgeCenterService(self.db, _make_settings(Path(self._tmp.name)))
+        BasisStandardService(self.db)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _rule(self, service):
+        return service.list_rules()["items"][0]
+
+    def _row(self, row_id):
+        with self.db.connect() as conn:
+            return dict(conn.execute("SELECT * FROM generated_rules WHERE id = ?", (row_id,)).fetchone())
+
+    def _auto_confirm(self):
+        with self.db.connect() as conn:
+            return RuleGenerationService.auto_confirm(conn, None, utc_now())
+
+    async def test_alternative_indicators_are_grouped_as_or(self):
+        """肌钙蛋白 / I / T 是互替指标：归到同一组（组内 OR），规则不再要求三项同时升高。"""
+        _seed_basis_edge(self.db, rel_id="ctn", lab_code="CTN", lab_name="肌钙蛋白", evidence="肌钙蛋白升高")
+        _seed_basis_edge(self.db, rel_id="ctni", lab_code="CTNI", lab_name="肌钙蛋白I", evidence="肌钙蛋白I升高")
+        _seed_basis_edge(self.db, rel_id="ctnt", lab_code="CTNT", lab_name="肌钙蛋白T", evidence="肌钙蛋白T升高")
+        _seed_basis_edge(self.db, rel_id="st", lab_code="ST", lab_name="ST段抬高", direction="POS",
+                         evidence="相邻导联新出现ST段抬高")
+        llm = _FakeLLM([json.dumps({"candidates": [{
+            "leaf_indexes": [1, 2, 3, 4], "min_hit": 4, "tier": "confirm",
+            "reason": "肌钙蛋白及其I/T亚型任一升高，合并ST段抬高",
+        }]})])
+        stats = await RuleGenerationService(self.db, llm).generate_all()
+        self.assertEqual(stats["created"], 1)
+        rule = self._rule(RuleGenerationService(self.db, None))
+        self.assertEqual(rule["condition"]["logic_mode"], "all_groups")
+        self.assertEqual(rule["min_hit"], 2)
+        self.assertEqual(
+            {leaf["lab_code"]: leaf["group_no"] for leaf in rule["condition"]["leaves"]},
+            {"CTN": 1, "CTNI": 1, "CTNT": 1, "ST": 2},
+        )
+        # 「任一」已经落成分组，不再算意图不一致
+        self.assertEqual(rule["quality_flags"], [])
+        self.assertIn(" 或 ", rule["condition_text"])
+
+    async def test_single_indicator_alternatives_is_not_a_combination(self):
+        """只有肌钙蛋白I 和 T 两项互替指标：这是单项判断，不生成组合规则。"""
+        _seed_basis_edge(self.db, rel_id="ctni", lab_code="CTNI", lab_name="肌钙蛋白I", evidence="肌钙蛋白I升高")
+        _seed_basis_edge(self.db, rel_id="ctnt", lab_code="CTNT", lab_name="肌钙蛋白T", evidence="肌钙蛋白T升高")
+        llm = _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"任一阳性即可"}]}'])
+        stats = await RuleGenerationService(self.db, llm).generate_all()
+        self.assertEqual(stats["created"], 0)
+        self.assertEqual(RuleGenerationService(self.db, None).list_rules()["total"], 0)
+
+    async def test_or_intent_mismatch_blocks_auto_confirm_until_human_approves(self):
+        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白")
+        _seed_basis_edge(self.db, rel_id="r2", lab_code="ST", lab_name="ST段抬高", direction="POS",
+                         evidence="相邻导联新出现ST段抬高")
+        llm = _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,'
+                        '"reason":"肌钙蛋白升高或ST段抬高任一即可确诊"}]}'])
+        service = RuleGenerationService(self.db, llm)
+        await service.generate_all()
+        rule = self._rule(service)
+        self.assertEqual(rule["quality_flags"], ["or_intent_mismatch"])
+        self.assertEqual(rule["blocking_reasons"], ["说明写的是任一满足，规则却是全部满足"])
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 1})
+        row = self._row(rule["id"])
+        self.assertEqual((row["status"], row["reviewed_by"]), ("pending", ""))
+
+        # 人工通过：记血缘并加锁，自动确认之后不再碰它
+        self.assertTrue(service.approve_rule(rule["id"])["ok"])
+        row = self._row(rule["id"])
+        self.assertEqual((row["status"], row["human_locked"], row["reviewed_by"]), ("active", 1, "human"))
+        self.assertTrue(row["reviewed_at"])
+        self.assertEqual(self._rule(service)["blocking_reasons"], [])
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0})
+
+    async def test_gate_checks_upstream_edges_and_records_auto_lineage(self):
+        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白")
+        _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence="肌红蛋白超过3倍正常上限")
+        llm = _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"两种心肌标志物同时升高"}]}'])
+        service = RuleGenerationService(self.db, llm)
+        await service.generate_all()
+        rule = self._rule(service)
+        with self.db.connect() as conn:
+            props = json.loads(
+                conn.execute("SELECT properties_json FROM kg_relationships WHERE id='r1'").fetchone()[0]
+            )
+            conn.execute("UPDATE kg_relationships SET properties_json = ? WHERE id = 'r1'",
+                         (json.dumps({**props, "role": "SUPPORT"}, ensure_ascii=False),))
+        # 上游依据边不再是诊断依据：不自动通过，留在待审并说明原因
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 1})
+        item = self._rule(service)
+        self.assertEqual(item["blocking_reasons"], ["依据边不是诊断依据"])
+        self.assertEqual(item["status"], "pending")
+        with self.db.connect() as conn:
+            conn.execute("UPDATE kg_relationships SET properties_json = ? WHERE id = 'r1'",
+                         (json.dumps(props, ensure_ascii=False),))
+        self.assertEqual(self._auto_confirm(), {"confirmed": 1, "blocked": 0})
+        row = self._row(rule["id"])
+        self.assertEqual((row["status"], row["reviewed_by"]), ("active", "auto"))
+        self.assertTrue(row["reviewed_at"])
+
+    async def test_standard_change_refreshes_rule_evidence_and_baseline(self):
+        """标准口径变了：规则退回待审，引句和试算基线跟着新口径重算。"""
+        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白")
+        _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence="肌红蛋白超过3倍正常上限")
+        llm = _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"组合"}]}'])
+        service = RuleGenerationService(self.db, llm)
+        await service.generate_all()
+        self.assertTrue(service.approve_rule(self._rule(service)["id"])["ok"])
+        with self.db.connect() as conn:
+            props = json.loads(
+                conn.execute("SELECT properties_json FROM kg_relationships WHERE id='r1'").fetchone()[0]
+            )
+            conn.execute("UPDATE kg_relationships SET properties_json = ? WHERE id = 'r1'",
+                         (json.dumps({**props, "evidence_text": "肌钙蛋白高于正常参考值上限的99百分位"},
+                                     ensure_ascii=False),))
+        BasisStandardService(self.db).generate_from_edges()
+        item = self._rule(service)
+        self.assertEqual(item["status"], "stale")
+        leaf = next(l for l in item["condition"]["leaves"] if l["lab_code"] == "CTN")
+        self.assertEqual(leaf["judgment"], {"kind": "percentile", "percentile": 99})
+        self.assertIn("99百分位", item["evidence_texts"][0])
+        baseline = next(f for f in item["test_case"]["findings"] if f["code"] == "CTN")
+        self.assertEqual((baseline["value"], baseline["ref_upper"]), (0.13, 0.04))
 
 
 if __name__ == "__main__":

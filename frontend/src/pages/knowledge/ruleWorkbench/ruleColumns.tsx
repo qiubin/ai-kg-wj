@@ -5,7 +5,8 @@ import {
   rejectGeneratedRule,
 } from '../../../api/knowledge';
 import { leafKey } from '../../../utils/ruleEvaluator';
-import { KIND_META, STATUS_META, plainJudgmentText } from './shared';
+import { KIND_META, plainJudgmentText } from './shared';
+import { ReviewNote } from './ReviewNote';
 
 export function buildRuleColumns(handlers: {
   setDetailRuleId: (id: string) => void;
@@ -62,9 +63,9 @@ export function buildRuleColumns(handlers: {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 105,
-      render: (st: string) => (
-        <Tag color={STATUS_META[st]?.color || 'default'}>{STATUS_META[st]?.label || st}</Tag>
+      width: 210,
+      render: (st: string, r: GeneratedRule) => (
+        <ReviewNote status={st} reviewedBy={r.reviewed_by} blockingReasons={r.blocking_reasons} />
       ),
     },
     {

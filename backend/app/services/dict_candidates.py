@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 from collections import defaultdict
+from contextlib import nullcontext
 from typing import Any
 
 from app.db.database import utc_now
@@ -192,10 +193,28 @@ def resolve_standard_name_conflict(conn, candidate_id, standard):
     return result.rowcount == 1
 
 
-def collect_document(db, doc_id, *, nodes=(), job_id="", categories=None) -> int:
-    """Use persisted provenance for backfill and explicit entity evidence for new extraction."""
-    bindings = dict_bindings.category_map(db)
-    with db.connect() as conn:
+def _bindings_from_conn(conn: Any) -> dict[str, str]:
+    """在已打开的连接上读「节点类 → 字典类别」（事务内不再另开连接）。"""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if dict_bindings.TABLE not in tables:
+        return {}
+    return {
+        str(row["class_code"]): str(row["category"] or "")
+        for row in conn.execute(f"SELECT class_code, category FROM {dict_bindings.TABLE} WHERE enabled=1")
+    }
+
+
+def collect_document(
+    db, doc_id, *, nodes=(), job_id="", categories=None, conn=None, include_persisted=True,
+) -> int:
+    """收集一份文档的字典候选。
+
+    nodes 是带证据的显式条目；默认再并入该文档已落库的节点。
+    事务内调用可传入 conn 并置 include_persisted=False，只收集显式条目
+    （例如未入图节点被清除前，把名称落成候选）。
+    """
+    bindings = dict_bindings.category_map(db) if conn is None else _bindings_from_conn(conn)
+    with (db.connect() if conn is None else nullcontext(conn)) as conn:
         ensure_tables(conn)
         chunks = conn.execute(
             "SELECT content,page_no,section_title FROM chunks WHERE doc_id=? ORDER BY chunk_index", (doc_id,),
@@ -204,12 +223,12 @@ def collect_document(db, doc_id, *, nodes=(), job_id="", categories=None) -> int
             return 0
         rows = list(nodes)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "kg_node_sources" in tables:
+        if include_persisted and "kg_node_sources" in tables:
             rows += [dict(r) for r in conn.execute(
                 "SELECT *, node_id AS id FROM kg_node_sources WHERE doc_id=? AND status IN ('active','pending')",
                 (doc_id,),
             )]
-        if "kg_nodes" in tables:
+        if include_persisted and "kg_nodes" in tables:
             source_exclusion = (" AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id=kg_nodes.id "
                                 "AND s.doc_id=kg_nodes.doc_id)" if "kg_node_sources" in tables else "")
             rows += [dict(r) for r in conn.execute(

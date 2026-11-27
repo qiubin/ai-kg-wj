@@ -166,9 +166,14 @@ export function evaluateLeaf(
   if (j.kind === 'direction') {
     const target = String(j.direction || 'POS').toUpperCase();
     if (leaf.item_kind === 'lab' && (target === 'HIGH' || target === 'LOW')) {
-      // 回归：缺参考区间 = 待查（matched=null），不得默认数值兜底
+      // 与后端 evaluate_judgment 同口径：有参考区间按数值；没有区间看化验单自带的偏高 / 偏低标记，
+      // 标记也没有才是待查——不得默认数值兜底
       if (!parsedRef) {
-        return { matched: null, detail: '缺少参考上限' };
+        const flagged = String(input.dir || '').toUpperCase();
+        if (flagged !== 'HIGH' && flagged !== 'LOW') {
+          return { matched: null, detail: '缺少参考上限' };
+        }
+        return { matched: flagged === target, detail: `当前：${DIR_LABELS[flagged] || flagged}` };
       }
       const val = Number(input.value);
       const matched = target === 'HIGH' ? val > parsedRef.upper : val < parsedRef.lower;

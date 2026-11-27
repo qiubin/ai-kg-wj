@@ -671,7 +671,8 @@ class GraphPersistMixin:
                 nodes.append({"id": nid, "doc_id": doc_id, "label": label, "name": name, "code": dict_term_code,
                               "properties": props, "status": status,
                               "quality_score": quality_score, "quality_flags": quality_flags,
-                              "score_detail": score_detail})
+                              "score_detail": score_detail,
+                              "evidence": mention_quote, "section": source_section})
 
             # Pass 2: relations with real quality scoring (previously these
             # rows silently kept the column default quality_score=1.0).
@@ -972,6 +973,14 @@ class GraphPersistMixin:
                 and "basis_no_dict_code" not in (n.get("quality_flags") or [])
             ]
             if detached_nodes:
+                # 未入图的节点不进实例列表，但名称要留给字典补充：
+                # 字典里没有的词落成候选，补了字典下次抽取就能挂上。
+                parsed["_detached_entities"] = [
+                    {"id": str(n["id"]), "label": n["label"], "name": n["name"],
+                     "evidence": n.get("evidence") or "", "section": n.get("section") or "",
+                     "dict_term_code": n.get("code") or ""}
+                    for n in detached_nodes
+                ]
                 detached_ids = {str(n["id"]) for n in detached_nodes}
                 detached_names = {str(n["name"]) for n in detached_nodes}
                 if has_source_tables:

@@ -66,15 +66,14 @@ describe('evaluateLeaf', () => {
     expect(evaluateLeaf(pos, input({ dir: 'NEG' })).matched).toBe(false);
   });
 
-  it('direction 化验项缺参考上限：对齐中的「待查」语义（matched=null + 提示缺少参考上限）', () => {
+  it('direction 化验项缺参考上限：按化验单的方向标记判定，标记也没有才是待查（与后端同口径）', () => {
     const l = leaf({ reference_range: '阴性', judgment: { kind: 'direction', direction: 'HIGH' } });
-    const res = evaluateLeaf(l, input({ dir: 'HIGH', value: 99 }));
-    if (res.matched === null) {
-      expect(res.detail).toBeTruthy();
-    } else {
-      // 旧语义回退：仍按方向字符串比较，方向一致即命中
-      expect(res.matched).toBe(true);
-    }
+    // 化验单标了偏高就命中、标了偏低就不命中：不看数值，也不发假上限
+    expect(evaluateLeaf(l, input({ dir: 'HIGH', value: 99 })).matched).toBe(true);
+    expect(evaluateLeaf(l, input({ dir: 'LOW', value: 99 })).matched).toBe(false);
+    const unknown = evaluateLeaf(l, input({ dir: 'NORMAL', value: 99 }));
+    expect(unknown.matched).toBeNull();
+    expect(unknown.detail).toBe('缺少参考上限');
   });
 
   it('percentile：按输入参考上限判定', () => {

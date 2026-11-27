@@ -5,7 +5,8 @@ import {
   approveBasisStandard,
   rejectBasisStandard,
 } from '../../../api/knowledge';
-import { KIND_META, STATUS_META, normalRangeExplain, plainJudgmentText } from './shared';
+import { KIND_META, normalRangeExplain, plainJudgmentText } from './shared';
+import { ReviewNote } from './ReviewNote';
 
 export function buildStdColumns(handlers: {
   openEditStandard: (s: BasisStandard) => void;
@@ -79,9 +80,9 @@ export function buildStdColumns(handlers: {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 100,
-      render: (st: string) => (
-        <Tag color={STATUS_META[st]?.color || 'default'}>{STATUS_META[st]?.label || st}</Tag>
+      width: 210,
+      render: (st: string, s: BasisStandard) => (
+        <ReviewNote status={st} reviewedBy={s.reviewed_by} blockingReasons={s.blocking_reasons} />
       ),
     },
     {

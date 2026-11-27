@@ -481,6 +481,28 @@ class GraphSchemaMixin:
                     queue.append(nxt)
         return attached
 
+    def _collect_detached_candidates(self, conn: Any, doc_id: str, node_ids: list[str]) -> int:
+        """失去挂靠的节点被连带清除前，把名称留给字典补充：字典里没有的词落成候选。"""
+        try:
+            from app.services.dict_candidates import collect_document
+
+            ph = ",".join("?" * len(node_ids))
+            nodes = []
+            for row in conn.execute(
+                f"SELECT id, label, name, dict_term_code, evidence_json, source_section "
+                f"FROM kg_nodes WHERE id IN ({ph})",
+                node_ids,
+            ):
+                evidence = self.db.json_loads(row["evidence_json"], {}) or {}
+                quote = str((evidence.get("mention") or {}).get("quote") or "") if isinstance(evidence, dict) else ""
+                nodes.append({"id": row["id"], "label": row["label"], "name": row["name"],
+                              "dict_term_code": row["dict_term_code"] or "", "evidence": quote,
+                              "section": row["source_section"] or ""})
+            return collect_document(self.db, doc_id, nodes=nodes, conn=conn, include_persisted=False)
+        except Exception:
+            logger.exception("detached candidate collection skipped for doc=%s", doc_id)
+            return 0
+
     def _refresh_graph_attachment(self, doc_id: str, conn=None, keep_ids: set[str] | None = None) -> int:
         """按挂靠规则重算节点 status，返回状态变化数。
 
@@ -523,6 +545,7 @@ class GraphSchemaMixin:
                 globally_connected.add(str(rel["end_node_id"]))
             demoted = [nid for nid in demoted if nid not in globally_connected]
         if demoted:
+            self._collect_detached_candidates(conn, doc_id, demoted)
             placeholders = ",".join("?" * len(demoted))
             conn.execute(
                 f"DELETE FROM kg_relationships WHERE "

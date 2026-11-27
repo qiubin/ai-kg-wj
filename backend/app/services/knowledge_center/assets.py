@@ -902,6 +902,21 @@ class AssetsMixin:
                         f"DELETE FROM generated_rules WHERE id IN ({ph})",
                         deleted_rule_ids,
                     )
+            # 字典候选：出处随文档一起删；删完没有任何出处、也没审过或发布过的候选一并清掉，
+            # 不给审核队列留无法核对的僵尸行。
+            d_candidates = 0
+            try:
+                from app.services.dict_candidates import ensure_tables
+
+                ensure_tables(conn)
+                conn.execute("DELETE FROM dict_candidate_sources WHERE doc_id = ?", (doc_id,))
+                d_candidates = conn.execute(
+                    "DELETE FROM dict_candidates WHERE NOT EXISTS ("
+                    "SELECT 1 FROM dict_candidate_sources s WHERE s.candidate_id = dict_candidates.id) "
+                    "AND review_status = 'pending' AND publish_status = 'none'"
+                ).rowcount or 0
+            except Exception:
+                logger.exception("dict candidate cleanup skipped for document %s", doc_id)
 
         rule_stats = self._invalidate_business_rules(deleted_standard_ids, deleted_rule_ids)
         if (deleted_standard_ids or deleted_rule_ids) and not rule_stats.get("failed"):
@@ -934,6 +949,7 @@ class AssetsMixin:
             "staled_generated_rules": int(staled_rules),
             "deleted_extraction_jobs": int(d_jobs),
             "deleted_cache_rows": int(d_cache),
+            "deleted_dict_candidates": int(d_candidates),
             "deleted_vectors": int(deleted_vectors),
             "invalidated_standards": int(rule_stats.get("invalidated_standards") or 0),
             "invalidated_rules": int(rule_stats.get("invalidated_rules") or 0),
