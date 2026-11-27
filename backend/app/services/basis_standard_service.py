@@ -19,6 +19,7 @@ from app.services.judgment import (
     infer_lab_reference_range,
     judge_from_quote,
     judgment_text,
+    norm_text,
     standard_quality_flags,
     validate_judgment,
 )
@@ -62,10 +63,15 @@ def _load_flags(value: Any) -> list[str]:
 
 
 def _alias_list(props: dict[str, Any]) -> list[str]:
-    aliases = props.get("aliases")
-    if isinstance(aliases, str):
-        aliases = [aliases]
-    return [str(a).strip() for a in (aliases or []) if str(a or "").strip()] if isinstance(aliases, list) else []
+    """节点上记录的别名（properties.aliases 或模板属性 aliasSynonym）；逗号分隔的字符串也认。"""
+    found: list[str] = []
+    for key in ("aliases", "aliasSynonym"):
+        aliases = props.get(key)
+        if isinstance(aliases, str):
+            aliases = re.split(r"[,，、;；|]", aliases)
+        if isinstance(aliases, list):
+            found.extend(str(alias).strip() for alias in aliases)
+    return [alias for alias in found if alias]
 
 
 def _backfill_fields(
@@ -139,6 +145,47 @@ def _rule_derived_fields(
         cond.get("logic_mode") or "k_of_n",
     )
     return evidence_texts, test_case, content
+
+
+class _DiseaseLexicon:
+    """疾病词典里出现过的写法（标准名 + 别名），用来判断引句里的「X 患者」是不是另一种病。"""
+
+    def __init__(self, conn: Any) -> None:
+        self.surfaces: set[str] = set()
+        self.by_code: dict[str, set[str]] = {}
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "nlp_lexicon_terms" not in tables:
+            return
+        for code, term, synonyms in conn.execute(
+            "SELECT code, term, synonyms_json FROM nlp_lexicon_terms WHERE category = 'disease'"
+        ):
+            try:
+                surfaces = json.loads(synonyms or "[]")
+            except (TypeError, ValueError):
+                surfaces = []
+            keys = {key for key in (norm_text(text) for text in (term, *surfaces)) if len(key) >= 2}
+            self.surfaces |= keys
+            if code:
+                self.by_code.setdefault(str(code), set()).update(keys)
+
+    def own(self, disease_name: str, disease_code: str = "", disease_aliases=()) -> set[str]:
+        """当前病种自己的全部写法：名称、节点别名、词典里同一编码的别名。"""
+        keys = {norm_text(text) for text in (disease_name, *disease_aliases)}
+        keys |= self.by_code.get(str(disease_code or ""), set())
+        return {key for key in keys if len(key) >= 2}
+
+
+def _edge_disease_aliases(conn: Any, edge_id: str) -> list[str]:
+    """依据边起点疾病的别名（人工改口径时归属判断要用）。"""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not edge_id or "kg_relationships" not in tables or "kg_nodes" not in tables:
+        return []
+    row = conn.execute(
+        "SELECT s.properties_json FROM kg_relationships r JOIN kg_nodes s ON s.id = r.start_node_id "
+        "WHERE r.id = ?",
+        (edge_id,),
+    ).fetchone()
+    return _alias_list(json.loads(row[0] or "{}")) if row else []
 
 
 class BasisStandardService:
@@ -382,6 +429,7 @@ class BasisStandardService:
         result = {"edges": len(edges), "created": 0, "staled": 0, "skipped": 0}
         now = _utc_now()
         with self.db.connect() as conn:
+            lexicon = _DiseaseLexicon(conn)
             for e in edges:
                 is_lab = e.get("relation_type", "").endswith("LAB_BASIS")
                 item_kind = "lab" if is_lab else "exam"
@@ -395,6 +443,10 @@ class BasisStandardService:
                     disease_name=e.get("disease_name") or "",
                     item_aliases=e.get("item_aliases") or (),
                     disease_aliases=e.get("disease_aliases") or (),
+                    own_diseases=lexicon.own(
+                        e.get("disease_name") or "", e.get("disease_code") or "", e.get("disease_aliases") or (),
+                    ),
+                    known_diseases=lexicon.surfaces,
                 ), ensure_ascii=False)
                 content = _judgment_hash(judgment, quote)
                 src_hash = _source_hash(quote, e.get("direction") or "")
@@ -417,6 +469,8 @@ class BasisStandardService:
                         locked_flags = json.dumps(standard_quality_flags(
                             old_quote, row.get("item_name") or "", old_judgment, row.get("item_kind"),
                             disease_name=row.get("disease_name") or "",
+                            own_diseases=lexicon.own(row.get("disease_name") or "", row.get("disease_code") or ""),
+                            known_diseases=lexicon.surfaces,
                         ), ensure_ascii=False)
                         backfill = _backfill_fields(row, src_hash, ref_range, locked_flags)
                         if code_drifted:
@@ -614,6 +668,8 @@ class BasisStandardService:
                 f"LIMIT ? OFFSET ?",
                 (*params, page_size, max(0, (page - 1) * page_size)),
             ).fetchall()
+        with self.db.connect() as conn:
+            lexicon = _DiseaseLexicon(conn)
         items = []
         for r in rows:
             item = dict(r)
@@ -623,7 +679,7 @@ class BasisStandardService:
             if not ref_r and item.get("item_kind") == "lab":
                 ref_r = infer_lab_reference_range(item.get("item_name") or "", item.get("evidence_text") or "")
             item["reference_range"] = ref_r
-            item["quality_flags"] = self.effective_flags(item)
+            item["quality_flags"] = self.effective_flags(item, lexicon)
             item["flag_labels"] = [STANDARD_FLAG_LABELS.get(flag, flag) for flag in item["quality_flags"]]
             item["blocking_reasons"] = [
                 STANDARD_FLAG_LABELS[flag] for flag in STANDARD_HARD_FLAGS if flag in item["quality_flags"]
@@ -643,7 +699,7 @@ class BasisStandardService:
         """人工编辑判定口径与参考区间；口径类型必须与指标类型相符。"""
         with self.db.connect() as conn:
             row = conn.execute(
-                "SELECT edge_id, item_kind, item_name, disease_name, evidence_text, source_hash, "
+                "SELECT edge_id, disease_code, item_kind, item_name, disease_name, evidence_text, source_hash, "
                 "reference_range FROM basis_standards WHERE id = ?",
                 (standard_id,),
             ).fetchone()
@@ -671,9 +727,15 @@ class BasisStandardService:
                 else str(row["reference_range"] or "")
             )
             content = _judgment_hash(judgment, row["evidence_text"] or "")
+            lexicon = _DiseaseLexicon(conn)
             flags_json = json.dumps(standard_quality_flags(
                 row["evidence_text"] or "", row["item_name"] or "", judgment, row["item_kind"],
                 disease_name=row["disease_name"] or "",
+                own_diseases=lexicon.own(
+                    row["disease_name"] or "", row["disease_code"] or "",
+                    _edge_disease_aliases(conn, row["edge_id"]),
+                ),
+                known_diseases=lexicon.surfaces,
             ), ensure_ascii=False)
             next_status = "active" if approve_immediately else "pending"
             updated = conn.execute(
@@ -741,8 +803,11 @@ class BasisStandardService:
     # ── 自动确认的质量闸 ──────────────────────────────────────────────
 
     @staticmethod
-    def effective_flags(standard: dict[str, Any]) -> list[str]:
-        """标准的质量标记：落库的标记 ∪ 按当前数据现算的标记（存量行没存标记也能被识别）。"""
+    def effective_flags(standard: dict[str, Any], lexicon: "_DiseaseLexicon | None" = None) -> list[str]:
+        """标准的质量标记：落库的标记 ∪ 按当前数据现算的标记（存量行没存标记也能被识别）。
+
+        归属存疑依赖疾病词典：给了词典就现算，没给就只认落库的（起草和人工编辑时已按词典算过）。
+        """
         raw_judgment = standard.get("judgment_json")
         if isinstance(raw_judgment, str):
             judgment = json.loads(raw_judgment or "{}")
@@ -751,37 +816,57 @@ class BasisStandardService:
         live = standard_quality_flags(
             standard.get("evidence_text") or "", standard.get("item_name") or "",
             judgment, standard.get("item_kind"), disease_name=standard.get("disease_name") or "",
+            own_diseases=(
+                lexicon.own(standard.get("disease_name") or "", standard.get("disease_code") or "")
+                if lexicon else ()
+            ),
+            known_diseases=lexicon.surfaces if lexicon else None,
         )
         merged = set(_load_flags(standard.get("quality_flags"))) | set(live)
         ordered = [flag for flag in STANDARD_HARD_FLAGS if flag in merged]
         return ordered + sorted(merged - set(STANDARD_HARD_FLAGS))
 
     @classmethod
-    def blocking_reasons(cls, standard: dict[str, Any]) -> list[str]:
-        """同步时自动确认的拦截原因：命中硬标记的留待人工处理，其余可以自动通过。"""
-        return [flag for flag in STANDARD_HARD_FLAGS if flag in cls.effective_flags(standard)]
+    def blocking_reasons(cls, standard: dict[str, Any], lexicon: "_DiseaseLexicon | None" = None) -> list[str]:
+        """自动确认的拦截原因：命中硬标记的留待人工处理，其余可以自动通过。"""
+        return [flag for flag in STANDARD_HARD_FLAGS if flag in cls.effective_flags(standard, lexicon)]
 
     @classmethod
     def auto_confirm(cls, conn: Any, disease_codes: set[str] | None, now: str) -> dict[str, int]:
-        """图谱同步前的自动确认：范围内待审/待重新确认的标准，过质量闸的置 active 并记 auto。
+        """图谱同步前过一遍质量闸（系统自动确认的，系统也能撤回）。
 
-        人工锁定（human_locked）的标准只认人的结论，自动确认不碰。
+        - 待审 / 待重新确认：过闸的置 active 并记 auto；被拦的保持原状、不推送；
+        - 已生效且不是人工锁定的：现在过不了闸的退回待审（依据边变了、引句换了），引用它的规则一并退回。
+        人工锁定（human_locked）的标准只认人的结论，这里不碰。
         """
-        where = ["status IN ('pending', 'stale')", "human_locked = 0"]
+        lexicon = _DiseaseLexicon(conn)
+        scope_sql = ""
         params: list[Any] = []
         if disease_codes is not None:
-            where.append(f"disease_code IN ({','.join('?' * len(disease_codes))})")
+            scope_sql = f" AND disease_code IN ({','.join('?' * len(disease_codes))})"
             params.extend(sorted(disease_codes))
-        rows = conn.execute(f"SELECT * FROM basis_standards WHERE {' AND '.join(where)}", params).fetchall()
-        confirmed = blocked = 0
+        rows = conn.execute(
+            f"SELECT * FROM basis_standards WHERE human_locked = 0{scope_sql}", params
+        ).fetchall()
+        confirmed = blocked = revoked = 0
         for row in rows:
-            if cls.blocking_reasons(dict(row)):
-                blocked += 1
-                continue
-            conn.execute(
-                "UPDATE basis_standards SET status = 'active', reviewed_by = 'auto', reviewed_at = ?, "
-                "updated_at = ? WHERE id = ?",
-                (now, now, row["id"]),
-            )
-            confirmed += 1
-        return {"confirmed": confirmed, "blocked": blocked}
+            reasons = cls.blocking_reasons(dict(row), lexicon)
+            status = str(row["status"] or "")
+            if status in ("pending", "stale"):
+                if reasons:
+                    blocked += 1
+                    continue
+                conn.execute(
+                    "UPDATE basis_standards SET status = 'active', reviewed_by = 'auto', reviewed_at = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (now, now, row["id"]),
+                )
+                confirmed += 1
+            elif status == "active" and reasons:
+                conn.execute(
+                    "UPDATE basis_standards SET status = 'stale', reviewed_by = '', updated_at = ? WHERE id = ?",
+                    (now, row["id"]),
+                )
+                cls._cascade_to_rules(conn, row["id"], None, mark_stale=True)
+                revoked += 1
+        return {"confirmed": confirmed, "blocked": blocked, "revoked": revoked}

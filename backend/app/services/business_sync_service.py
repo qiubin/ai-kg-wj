@@ -1359,6 +1359,7 @@ class BusinessSyncService:
                 if summary is not None:
                     summary["auto_confirmed"] = confirm_stats.get(key, {}).get("confirmed", 0)
                     summary["auto_blocked"] = confirm_stats.get(key, {}).get("blocked", 0)
+                    summary["auto_revoked"] = confirm_stats.get(key, {}).get("revoked", 0)
         return standards_summary, rules_summary
 
     def _refresh_term_center_snapshot(self) -> bool | None:

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -314,7 +315,7 @@ class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
         rule = self._rule(service)
         self.assertEqual(rule["quality_flags"], ["or_intent_mismatch"])
         self.assertEqual(rule["blocking_reasons"], ["说明写的是任一满足，规则却是全部满足"])
-        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 1})
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 1, "revoked": 0})
         row = self._row(rule["id"])
         self.assertEqual((row["status"], row["reviewed_by"]), ("pending", ""))
 
@@ -324,7 +325,7 @@ class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row["status"], row["human_locked"], row["reviewed_by"]), ("active", 1, "human"))
         self.assertTrue(row["reviewed_at"])
         self.assertEqual(self._rule(service)["blocking_reasons"], [])
-        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0})
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0, "revoked": 0})
 
     async def test_gate_checks_upstream_edges_and_records_auto_lineage(self):
         _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白")
@@ -340,14 +341,14 @@ class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
             conn.execute("UPDATE kg_relationships SET properties_json = ? WHERE id = 'r1'",
                          (json.dumps({**props, "role": "SUPPORT"}, ensure_ascii=False),))
         # 上游依据边不再是诊断依据：不自动通过，留在待审并说明原因
-        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 1})
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 1, "revoked": 0})
         item = self._rule(service)
         self.assertEqual(item["blocking_reasons"], ["依据边不是诊断依据"])
         self.assertEqual(item["status"], "pending")
         with self.db.connect() as conn:
             conn.execute("UPDATE kg_relationships SET properties_json = ? WHERE id = 'r1'",
                          (json.dumps(props, ensure_ascii=False),))
-        self.assertEqual(self._auto_confirm(), {"confirmed": 1, "blocked": 0})
+        self.assertEqual(self._auto_confirm(), {"confirmed": 1, "blocked": 0, "revoked": 0})
         row = self._row(rule["id"])
         self.assertEqual((row["status"], row["reviewed_by"]), ("active", "auto"))
         self.assertTrue(row["reviewed_at"])
@@ -376,6 +377,32 @@ class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
         baseline = next(f for f in item["test_case"]["findings"] if f["code"] == "CTN")
         self.assertEqual((baseline["value"], baseline["ref_upper"]), (0.13, 0.04))
 
+
+    async def test_system_confirmed_rule_is_revoked_when_gate_fails_later(self):
+        """系统自动通过的规则，上游依据边后来不再是诊断依据：自动退回待审；人工批过的不会被撤回。"""
+        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白")
+        _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence="肌红蛋白超过3倍正常上限")
+        service = RuleGenerationService(
+            self.db, _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"组合"}]}']),
+        )
+        await service.generate_all()
+        rule = self._rule(service)
+        self.assertEqual(self._auto_confirm(), {"confirmed": 1, "blocked": 0, "revoked": 0})
+        self.assertEqual(self._row(rule["id"])["reviewed_by"], "auto")
+        with self.db.connect() as conn:
+            props = json.loads(
+                conn.execute("SELECT properties_json FROM kg_relationships WHERE id='r1'").fetchone()[0]
+            )
+            conn.execute("UPDATE kg_relationships SET properties_json = ? WHERE id = 'r1'",
+                         (json.dumps({**props, "role": "SUPPORT"}, ensure_ascii=False),))
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0, "revoked": 1})
+        row = self._row(rule["id"])
+        self.assertEqual((row["status"], row["reviewed_by"]), ("stale", ""))
+        self.assertEqual(self._rule(service)["blocking_reasons"], ["依据边不是诊断依据"])
+        # 人工通过后加锁：之后的自动确认不再撤回
+        self.assertTrue(service.approve_rule(rule["id"])["ok"])
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0, "revoked": 0})
+        self.assertEqual(self._row(rule["id"])["status"], "active")
 
 if __name__ == "__main__":
     unittest.main()

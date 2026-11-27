@@ -103,9 +103,15 @@ class ScopedThresholdTest(unittest.TestCase):
         self.assertIsNone(validate_judgment({"kind": "absolute", "operator": ">=", "value": 1.0, "unit": "mm"}, "exam"))
 
 
+KNOWN_DISEASES = {"稳定性心绞痛", "不稳定性心绞痛", "糖尿病", "心力衰竭", "束支传导阻滞", "蛋白尿", "高血压", "心肌梗死"}
+
+
 class StandardQualityFlagsTest(unittest.TestCase):
-    def flags(self, quote, name, kind="lab", direction="HIGH", disease="急性心肌梗死"):
-        return standard_quality_flags(quote, name, {"kind": "direction", "direction": direction}, kind, disease_name=disease)
+    def flags(self, quote, name, kind="lab", direction="HIGH", disease="急性心肌梗死", own=(), known=KNOWN_DISEASES):
+        return standard_quality_flags(
+            quote, name, {"kind": "direction", "direction": direction}, kind,
+            disease_name=disease, own_diseases=own, known_diseases=known,
+        )
 
     def test_title_line_is_flagged(self):
         self.assertEqual(self.flags("急性ST段抬高型心肌梗死诊断和治疗指南（2019）", "ST段抬高", "exam", "POS"), [FLAG_QUOTE_IS_TITLE])
@@ -117,18 +123,30 @@ class StandardQualityFlagsTest(unittest.TestCase):
 
     def test_other_disease_population_is_flagged(self):
         flags = self.flags(
-            "非ST段抬高的稳定性心绞痛患者约30%肌钙蛋白I 升高", "肌钙蛋白I", disease="不稳定型心绞痛",
+            "非ST 段抬高的稳定性心绞痛患者约30%肌钙蛋白I 升高", "肌钙蛋白I",
+            disease="急性ST段抬高型心肌梗死", own=("STEMI",),
         )
         self.assertEqual(flags, [FLAG_ATTRIBUTION_UNCERTAIN])
-        # 当前病种自己的人群、泛指的人群不算
+
+    def test_own_population_alias_and_generic_words_are_not_flagged(self):
+        stemi = dict(disease="急性ST段抬高型心肌梗死", own=("STEMI",))
+        # 当前病种自己的人群
         self.assertEqual(self.flags("急性心肌梗死患者肌钙蛋白升高", "肌钙蛋白", disease="心肌梗死"), [])
-        self.assertEqual(self.flags("所有患者均应监测血钾", "血钾", disease="心力衰竭"), [])
+        # 「LVEF≤40% 或心力衰竭」是在限定本病种人群里的哪些人，不是另一种病
+        self.assertEqual(self.flags("LVEF≤40%或心力衰竭的STEMI患者推荐尽早使用ACEI/ARB", "LVEF", **stemi), [])
+        self.assertEqual(self.flags("推荐STEMI患者发病早期行超声心动图检查，评价有无室壁瘤", "心室壁瘤", "exam", "POS", **stemi), [])
+        # 泛指的人群、词典里查不到的写法都不算
+        self.assertEqual(self.flags("所有STEMI患者均应评估血糖状况", "血糖", **stemi), [])
+        self.assertEqual(self.flags("CKD患者长期应用ACEI或ARB有可能导致血钾升高", "血钾", disease="高血压"), [])
         self.assertEqual(self.flags("入选患者均签署知情同意书", "肌钙蛋白", disease="心肌梗死"), [])
+
+    def test_attribution_needs_the_disease_dictionary(self):
+        quote = "非ST 段抬高的稳定性心绞痛患者约30%肌钙蛋白I 升高"
+        self.assertEqual(self.flags(quote, "肌钙蛋白I", disease="急性心肌梗死", known=None), [])
 
     def test_kind_mismatch_is_flagged(self):
         flags = standard_quality_flags("相邻两个导联新出现ST段抬高", "ST段抬高", {"kind": "percentile", "percentile": 99}, "exam")
         self.assertEqual(flags, [FLAG_JUDGMENT_KIND_MISMATCH])
-
 
 if __name__ == "__main__":
     unittest.main()

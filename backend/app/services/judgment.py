@@ -72,11 +72,14 @@ _FRAGMENT_VERB_CUES = (
     "应", "需", "可", "常", "多",
 )
 _PATIENT_PHRASE = re.compile(r"([\u4e00-\u9fa5A-Za-z0-9（）()·\-]{2,16}?)患者")
-# 这些词后面的「患者」是在描述人群入组方式，不是在说归属病种
+# 「X 患者」里的 X 按连接词拆开再看：「或心力衰竭的STEMI」→ [心力衰竭, STEMI]
+_PATIENT_SPLIT = re.compile(r"或|和|与|及|合并|伴有|的")
+# 这些词是在描述人群的入组方式或语气，不是在说归属病种
 _NON_DISEASE_WORDS = (
     "所有", "全部", "本组", "该组", "本", "该", "例", "入选", "入组", "纳入", "排除", "老年", "成年",
     "成人", "儿童", "住院", "门诊", "就诊", "研究", "对照", "试验", "高危", "中危", "低危", "既往",
     "符合", "满足", "疑似", "疑诊", "确诊", "上述", "此类", "这类", "以下", "以上", "治疗", "观察",
+    "推荐", "建议", "提示", "高度", "病史", "拟", "行", "接受", "对", "在", "凡", "有",
 )
 
 
@@ -250,21 +253,48 @@ def validate_judgment(judgment: dict[str, Any], item_kind: str | None = None) ->
     return None
 
 
-def _attribution_uncertain(quote: str, disease_name: str, disease_aliases=()) -> bool:
-    """引句以「X 患者」描述另一病种人群时，这条依据归属到当前病种存疑。
-
-    例：「非ST段抬高的稳定性心绞痛患者约30% cTnI 升高」被挂到不稳定型心绞痛。
-    人群词（所有 / 本组 / 入选…）和当前病种（含别名）不算。
-    """
-    names = {k for k in (norm_text(disease_name), *(norm_text(a) for a in disease_aliases or ())) if len(k) >= 2}
+def patient_populations(quote: str) -> list[list[str]]:
+    """引句里每个「X 患者」的 X：去掉人群词、按连接词拆开、归一后的片段。"""
+    populations: list[list[str]] = []
     for m in _PATIENT_PHRASE.finditer(quote):
         core = m.group(1)
         for word in _NON_DISEASE_WORDS:
             core = core.replace(word, "")
-        core = norm_text(core)
-        if len(core) < 2 or any(k in core or core in k for k in names):
-            continue
+        segments = [
+            seg for seg in (norm_text(part) for part in _PATIENT_SPLIT.split(core))
+            if len(seg) >= 2 and re.search(r"[\u4e00-\u9fa5a-z]", seg)
+        ]
+        if segments:
+            populations.append(segments)
+    return populations
+
+
+def is_disease_name(segment: str, disease_surfaces) -> bool:
+    """片段是不是疾病词典里的写法：整段命中，或以一个 4 字以上的词典写法结尾。"""
+    if segment in disease_surfaces:
         return True
+    return any(segment[-length:] in disease_surfaces for length in range(4, len(segment) + 1))
+
+
+def attribution_uncertain(
+    quote: str, disease_name: str, *, own_diseases=(), known_diseases=None
+) -> bool:
+    """引句以「X 患者」描述疾病词典里另一种病的人群时，这条依据归属到当前病种存疑。
+
+    例：「非ST段抬高的稳定性心绞痛患者约30% cTnI 升高」被挂到急性ST段抬高型心肌梗死。
+    片段是当前病种自己（名字或别名）不算；词典里查不到的片段（高危、本组）也不算——
+    只在认得出是另一种病时才标记。known_diseases 为 None 表示没有词典，不做这项判断。
+    """
+    if known_diseases is None:
+        return False
+    own = {k for k in (norm_text(disease_name), *(norm_text(a) for a in own_diseases or ())) if len(k) >= 2}
+    for segments in patient_populations(quote):
+        # 片段里包含当前病种的名字或别名才算「说自己」；太短的片段（段抬高）碰巧是病名的一部分不算
+        if any(any(k in seg or (len(seg) >= 4 and seg in k) for k in own) for seg in segments):
+            continue
+            continue
+        if any(is_disease_name(seg, known_diseases) for seg in segments):
+            return True
     return False
 
 
@@ -277,8 +307,13 @@ def standard_quality_flags(
     disease_name: str = "",
     item_aliases=(),
     disease_aliases=(),
+    own_diseases=(),
+    known_diseases=None,
 ) -> list[str]:
-    """依据标准的质量标记。硬标记（STANDARD_HARD_FLAGS）拦自动确认，其余只提示。"""
+    """依据标准的质量标记。硬标记（STANDARD_HARD_FLAGS）拦自动确认，其余只提示。
+
+    归属存疑要查疾病词典：不传 known_diseases 就不做这项判断。
+    """
     quote = str(evidence_text or "").strip()
     flat = norm_text(quote)
     kind = str((judgment or {}).get("kind") or "")
@@ -290,7 +325,11 @@ def standard_quality_flags(
         flags.append(FLAG_QUOTE_IS_TITLE)
     elif quote and not prose and len(flat) < 12 and not any(cue in quote for cue in _FRAGMENT_VERB_CUES):
         flags.append(FLAG_QUOTE_IS_FRAGMENT)
-    if quote and disease_name and _attribution_uncertain(quote, disease_name, disease_aliases):
+    if quote and disease_name and attribution_uncertain(
+        quote, disease_name,
+        own_diseases=[*(own_diseases or ()), *(disease_aliases or ())],
+        known_diseases=known_diseases,
+    ):
         flags.append(FLAG_ATTRIBUTION_UNCERTAIN)
     return flags
 

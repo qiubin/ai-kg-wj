@@ -1,6 +1,7 @@
 """依据标准（basis_standards）测试：起草口径识别、编辑、审批、stale 传播。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -10,7 +11,9 @@ from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.services.basis_standard_service import BasisStandardService
 from app.services.knowledge_center_service import KnowledgeCenterService
-from tests.test_rule_generation import _seed_basis_edge
+from app.services import dict_mirror
+from app.services.rule_generation_service import RuleGenerationService
+from tests.test_rule_generation import _FakeLLM, _seed_basis_edge
 
 
 def _make_db(root: str) -> Database:
@@ -187,6 +190,11 @@ class StandardQualityGateTest(unittest.TestCase):
         self.assertEqual(items["CTN"]["judgment"], {"kind": "direction", "direction": "HIGH"})
 
     def test_auto_confirm_passes_gate_and_records_lineage(self):
+        # 归属存疑要查疾病词典：这里只需要词典里有「稳定性心绞痛」
+        with self.db.connect() as conn:
+            dict_mirror.update_mirror(conn, "disease", [
+                dict(business_id="stable", code="I20.800x012", term="稳定性心绞痛", aliases=[], metadata={}),
+            ], partial=False)
         _seed_basis_edge(self.db, rel_id="title", lab_code="ST", lab_name="ST段抬高", direction="POS",
                          evidence="急性ST段抬高型心肌梗死诊断和治疗指南（2019）", standard_status=None)
         _seed_basis_edge(self.db, rel_id="pop", lab_code="CTNI", lab_name="肌钙蛋白I",
@@ -200,7 +208,7 @@ class StandardQualityGateTest(unittest.TestCase):
         self.assertEqual(items["pop"]["quality_flags"], ["attribution_uncertain"])
         self.assertEqual(items["pop"]["blocking_reasons"], ["引句提到别的病种人群，归属待确认"])
         self.assertEqual(items["ok"]["quality_flags"], [])
-        self.assertEqual(self._auto_confirm(), {"confirmed": 1, "blocked": 2})
+        self.assertEqual(self._auto_confirm(), {"confirmed": 1, "blocked": 2, "revoked": 0})
         items = self._items()
         self.assertEqual((items["ok"]["status"], items["ok"]["reviewed_by"]), ("active", "auto"))
         self.assertTrue(items["ok"]["reviewed_at"])
@@ -229,9 +237,38 @@ class StandardQualityGateTest(unittest.TestCase):
         self.assertEqual(item["status"], "stale")
         self.assertEqual(item["judgment"], {"kind": "uln_multiplier", "multiplier": 3})
         self.assertEqual(item["human_locked"], 1)
-        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0})
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0, "revoked": 0})
         self.assertTrue(self.svc.approve(sid)["ok"])
         self.assertEqual(self._items()["r1"]["status"], "active")
+
+    def test_system_confirmed_items_are_revoked_when_gate_fails_later(self):
+        """系统自动通过的标准和规则，后来过不了闸就自动退回待审。"""
+        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白")
+        _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence="肌红蛋白超过3倍正常上限")
+        self.svc.generate_from_edges()
+        rules = RuleGenerationService(
+            self.db, _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"组合"}]}']),
+        )
+        asyncio.run(rules.generate_all())
+        # 造出来的标准已是生效状态且过得了闸：自动确认不动它
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0, "revoked": 0})
+        with self.db.connect() as conn:
+            self.assertEqual(
+                RuleGenerationService.auto_confirm(conn, None, utc_now()),
+                {"confirmed": 1, "blocked": 0, "revoked": 0},
+            )
+        # r1 的引句后来被认定是标题行：标准退回待审，引用它的规则一并退回
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE basis_standards SET quality_flags = ? WHERE edge_id = 'r1'", ('["quote_is_title"]',),
+            )
+        self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0, "revoked": 1})
+        items = self._items()
+        self.assertEqual((items["r1"]["status"], items["r1"]["reviewed_by"]), ("stale", ""))
+        self.assertEqual(items["r2"]["status"], "active")
+        rule = RuleGenerationService(self.db, None).list_rules()["items"][0]
+        self.assertEqual(rule["status"], "stale")
+        self.assertEqual(rule["blocking_reasons"], ["引用的单项标准被质量闸拦下"])
 
     def test_quote_from_another_document_does_not_restale(self):
         """多篇文档共享同一条依据边：口径没变就不改写引句，也不反复置 stale。"""

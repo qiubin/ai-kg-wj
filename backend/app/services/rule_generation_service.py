@@ -1507,25 +1507,38 @@ class RuleGenerationService:
 
     @classmethod
     def auto_confirm(cls, conn: Any, disease_codes: set[str] | None, now: str) -> dict[str, int]:
-        """图谱同步前的自动确认：范围内待审/待重新确认的规则，过质量闸的置 active 并记 auto。
+        """图谱同步前过一遍质量闸（系统自动确认的，系统也能撤回）。
 
-        人工锁定（human_locked）的规则只认人的结论，自动确认不碰。
+        - 待审 / 待重新确认：过闸的置 active 并记 auto；被拦的保持原状、不推送；
+        - 已生效且不是人工锁定的：现在过不了闸的退回待审（上游依据边变了、引用的标准被拦）。
+        人工锁定（human_locked）的规则只认人的结论，这里不碰。
         """
-        where = ["status IN ('pending', 'stale')", "human_locked = 0"]
+        scope_sql = ""
         params: list[Any] = []
         if disease_codes is not None:
-            where.append(f"disease_code IN ({','.join('?' * len(disease_codes))})")
+            scope_sql = f" AND disease_code IN ({','.join('?' * len(disease_codes))})"
             params.extend(sorted(disease_codes))
-        rows = conn.execute(f"SELECT * FROM generated_rules WHERE {' AND '.join(where)}", params).fetchall()
-        confirmed = blocked = 0
+        rows = conn.execute(
+            f"SELECT * FROM generated_rules WHERE human_locked = 0{scope_sql}", params
+        ).fetchall()
+        confirmed = blocked = revoked = 0
         for row in rows:
-            if cls._gate_reasons(conn, dict(row)):
-                blocked += 1
-                continue
-            conn.execute(
-                "UPDATE generated_rules SET status = 'active', reviewed_by = 'auto', reviewed_at = ?, "
-                "updated_at = ? WHERE id = ?",
-                (now, now, row["id"]),
-            )
-            confirmed += 1
-        return {"confirmed": confirmed, "blocked": blocked}
+            reasons = cls._gate_reasons(conn, dict(row))
+            status = str(row["status"] or "")
+            if status in ("pending", "stale"):
+                if reasons:
+                    blocked += 1
+                    continue
+                conn.execute(
+                    "UPDATE generated_rules SET status = 'active', reviewed_by = 'auto', reviewed_at = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (now, now, row["id"]),
+                )
+                confirmed += 1
+            elif status == "active" and reasons:
+                conn.execute(
+                    "UPDATE generated_rules SET status = 'stale', reviewed_by = '', updated_at = ? WHERE id = ?",
+                    (now, row["id"]),
+                )
+                revoked += 1
+        return {"confirmed": confirmed, "blocked": blocked, "revoked": revoked}
