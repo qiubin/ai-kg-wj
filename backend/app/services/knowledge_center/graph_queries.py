@@ -363,7 +363,7 @@ class GraphQueryMixin:
                 )
                 params.extend([f"%{kw_norm}%"] * 3)
             if unattached_only and not rejected_view:
-                all_nodes_snap, all_rels_snap, _ = self._load_active_graph_snapshot(conn)
+                all_nodes_snap, all_rels_snap, _ = self._load_graph_skeleton(conn)
                 reachable_ids = self._compute_reachable_from_any_disease(all_nodes_snap, all_rels_snap, max_depth=4)
                 unattached_ids = sorted(nid for nid in all_nodes_snap if nid not in reachable_ids)
                 if unattached_ids:

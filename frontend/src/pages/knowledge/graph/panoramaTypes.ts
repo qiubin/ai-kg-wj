@@ -116,8 +116,7 @@ export type InspectorSelection =
   | { kind: 'node'; id: string }
   | { kind: 'edge'; id: string }
   | { kind: 'standard'; id: string }
-  | { kind: 'rule'; id: string }
-  | { kind: 'cluster'; clusterKey: string; title: string; parentId: string; memberIds: string[] };
+  | { kind: 'rule'; id: string };
 
 export interface ParsedEvidence {
   docId?: string;

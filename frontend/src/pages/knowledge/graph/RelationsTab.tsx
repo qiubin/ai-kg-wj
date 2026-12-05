@@ -64,7 +64,7 @@ function parseRelEvidence(raw?: string | null): { quote: string; page?: number; 
 }
 
 /** 独立「新建关联关系」弹窗：目标节点远程搜索（每次最多 30 条），彻底移除常驻 2000 项下拉渲染开销。 */
-function NewRelationModal({
+export function NewRelationModal({
   open,
   onClose,
   selectedNode,

@@ -408,6 +408,15 @@
   }
 }
 
+.pano-canvas-area {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  overflow: hidden;
+}
+
 .pano-cy-container {
   flex: 1;
   width: 100%;

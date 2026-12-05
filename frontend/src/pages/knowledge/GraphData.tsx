@@ -19,12 +19,13 @@ import {
   Radio,
   Select,
   Space,
+  Spin,
   Switch,
   Table,
   Tooltip,
   message,
 } from 'antd';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import { listDocuments } from '../../api/documents';
@@ -75,7 +76,7 @@ import {
   relationPropertyValues,
   type MergeNodeRow,
 } from './graph/constants';
-import { DiseasePanoramaWorkspace } from './graph/DiseasePanoramaWorkspace';
+import type { EditablePanoramaRelation } from './graph/DiseasePanoramaWorkspace';
 import { FilterToolbar } from './graph/FilterToolbar';
 import { EditRelationModal, MergeNodesModal, SyncResultModal } from './graph/GraphModals';
 import { InlineNodeReviewDrawer, type InlineNodeReviewTarget } from './graph/InlineNodeReviewDrawer';
@@ -87,6 +88,8 @@ import type { RelatedReviewableNode } from './graph/relatedNodes';
 import { toolbarSyncConfirm } from './graph/toolbarSyncConfirm';
 import { useGraphMeta } from './graph/useGraphMeta';
 import './graph/panorama.css';
+
+const DiseasePanoramaWorkspace = lazy(() => import('./graph/DiseasePanoramaWorkspace'));
 
 const EMPTY_COUNTS: KgNodesCounts = {
   all: 0,
@@ -117,6 +120,7 @@ export function GraphData() {
   // ── 病种全景汇总元数据与画布入口（单一列表，不做多套 Tab） ──────────────
   const [diseaseOverview, setDiseaseOverview] = useState<DiseaseOverviewResponse | null>(null);
   const [panoramaTarget, setPanoramaTarget] = useState<{ diseaseId: string; extraIds?: string[] } | null>(null);
+  const panoramaDirtyRef = useRef(false);
 
   // ── 主列表后端分页状态（默认展示疾病列表，清空类型即可看全库节点） ─────────
   const [filters, setFilters] = useState<typeof DEFAULT_FILTERS>(() => ({
@@ -154,7 +158,7 @@ export function GraphData() {
   const hydratedFormKeyRef = useRef<string>('');
 
   // 关系编辑弹窗
-  const [editingRelation, setEditingRelation] = useState<KgNodeRelationshipItem | null>(null);
+  const [editingRelation, setEditingRelation] = useState<EditablePanoramaRelation | null>(null);
   const [savingRelationship, setSavingRelationship] = useState(false);
 
   // AI 审核弹窗 & 批量预审
@@ -291,11 +295,33 @@ export function GraphData() {
   const selectedNodes = useMemo(() => Object.values(selectedMap), [selectedMap]);
   const selectedRowKeys = useMemo(() => Object.keys(selectedMap), [selectedMap]);
 
+  const panoramaActiveRef = useRef(false);
+  panoramaActiveRef.current = Boolean(panoramaTarget);
+
   const bumpAllRefresh = useCallback(() => {
-    setListRefreshKey((k) => k + 1);
+    if (panoramaActiveRef.current) {
+      panoramaDirtyRef.current = true;
+    } else {
+      setListRefreshKey((k) => k + 1);
+    }
     setWorkspaceRefreshKey((k) => k + 1);
     refreshReconcile();
   }, [refreshReconcile]);
+
+  // 在全景图谱内操作时仅刷新图谱与对账摘要，避免后台重复请求不可见的主列表；退出图谱时再同步刷新一次列表
+  const handlePanoramaChanged = useCallback(() => {
+    panoramaDirtyRef.current = true;
+    setWorkspaceRefreshKey((k) => k + 1);
+    refreshReconcile();
+  }, [refreshReconcile]);
+
+  const handleExitPanorama = useCallback(() => {
+    setPanoramaTarget(null);
+    if (panoramaDirtyRef.current) {
+      panoramaDirtyRef.current = false;
+      setListRefreshKey((k) => k + 1);
+    }
+  }, []);
 
   // ── 工作台单节点详情按需加载 ─────────────────────────────────────────────
   useEffect(() => {
@@ -432,6 +458,12 @@ export function GraphData() {
   // ── 关系编辑 / 删除 ──────────────────────────────────────────────────────
   const editingRelationFields = useMemo(() => {
     if (!editingRelation) return [];
+    const directSource = editingRelation.start_node_label || '';
+    const directTarget = editingRelation.end_node_label || '';
+    if (directSource && directTarget) {
+      const def = relationOptionsFor(directSource, directTarget).find((d) => d.code === editingRelation.relation_type);
+      return buildEditableRelationFields(editingRelation, def?.properties || []);
+    }
     if (!reviewNode) return buildEditableRelationFields(editingRelation, []);
     const otherLabel = editingRelation.other_node?.label || '';
     const source = editingRelation.direction === 'outbound' ? reviewNode.label : otherLabel;
@@ -1009,49 +1041,59 @@ export function GraphData() {
           adoptingConflictKey={adoptingConflictKey}
         />
       ) : panoramaTarget ? (
-        <DiseasePanoramaWorkspace
-          diseaseId={panoramaTarget.diseaseId}
-          initialExtraIds={panoramaTarget.extraIds}
-          refreshKey={workspaceRefreshKey}
-          propLabelMap={propLabelMap}
-          syncing={bizSyncing}
-          onExit={() => setPanoramaTarget(null)}
-          onChanged={bumpAllRefresh}
-          onSyncNodes={executeSync}
-          onEditNodeDrawer={(node) => openInlineNodeReview(node.id, node.name)}
-          onOpenClassicWorkspace={(node) => {
-            openReviewWorkspace(node);
-          }}
-          onResolveExamBasis={openResolveExamBasis}
-          onEditRelation={setEditingRelation}
-          onAiReviewNodes={(nodes) => {
-            if (nodes.length === 1) {
-              void openSingleNodeAiReview(nodes[0] as unknown as NodeTableRow, { initialTab: 'properties', autoStart: true });
-            } else {
-              setAiReviewScope({
-                title: '已选图谱节点',
-                nodes: nodes.map((n) => ({
-                  id: n.id,
-                  name: n.name,
-                  doc_id: n.doc_id,
-                  documentName: n.doc_id ? docMap[n.doc_id]?.filename : undefined,
-                })),
+        <Suspense
+          fallback={
+            <div className="pano-page" style={{ alignItems: 'center', justifyContent: 'center' }}>
+              <Spin size="large" tip="正在加载全景图谱工作台…" />
+            </div>
+          }
+        >
+          <DiseasePanoramaWorkspace
+            diseaseId={panoramaTarget.diseaseId}
+            initialExtraIds={panoramaTarget.extraIds}
+            refreshKey={workspaceRefreshKey}
+            labelToNameMap={labelToNameMap}
+            propLabelMap={propLabelMap}
+            relationOptionsFor={relationOptionsFor}
+            syncing={bizSyncing}
+            onExit={handleExitPanorama}
+            onChanged={handlePanoramaChanged}
+            onSyncNodes={executeSync}
+            onEditNodeDrawer={(node) => openInlineNodeReview(node.id, node.name)}
+            onOpenClassicWorkspace={(node) => {
+              openReviewWorkspace(node);
+            }}
+            onResolveExamBasis={openResolveExamBasis}
+            onEditRelation={setEditingRelation}
+            onAiReviewNodes={(nodes) => {
+              if (nodes.length === 1) {
+                void openSingleNodeAiReview(nodes[0] as unknown as NodeTableRow, { initialTab: 'properties', autoStart: true });
+              } else {
+                setAiReviewScope({
+                  title: '已选图谱节点',
+                  nodes: nodes.map((n) => ({
+                    id: n.id,
+                    name: n.name,
+                    doc_id: n.doc_id,
+                    documentName: n.doc_id ? docMap[n.doc_id]?.filename : undefined,
+                  })),
+                });
+              }
+            }}
+            onAiReviewRelation={(centerNode, rel) => {
+              const other = rel.other_node?.name || rel.end_node_name;
+              void openSingleNodeAiReview(centerNode, {
+                initialTab: 'relations',
+                initialRelScope: 'selected',
+                targetRelIds: [rel.id],
+                relScopeLabel: `单条关系：${other || rel.relation_display_name}`,
+                autoStart: true,
               });
-            }
-          }}
-          onAiReviewRelation={(centerNode, rel) => {
-            const other = rel.other_node?.name || rel.end_node_name;
-            void openSingleNodeAiReview(centerNode, {
-              initialTab: 'relations',
-              initialRelScope: 'selected',
-              targetRelIds: [rel.id],
-              relScopeLabel: `单条关系：${other || rel.relation_display_name}`,
-              autoStart: true,
-            });
-          }}
-          onMergeNodes={openMergeWithCandidates}
-          onOpenSourceView={openSourceView}
-        />
+            }}
+            onMergeNodes={openMergeWithCandidates}
+            onOpenSourceView={openSourceView}
+          />
+        </Suspense>
       ) : (
         <div className="tpl-main">
           <div className="tpl-main-header">

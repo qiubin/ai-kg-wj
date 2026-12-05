@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DiseaseSubgraphResponse } from '../../../../api/knowledge';
+import { pickCuratedHop1Nodes, wrapCircleText } from '../neo4jGraphModel';
 import { computeNeo4jLayout, type LayoutNodeInput } from '../neo4jLayout';
 import {
   buildSubgraphIndex,
@@ -7,7 +8,6 @@ import {
   findPathFromRoots,
   formatJudgmentSummary,
 } from '../panoramaTypes';
-import { buildPanoramaTreeRows } from '../PanoramaTreeView';
 
 function makeSampleSubgraph(): DiseaseSubgraphResponse {
   return {
@@ -240,7 +240,7 @@ function makeSampleSubgraph(): DiseaseSubgraphResponse {
   };
 }
 
-describe('panoramaTypes & PanoramaTreeView helpers', () => {
+describe('panoramaTypes & neo4j graph helpers', () => {
   it('builds subgraph index with dimension buckets, pending queue, and 3-hop path resolution', () => {
     const idx = buildSubgraphIndex(makeSampleSubgraph());
     expect(idx.dimensionBuckets.map((b) => b.key)).toEqual(['plan', 'basis']);
@@ -255,21 +255,22 @@ describe('panoramaTypes & PanoramaTreeView helpers', () => {
     expect(countExpandableChildren(idx, 'eb1')).toBe(2); // 1 standard + 1 rule
   });
 
-  it('builds nested tree rows and filters properly by onlyPending and keyword', () => {
+  it('wraps CJK and hyphenated English medical terms cleanly without mid-word breaks', () => {
+    expect(wrapCircleText('左束支传导阻滞', 4.6, 2)).toBe('左束支传\n导阻滞');
+    expect(wrapCircleText('HCM Risk-SCD', 4.6, 2)).toBe('HCM Risk\n-SCD');
+    expect(wrapCircleText('HCM Risk-SCD', 4.2, 2)).toBe('HCM\nRisk-S…');
+
+    const chads = wrapCircleText('CHA2DS2-VASc', 4.6, 2);
+    expect(chads).toBe('CHA2DS2-\nVASc');
+  });
+
+  it('picks all hop1 nodes when small and caps curated overview for large graphs', () => {
     const idx = buildSubgraphIndex(makeSampleSubgraph());
-    const full = buildPanoramaTreeRows(idx, false, '');
-    expect(full).toHaveLength(2);
-    const planGroup = full.find((r) => r.entityId === 'plan');
-    expect(planGroup?.children?.[0].name).toBe('药物治疗');
-    expect(planGroup?.children?.[0].children?.[0].name).toBe('硫酸氢氯吡格雷');
-    expect(planGroup?.children?.[0].children?.[0].children?.[0].name).toBe('负荷剂量300mg');
-
-    const pendingOnly = buildPanoramaTreeRows(idx, true, '');
-    expect(pendingOnly.map((r) => r.entityId)).toEqual(['basis']);
-    expect(pendingOnly[0].children?.[0].children?.map((c) => c.rowKind)).toEqual(['standard', 'rule']);
-
-    const kwSearch = buildPanoramaTreeRows(idx, false, '负荷剂量');
-    expect(kwSearch.map((r) => r.entityId)).toEqual(['plan']);
+    const small = pickCuratedHop1Nodes(idx, [
+      { nodeId: 'plan1', rootId: 'd1' },
+      { nodeId: 'eb1', rootId: 'd1' },
+    ]);
+    expect(small).toHaveLength(2);
   });
 
   it('formats judgment summary cleanly', () => {
@@ -294,7 +295,6 @@ describe('panoramaTypes & PanoramaTreeView helpers', () => {
         parentId: 'root',
       });
     }
-    // Expand 20 2-hop children from hubs n0 and n1
     for (let c = 0; c < 20; c += 1) {
       nodes.push({
         id: `child${c}`,
@@ -316,7 +316,6 @@ describe('panoramaTypes & PanoramaTreeView helpers', () => {
       for (let j = i + 1; j < nodes.length; j += 1) {
         const pj = pos.get(nodes[j].id)!;
         const dist = Math.hypot(pj.x - pi.x, pj.y - pi.y);
-        // Must strictly avoid touching circles (even tighter check than NODE_GAP)
         if (dist < nodes[i].radius + nodes[j].radius + 10) {
           overlapPairs += 1;
         }

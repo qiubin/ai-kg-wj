@@ -8,6 +8,7 @@ import {
   FilterOutlined,
   LinkOutlined,
   NodeIndexOutlined,
+  PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
   UnorderedListOutlined,
@@ -31,7 +32,7 @@ import {
   type SubgraphRule,
   type SubgraphStandard,
 } from '../../../api/knowledge';
-import { errorText, type MergeNodeRow } from './constants';
+import { errorText, type GraphRelationDefinition, type MergeNodeRow } from './constants';
 import { GraphCanvasView } from './GraphCanvasView';
 import { GraphInspectorPanel } from './GraphInspectorPanel';
 import { PanoramaAllNodesView } from './PanoramaAllNodesView';
@@ -39,13 +40,21 @@ import {
   buildSubgraphIndex,
   type InspectorSelection,
 } from './panoramaTypes';
+import { NewRelationModal } from './RelationsTab';
 import type { NodeTableRow } from './nodeTableColumns';
+
+export type EditablePanoramaRelation = KgNodeRelationshipItem & {
+  start_node_label?: string;
+  end_node_label?: string;
+};
 
 interface DiseasePanoramaWorkspaceProps {
   diseaseId: string;
   initialExtraIds?: string[];
   refreshKey: number;
+  labelToNameMap: Record<string, string>;
   propLabelMap: Record<string, string>;
+  relationOptionsFor: (source: string, target: string) => GraphRelationDefinition[];
   syncing: boolean;
   onExit: () => void;
   onChanged: () => void;
@@ -53,23 +62,29 @@ interface DiseasePanoramaWorkspaceProps {
   onEditNodeDrawer: (node: SubgraphNode) => void;
   onOpenClassicWorkspace: (node: NodeTableRow) => void;
   onResolveExamBasis: (node: NodeTableRow) => void;
-  onEditRelation: (rel: KgNodeRelationshipItem) => void;
+  onEditRelation: (rel: EditablePanoramaRelation) => void;
   onAiReviewNodes: (nodes: SubgraphNode[]) => void;
   onAiReviewRelation: (centerNode: NodeTableRow, rel: KgNodeRelationshipItem) => void;
   onMergeNodes: (candidates: MergeNodeRow[]) => void;
   onOpenSourceView: (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => void;
 }
 
-function toRelationshipItem(edge: SubgraphEdge, index: ReturnType<typeof buildSubgraphIndex>): KgNodeRelationshipItem {
-  const other = index.nodeById.get(edge.target);
+function toRelationshipItem(
+  edge: SubgraphEdge,
+  index: ReturnType<typeof buildSubgraphIndex>,
+): EditablePanoramaRelation {
+  const src = index.nodeById.get(edge.source);
+  const dst = index.nodeById.get(edge.target);
   return {
     id: edge.id,
     doc_id: edge.doc_id || undefined,
     doc_title: edge.doc_title,
     start_node_id: edge.start_node_id,
     start_node_name: edge.start_node_name,
+    start_node_label: src?.label,
     end_node_id: edge.end_node_id,
     end_node_name: edge.end_node_name,
+    end_node_label: dst?.label,
     relation_type: edge.relation_type,
     relation_name: edge.relation_name,
     relation_display_name: edge.relation_display_name,
@@ -81,15 +96,15 @@ function toRelationshipItem(edge: SubgraphEdge, index: ReturnType<typeof buildSu
     issue_flags: edge.issue_flags || [],
     evidence_json: edge.evidence_json || undefined,
     is_synced: edge.is_synced,
-    other_node: other
+    other_node: dst
       ? {
-          id: other.id,
-          name: other.name,
-          label: other.label,
-          code: other.code,
-          code_from_dict: other.code_from_dict,
-          status: other.status,
-          is_synced: other.is_synced,
+          id: dst.id,
+          name: dst.name,
+          label: dst.label,
+          code: dst.code,
+          code_from_dict: dst.code_from_dict,
+          status: dst.status,
+          is_synced: dst.is_synced,
         }
       : undefined,
   };
@@ -99,7 +114,9 @@ export function DiseasePanoramaWorkspace({
   diseaseId,
   initialExtraIds = [],
   refreshKey,
+  labelToNameMap,
   propLabelMap,
+  relationOptionsFor,
   syncing,
   onExit,
   onChanged,
@@ -119,17 +136,16 @@ export function DiseasePanoramaWorkspace({
   const [extraEdges, setExtraEdges] = useState<SubgraphEdge[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [localRefresh, setLocalRefresh] = useState(0);
+  const [manualReloadKey, setManualReloadKey] = useState(0);
 
-  // 极简双视图：图谱 / 全部节点
   const [viewMode, setViewMode] = useState<'graph' | 'all_nodes'>('graph');
   const [onlyPending, setOnlyPending] = useState(false);
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
 
-  // 默认 100% 全宽纯画布，点击节点/连线/待审胶囊时才滑出右侧抽屉
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [selection, setSelection] = useState<InspectorSelection>({ kind: 'none' });
+  const [newRelationNode, setNewRelationNode] = useState<SubgraphNode | null>(null);
   const [focusSignal, setFocusSignal] = useState<{
     token: number;
     kind: 'node' | 'edge' | 'standard' | 'rule';
@@ -155,17 +171,16 @@ export function DiseasePanoramaWorkspace({
     setExtraEdges([]);
   }, [diseaseId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 按 Esc 键顺手收起右侧抽屉
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && inspectorOpen) {
+      if (e.key === 'Escape' && inspectorOpen && !newRelationNode) {
         setInspectorOpen(false);
         setSelection({ kind: 'none' });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [inspectorOpen]);
+  }, [inspectorOpen, newRelationNode]);
 
   const extraIdsParam = extraDiseaseIds.join(',');
 
@@ -183,23 +198,21 @@ export function DiseasePanoramaWorkspace({
         setSubgraph(res);
       })
       .catch((err) => {
-        if (!ctrl.signal.aborted) {
-          setError(errorText(err));
-        }
+        if (!ctrl.signal.aborted) setError(errorText(err));
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [diseaseId, extraIdsParam, refreshKey, localRefresh]);
+  }, [diseaseId, extraIdsParam, refreshKey, manualReloadKey]);
 
   const index = useMemo(
     () => buildSubgraphIndex(subgraph, extraNodes, extraEdges),
     [subgraph, extraNodes, extraEdges],
   );
 
+  // 统一经由 onChanged 递增父级 refreshKey，避免双重刷新
   const triggerReload = useCallback(() => {
-    setLocalRefresh((k) => k + 1);
     onChanged();
   }, [onChanged]);
 
@@ -365,7 +378,6 @@ export function DiseasePanoramaWorkspace({
     );
   }, []);
 
-  // 次要操作统一收纳至「···」菜单，保持顶栏呼吸感
   const moreMenuItems: MenuProps['items'] = useMemo(() => {
     const items: MenuProps['items'] = [
       {
@@ -381,6 +393,15 @@ export function DiseasePanoramaWorkspace({
         onClick: () => setOnlyPending((v) => !v),
       },
     ];
+
+    if (primaryRoot) {
+      items.push({
+        key: 'new_relation',
+        icon: <PlusOutlined />,
+        label: '新建关联关系',
+        onClick: () => setNewRelationNode(primaryRoot),
+      });
+    }
 
     if (subgraph && subgraph.sibling_diseases.length > 0) {
       items.push({
@@ -414,7 +435,7 @@ export function DiseasePanoramaWorkspace({
       key: 'refresh',
       icon: <ReloadOutlined />,
       label: '刷新图谱数据',
-      onClick: () => setLocalRefresh((k) => k + 1),
+      onClick: () => setManualReloadKey((k) => k + 1),
     });
 
     return items;
@@ -427,6 +448,42 @@ export function DiseasePanoramaWorkspace({
     toggleSiblingDisease,
     onOpenClassicWorkspace,
   ]);
+
+  const drawerNode = subgraph ? (
+    <div className={`pano-drawer-shell ${inspectorOpen ? 'is-open' : ''}`}>
+      <GraphInspectorPanel
+        subgraph={subgraph}
+        index={index}
+        selection={selection}
+        propLabelMap={propLabelMap}
+        onClosePanel={() => {
+          setInspectorOpen(false);
+          setSelection({ kind: 'none' });
+        }}
+        onSelect={setSelection}
+        onFocusItem={handleFocusItem}
+        onExpandNode={(nodeId, action) => setExpandCommand({ token: Date.now(), nodeId, action })}
+        onReviewNode={handleReviewNode}
+        onEditNodeDrawer={onEditNodeDrawer}
+        onCreateRelationForNode={(node) => setNewRelationNode(node)}
+        onOpenClassicWorkspace={(node) => onOpenClassicWorkspace(node as unknown as NodeTableRow)}
+        onResolveExamBasis={(node) => onResolveExamBasis(node as unknown as NodeTableRow)}
+        onAiReviewNode={(node) => onAiReviewNodes([node])}
+        onReviewEdge={handleReviewEdge}
+        onEditEdge={(edge) => onEditRelation(toRelationshipItem(edge, index))}
+        onDeleteEdge={handleDeleteEdge}
+        onAiReviewEdge={(edge) => {
+          const center = (index.nodeById.get(edge.source) || primaryRoot) as unknown as NodeTableRow | undefined;
+          if (center) onAiReviewRelation(center, toRelationshipItem(edge, index));
+        }}
+        onApproveStandard={handleApproveStandard}
+        onRejectStandard={handleRejectStandard}
+        onApproveRule={handleApproveRule}
+        onRejectRule={handleRejectRule}
+        onOpenSourceView={onOpenSourceView}
+      />
+    </div>
+  ) : null;
 
   return (
     <div className="pano-page">
@@ -486,7 +543,6 @@ export function DiseasePanoramaWorkspace({
             onChange={(e) => setSearchInput(e.target.value)}
           />
 
-          {/* 极简双视图胶囊切换 */}
           <div className="pano-view-switch" role="tablist" aria-label="视图切换">
             <button
               type="button"
@@ -513,7 +569,7 @@ export function DiseasePanoramaWorkspace({
           {subgraph && (
             <Popconfirm
               title={`同步「${primaryRoot?.name || '当前病种'}」到 CDSS？`}
-              description="将同步该病种节点、关联关系以及对应依据标准与组合规则"
+              description="将同步该病种节点、多跳关联关系以及对应依据标准与组合规则"
               okText="确认同步"
               cancelText="取消"
               onConfirm={() => void onSyncNodes(subgraph.root_ids)}
@@ -538,7 +594,7 @@ export function DiseasePanoramaWorkspace({
         </div>
       </div>
 
-      {/* 主区域：100% 全宽纯画布 / 全部节点表 + 右侧按需滑出毛玻璃审核抽屉 */}
+      {/* 主区域 */}
       <div className="pano-body">
         {loading && !subgraph ? (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -551,24 +607,25 @@ export function DiseasePanoramaWorkspace({
               showIcon
               message="加载病种全景失败"
               description={error}
-              action={<Button onClick={() => setLocalRefresh((k) => k + 1)}>重试</Button>}
+              action={<Button onClick={() => setManualReloadKey((k) => k + 1)}>重试</Button>}
             />
           </div>
         ) : subgraph ? (
-          <>
-            {viewMode === 'graph' ? (
-              <GraphCanvasView
-                index={index}
-                onlyPending={onlyPending}
-                inspectorOpen={inspectorOpen}
-                searchKeyword={debouncedSearch}
-                selection={selection}
-                onSelect={handleSelectFromCanvas}
-                focusSignal={focusSignal}
-                expandCommand={expandCommand}
-                onExpandExternalNode={handleExpandExternalNode}
-              />
-            ) : (
+          viewMode === 'graph' ? (
+            <GraphCanvasView
+              index={index}
+              onlyPending={onlyPending}
+              inspectorOpen={inspectorOpen}
+              searchKeyword={debouncedSearch}
+              selection={selection}
+              onSelect={handleSelectFromCanvas}
+              focusSignal={focusSignal}
+              expandCommand={expandCommand}
+              onExpandExternalNode={handleExpandExternalNode}
+              drawerSlot={drawerNode}
+            />
+          ) : (
+            <>
               <PanoramaAllNodesView
                 index={index}
                 onlyPending={onlyPending}
@@ -592,44 +649,25 @@ export function DiseasePanoramaWorkspace({
                 }}
                 onOpenSourceView={onOpenSourceView}
               />
-            )}
-
-            {/* 右侧悬浮毛玻璃抽屉：不挤压画布，点击空白或 × 顺滑收起 */}
-            <div className={`pano-drawer-shell ${inspectorOpen ? 'is-open' : ''}`}>
-              <GraphInspectorPanel
-                subgraph={subgraph}
-                index={index}
-                selection={selection}
-                propLabelMap={propLabelMap}
-                onClosePanel={() => {
-                  setInspectorOpen(false);
-                  setSelection({ kind: 'none' });
-                }}
-                onSelect={setSelection}
-                onFocusItem={handleFocusItem}
-                onExpandNode={(nodeId, action) => setExpandCommand({ token: Date.now(), nodeId, action })}
-                onReviewNode={handleReviewNode}
-                onEditNodeDrawer={onEditNodeDrawer}
-                onOpenClassicWorkspace={(node) => onOpenClassicWorkspace(node as unknown as NodeTableRow)}
-                onResolveExamBasis={(node) => onResolveExamBasis(node as unknown as NodeTableRow)}
-                onAiReviewNode={(node) => onAiReviewNodes([node])}
-                onReviewEdge={handleReviewEdge}
-                onEditEdge={(edge) => onEditRelation(toRelationshipItem(edge, index))}
-                onDeleteEdge={handleDeleteEdge}
-                onAiReviewEdge={(edge) => {
-                  const center = (index.nodeById.get(edge.source) || primaryRoot) as unknown as NodeTableRow | undefined;
-                  if (center) onAiReviewRelation(center, toRelationshipItem(edge, index));
-                }}
-                onApproveStandard={handleApproveStandard}
-                onRejectStandard={handleRejectStandard}
-                onApproveRule={handleApproveRule}
-                onRejectRule={handleRejectRule}
-                onOpenSourceView={onOpenSourceView}
-              />
-            </div>
-          </>
+              {drawerNode}
+            </>
+          )
         ) : null}
       </div>
+
+      {/* 全景工作台内直接新建关联关系 */}
+      {newRelationNode && (
+        <NewRelationModal
+          open={Boolean(newRelationNode)}
+          onClose={() => setNewRelationNode(null)}
+          selectedNode={newRelationNode as unknown as MergeNodeRow & Record<string, any>}
+          labelToNameMap={labelToNameMap}
+          relationOptionsFor={relationOptionsFor}
+          onCreated={triggerReload}
+        />
+      )}
     </div>
   );
 }
+
+export default DiseasePanoramaWorkspace;

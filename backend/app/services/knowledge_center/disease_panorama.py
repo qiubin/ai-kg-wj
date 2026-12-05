@@ -170,32 +170,92 @@ def _collect_subgraph_bfs(
 class DiseasePanoramaMixin:
     """专病总览与多跳图谱子图查询 Mixin。"""
 
-    def _load_active_graph_snapshot(
+    def _load_graph_skeleton(
         self, conn: Any
     ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, set[str]]]:
-        """一次性读取在库（active/pending）节点与关系骨架，构建邻接索引。"""
+        """极轻量加载在库图谱骨架（仅 id / label 与边两端），供 BFS 与可达性分析零大字段开销使用。"""
         all_nodes: dict[str, dict[str, Any]] = {}
         for row in conn.execute(
-            "SELECT * FROM kg_nodes WHERE status IN ('active', 'pending')"
+            "SELECT id, label FROM kg_nodes WHERE status IN ('active', 'pending')"
+        ).fetchall():
+            nid = str(row["id"])
+            all_nodes[nid] = {"id": nid, "label": row["label"]}
+
+        all_rels: list[dict[str, Any]] = []
+        neighbor_index: dict[str, set[str]] = defaultdict(set)
+        for row in conn.execute(
+            "SELECT id, start_node_id, end_node_id FROM kg_relationships WHERE status IN ('active', 'pending')"
+        ).fetchall():
+            s = str(row["start_node_id"] or "")
+            e = str(row["end_node_id"] or "")
+            if s in all_nodes and e in all_nodes:
+                all_rels.append({
+                    "id": str(row["id"]),
+                    "start_node_id": s,
+                    "end_node_id": e,
+                })
+                if s != e:
+                    neighbor_index[s].add(e)
+                    neighbor_index[e].add(s)
+
+        return all_nodes, all_rels, neighbor_index
+
+    def _fetch_nodes_by_ids(self, conn: Any, node_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """按 ID 分批回查完整节点行，避开 SQLite 绑定参数上限。"""
+        out: dict[str, dict[str, Any]] = {}
+        unique_ids = list(dict.fromkeys(str(x) for x in node_ids if x))
+        for start in range(0, len(unique_ids), 500):
+            batch = unique_ids[start : start + 500]
+            ph = ",".join("?" * len(batch))
+            for row in conn.execute(
+                f"SELECT * FROM kg_nodes WHERE id IN ({ph})",
+                tuple(batch),
+            ).fetchall():
+                item = dict(row)
+                out[str(item["id"])] = item
+        return out
+
+    def _fetch_rels_by_ids(self, conn: Any, rel_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """按 ID 分批回查完整关系行，避开 SQLite 绑定参数上限。"""
+        out: dict[str, dict[str, Any]] = {}
+        unique_ids = list(dict.fromkeys(str(x) for x in rel_ids if x))
+        for start in range(0, len(unique_ids), 500):
+            batch = unique_ids[start : start + 500]
+            ph = ",".join("?" * len(batch))
+            for row in conn.execute(
+                f"SELECT * FROM kg_relationships WHERE id IN ({ph})",
+                tuple(batch),
+            ).fetchall():
+                item = dict(row)
+                out[str(item["id"])] = item
+        return out
+
+    def _load_overview_snapshot(
+        self, conn: Any
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        """总览页轻量快照：跳过 evidence_json / score_detail_json 等大字段，显著降低大库 IO。"""
+        all_nodes: dict[str, dict[str, Any]] = {}
+        for row in conn.execute(
+            "SELECT id, name, label, code, dict_term_code, status, doc_id, "
+            "source_doc_ids_json, properties_json, quality_flags, conflicts_json, "
+            "quality_score, updated_at, created_at "
+            "FROM kg_nodes WHERE status IN ('active', 'pending')"
         ).fetchall():
             item = dict(row)
             all_nodes[str(item["id"])] = item
 
         all_rels: list[dict[str, Any]] = []
-        neighbor_index: dict[str, set[str]] = defaultdict(set)
         for row in conn.execute(
-            "SELECT * FROM kg_relationships WHERE status IN ('active', 'pending')"
+            "SELECT id, start_node_id, end_node_id, status, quality_flags "
+            "FROM kg_relationships WHERE status IN ('active', 'pending')"
         ).fetchall():
             rel = dict(row)
             s = str(rel.get("start_node_id") or "")
             e = str(rel.get("end_node_id") or "")
             if s in all_nodes and e in all_nodes:
                 all_rels.append(rel)
-                if s != e:
-                    neighbor_index[s].add(e)
-                    neighbor_index[e].add(s)
 
-        return all_nodes, all_rels, neighbor_index
+        return all_nodes, all_rels
 
     def _load_standards_and_rules(
         self, conn: Any, disease_codes: list[str] | None = None
@@ -283,7 +343,7 @@ class DiseasePanoramaMixin:
         with self.db.connect() as conn:
             node_sync, rel_sync = self._load_sync_maps(conn)
             doc_titles = self._load_doc_title_map(conn)
-            all_nodes, all_rels, _ = self._load_active_graph_snapshot(conn)
+            all_nodes, all_rels = self._load_overview_snapshot(conn)
             all_standards, all_rules = self._load_standards_and_rules(conn, None)
 
         # 预处理每个节点的基础解析字段，避免重复反序列化
@@ -503,20 +563,29 @@ class DiseasePanoramaMixin:
             node_sync, rel_sync = self._load_sync_maps(conn)
             doc_titles = self._load_doc_title_map(conn)
             rel_name_map = self._load_relation_name_map(conn)
-            all_nodes, all_rels, neighbor_index = self._load_active_graph_snapshot(conn)
+            skel_nodes, skel_rels, neighbor_index = self._load_graph_skeleton(conn)
 
-            if node_id not in all_nodes:
+            if node_id not in skel_nodes:
                 raise KeyError(node_id)
 
             root_ids = [node_id]
             for eid in (extra_disease_ids or []):
                 eid_s = str(eid or "").strip()
-                if eid_s and eid_s != node_id and eid_s in all_nodes and eid_s not in root_ids:
+                if eid_s and eid_s != node_id and eid_s in skel_nodes and eid_s not in root_ids:
                     root_ids.append(eid_s)
 
-            node_depth, sub_rels, edge_depth = _collect_subgraph_bfs(
-                root_ids, all_nodes, all_rels, max_depth=max(1, min(6, int(max_depth or 4)))
+            node_depth, sub_skel_rels, edge_depth = _collect_subgraph_bfs(
+                root_ids, skel_nodes, skel_rels, max_depth=max(1, min(6, int(max_depth or 4)))
             )
+
+            # 仅按需回查命中子图节点 + 同库疾病节点（供同文档病种匹配），彻底避免全库大字段扫描
+            disease_skel_ids = [
+                nid for nid, n in skel_nodes.items()
+                if str(n.get("label") or "").strip().lower() == "disease"
+            ]
+            all_nodes = self._fetch_nodes_by_ids(conn, list(node_depth.keys()) + disease_skel_ids)
+            sub_rel_map = self._fetch_rels_by_ids(conn, [str(r["id"]) for r in sub_skel_rels])
+            sub_rels = [sub_rel_map[str(r["id"])] for r in sub_skel_rels if str(r["id"]) in sub_rel_map]
 
             # 加载根节点的来源快照（用于多文档差异展示）
             root_sources_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -718,30 +787,64 @@ class DiseasePanoramaMixin:
             node_sync, rel_sync = self._load_sync_maps(conn)
             doc_titles = self._load_doc_title_map(conn)
             rel_name_map = self._load_relation_name_map(conn)
-            all_nodes, all_rels, neighbor_index = self._load_active_graph_snapshot(conn)
 
-            if node_id not in all_nodes:
+            center_exists = conn.execute(
+                "SELECT 1 FROM kg_nodes WHERE id = ? AND status IN ('active', 'pending')",
+                (node_id,),
+            ).fetchone()
+            if not center_exists:
                 raise KeyError(node_id)
 
             incident_rels = [
-                r for r in all_rels
-                if str(r["start_node_id"]) == node_id or str(r["end_node_id"]) == node_id
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM kg_relationships "
+                    "WHERE status IN ('active', 'pending') AND (start_node_id = ? OR end_node_id = ?)",
+                    (node_id, node_id),
+                ).fetchall()
             ]
-            candidate_other_ids: list[str] = []
+            raw_other_ids: list[str] = []
             seen_others: set[str] = set()
             for r in incident_rels:
                 other = str(r["end_node_id"]) if str(r["start_node_id"]) == node_id else str(r["start_node_id"])
-                if other == node_id or other in excluded or other in seen_others or other not in all_nodes:
+                if other == node_id or other in excluded or other in seen_others:
                     continue
                 seen_others.add(other)
-                candidate_other_ids.append(other)
+                raw_other_ids.append(other)
 
+            # 仅查询在库（active/pending）的候选邻居节点，零全表扫描
+            active_others = {
+                nid: row
+                for nid, row in self._fetch_nodes_by_ids(conn, raw_other_ids).items()
+                if str(row.get("status") or "") in ("active", "pending")
+            }
+            candidate_other_ids = [oid for oid in raw_other_ids if oid in active_others]
             truncated = len(candidate_other_ids) > safe_limit
-            picked_ids = set(candidate_other_ids[:safe_limit])
+            picked_list = candidate_other_ids[:safe_limit]
+            picked_ids = set(picked_list)
+
+            # 批量统计本次返回邻居节点的出度与总邻接度
+            picked_out_degree: dict[str, int] = defaultdict(int)
+            picked_neighbors: dict[str, set[str]] = defaultdict(set)
+            if picked_list:
+                ph = ",".join("?" * len(picked_list))
+                for nr in conn.execute(
+                    f"SELECT start_node_id, end_node_id FROM kg_relationships "
+                    f"WHERE status IN ('active', 'pending') AND (start_node_id IN ({ph}) OR end_node_id IN ({ph}))",
+                    tuple(picked_list) + tuple(picked_list),
+                ).fetchall():
+                    ns = str(nr["start_node_id"] or "")
+                    ne = str(nr["end_node_id"] or "")
+                    if ns in picked_ids:
+                        picked_out_degree[ns] += 1
+                        if ns != ne:
+                            picked_neighbors[ns].add(ne)
+                    if ne in picked_ids and ns != ne:
+                        picked_neighbors[ne].add(ns)
 
             nodes_out: list[dict[str, Any]] = []
-            for nid in candidate_other_ids[:safe_limit]:
-                hydrated = self._hydrate_node_row(all_nodes[nid], node_sync)
+            for nid in picked_list:
+                hydrated = self._hydrate_node_row(active_others[nid], node_sync)
                 props = hydrated["properties"]
                 code, code_from_dict = _extract_node_code(hydrated, props)
                 flags = _parse_flags(self.db, hydrated.get("quality_flags"))
@@ -751,6 +854,7 @@ class DiseasePanoramaMixin:
                 qscore = hydrated.get("quality_score")
                 score_pct = round((float(qscore) if isinstance(qscore, (int, float)) else 1.0) * 100)
                 lbl = str(hydrated.get("label") or "")
+                total_nb = len(picked_neighbors.get(nid, set()))
                 nodes_out.append({
                     **hydrated,
                     "code": code,
@@ -763,9 +867,9 @@ class DiseasePanoramaMixin:
                     "score": score_pct,
                     "depth": 1,
                     "dimension": _dimension_of_label(lbl),
-                    "out_degree": sum(1 for r in all_rels if str(r["start_node_id"]) == nid),
-                    "total_neighbor_count": len(neighbor_index.get(nid, set())),
-                    "external_neighbor_count": max(0, len(neighbor_index.get(nid, set())) - 1),
+                    "out_degree": picked_out_degree.get(nid, 0),
+                    "total_neighbor_count": total_nb,
+                    "external_neighbor_count": max(0, total_nb - 1),
                 })
 
             visible_set = picked_ids | {node_id} | excluded
