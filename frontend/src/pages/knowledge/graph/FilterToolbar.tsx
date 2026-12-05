@@ -19,7 +19,7 @@ export function FilterToolbar({
   onChange: (next: typeof DEFAULT_FILTERS) => void;
   onReset: () => void;
   nodeTypeOptions: { value: string; label: string }[];
-  counts: { all: number; pending: number; unsynced: number; synced: number; rejected?: number; ai_uncertain?: number };
+  counts: { all: number; pending: number; unsynced: number; synced: number; rejected?: number; ai_uncertain?: number; unattached?: number };
   filteredCount: number;
   selectedCount: number;
   extraRight?: React.ReactNode;
@@ -38,12 +38,22 @@ export function FilterToolbar({
         <Select
           style={{ width: 165 }}
           value={filters.status}
-          onChange={(val) => onChange({ ...filters, status: val, aiUncertain: false })}
+          onChange={(val) =>
+            onChange({
+              ...filters,
+              status: val,
+              nodeType: val === 'unattached' ? undefined : filters.nodeType,
+              aiUncertain: false,
+            })
+          }
           options={[
             { value: 'all', label: `全部状态 (${counts.all})` },
             { value: 'unsynced', label: `待同步 (${counts.unsynced})` },
             { value: 'synced', label: `已同步 (${counts.synced})` },
             { value: 'pending', label: `有问题 (${counts.pending})` },
+            ...((counts.unattached || 0) > 0 || filters.status === 'unattached'
+              ? [{ value: 'unattached', label: `未挂靠 (${counts.unattached || 0})` }]
+              : []),
             { value: 'rejected', label: `已驳回 (${counts.rejected || 0})` },
           ]}
         />

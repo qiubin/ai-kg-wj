@@ -15,6 +15,7 @@
 """
 
 from app.services.knowledge_center.assets import AssetsMixin
+from app.services.knowledge_center.disease_panorama import DiseasePanoramaMixin
 from app.services.knowledge_center.graph_basis import GraphBasisMixin
 from app.services.knowledge_center.graph_extract import GraphExtractionMixin
 from app.services.knowledge_center.graph_plans import GraphPlanMixin
@@ -35,6 +36,7 @@ class KnowledgeCenterService(
     GraphPersistMixin,
     AssetsMixin,
     GraphQueryMixin,
+    DiseasePanoramaMixin,
 ):
     """Knowledge extraction and graph construction (LLM-only, no regex fallback).
 

@@ -335,11 +335,261 @@ export async function listKgNodesPage(
     exclude_id?: string;
     include_summary?: boolean;
     ai_verdict?: string;
+    unattached_only?: boolean;
   } = {},
   signal?: AbortSignal,
 ): Promise<KgNodesPage> {
   const { data } = await api.get('/knowledge/kg/nodes', { params, signal });
   return data as KgNodesPage;
+}
+
+// ── 专病全景总览、多跳子图与按需邻居扩展（Neo4j 风格交互工作台） ──────────────
+
+export interface DiseaseOverviewStats {
+  hop1_nodes: number;
+  hop2plus_nodes: number;
+  total_nodes: number;
+  hop1_edges: number;
+  hop2plus_edges: number;
+  total_edges: number;
+  standards_count: number;
+  standards_pending: number;
+  rules_count: number;
+  rules_pending: number;
+  pending_nodes: number;
+  pending_edges: number;
+  total_pending: number;
+  coded_nodes: number;
+  codable_nodes: number;
+  coded_rate: number | null;
+  synced_nodes: number;
+  synced_edges: number;
+  dimensions: Record<string, number>;
+}
+
+export interface DiseaseOverviewItem {
+  id: string;
+  name: string;
+  label: string;
+  code: string;
+  code_from_dict: boolean;
+  status: string;
+  is_synced: boolean;
+  synced_at?: string | null;
+  quality_score?: number | null;
+  has_hard_issue: boolean;
+  hard_issue_flags: string[];
+  conflict_count: number;
+  source_doc_ids: string[];
+  doc_titles: string[];
+  siblings: { id: string; name: string; code: string }[];
+  updated_at?: string;
+  created_at?: string;
+  stats: DiseaseOverviewStats;
+}
+
+export interface DiseaseOverviewResponse {
+  items: DiseaseOverviewItem[];
+  total: number;
+  summary: {
+    total_diseases: number;
+    total_nodes: number;
+    total_relationships: number;
+    unattached_count: number;
+    pending_nodes: number;
+    pending_relationships: number;
+    pending_standards: number;
+    pending_rules: number;
+    total_pending: number;
+  };
+}
+
+export interface SubgraphNode {
+  id: string;
+  name: string;
+  label: string;
+  code: string;
+  code_from_dict: boolean;
+  dict_code?: string;
+  dict_name?: string;
+  dict_term_code?: string;
+  status: string;
+  is_synced: boolean;
+  synced_at?: string | null;
+  quality_score?: number | null;
+  score_detail?: unknown;
+  score: number;
+  properties: Record<string, unknown>;
+  evidence_json?: string;
+  conflicts: Record<string, { doc_id: string; doc_title: string; doc_year?: number; value: string }[]>;
+  sources?: {
+    doc_id: string;
+    doc_title: string;
+    doc_year?: number;
+    name?: string;
+    dict_term_code?: string;
+    properties?: Record<string, unknown>;
+    evidence?: Record<string, unknown>;
+    quality_score?: number;
+    source_section?: string;
+    updated_at?: string;
+  }[];
+  source_doc_ids: string[];
+  source_count?: number;
+  doc_id?: string | null;
+  doc_title?: string;
+  quality_flags?: string[] | string;
+  has_hard_issue: boolean;
+  hard_issue_flags: string[];
+  soft_hint_flags: string[];
+  conflict_count: number;
+  ai_verdict?: string | null;
+  ai_reason?: string | null;
+  ai_confidence?: number | null;
+  depth: number;
+  dimension: string;
+  out_degree: number;
+  total_neighbor_count: number;
+  external_neighbor_count: number;
+}
+
+export interface SubgraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  start_node_id: string;
+  end_node_id: string;
+  start_node_name?: string;
+  end_node_name?: string;
+  relation_type: string;
+  relation_name: string;
+  relation_display_name: string;
+  properties: Record<string, unknown>;
+  evidence_json?: string | null;
+  doc_id?: string | null;
+  doc_title?: string;
+  status: string;
+  is_synced: boolean;
+  synced_at?: string | null;
+  quality_flags: string[];
+  has_issue: boolean;
+  issue_flags: string[];
+  ai_verdict?: string | null;
+  ai_reason?: string | null;
+  depth: number;
+}
+
+export interface SubgraphStandard {
+  id: string;
+  edge_id?: string | null;
+  doc_id?: string | null;
+  disease_code: string;
+  disease_name?: string;
+  item_kind: string;
+  item_code?: string;
+  item_name: string;
+  judgment: Record<string, unknown>;
+  evidence_text?: string;
+  source_name?: string;
+  reference_range?: string;
+  status: string;
+  quality_flags?: string[];
+  reviewed_by?: string | null;
+  human_locked?: number;
+  updated_at?: string;
+}
+
+export interface SubgraphRule {
+  id: string;
+  doc_id?: string | null;
+  disease_code: string;
+  disease_name?: string;
+  rule_type: string;
+  condition: Record<string, unknown>;
+  min_hit?: number;
+  source_edge_ids: string[];
+  evidence_texts: string[];
+  llm_reason?: string;
+  test_case?: Record<string, unknown>;
+  status: string;
+  quality_flags?: string[];
+  reviewed_by?: string | null;
+  human_locked?: number;
+  updated_at?: string;
+}
+
+export interface DiseaseSubgraphResponse {
+  root_ids: string[];
+  root_nodes: SubgraphNode[];
+  sibling_diseases: {
+    id: string;
+    name: string;
+    code: string;
+    neighbor_count: number;
+    included: boolean;
+  }[];
+  nodes: SubgraphNode[];
+  edges: SubgraphEdge[];
+  standards: SubgraphStandard[];
+  rules: SubgraphRule[];
+  summary: {
+    total_nodes: number;
+    total_edges: number;
+    hop1_nodes: number;
+    hop2plus_nodes: number;
+    hop1_edges: number;
+    hop2plus_edges: number;
+    pending_nodes: number;
+    pending_edges: number;
+    standards_count: number;
+    standards_pending: number;
+    rules_count: number;
+    rules_pending: number;
+    total_pending: number;
+    coded_nodes: number;
+    codable_nodes: number;
+    coded_rate: number | null;
+  };
+}
+
+export interface NodeNeighborsGraphResponse {
+  center_id: string;
+  nodes: SubgraphNode[];
+  edges: SubgraphEdge[];
+  total_available: number;
+  truncated: boolean;
+}
+
+export async function listDiseaseOverview(
+  params: { keyword?: string; doc_id?: string; status?: string } = {},
+  signal?: AbortSignal,
+): Promise<DiseaseOverviewResponse> {
+  const { data } = await api.get('/knowledge/kg/diseases', { params, signal });
+  return data as DiseaseOverviewResponse;
+}
+
+export async function getDiseaseSubgraph(
+  nodeId: string,
+  params: { extra_disease_ids?: string; max_depth?: number } = {},
+  signal?: AbortSignal,
+): Promise<DiseaseSubgraphResponse> {
+  const { data } = await api.get(`/knowledge/kg/diseases/${encodeURIComponent(nodeId)}/subgraph`, {
+    params,
+    signal,
+  });
+  return data as DiseaseSubgraphResponse;
+}
+
+export async function getNodeNeighborsGraph(
+  nodeId: string,
+  params: { exclude_ids?: string; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<NodeNeighborsGraphResponse> {
+  const { data } = await api.get(`/knowledge/kg/nodes/${encodeURIComponent(nodeId)}/neighbors`, {
+    params,
+    signal,
+  });
+  return data as NodeNeighborsGraphResponse;
 }
 
 export async function getKgNodeDetail(

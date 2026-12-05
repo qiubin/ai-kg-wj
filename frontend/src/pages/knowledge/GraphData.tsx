@@ -1,6 +1,7 @@
 import {
   CheckOutlined,
   CloudUploadOutlined,
+  DeploymentUnitOutlined,
   DownOutlined,
   NodeIndexOutlined,
   ReloadOutlined,
@@ -36,6 +37,7 @@ import {
   kgAiAdoptRollback,
   kgReviewBatch,
   kgReviewRestore,
+  listDiseaseOverview,
   listExamBasisTerms,
   listKgNodeRelatedNodes,
   listKgNodeRelationships,
@@ -46,6 +48,7 @@ import {
   syncGraphToBusiness,
   updateKgNode,
   updateKgRelationship,
+  type DiseaseOverviewResponse,
   type ExamBasisTerm,
   type GraphSyncResult,
   type KgLabelCount,
@@ -72,6 +75,7 @@ import {
   relationPropertyValues,
   type MergeNodeRow,
 } from './graph/constants';
+import { DiseasePanoramaWorkspace } from './graph/DiseasePanoramaWorkspace';
 import { FilterToolbar } from './graph/FilterToolbar';
 import { EditRelationModal, MergeNodesModal, SyncResultModal } from './graph/GraphModals';
 import { InlineNodeReviewDrawer, type InlineNodeReviewTarget } from './graph/InlineNodeReviewDrawer';
@@ -82,6 +86,7 @@ import { buildNodeTableColumns, type NodeTableRow } from './graph/nodeTableColum
 import type { RelatedReviewableNode } from './graph/relatedNodes';
 import { toolbarSyncConfirm } from './graph/toolbarSyncConfirm';
 import { useGraphMeta } from './graph/useGraphMeta';
+import './graph/panorama.css';
 
 const EMPTY_COUNTS: KgNodesCounts = {
   all: 0,
@@ -109,7 +114,11 @@ export function GraphData() {
   const [templates, setTemplates] = useState<KnowledgeTemplate[]>([]);
   const [reconcileSummary, setReconcileSummary] = useState<SyncReconcileSummary | null>(null);
 
-  // ── 主列表后端分页状态 ───────────────────────────────────────────────────
+  // ── 病种全景汇总元数据与画布入口（单一列表，不做多套 Tab） ──────────────
+  const [diseaseOverview, setDiseaseOverview] = useState<DiseaseOverviewResponse | null>(null);
+  const [panoramaTarget, setPanoramaTarget] = useState<{ diseaseId: string; extraIds?: string[] } | null>(null);
+
+  // ── 主列表后端分页状态（默认展示疾病列表，清空类型即可看全库节点） ─────────
   const [filters, setFilters] = useState<typeof DEFAULT_FILTERS>(() => ({
     ...DEFAULT_FILTERS,
     docId: linkedDocId,
@@ -194,6 +203,17 @@ export function GraphData() {
     return () => window.clearTimeout(timer);
   }, [filters.keyword]);
 
+  // ── 病种多跳全景摘要（给主列表的疾病行补充全景统计 & 未挂靠计数） ─────────
+  useEffect(() => {
+    const ctrl = new AbortController();
+    listDiseaseOverview({}, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) setDiseaseOverview(res);
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [listRefreshKey]);
+
   // ── 静态元数据加载 ───────────────────────────────────────────────────────
   const fetchMeta = useCallback(async () => {
     try {
@@ -224,15 +244,17 @@ export function GraphData() {
   useEffect(() => {
     const ctrl = new AbortController();
     setListLoading(true);
+    const isUnattached = filters.status === 'unattached';
     listKgNodesPage(
       {
         page,
         page_size: pageSize,
-        status: filters.status,
+        status: isUnattached ? 'all' : filters.status,
         label: filters.nodeType,
         doc_id: filters.docId,
         keyword: debouncedKeyword || undefined,
         ai_verdict: filters.aiUncertain ? 'uncertain' : undefined,
+        unattached_only: isUnattached ? true : undefined,
       },
       ctrl.signal,
     )
@@ -409,7 +431,8 @@ export function GraphData() {
 
   // ── 关系编辑 / 删除 ──────────────────────────────────────────────────────
   const editingRelationFields = useMemo(() => {
-    if (!editingRelation || !reviewNode) return [];
+    if (!editingRelation) return [];
+    if (!reviewNode) return buildEditableRelationFields(editingRelation, []);
     const otherLabel = editingRelation.other_node?.label || '';
     const source = editingRelation.direction === 'outbound' ? reviewNode.label : otherLabel;
     const target = editingRelation.direction === 'outbound' ? otherLabel : reviewNode.label;
@@ -770,13 +793,15 @@ export function GraphData() {
       const ids = new Set<string>();
       const pageSize = 200;
       for (let page = 1; ; page += 1) {
+        const isUnattached = filters.status === 'unattached';
         const response = await listKgNodesPage({
           page,
           page_size: pageSize,
-          status: filters.status,
+          status: isUnattached ? 'all' : filters.status,
           label: filters.nodeType,
           doc_id: filters.docId,
           keyword: debouncedKeyword || undefined,
+          unattached_only: isUnattached ? true : undefined,
           include_summary: false,
         });
         response.items.forEach((item) => ids.add(item.id));
@@ -869,22 +894,36 @@ export function GraphData() {
     [bumpAllRefresh],
   );
 
+  const diseaseStatsMap = useMemo(
+    () => Object.fromEntries((diseaseOverview?.items || []).map((item) => [item.id, item.stats])),
+    [diseaseOverview],
+  );
+
+  const selectedDiseaseNodes = useMemo(
+    () => selectedNodes.filter((n) => String(n.label || '').toLowerCase() === 'disease'),
+    [selectedNodes],
+  );
+
   const columns = useMemo(
     () =>
       buildNodeTableColumns({
         labelToNameMap,
         docMap,
+        diseaseStatsMap,
         openSourceView,
         openNodeDrawer: openReviewWorkspace,
+        openPanorama: (row) => setPanoramaTarget({ diseaseId: row.id }),
         openResolveExamBasis,
         executeSync,
         handleDeleteNode,
       }),
-    [labelToNameMap, docMap, openSourceView, openReviewWorkspace, openResolveExamBasis, executeSync, handleDeleteNode],
+    [labelToNameMap, docMap, diseaseStatsMap, openSourceView, openReviewWorkspace, openResolveExamBasis, executeSync, handleDeleteNode],
   );
 
   const codedRate = reconcileSummary?.dict_coverage?.coded_rate;
   const outdatedSync = reconcileSummary?.nodes?.outdated_sync ?? 0;
+  const unattachedCount = diseaseOverview?.summary.unattached_count ?? 0;
+  const toolbarCounts = useMemo(() => ({ ...counts, unattached: unattachedCount }), [counts, unattachedCount]);
 
   return (
     <>
@@ -969,6 +1008,50 @@ export function GraphData() {
           onAdoptConflict={handleAdoptConflict}
           adoptingConflictKey={adoptingConflictKey}
         />
+      ) : panoramaTarget ? (
+        <DiseasePanoramaWorkspace
+          diseaseId={panoramaTarget.diseaseId}
+          initialExtraIds={panoramaTarget.extraIds}
+          refreshKey={workspaceRefreshKey}
+          propLabelMap={propLabelMap}
+          syncing={bizSyncing}
+          onExit={() => setPanoramaTarget(null)}
+          onChanged={bumpAllRefresh}
+          onSyncNodes={executeSync}
+          onEditNodeDrawer={(node) => openInlineNodeReview(node.id, node.name)}
+          onOpenClassicWorkspace={(node) => {
+            openReviewWorkspace(node);
+          }}
+          onResolveExamBasis={openResolveExamBasis}
+          onEditRelation={setEditingRelation}
+          onAiReviewNodes={(nodes) => {
+            if (nodes.length === 1) {
+              void openSingleNodeAiReview(nodes[0] as unknown as NodeTableRow, { initialTab: 'properties', autoStart: true });
+            } else {
+              setAiReviewScope({
+                title: '已选图谱节点',
+                nodes: nodes.map((n) => ({
+                  id: n.id,
+                  name: n.name,
+                  doc_id: n.doc_id,
+                  documentName: n.doc_id ? docMap[n.doc_id]?.filename : undefined,
+                })),
+              });
+            }
+          }}
+          onAiReviewRelation={(centerNode, rel) => {
+            const other = rel.other_node?.name || rel.end_node_name;
+            void openSingleNodeAiReview(centerNode, {
+              initialTab: 'relations',
+              initialRelScope: 'selected',
+              targetRelIds: [rel.id],
+              relScopeLabel: `单条关系：${other || rel.relation_display_name}`,
+              autoStart: true,
+            });
+          }}
+          onMergeNodes={openMergeWithCandidates}
+          onOpenSourceView={openSourceView}
+        />
       ) : (
         <div className="tpl-main">
           <div className="tpl-main-header">
@@ -977,7 +1060,7 @@ export function GraphData() {
               <div className="tpl-meta-row">
                 <span>节点 {counts.all} · 关系 {counts.relationships}</span>
                 {counts.pending > 0 && (
-                  <Tooltip title="抽取时标记了缺字典码、缺原文等问题的条目；点击筛选查看，可以批量确认或驳回，也可以点「同步」直接确认推送">
+                  <Tooltip title="抽取时标记了缺字典码、缺原文等问题的条目；点击筛选查看，可以批量确认或驳回">
                     <span
                       className="tpl-meta-item"
                       style={{ color: '#b45309', cursor: 'pointer', fontWeight: 500 }}
@@ -996,6 +1079,28 @@ export function GraphData() {
                     >
                       <span className="tpl-dot tpl-dot-warn" />
                       <span>有问题 {counts.pending}</span>
+                    </span>
+                  </Tooltip>
+                )}
+                {unattachedCount > 0 && (
+                  <Tooltip title="未连接到任何病种的游离节点；点击直接筛选查看">
+                    <span
+                      className="tpl-meta-item"
+                      style={{ color: '#64748b', cursor: 'pointer' }}
+                      onClick={() => {
+                        setFilters((prev) => {
+                          const entering = prev.status !== 'unattached';
+                          return {
+                            ...prev,
+                            status: entering ? 'unattached' : 'all',
+                            nodeType: entering ? undefined : DEFAULT_FILTERS.nodeType,
+                            aiUncertain: false,
+                          };
+                        });
+                        setPage(1);
+                      }}
+                    >
+                      <span>未挂靠 {unattachedCount}</span>
                     </span>
                   </Tooltip>
                 )}
@@ -1020,6 +1125,21 @@ export function GraphData() {
               <Button icon={<ReloadOutlined />} loading={listLoading} onClick={() => bumpAllRefresh()}>
                 刷新
               </Button>
+              {selectedDiseaseNodes.length >= 2 && selectedDiseaseNodes.length === selectedNodes.length && (
+                <Button
+                  type="primary"
+                  ghost
+                  icon={<DeploymentUnitOutlined />}
+                  onClick={() =>
+                    setPanoramaTarget({
+                      diseaseId: selectedDiseaseNodes[0].id,
+                      extraIds: selectedDiseaseNodes.slice(1).map((n) => n.id),
+                    })
+                  }
+                >
+                  联合图谱 ({selectedDiseaseNodes.length})
+                </Button>
+              )}
               {selectedNodes.length >= 2 && (
                 <Button icon={<NodeIndexOutlined />} onClick={() => openMergeWithCandidates(selectedNodes)}>
                   合并 ({selectedNodes.length})
@@ -1094,7 +1214,7 @@ export function GraphData() {
               setSelectedMap({});
             }}
             nodeTypeOptions={nodeTypeOptions}
-            counts={counts}
+            counts={toolbarCounts}
             filteredCount={filteredTotal}
             selectedCount={selectedRowKeys.length}
             extraRight={
@@ -1146,7 +1266,13 @@ export function GraphData() {
                 },
               }}
               onRow={(row) => ({
-                onDoubleClick: () => openReviewWorkspace(row),
+                onDoubleClick: () => {
+                  if (String(row.label || '').toLowerCase() === 'disease') {
+                    setPanoramaTarget({ diseaseId: row.id });
+                  } else {
+                    openReviewWorkspace(row);
+                  }
+                },
                 style: { cursor: 'pointer' },
               })}
               pagination={{
@@ -1166,9 +1292,11 @@ export function GraphData() {
                   <Empty
                     image={Empty.PRESENTED_IMAGE_SIMPLE}
                     description={
-                      counts.all === 0
-                        ? '暂无节点数据，在「文档管理」提取图谱后会出现在这里'
-                        : '当前筛选条件下暂无匹配节点'
+                      filters.status === 'unattached'
+                        ? '当前没有未挂靠的游离节点'
+                        : counts.all === 0
+                          ? '暂无节点数据，在「文档管理」提取图谱后会出现在这里'
+                          : '当前筛选条件下暂无匹配节点'
                     }
                   />
                 ),

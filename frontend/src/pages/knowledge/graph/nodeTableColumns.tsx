@@ -1,6 +1,7 @@
-import { FileTextOutlined } from '@ant-design/icons';
+import { DeploymentUnitOutlined, FileTextOutlined } from '@ant-design/icons';
 import { Button, Popconfirm, Space, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import type { DiseaseOverviewStats } from '../../../api/knowledge';
 import type { DocumentItem } from '../../../types';
 import {
   DEFAULT_LABEL_MAP,
@@ -41,16 +42,20 @@ const AI_VERDICT_LABEL: Record<string, string> = {
 export function buildNodeTableColumns({
   labelToNameMap,
   docMap,
+  diseaseStatsMap,
   openSourceView,
   openNodeDrawer,
+  openPanorama,
   openResolveExamBasis,
   executeSync,
   handleDeleteNode,
 }: {
   labelToNameMap: Record<string, string>;
   docMap: Record<string, DocumentItem>;
+  diseaseStatsMap?: Record<string, DiseaseOverviewStats>;
   openSourceView: (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => void;
   openNodeDrawer: (row: NodeTableRow) => void;
+  openPanorama?: (row: NodeTableRow) => void;
   openResolveExamBasis: (row: NodeTableRow) => void;
   executeSync: (nodeIds?: string[]) => void;
   handleDeleteNode: (node: NodeTableRow) => void;
@@ -58,7 +63,7 @@ export function buildNodeTableColumns({
   return [
     {
       title: '状态',
-      width: 96,
+      width: 82,
       render: (_, r) => {
         const aiNote = r.ai_verdict
           ? `${AI_VERDICT_LABEL[r.ai_verdict] || r.ai_verdict}${r.ai_reason ? `：${r.ai_reason}` : ''}`
@@ -106,6 +111,7 @@ export function buildNodeTableColumns({
     {
       title: '实体名称',
       dataIndex: 'name',
+      width: 215,
       ellipsis: true,
       render: (v: string, r) => {
         const conflictCount = Object.keys(r.conflicts || {}).length;
@@ -126,14 +132,14 @@ export function buildNodeTableColumns({
     {
       title: '类别',
       dataIndex: 'label',
-      width: 118,
+      width: 88,
       render: (v: string) => (
         <span className="tpl-pill">{labelToNameMap[v] || DEFAULT_LABEL_MAP[v] || v || '—'}</span>
       ),
     },
     {
       title: '标准编码',
-      width: 136,
+      width: 122,
       ellipsis: true,
       render: (_: unknown, r) => {
         const propStr = (key: string): string => {
@@ -166,7 +172,7 @@ export function buildNodeTableColumns({
     },
     {
       title: '可信度 / 原文',
-      width: 128,
+      width: 108,
       sorter: (a, b) => storedScore(a) - storedScore(b),
       render: (_, r) => {
         const score = storedScore(r);
@@ -246,10 +252,32 @@ export function buildNodeTableColumns({
       },
     },
     {
-      title: '关系',
-      width: 112,
+      title: '关系 / 全景',
+      width: 136,
       align: 'right' as const,
       render: (_, row) => {
+        const dStats = diseaseStatsMap?.[row.id];
+        if (dStats) {
+          return (
+            <Space size={4} wrap style={{ justifyContent: 'flex-end' }}>
+              <Tooltip title={`全景含 ${dStats.total_nodes} 节点（含 ${dStats.hop2plus_nodes} 深层多跳）、${dStats.total_edges} 条关系、${dStats.standards_count} 标准、${dStats.rules_count} 规则`}>
+                <span style={{ fontVariantNumeric: 'tabular-nums', color: '#334155', fontSize: 13 }}>
+                  {dStats.total_edges}
+                  {dStats.hop2plus_nodes > 0 && (
+                    <span style={{ color: '#0e7490', fontSize: 11.5, marginLeft: 3 }}>+{dStats.hop2plus_nodes}深层</span>
+                  )}
+                </span>
+              </Tooltip>
+              {dStats.total_pending > 0 && (
+                <Tooltip title={`本病种合计 ${dStats.total_pending} 项待审（节点 ${dStats.pending_nodes} · 关系 ${dStats.pending_edges} · 标准 ${dStats.standards_pending} · 规则 ${dStats.rules_pending}）`}>
+                  <span className="tpl-pill tpl-pill-warn" style={{ fontSize: 11, padding: '0 6px' }}>
+                    {dStats.total_pending}待审
+                  </span>
+                </Tooltip>
+              )}
+            </Space>
+          );
+        }
         const count = row.relation_count ?? 0;
         const issueCount = row.relation_issue_count ?? 0;
         return (
@@ -272,7 +300,7 @@ export function buildNodeTableColumns({
       title: '来源文档',
       dataIndex: 'doc_id',
       ellipsis: true,
-      width: 195,
+      width: 160,
       render: (docId: string, row) => {
         const srcIds: string[] = Array.isArray(row.source_doc_ids) && row.source_doc_ids.length > 0
           ? row.source_doc_ids
@@ -289,7 +317,7 @@ export function buildNodeTableColumns({
               }
             >
               <Space size={6} style={{ maxWidth: '100%' }}>
-                <Typography.Text style={{ fontSize: 13, color: '#475569', maxWidth: 125 }} ellipsis>
+                <Typography.Text style={{ fontSize: 13, color: '#475569', maxWidth: 102 }} ellipsis>
                   {names[0]}
                 </Typography.Text>
                 <span className="tpl-pill tpl-pill-teal">+{srcIds.length - 1}</span>
@@ -309,21 +337,52 @@ export function buildNodeTableColumns({
     },
     {
       title: '操作',
-      width: 215,
+      width: 205,
       align: 'right' as const,
       render: (_, row) => {
+        const isDisease = String(row.label || '').toLowerCase() === 'disease';
         const canResolveBasis = row.label === 'ExamBasis' && !row.dict_term_code;
         // 已驳回的条目不能审核或同步，只能删除或撤销驳回
         const rejected = row.status === 'rejected';
         return (
-          <Space size={2}>
+          <Space size={2} style={{ whiteSpace: 'nowrap' }}>
             {!rejected && (
               <>
-                <Button type="link" size="small" onClick={() => openNodeDrawer(row)}>
+                {isDisease && openPanorama && (
+                  <Button
+                    type="link"
+                    size="small"
+                    icon={<DeploymentUnitOutlined />}
+                    style={{ paddingInline: 4, fontWeight: 500 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openPanorama(row);
+                    }}
+                  >
+                    图谱
+                  </Button>
+                )}
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ paddingInline: 4 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openNodeDrawer(row);
+                  }}
+                >
                   审核
                 </Button>
                 {canResolveBasis && (
-                  <Button type="link" size="small" onClick={() => openResolveExamBasis(row)}>
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ paddingInline: 4 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openResolveExamBasis(row);
+                    }}
+                  >
                     补字典
                   </Button>
                 )}
@@ -334,7 +393,9 @@ export function buildNodeTableColumns({
                   cancelText="取消"
                   onConfirm={() => executeSync([row.id])}
                 >
-                  <Button type="link" size="small">同步</Button>
+                  <Button type="link" size="small" style={{ paddingInline: 4 }} onClick={(e) => e.stopPropagation()}>
+                    同步
+                  </Button>
                 </Popconfirm>
               </>
             )}
@@ -346,7 +407,9 @@ export function buildNodeTableColumns({
               cancelText="取消"
               onConfirm={() => handleDeleteNode(row)}
             >
-              <Button danger type="link" size="small">删除</Button>
+              <Button danger type="link" size="small" style={{ paddingInline: 4 }} onClick={(e) => e.stopPropagation()}>
+                删除
+              </Button>
             </Popconfirm>
           </Space>
         );

@@ -277,7 +277,7 @@ export function CatPill({ value, labelMap }: { value: string; labelMap?: Record<
 export const DEFAULT_FILTERS = {
   keyword: '',
   nodeType: 'Disease' as string | undefined,
-  status: 'all' as 'all' | 'pending' | 'unsynced' | 'synced' | 'rejected',
+  status: 'all' as 'all' | 'pending' | 'unsynced' | 'synced' | 'rejected' | 'unattached',
   aiUncertain: false,
   docId: undefined as string | undefined,
 };

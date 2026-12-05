@@ -281,6 +281,7 @@ class GraphQueryMixin:
         exclude_id: str | None = None,
         include_summary: bool = True,
         ai_verdict: str | None = None,
+        unattached_only: bool = False,
     ) -> dict[str, Any]:
         """图谱节点实例主表后端分页查询（兼作新建关系的目标节点远程检索）。"""
         safe_page = max(1, int(page or 1))
@@ -314,13 +315,7 @@ class GraphQueryMixin:
                 rows = conn.execute(
                     "SELECT status, label, ai_verdict, id FROM kg_nodes WHERE status IN ('active', 'pending')"
                 ).fetchall()
-                for row in conn.execute(
-                    "SELECT COUNT(*) AS c FROM kg_nodes WHERE status IN ('active', 'pending')"
-                ).fetchall():
-                    counts["all"] = int(row["c"])
-                rows = conn.execute(
-                    "SELECT status, label, ai_verdict, id FROM kg_nodes WHERE status IN ('active', 'pending')"
-                ).fetchall()
+                counts["all"] = len(rows)
                 for row in rows:
                     if row["status"] == "pending":
                         counts["pending"] += 1
@@ -353,24 +348,36 @@ class GraphQueryMixin:
                 where.append("lower(COALESCE(n.ai_verdict, '')) = ?")
                 params.append(ai_verdict.strip().lower())
             if label_norm:
-                where.append("n.label = ?")
-                params.append(label)
+                where.append("lower(n.label) = ?")
+                params.append(label_norm)
+            if doc_norm:
+                where.append("(n.doc_id = ? OR COALESCE(n.source_doc_ids_json, '') LIKE ?)")
+                params.extend([doc_norm, f'%"{doc_norm}"%'])
             if excl_norm:
                 where.append("n.id <> ?")
                 params.append(excl_norm)
-            # 关键词在 SQL 里粗筛（名称与各编码列），页内再按原有语义精筛
             if kw_norm:
                 where.append(
                     "(lower(n.name) LIKE ? OR lower(COALESCE(n.dict_term_code, '')) LIKE ? "
                     "OR lower(COALESCE(n.code, '')) LIKE ?)"
                 )
                 params.extend([f"%{kw_norm}%"] * 3)
-            if kw_norm:
-                where.append(
-                    "(lower(n.name) LIKE ? OR lower(COALESCE(n.dict_term_code, '')) LIKE ? "
-                    "OR lower(COALESCE(n.code, '')) LIKE ?)"
-                )
-                params.extend([f"%{kw_norm}%"] * 3)
+            if unattached_only and not rejected_view:
+                all_nodes_snap, all_rels_snap, _ = self._load_active_graph_snapshot(conn)
+                reachable_ids = self._compute_reachable_from_any_disease(all_nodes_snap, all_rels_snap, max_depth=4)
+                unattached_ids = sorted(nid for nid in all_nodes_snap if nid not in reachable_ids)
+                if unattached_ids:
+                    conn.execute(
+                        "CREATE TEMP TABLE IF NOT EXISTS _unattached_ids(v TEXT PRIMARY KEY) WITHOUT ROWID"
+                    )
+                    conn.execute("DELETE FROM _unattached_ids")
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO _unattached_ids VALUES (?)",
+                        [(v,) for v in unattached_ids],
+                    )
+                    where.append("n.id IN (SELECT v FROM _unattached_ids)")
+                else:
+                    where.append("0")
             if status_norm in ("synced", "unsynced"):
                 if node_sync:
                     # 已同步 id 用临时表连接，避开 IN 列表的 SQL 参数上限
@@ -414,19 +421,7 @@ class GraphQueryMixin:
                     [*params, safe_size, offset],
                 ).fetchall()
             ]
-            page_raws = []
-            for raw in page_rows:
-                props = self.db.json_loads(raw.get("properties_json"), {})
-                if not isinstance(props, dict):
-                    props = {}
-                std_code, _from_dict = _extract_node_code(raw, props)
-                if kw_norm:
-                    hay_code = std_code.lower()
-                    if kw_norm not in hay_code:
-                        hay_name = str(raw.get("name") or "").lower()
-                        if kw_norm not in hay_name:
-                            continue
-                page_raws.append(raw)
+            page_raws = page_rows
 
             # 仅为当前页的 N 个节点统计关联关系数和问题关系数
             rel_counts: dict[str, int] = {}
@@ -460,16 +455,6 @@ class GraphQueryMixin:
                 hydrated["relation_count"] = rel_counts.get(nid, 0)
                 hydrated["relation_issue_count"] = rel_issue_counts.get(nid, 0)
                 items.append(hydrated)
-
-            # 复核代码搜索含 props code 的场景：上面 LIKE 只是粗筛，这里以 `_extract_node_code`
-            # 的结果做终筛，保证与原实现的语义一致（页内过滤）。
-            if kw_norm:
-                items = [
-                    item for item in items
-                    if kw_norm in str(item.get("name") or "").lower()
-                    or kw_norm in str(_extract_node_code(item, item.get("properties") or {})[0]).lower()
-                ]
-                total = len(items)
 
         label_counts = [
             {"label": lbl, "count": cnt}

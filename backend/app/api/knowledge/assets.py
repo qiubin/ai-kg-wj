@@ -76,6 +76,55 @@ def delete_knowledge_item(item_id: str, service: KnowledgeCenterService = Depend
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.get("/kg/diseases")
+def list_kg_diseases(
+    keyword: str | None = None,
+    doc_id: str | None = None,
+    status: str = "all",
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """首屏病种全景总览列表：按病种汇总 1~4 跳节点/关系、标准/规则、汇总待审数与挂码率。"""
+    return service.list_disease_overview(keyword=keyword, doc_id=doc_id, status=status)
+
+
+@router.get("/kg/diseases/{node_id}/subgraph")
+def get_kg_disease_subgraph(
+    node_id: str,
+    extra_disease_ids: str | None = None,
+    max_depth: int = 4,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """单病种（或联合多病种）的 1~4 跳完整全景子图 + 单项标准与组合规则。"""
+    extras = [x.strip() for x in (extra_disease_ids or "").split(",") if x.strip()]
+    try:
+        return service.get_disease_subgraph(
+            node_id,
+            extra_disease_ids=extras or None,
+            max_depth=max_depth,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="病种节点不存在或已删除") from exc
+
+
+@router.get("/kg/nodes/{node_id}/neighbors")
+def get_kg_node_neighbors(
+    node_id: str,
+    exclude_ids: str | None = None,
+    limit: int = 80,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """按需展开任意节点的 1 跳邻居（供图谱画布跨病种/深层继续点击展开）。"""
+    excludes = [x.strip() for x in (exclude_ids or "").split(",") if x.strip()]
+    try:
+        return service.get_node_neighbors_graph(
+            node_id,
+            exclude_ids=excludes or None,
+            limit=limit,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="节点不存在或已删除") from exc
+
+
 @router.get("/kg/nodes")
 def list_kg_nodes(
     page: int = 1,
@@ -87,6 +136,7 @@ def list_kg_nodes(
     exclude_id: str | None = None,
     include_summary: bool = True,
     ai_verdict: str | None = None,
+    unattached_only: bool = False,
     service: KnowledgeCenterService = Depends(get_knowledge_center_service),
 ):
     """图谱节点实例分页列表（轻量查询，不含无关知识段落；兼作关系目标节点远程搜索）。"""
@@ -100,6 +150,7 @@ def list_kg_nodes(
         exclude_id=exclude_id,
         include_summary=include_summary,
         ai_verdict=ai_verdict,
+        unattached_only=unattached_only,
     )
 
 
