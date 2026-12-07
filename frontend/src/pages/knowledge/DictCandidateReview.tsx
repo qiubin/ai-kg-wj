@@ -5,6 +5,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../../api/client';
 import { listDocuments } from '../../api/documents';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
+import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 
 type Term = { id: string; business_id: string; code: string; term: string; metadata?: {
   contexts?: { sample_id: string; method: string; unit: string }[];
@@ -343,10 +344,10 @@ export function DictCandidateReview() {
     </div>
     <Space wrap className="tpl-toolbar">
       <Input.Search placeholder="搜索原词" allowClear onSearch={(value) => { setKeyword(value); setPage(1); }} />
-      <Select value={status} onChange={(value) => { setStatus(value); setPage(1); }} options={[
+      <Select showSearch={SEARCHABLE_SELECT} style={{ width: 145 }} value={status} onChange={(value) => { setStatus(value); setPage(1); }} options={[
         { value: '', label: '全部审核状态' }, ...Object.entries(reviewLabels).map(([value, label]) => ({ value, label })),
       ]} />
-      <Select value={category} onChange={(value) => { setCategory(value); setPage(1); }} options={[
+      <Select showSearch={SEARCHABLE_SELECT} style={{ width: 185 }} value={category} onChange={(value) => { setCategory(value); setPage(1); }} options={[
         { value: '', label: '全部字典' }, ...Object.entries(categories).map(([value, label]) => ({ value, label })),
       ]} />
       {(jobId || docId) && <Tag closable onClose={() => { setSearch({}); setPage(1); }}>按抽取记录筛选</Tag>}

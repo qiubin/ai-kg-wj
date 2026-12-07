@@ -13,6 +13,7 @@ import { Button, Empty, Input, Popconfirm, Select, Space, Table, Tag, Tooltip, T
 import type { ColumnsType } from 'antd/es/table';
 import { useMemo, useState } from 'react';
 import type { SubgraphNode } from '../../../api/knowledge';
+import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import { extractIssueTags } from './constants';
 import {
   extractNodeEvidence,
@@ -296,8 +297,7 @@ export function PanoramaAllNodesView({
           <Select
             size="small"
             allowClear
-            showSearch
-            optionFilterProp="label"
+            showSearch={SEARCHABLE_SELECT}
             placeholder={`全部类别 (${allNodes.length})`}
             style={{ width: 165 }}
             value={labelFilter}
@@ -306,7 +306,8 @@ export function PanoramaAllNodesView({
           />
           <Select
             size="small"
-            style={{ width: 118 }}
+            showSearch={SEARCHABLE_SELECT}
+            style={{ width: 132 }}
             value={depthFilter}
             onChange={setDepthFilter}
             options={[
@@ -317,7 +318,8 @@ export function PanoramaAllNodesView({
           />
           <Select
             size="small"
-            style={{ width: 108 }}
+            showSearch={SEARCHABLE_SELECT}
+            style={{ width: 112 }}
             value={codeFilter}
             onChange={setCodeFilter}
             options={[

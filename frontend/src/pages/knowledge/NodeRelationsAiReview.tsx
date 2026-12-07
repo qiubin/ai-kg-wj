@@ -9,6 +9,7 @@ import {
   type RelationReviewItem,
 } from '../../api/knowledge';
 import { errorText, extractIssueTags } from './graph/constants';
+import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 
 const REL_PROP_CN: Record<string, string> = {
   direction: '变化方向',
@@ -328,6 +329,7 @@ export function NodeRelationsAiReview({
             <Select
               size="small"
               allowClear
+              showSearch={SEARCHABLE_SELECT}
               disabled={loading}
               placeholder="全部关系类型"
               style={{ width: 150 }}

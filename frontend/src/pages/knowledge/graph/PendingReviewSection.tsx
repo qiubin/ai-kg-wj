@@ -1,6 +1,7 @@
 import { Alert, Button, Input, Select, Space, Table, Tag } from 'antd';
 import { useEffect, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
+import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import { listKgNodeReviewIssues, type KgNodeReviewIssue, type KgNodeRelationshipItem } from '../../../api/knowledge';
 import { errorText, extractIssueTags } from './constants';
 import { extractRelationEvidence } from './relatedNodes';
@@ -89,6 +90,7 @@ export function PendingReviewSection({
       <Space wrap>
         <Select<KgNodeReviewIssue['kind']>
           allowClear
+          showSearch={SEARCHABLE_SELECT}
           placeholder="全部对象"
           style={{ width: 145 }}
           value={query.kind}
@@ -97,6 +99,7 @@ export function PendingReviewSection({
         />
         <Select
           allowClear
+          showSearch={SEARCHABLE_SELECT}
           placeholder="全部问题类型"
           style={{ width: 175 }}
           value={query.issue}

@@ -3,6 +3,7 @@ import { Button, Col, Descriptions, Form, Input, Modal, Popconfirm, Row, Segment
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useMemo, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
+import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import {
   createKgRelationship,
   listKgNodeRelationships,
@@ -518,6 +519,7 @@ export function RelationsTab({
             <Select
               size="small"
               allowClear
+              showSearch={SEARCHABLE_SELECT}
               placeholder="按关系类型"
               style={{ width: 170 }}
               value={relTypeFilter}
@@ -531,6 +533,7 @@ export function RelationsTab({
           <Select
             size="small"
             allowClear
+            showSearch={SEARCHABLE_SELECT}
             placeholder="方向"
             style={{ width: 95 }}
             value={direction}
@@ -543,6 +546,7 @@ export function RelationsTab({
           <Select
             size="small"
             allowClear
+            showSearch={SEARCHABLE_SELECT}
             placeholder="确认状态"
             style={{ width: 112 }}
             value={status}

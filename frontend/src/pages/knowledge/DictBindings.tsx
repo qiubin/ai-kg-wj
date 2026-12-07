@@ -24,6 +24,7 @@ import {
 } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 import { api } from '../../api/client';
 import {
   deleteDictBinding,
@@ -561,6 +562,7 @@ export function DictBindings() {
             />
             <Select
               allowClear
+              showSearch={SEARCHABLE_SELECT}
               placeholder="按字典筛选"
               style={{ width: 180 }}
               value={categoryFilter}

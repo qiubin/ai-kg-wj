@@ -24,6 +24,7 @@ import {
 } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
+import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 import {
   aiSuggestLocalSynonyms,
   batchCreateLocalSynonyms,
@@ -526,6 +527,7 @@ export function DictSynonyms() {
           <Space size={8} wrap>
             <Select
               allowClear
+              showSearch={SEARCHABLE_SELECT}
               placeholder="全部字典"
               style={{ width: 185 }}
               value={category}
@@ -534,6 +536,7 @@ export function DictSynonyms() {
             />
             <Select
               allowClear
+              showSearch={SEARCHABLE_SELECT}
               placeholder="全部来源"
               style={{ width: 125 }}
               value={source}
@@ -545,6 +548,7 @@ export function DictSynonyms() {
             />
             <Select
               allowClear
+              showSearch={SEARCHABLE_SELECT}
               placeholder="全部状态"
               style={{ width: 120 }}
               value={enabledFilter === undefined ? undefined : enabledFilter ? '1' : '0'}
@@ -809,6 +813,7 @@ export function DictSynonyms() {
           <Space size={10} wrap style={{ marginBottom: 14 }}>
             <Select
               allowClear
+              showSearch={SEARCHABLE_SELECT}
               placeholder="全部字典"
               style={{ width: 200 }}
               value={aiPendingCategory}

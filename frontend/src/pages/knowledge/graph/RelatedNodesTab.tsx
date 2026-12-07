@@ -3,6 +3,7 @@ import { Button, Input, Segmented, Select, Space, Table, Tag, Tooltip, Typograph
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useMemo, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
+import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import {
   listKgNodeRelatedNodes,
   type KgRelatedNodeItem,
@@ -345,6 +346,7 @@ export function RelatedNodesTab({
           <Select
             size="small"
             allowClear
+            showSearch={SEARCHABLE_SELECT}
             placeholder="节点类型"
             style={{ width: 155 }}
             value={labelFilter}

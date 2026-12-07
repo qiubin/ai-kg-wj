@@ -2,6 +2,7 @@ import { CloudDownloadOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined, Se
 import { Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tooltip, Typography, message } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
+import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 import { api } from '../../api/client';
 import type { DictSourceMeta } from '../../api/knowledge';
 import { tableDetailColumn } from '../../components/TableDetails';
@@ -254,7 +255,7 @@ export function CategoryTermSearch({
           }}
           style={{ width: 340 }}
         />
-        {category === 'clinical_term' && <Select allowClear showSearch optionFilterProp="label" placeholder="按分类及下级筛选"
+        {category === 'clinical_term' && <Select allowClear showSearch={SEARCHABLE_SELECT} placeholder="按分类及下级筛选"
           style={{ minWidth: 200 }} value={classId} onChange={setClassId} options={termClasses.map((item) => ({
             value: item.business_id, label: item.metadata?.parent_name ? `${item.metadata.parent_name} / ${item.term}` : item.term,
           }))} />}

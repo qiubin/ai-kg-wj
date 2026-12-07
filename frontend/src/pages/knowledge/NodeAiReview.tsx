@@ -10,6 +10,7 @@ import {
 } from '../../api/knowledge';
 import { NodeRelationsAiReview, type RelationSourceOpenArgs } from './NodeRelationsAiReview';
 import type { RelatedReviewableNode } from './graph/relatedNodes';
+import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 import './nodeAiReview.css';
 
 export interface ReviewableNode {
@@ -716,6 +717,7 @@ function RelatedNodesAiReview({
             <Select
               size="small"
               allowClear
+              showSearch={SEARCHABLE_SELECT}
               disabled={running}
               placeholder="全部节点类别"
               style={{ width: 155 }}

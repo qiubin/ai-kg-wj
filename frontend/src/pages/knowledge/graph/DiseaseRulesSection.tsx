@@ -1,6 +1,7 @@
 import { Alert, Button, Modal, Popconfirm, Select, Space, Table, Tag, Typography, message } from 'antd';
 import { useEffect, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
+import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import {
   approveBasisStandard,
   approveGeneratedRule,
@@ -176,6 +177,7 @@ export function DiseaseRulesSection({
       <Select
         size="small"
         allowClear
+        showSearch={SEARCHABLE_SELECT}
         placeholder="全部审核状态"
         style={{ width: 165 }}
         value={status}

@@ -1,6 +1,7 @@
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { Button, Checkbox, Input, Select, Space, Typography } from 'antd';
 import type { DocumentItem } from '../../../types';
+import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import { DEFAULT_FILTERS } from './constants';
 
 export function FilterToolbar({
@@ -37,6 +38,7 @@ export function FilterToolbar({
       <Space size={8} wrap>
         <Select
           style={{ width: 165 }}
+          showSearch={SEARCHABLE_SELECT}
           value={filters.status}
           onChange={(val) =>
             onChange({
@@ -71,8 +73,7 @@ export function FilterToolbar({
           value={filters.nodeType}
           onChange={(val) => onChange({ ...filters, nodeType: val })}
           allowClear
-          showSearch
-          optionFilterProp="label"
+          showSearch={SEARCHABLE_SELECT}
           options={nodeTypeOptions}
         />
         <Select
@@ -81,8 +82,7 @@ export function FilterToolbar({
           value={filters.docId}
           onChange={(val) => onChange({ ...filters, docId: val })}
           allowClear
-          showSearch
-          optionFilterProp="label"
+          showSearch={SEARCHABLE_SELECT}
           options={docs.map((d) => ({ value: d.id, label: d.filename }))}
         />
         <Input

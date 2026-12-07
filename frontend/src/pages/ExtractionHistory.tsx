@@ -3,6 +3,7 @@ import { Alert, Button, Card, Descriptions, Drawer, Select, Space, Spin, Table, 
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../utils/tablePagination';
+import { SEARCHABLE_SELECT } from '../utils/selectSearch';
 import { api } from '../api/client';
 import { listDocuments } from '../api/documents';
 import { getExtractionResult, listExtractionHistory, listKnowledgeTemplates, listTemplateGroups } from '../api/knowledge';
@@ -195,12 +196,12 @@ export function ExtractionHistory() {
       <Card>
         <Space wrap style={{ marginBottom: 16 }}>
           <Select
-            aria-label="来源文档" placeholder="全部文档" allowClear showSearch
-            optionFilterProp="label" options={docOptions} value={docFilter} style={{ width: 280 }}
+            aria-label="来源文档" placeholder="全部文档" allowClear showSearch={SEARCHABLE_SELECT}
+            options={docOptions} value={docFilter} style={{ width: 280 }}
             onChange={value => { setDocFilter(value); setPage(1); }}
           />
           <Select
-            aria-label="抽取状态" placeholder="全部状态" allowClear value={statusFilter} style={{ width: 140 }}
+            aria-label="抽取状态" placeholder="全部状态" allowClear showSearch={SEARCHABLE_SELECT} value={statusFilter} style={{ width: 140 }}
             options={Object.entries(jobStatuses).map(([value, item]) => ({ value, label: item.label }))}
             onChange={value => { setStatusFilter(value); setPage(1); }}
           />
@@ -263,7 +264,7 @@ export function ExtractionHistory() {
         {selectedJob && (
           <Space orientation="vertical" size={16} style={{ width: '100%' }}>
             <Select
-              aria-label="抽取结果对应的文档" style={{ width: '100%' }} value={resultDocId}
+              aria-label="抽取结果对应的文档" showSearch={SEARCHABLE_SELECT} style={{ width: '100%' }} value={resultDocId}
               options={(selectedJob.doc_ids?.length ? selectedJob.doc_ids : [selectedJob.doc_id]).map(id => ({
                 value: id, label: docNames[id] || id,
               }))}
