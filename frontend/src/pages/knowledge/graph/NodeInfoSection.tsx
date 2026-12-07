@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   CheckCircleOutlined,
   DeleteOutlined,
@@ -10,7 +11,14 @@ import { Button, Col, Descriptions, Divider, Form, Input, Row, Segmented, Select
 import type { FormInstance } from 'antd';
 import { useReviewViewState } from './reviewViewState';
 import type { DocumentItem } from '../../../types';
-import { extractIssueTags, formatTime, scoreDetail, storedScore, type MergeNodeRow } from './constants';
+import {
+  extractIssueTags,
+  formatTime,
+  scoreDetail,
+  storedScore,
+  type MergeNodeRow,
+  type NodeConflictResolution,
+} from './constants';
 
 interface EvidenceSpan {
   doc_id?: string;
@@ -52,6 +60,8 @@ export function NodeInfoSection({
   onAiVerifyProperties,
   onAdoptConflict,
   adoptingConflictKey,
+  onAiResolveConflicts,
+  resolvingConflicts,
 }: {
   selectedNode: MergeNodeRow & Record<string, any>;
   drawerForm: FormInstance;
@@ -63,9 +73,12 @@ export function NodeInfoSection({
   onAiVerifyProperties: () => void;
   onAdoptConflict: (propKey: string, value: string, sourceDocId: string, sourceLabel: string) => Promise<void> | void;
   adoptingConflictKey?: string | null;
+  onAiResolveConflicts?: () => Promise<void> | void;
+  resolvingConflicts?: boolean;
 }) {
   const [propertyFilter, setPropertyFilter] = useReviewViewState(`${selectedNode.id}:property-filter`, '');
   const [issuesOnly, setIssuesOnly] = useReviewViewState(`${selectedNode.id}:property-issues`, false);
+  const [showAiResolutions, setShowAiResolutions] = useState(false);
   const term = propertyFilter.trim().toLowerCase();
   const isPending = selectedNode.status === 'pending';
   const issueTags = extractIssueTags(selectedNode.quality_flags);
@@ -88,6 +101,17 @@ export function NodeInfoSection({
   const docMentions = Array.isArray(evDoc.doc_mentions) ? evDoc.doc_mentions : [];
   const conflicts = selectedNode.conflicts && typeof selectedNode.conflicts === 'object' ? selectedNode.conflicts : {};
   const conflictEntries = Object.entries(conflicts).filter(([, opts]) => Array.isArray(opts) && opts.length >= 2);
+  const conflictResolutions: Record<string, NodeConflictResolution> =
+    selectedNode.conflict_resolutions && typeof selectedNode.conflict_resolutions === 'object'
+      ? selectedNode.conflict_resolutions
+      : {};
+  const aiResolvedEntries = Object.entries(conflictResolutions).filter(
+    ([propKey, res]) =>
+      res
+      && res.resolved_by === 'ai'
+      && (res.decision === 'select' || res.decision === 'merge')
+      && !(Array.isArray(conflicts[propKey]) && conflicts[propKey].length >= 2),
+  );
 
   const currentPropValue = (propKey: string): string => {
     if (Array.isArray(watchedProperties)) {
@@ -236,65 +260,222 @@ export function NodeInfoSection({
 
         {conflictEntries.length > 0 && (
           <div style={{ background: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: 10, padding: '12px 14px', marginTop: 16, marginBottom: 16 }}>
-            <Typography.Text strong style={{ color: '#B45309', fontSize: 13 }}>
-              多文档属性差异（共 {conflictEntries.length} 项，默认按最新指南优先；点击「确认采纳 / 采纳此值」即保存并消除此项差异）
-            </Typography.Text>
-            <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {conflictEntries.map(([propKey, options]) => (
-                <div key={propKey} data-review-conflict={propKey} style={{ background: '#FFFFFF', borderRadius: 8, padding: '10px 12px', border: '1px solid #FDE68A' }}>
-                  <Typography.Text strong style={{ fontSize: 12.5, color: '#0F172A' }}>{propDisplayName(propKey)}</Typography.Text>
-                  <div className="kg-review-conflict-values">
-                    {options.map((opt, oi) => {
-                      const docLabel = `${opt.doc_year ? `${opt.doc_year} · ` : ''}${docMap[opt.doc_id]?.filename || opt.doc_title || opt.doc_id}`;
-                      const isCurrent = String(opt.value || '').trim() === currentPropValue(propKey).trim();
-                      const actionKey = `${propKey}::${opt.doc_id || ''}`;
-                      const isAdopting = adoptingConflictKey === actionKey;
-                      return (
-                        <div
-                          key={`${propKey}-${opt.doc_id}-${oi}`}
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'flex-start',
-                            gap: 10,
-                            fontSize: 12,
-                            padding: '8px 10px',
-                            borderRadius: 6,
-                            background: isCurrent ? '#F0FDF4' : '#F8FAFC',
-                            border: isCurrent ? '1px solid #BBF7D0' : '1px solid #E2E8F0',
-                          }}
-                        >
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <Space size={6} wrap>
-                              <Tag color={oi === 0 ? 'cyan' : 'default'} bordered={false} style={{ borderRadius: 99, fontSize: 11, marginInlineEnd: 0 }}>
-                                {docLabel}
-                              </Tag>
-                              {isCurrent && (
-                                <Tag color="success" icon={<CheckCircleOutlined />} bordered={false} style={{ borderRadius: 99, fontSize: 11, marginInlineEnd: 0 }}>
-                                  当前默认
-                                </Tag>
-                              )}
-                            </Space>
-                            <div style={{ color: '#334155', marginTop: 4, whiteSpace: 'pre-wrap' }}>{opt.value}</div>
-                          </div>
-                          <Button
-                            size="small"
-                            type={isCurrent ? 'default' : 'primary'}
-                            ghost={!isCurrent}
-                            loading={isAdopting}
-                            disabled={Boolean(adoptingConflictKey && !isAdopting)}
-                            style={{ flexShrink: 0 }}
-                            onClick={() => void onAdoptConflict(propKey, opt.value, opt.doc_id || '', docLabel)}
-                          >
-                            {isCurrent ? '确认采纳' : '采纳此值'}
-                          </Button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <Typography.Text strong style={{ color: '#B45309', fontSize: 13 }}>
+                多文档属性差异（共 {conflictEntries.length} 项，可由 AI 综合内容合理性与指南完整性自动融合确认，也可手动选用）
+              </Typography.Text>
+              {onAiResolveConflicts && (
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost
+                  icon={<RobotOutlined />}
+                  loading={resolvingConflicts}
+                  disabled={Boolean(adoptingConflictKey)}
+                  onClick={() => void onAiResolveConflicts()}
+                >
+                  AI 智能融合确认
+                </Button>
+              )}
             </div>
+            <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {conflictEntries.map(([propKey, options]) => {
+                const aiRes = conflictResolutions[propKey];
+                const unresolvedReason = aiRes?.decision === 'unresolved' ? String(aiRes.reason || '').trim() : '';
+                const recommendedDocId = aiRes?.decision === 'unresolved' ? String(aiRes.recommended_doc_id || '').trim() : '';
+                return (
+                  <div key={propKey} data-review-conflict={propKey} style={{ background: '#FFFFFF', borderRadius: 8, padding: '10px 12px', border: '1px solid #FDE68A' }}>
+                    <Typography.Text strong style={{ fontSize: 12.5, color: '#0F172A' }}>{propDisplayName(propKey)}</Typography.Text>
+                    {unresolvedReason && (
+                      <div style={{ marginTop: 6, padding: '6px 10px', borderRadius: 6, background: '#FEF3C7', color: '#92400E', fontSize: 12, lineHeight: 1.5 }}>
+                        <RobotOutlined style={{ marginRight: 6 }} />
+                        AI 暂未自动确认（需人工裁定）：{unresolvedReason}
+                      </div>
+                    )}
+                    <div className="kg-review-conflict-values">
+                      {options.map((opt, oi) => {
+                        const docLabel = `${opt.doc_year ? `${opt.doc_year} · ` : ''}${docMap[opt.doc_id]?.filename || opt.doc_title || opt.doc_id}`;
+                        const isCurrent = String(opt.value || '').trim() === currentPropValue(propKey).trim();
+                        const isRecommended = Boolean(recommendedDocId && opt.doc_id === recommendedDocId);
+                        const actionKey = `${propKey}::${opt.doc_id || ''}`;
+                        const isAdopting = adoptingConflictKey === actionKey;
+                        return (
+                          <div
+                            key={`${propKey}-${opt.doc_id}-${oi}`}
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                              fontSize: 12,
+                              padding: '8px 10px',
+                              borderRadius: 6,
+                              minWidth: 0,
+                              background: isCurrent ? '#F0FDF4' : '#F8FAFC',
+                              border: isCurrent ? '1px solid #BBF7D0' : '1px solid #E2E8F0',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                              <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
+                                <Tooltip title={docLabel}>
+                                  <Tag
+                                    color={oi === 0 ? 'cyan' : 'default'}
+                                    bordered={false}
+                                    style={{
+                                      borderRadius: 99,
+                                      fontSize: 11,
+                                      marginInlineEnd: 0,
+                                      maxWidth: '100%',
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                      display: 'inline-block',
+                                      verticalAlign: 'middle',
+                                    }}
+                                  >
+                                    {docLabel}
+                                  </Tag>
+                                </Tooltip>
+                              </div>
+                              <Button
+                                size="small"
+                                type={isCurrent ? 'default' : 'primary'}
+                                ghost={!isCurrent}
+                                loading={isAdopting}
+                                disabled={Boolean((adoptingConflictKey && !isAdopting) || resolvingConflicts)}
+                                style={{ flexShrink: 0 }}
+                                onClick={() => void onAdoptConflict(propKey, opt.value, opt.doc_id || '', docLabel)}
+                              >
+                                {isCurrent ? '确认采纳' : '采纳此值'}
+                              </Button>
+                            </div>
+                            {(isCurrent || isRecommended) && (
+                              <Space size={6} wrap>
+                                {isCurrent && (
+                                  <Tag color="success" icon={<CheckCircleOutlined />} bordered={false} style={{ borderRadius: 99, fontSize: 11, marginInlineEnd: 0 }}>
+                                    当前默认
+                                  </Tag>
+                                )}
+                                {isRecommended && (
+                                  <Tag color="processing" icon={<RobotOutlined />} bordered={false} style={{ borderRadius: 99, fontSize: 11, marginInlineEnd: 0 }}>
+                                    AI 建议参考
+                                  </Tag>
+                                )}
+                              </Space>
+                            )}
+                            <div style={{ color: '#334155', whiteSpace: 'pre-wrap', wordBreak: 'break-word', lineHeight: 1.6 }}>{opt.value}</div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {aiResolvedEntries.length > 0 && (
+          <div style={{ background: '#F0FDFA', border: '1px solid #CCFBF1', borderRadius: 10, padding: '10px 14px', marginTop: 12, marginBottom: 14 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <Space size={6} wrap>
+                <RobotOutlined style={{ color: '#0E7490' }} />
+                <Typography.Text strong style={{ color: '#0F766E', fontSize: 12.5 }}>
+                  AI 已自动确认 {aiResolvedEntries.length} 项多文档属性差异（综合内容合理性、完整性与指南时效性）
+                </Typography.Text>
+              </Space>
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0, fontSize: 12 }}
+                onClick={() => setShowAiResolutions((prev) => !prev)}
+              >
+                {showAiResolutions ? '收起详情' : '查看理由与各指南原值'}
+              </Button>
+            </div>
+            {showAiResolutions && (
+              <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {aiResolvedEntries.map(([propKey, res]) => {
+                  const adoptedSet = new Set(res.adopted_doc_ids || []);
+                  const candidates = Array.isArray(res.candidates) ? res.candidates : [];
+                  return (
+                    <div key={propKey} style={{ background: '#FFFFFF', borderRadius: 8, padding: '10px 12px', border: '1px solid #CCFBF1' }}>
+                      <Space size={6} wrap>
+                        <Typography.Text strong style={{ fontSize: 12.5, color: '#0F172A' }}>{propDisplayName(propKey)}</Typography.Text>
+                        <Tag color={res.decision === 'merge' ? 'cyan' : 'green'} bordered={false} style={{ borderRadius: 99, fontSize: 11, marginInlineEnd: 0 }}>
+                          {res.decision === 'merge' ? 'AI 互补融合' : 'AI 择优采纳'}
+                        </Tag>
+                      </Space>
+                      {res.reason && (
+                        <div style={{ color: '#0F766E', fontSize: 12, marginTop: 4, lineHeight: 1.55 }}>
+                          裁定理由：{res.reason}
+                        </div>
+                      )}
+                      {candidates.length > 0 && (
+                        <div className="kg-review-conflict-values">
+                          {candidates.map((opt, oi) => {
+                            const docLabel = `${opt.doc_year ? `${opt.doc_year} · ` : ''}${docMap[opt.doc_id]?.filename || opt.doc_title || opt.doc_id}`;
+                            const isAdopted = adoptedSet.has(opt.doc_id);
+                            const actionKey = `${propKey}::${opt.doc_id || ''}`;
+                            const isAdopting = adoptingConflictKey === actionKey;
+                            return (
+                              <div
+                                key={`${propKey}-res-${opt.doc_id}-${oi}`}
+                                style={{
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 6,
+                                  fontSize: 12,
+                                  padding: '8px 10px',
+                                  borderRadius: 6,
+                                  minWidth: 0,
+                                  background: isAdopted ? '#F0FDF4' : '#F8FAFC',
+                                  border: isAdopted ? '1px solid #BBF7D0' : '1px solid #E2E8F0',
+                                }}
+                              >
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                                  <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
+                                    <Tooltip title={docLabel}>
+                                      <Tag
+                                        color={isAdopted ? 'cyan' : 'default'}
+                                        bordered={false}
+                                        style={{
+                                          borderRadius: 99,
+                                          fontSize: 11,
+                                          marginInlineEnd: 0,
+                                          maxWidth: '100%',
+                                          overflow: 'hidden',
+                                          textOverflow: 'ellipsis',
+                                          whiteSpace: 'nowrap',
+                                          display: 'inline-block',
+                                          verticalAlign: 'middle',
+                                        }}
+                                      >
+                                        {docLabel}
+                                      </Tag>
+                                    </Tooltip>
+                                  </div>
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    loading={isAdopting}
+                                    disabled={Boolean(adoptingConflictKey && !isAdopting)}
+                                    style={{ flexShrink: 0, paddingInline: 4 }}
+                                    onClick={() => void onAdoptConflict(propKey, opt.value, opt.doc_id || '', docLabel)}
+                                  >
+                                    改用此值
+                                  </Button>
+                                </div>
+                                <div style={{ color: '#475569', whiteSpace: 'pre-wrap', wordBreak: 'break-word', lineHeight: 1.55 }}>{opt.value}</div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

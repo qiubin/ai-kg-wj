@@ -16,6 +16,7 @@ from app.services.knowledge_center.concurrency import AdaptiveGate
 from app.services.prompt_service import PromptService
 from app.services.sys_config_service import SysConfigService, resolve_config
 from app.templating import build_v3_graph_templates
+from app.templating.v3_graph_schema import DIFFERENTIAL_RELATION_CODE, make_differential_rel
 from app.templating.graph_relation_properties import (
     add_default_relation_properties,
     relation_property_schema,
@@ -285,6 +286,10 @@ class StoreMixin:
             node_cols_after = {row["name"] for row in conn.execute("PRAGMA table_info(kg_nodes)").fetchall()}
             if "conflicts_json" not in node_cols_after:
                 conn.execute("ALTER TABLE kg_nodes ADD COLUMN conflicts_json TEXT NOT NULL DEFAULT '{}'")
+            if "conflict_resolutions_json" not in node_cols_after:
+                conn.execute(
+                    "ALTER TABLE kg_nodes ADD COLUMN conflict_resolutions_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
             # 全局唯一图谱 + 文档来源快照表：
             # kg_nodes / kg_relationships 存全局唯一主实体/主边，
@@ -689,6 +694,42 @@ class StoreMixin:
                 conn.execute("DELETE FROM kg_node_classes WHERE template_id = ?", (row["id"],))
                 conn.execute("DELETE FROM kg_relation_templates WHERE template_id = ?", (row["id"],))
                 continue
+
+            has_disease_class = any(
+                str(nc.get("classCode") or nc.get("code") or nc.get("label") or "").strip() == "Disease"
+                for nc in kept_classes
+            )
+            has_differential_rel = any(
+                relation_template_key(rt) == (DIFFERENTIAL_RELATION_CODE, "Disease", "Disease")
+                for rt in kept_relations
+            )
+            if has_disease_class and not has_differential_rel and (
+                row["id"] == "tpl_biz_Disease" or len(kept_relations) > 0
+            ):
+                diff_rel = make_differential_rel(order=len(kept_relations) + 1)
+                kept_relations.append(diff_rel)
+                changed = True
+                exists_rt = conn.execute(
+                    "SELECT 1 FROM kg_relation_templates WHERE template_id = ? "
+                    "AND relation_code = ? AND source_class_code = ? AND target_class_code = ?",
+                    (row["id"], DIFFERENTIAL_RELATION_CODE, "Disease", "Disease"),
+                ).fetchone()
+                if not exists_rt:
+                    conn.execute(
+                        "INSERT INTO kg_relation_templates(id, template_id, source_class_code, "
+                        "target_class_code, relation_code, relation_name, payload_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            f"rt_{uuid.uuid4().hex[:12]}",
+                            row["id"],
+                            "Disease",
+                            "Disease",
+                            DIFFERENTIAL_RELATION_CODE,
+                            "鉴别诊断",
+                            self.db.json_dumps(diff_rel),
+                            utc_now(),
+                        ),
+                    )
 
             if changed:
                 payload["node_classes"] = kept_classes

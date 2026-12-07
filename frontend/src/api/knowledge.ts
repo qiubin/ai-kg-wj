@@ -210,6 +210,7 @@ export interface KgNodesCounts {
   relationships: number;
   rejected?: number;
   ai_uncertain?: number;
+  conflicts?: number;
 }
 
 export interface KgLabelCount {
@@ -690,6 +691,32 @@ export async function updateKnowledgeItem(itemId: string, payload: { title?: str
 export async function deleteKnowledgeItem(itemId: string) {
   const { data } = await api.delete('/knowledge/items/' + itemId);
   return data;
+}
+
+export interface ResolveKgConflictsResponse {
+  processed_nodes: number;
+  resolved_properties: number;
+  selected_properties: number;
+  merged_properties: number;
+  unresolved_properties: number;
+  failed_nodes: number;
+  skipped_reason?: string;
+  details: {
+    node_id: string;
+    name: string;
+    selected: number;
+    merged: number;
+    unresolved: number;
+    decisions: Record<string, { decision: string; reason: string; adopted_doc_ids: string[] }>;
+  }[];
+}
+
+export async function resolveKgConflicts(payload: {
+  node_ids?: string[];
+  force?: boolean;
+} = {}): Promise<ResolveKgConflictsResponse> {
+  const { data } = await api.post('/knowledge/kg/resolve-conflicts', payload);
+  return data as ResolveKgConflictsResponse;
 }
 
 export async function updateKgNode(

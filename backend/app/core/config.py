@@ -254,6 +254,9 @@ class Settings(BaseSettings):
     # 是否按所选模板的关系定义自动补全节点类（图类型闭包）。关闭后单类模板
     # 只能产出孤立节点：关系模板的跨类端点在 node_classes 里不存在。
     graph_closure_enabled: bool = True
+    # 多文档归并产生属性差异（如诊断依据）时，是否自动调用 LLM 按医学合理性、
+    # 完整性与指南时效性仲裁择优/融合并自动确认；实质医学矛盾仍保留人工审核。
+    graph_auto_resolve_conflicts: bool = True
     # Relation candidate pipeline (phase 2): locally generate candidate pairs
     # (co-occurrence + type closure + trigger words) and LLM-verify them.
     graph_relation_candidates_enabled: bool = True

@@ -23,14 +23,22 @@ def relation_template_key(relation: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def add_default_relation_properties(relation: dict[str, Any]) -> bool:
-    if "rel_properties" in relation or relation_template_key(relation) != (
+    key = relation_template_key(relation)
+    if "rel_properties" not in relation and key == (
         "TREATMENT_PALN_HAS_DRUG", "TREATMENT_PALN", "Drug"
     ):
-        return False
-    relation["rel_properties"] = [
-        {"code": "usage_note", "name": "用药说明", "type": "textarea", "order": 1},
-    ]
-    return True
+        relation["rel_properties"] = [
+            {"code": "usage_note", "name": "用药说明", "type": "textarea", "order": 1},
+        ]
+        return True
+    if "rel_properties" not in relation and key == (
+        "DISEASE_HAS_DIFFERENTIAL", "Disease", "Disease"
+    ):
+        from app.templating.v3_graph_schema import get_differential_rel_properties
+
+        relation["rel_properties"] = get_differential_rel_properties()
+        return True
+    return False
 
 
 def relation_property_schema(relation: dict[str, Any]) -> dict[str, Any]:

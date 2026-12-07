@@ -40,6 +40,7 @@ class KnowledgeExtractionMixin:
         pack_categories: list[str] | None = None,
         focus_diseases: list[str] | None = None,
         task_job_id: str | None = None,
+        defer_conflict_resolve: bool = False,
     ) -> dict[str, Any]:
         if not knowledge_template_id and not graph_template_id:
             raise ValueError("至少需要选择一种模板（知识结构或图谱节点）")
@@ -156,6 +157,7 @@ class KnowledgeExtractionMixin:
                     doc_id, title, text, graph_template["payload"], graph_template_id, content_hash, model,
                     progress=progress, pack_categories=pack_categories, focus_diseases=focus_diseases,
                     candidate_job_id=task_job_id or job_id or "",
+                    defer_conflict_resolve=defer_conflict_resolve,
                 ))
 
             results = await self._gather_or_raise(tasks) if tasks else []

@@ -81,6 +81,8 @@ export function NodeReviewWorkspace({
   openSourceView,
   onAdoptConflict,
   adoptingConflictKey,
+  onAiResolveConflicts,
+  resolvingConflicts,
 }: {
   selectedNode: (NodeTableRow & Record<string, any>) | null;
   summary: KgNodeDetailSummary | null;
@@ -117,6 +119,8 @@ export function NodeReviewWorkspace({
   openSourceView: (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => void;
   onAdoptConflict: (propKey: string, value: string, sourceDocId: string, sourceLabel: string) => Promise<void> | void;
   adoptingConflictKey: string | null;
+  onAiResolveConflicts?: () => Promise<void> | void;
+  resolvingConflicts?: boolean;
 }) {
   const isDisease = Boolean(summary?.is_disease ?? (String(selectedNode?.label || '').toLowerCase() === 'disease'));
   const canResolveExamBasis = Boolean(selectedNode && selectedNode.label === 'ExamBasis' && !selectedNode.dict_term_code);
@@ -292,6 +296,8 @@ export function NodeReviewWorkspace({
                   onAiVerifyProperties={() => onAiVerify(selectedNode)}
                   onAdoptConflict={onAdoptConflict}
                   adoptingConflictKey={adoptingConflictKey}
+                  onAiResolveConflicts={onAiResolveConflicts}
+                  resolvingConflicts={resolvingConflicts}
                 />
               )}
 

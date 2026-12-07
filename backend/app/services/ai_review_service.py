@@ -74,12 +74,14 @@ _COMMON_PROP_LABELS: dict[str, str] = {
 }
 
 _CODE_PROP_KEYS = {"code", "icd10", "dict_term_code", "dictTermCode", "dict_code"}
-_INFO_ONLY_FLAGS = {"name_only_class", "non_codable", "multi_doc_conflict"}
+_INFO_ONLY_FLAGS = {"name_only_class", "non_codable", "multi_doc_conflict", "differential_ref_node"}
 _VALID_DIRECTIONS = {"HIGH", "LOW", "POS", "NEG", "ABNORMAL"}
 _VALID_POLARITIES = {"POS", "NEG"}
 _VALID_ROLES = {"DIAGNOSTIC", "SUPPORT", "MONITOR"}
+_VALID_PRIORITIES = {"MUST_RULE_OUT", "COMMON"}
 _BUILTIN_REL_EDITABLE_KEYS = {
     "direction", "polarity", "role", "strength", "evidence_text", "source_name", "reference_range",
+    "priority", "overlap_points", "diff_points", "key_tests",
 }
 
 
@@ -634,6 +636,10 @@ class AiReviewService:
                 val = str(raw_v).strip().upper()
                 if val not in _VALID_ROLES:
                     continue
+            elif key == "priority":
+                val = str(raw_v).strip().upper()
+                if val not in _VALID_PRIORITIES:
+                    continue
             elif key == "strength":
                 try:
                     num = round(max(0.0, min(1.0, float(raw_v))), 2)
@@ -1040,6 +1046,7 @@ class AiReviewService:
                         flags = self.db.json_loads(row["quality_flags"], []) or []
                         resolved = {
                             "basis_evidence_mismatch", "basis_negation_context",
+                            "basis_treatment_context",
                             "basis_direction_contradicts_quote", "basis_evidence_unaligned",
                         }
                         if str(props.get("direction") or props.get("polarity") or "").strip():

@@ -61,6 +61,16 @@ _LLM_TIMEOUT = 60
 # 只认 role=DIAGNOSTIC 的边参与组合（MONITOR/SUPPORT 是随访/佐证，不构成组合判定）
 _REQUIRED_ROLE = "DIAGNOSTIC"
 
+# 低特异性通用心电图/检查所见：单独 1 项搭配症状时不能构成「确诊级（confirm +35）」规则，
+# 硬闸自动降级为「早期疑似（early +25）」（例如肥厚型心肌病的「病理性Q波 + 晕厥/呼吸困难」）。
+_LOW_SPECIFICITY_EXAM_NAMES = frozenset({
+    "病理性q波", "异常q波", "q波",
+    "t波倒置", "t波改变", "t波低平",
+    "st段压低", "st-t改变", "st段改变",
+    "左束支传导阻滞", "右束支传导阻滞", "完全性左束支传导阻滞", "完全性右束支传导阻滞",
+    "心室壁瘤", "电轴左偏", "电轴右偏", "异常p波",
+})
+
 # 规则质量标记：命中任一条，同步时的自动确认就跳过这条规则，留在待审
 FLAG_OR_INTENT_MISMATCH = "or_intent_mismatch"
 FLAG_UPSTREAM_EDGE_MISSING = "upstream_edge_missing"
@@ -115,12 +125,16 @@ def _alt_stem(name: str) -> str:
 
 
 def _alternatives(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """两项是不是同一指标的替代表述（肌钙蛋白 / 肌钙蛋白I / 肌钙蛋白T）。
+    """两项是不是同一指标/同概念族的替代表述（肌钙蛋白/I/T，或同 concept_family 的室间隔肥厚/左心室壁增厚）。
 
-    同类型、名字同干；尾部是方向词的不算（ST段抬高弓背向上 / 弓背向下是相反的所见）。
+    优先比对字典元数据 concept_family（全科室可配置，零硬编码）；无元数据时回落字面同干判断。
     """
     if a.get("item_kind") != b.get("item_kind"):
         return False
+    fam_a = str(a.get("concept_family") or "").strip().lower()
+    fam_b = str(b.get("concept_family") or "").strip().lower()
+    if fam_a and fam_a == fam_b:
+        return True
     sa, sb = _alt_stem(a.get("lab_name")), _alt_stem(b.get("lab_name"))
     if not sa or not sb or sa == sb:
         return False
@@ -382,6 +396,16 @@ class RuleGenerationService:
                     rel.get("item_kind")
                     or ("lab" if rel["relation_type"].endswith("LAB_BASIS") else "exam")
                 )
+                exam_meta = {"default_role": "", "specificity": "", "concept_family": ""}
+                if item_kind == "exam":
+                    try:
+                        from app.services.exam_basis_dict import ExamBasisDict
+
+                        exam_meta = ExamBasisDict.metadata(self.db, lab_code)
+                        if not any(exam_meta.values()):
+                            exam_meta = ExamBasisDict.metadata(self.db, str(rel.get("lab_name") or ""))
+                    except Exception:
+                        pass
                 diseases_with_basis.add(disease_code)
                 rows.append(
                     {
@@ -399,6 +423,8 @@ class RuleGenerationService:
                         "standard_id": rel["standard_id"],
                         "standard_status": rel.get("standard_status") or "active",
                         "judgment": judgment,
+                        "specificity": exam_meta.get("specificity") or "",
+                        "concept_family": exam_meta.get("concept_family") or "",
                     }
                 )
 
@@ -500,10 +526,11 @@ class RuleGenerationService:
         for i, e in enumerate(edges, start=1):
             quote = (e["evidence_text"] or "（无引句）")[:120]
             tag = kind_tag.get(str(e.get("item_kind") or "lab"), "依据")
+            fam_hint = f" 同族={e['concept_family']}" if e.get("concept_family") else ""
             lines.append(
                 f"{i}. [{tag}] code={e['lab_code']}（{e['lab_name']}）"
                 f"判定口径={judgment_text(e.get('judgment') or {})} "
-                f"strength={e['strength']} 引句：{quote}"
+                f"strength={e['strength']}{fam_hint} 引句：{quote}"
             )
         system = (
             "你是临床指南知识编辑。任务：把某疾病的诊断依据组合成候选组合规则"
@@ -521,7 +548,9 @@ class RuleGenerationService:
             "若没有任何两条适合组合，返回空数组\n"
             "返回格式：\n"
             '{"candidates":[{"leaf_indexes":[1,2],"groups":[1,2],"tier":"confirm","min_hit":2,"reason":"一句话临床理由"}]}\n'
-            "tier 取 confirm（确诊强依据）或 early（早期疑似依据）；leaf_indexes 序号从 1 起。只返回 JSON。"
+            "tier 取 confirm（确诊强依据：需包含核心确诊金标准或≥2项客观检验/检查指标）"
+            "或 early（早期疑似依据：仅含单一非特异性心电图表现如病理性Q波/T波倒置/束支阻滞+症状时必须用 early）；"
+            "leaf_indexes 序号从 1 起。只返回 JSON。"
         )
         return system, user
 
@@ -632,6 +661,28 @@ class RuleGenerationService:
         logic_mode = "all_groups" if distinct_groups < len(leaves) else "k_of_n"
         min_hit_final = distinct_groups if logic_mode == "all_groups" else mh
         norm_tier = "early" if str(tier or "").lower() == "early" else "confirm"
+        non_symptom_pairs = [
+            (lf, e) for lf, e in zip(leaves, picked) if lf["item_kind"] != "symptom"
+        ]
+        non_symptom_groups = {lf["group_no"] for lf, _ in non_symptom_pairs}
+        if norm_tier == "confirm" and len(non_symptom_groups) == 1:
+            # 单一客观依据组 + 临床症状：优先查所见元数据 specificity=='low'，
+            # 未配置元数据时回落低特异性通用心电图集合，强制降级为 early，不给确诊加分。
+            def _is_low_spec_exam(lf: dict[str, Any], edge: dict[str, Any]) -> bool:
+                if lf["item_kind"] != "exam":
+                    return False
+                spec = str(edge.get("specificity") or "").strip().lower()
+                if spec == "low":
+                    return True
+                if spec == "high":
+                    return False
+                return (
+                    _normalize_term_code(lf["lab_name"]) in _LOW_SPECIFICITY_EXAM_NAMES
+                    or _normalize_term_code(lf["lab_code"]) in _LOW_SPECIFICITY_EXAM_NAMES
+                )
+
+            if all(_is_low_spec_exam(lf, e) for lf, e in non_symptom_pairs):
+                norm_tier = "early"
         boost_score = 25 if norm_tier == "early" else 35
 
         flags: list[str] = []

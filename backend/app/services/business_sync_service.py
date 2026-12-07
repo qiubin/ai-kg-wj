@@ -71,6 +71,7 @@ RELATION_TYPE_CN_MAP: dict[str, str] = {
     "has_risk_factor": "危险因素",
     "has_complication": "并发症",
     "has_differential_diagnosis": "鉴别诊断",
+    "disease_has_differential": "鉴别诊断",
     "has_differential_rule": "鉴别规则",
     "has_diagnostic_criteria": "诊断标准",
     "has_diagnostic_component": "诊断标准明细",
@@ -1045,7 +1046,24 @@ class BusinessSyncService:
             for node in nodes:
                 try:
                     known = node_log.get(node["id"])
-                    if known:
+                    if node.get("_shallow_ref"):
+                        # 鉴别诊断目标疾病仅作浅层端点引用：必须命中标准字典 DICT_ID；
+                        # 若业务库已存在该病节点则直接复用其 ID 且不覆写其属性（防止单病同步把目标病冲垮），
+                        # 仅当业务库尚无该病节点时才插入最小锚定节点。
+                        identity = self._resolve_dict_identity(cur, node)
+                        if not identity or not identity[0]:
+                            raise ValueError(
+                                "鉴别目标疾病锚定失败：dict_term_code 缺失或字典查无此码，跳过该浅层端点"
+                            )
+                        dict_term_code = str(node.get("dict_term_code") or "").strip()
+                        bid = int(known) if known else self._find_neo_node_by_dict(cur, node, dict_term_code)
+                        if bid is not None:
+                            updated_nodes += 1
+                        else:
+                            bid = _snowflake.next_id()
+                            self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles, identity)
+                            inserted_nodes += 1
+                    elif known:
                         bid = int(known)
                         self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
                         updated_nodes += 1
@@ -1246,7 +1264,7 @@ class BusinessSyncService:
         """图谱同步后联动刷新、确认并推送对应病种的依据标准与组合规则。"""
         disease_codes: set[str] = set()
         for n in nodes:
-            if n.get("id") not in synced_node_ids:
+            if n.get("_shallow_ref") or n.get("id") not in synced_node_ids:
                 continue
             if str(n.get("label") or "").strip() not in ("Disease", "标准诊断", "疾病"):
                 continue
@@ -1704,10 +1722,15 @@ class BusinessSyncService:
                         if not target_node:
                             continue
 
-                        # If target node is another independent Disease head entity (and not explicitly selected by user),
-                        # do NOT sync that other disease head node into this tree.
+                        # If target node is another independent Disease head entity (and not explicitly selected by user):
+                        # only allow shallow endpoint inclusion for DISEASE_HAS_DIFFERENTIAL edges (without expanding its subtree).
                         target_label = target_node.get("label", "")
-                        if target_label in ("Disease", "标准诊断", "疾病") and target_node["id"] not in head_ids:
+                        rel_type = str(rel.get("relation_type") or "").strip()
+                        is_diff_target = (
+                            target_label in ("Disease", "标准诊断", "疾病")
+                            and target_node["id"] not in head_ids
+                        )
+                        if is_diff_target and rel_type not in self.DIFFERENTIAL_REL_TYPES:
                             continue
 
                         if not eid or eid != target_node["id"]:
@@ -1718,10 +1741,16 @@ class BusinessSyncService:
 
                         if target_node["id"] not in visited_node_ids:
                             visited_node_ids.add(target_node["id"])
-                            node_by_id[target_node["id"]] = target_node
-                            nodes.append(target_node)
-                            # Continue downward traversal for child sub-components (e.g. 治疗方案 -> 药品)
-                            queue.append(target_node)
+                            if is_diff_target:
+                                shallow_node = {**target_node, "_shallow_ref": True}
+                                node_by_id[target_node["id"]] = shallow_node
+                                nodes.append(shallow_node)
+                                # 浅层引用终点不入 queue，避免拖入目标疾病的整棵子树
+                            else:
+                                node_by_id[target_node["id"]] = target_node
+                                nodes.append(target_node)
+                                # Continue downward traversal for child sub-components (e.g. 治疗方案 -> 药品)
+                                queue.append(target_node)
 
                 return nodes, synced_rels
 
@@ -2106,6 +2135,7 @@ class BusinessSyncService:
 
     # 2026-11 图谱单源：依据边类型（属性在边上的两类关系）
     BASIS_REL_TYPES = {"DISEASE_HAS_LAB_BASIS", "DISEASE_HAS_EXAM_BASIS"}
+    DIFFERENTIAL_REL_TYPES = {"DISEASE_HAS_DIFFERENTIAL"}
 
     @classmethod
     def _rel_properties(cls, rel: dict[str, Any], doc_titles: dict[str, str] | None = None) -> str:
@@ -2153,6 +2183,20 @@ class BusinessSyncService:
                 flat["strength"] = float(props.get("strength") or 1.0)
             except (TypeError, ValueError):
                 flat["strength"] = 1.0
+            return json.dumps(flat, ensure_ascii=False)
+
+        if rel_type in cls.DIFFERENTIAL_REL_TYPES:
+            priority = str(props.get("priority") or "").strip().upper()
+            priority = priority if priority in {"MUST_RULE_OUT", "COMMON"} else "COMMON"
+            flat = {
+                "priority": priority,
+                "overlap_points": str(props.get("overlap_points") or "")[:300],
+                "diff_points": str(props.get("diff_points") or "")[:500],
+                "key_tests": str(props.get("key_tests") or "")[:300],
+                "evidence_text": (quote or str(props.get("evidence_text") or ""))[:500],
+                "source_name": doc_title or str(props.get("source_name") or ""),
+                "weight": 100 if priority == "MUST_RULE_OUT" else 60,
+            }
             return json.dumps(flat, ensure_ascii=False)
 
         # 普通边：原脱水逻辑

@@ -8,6 +8,19 @@ export interface NodeConflictOption {
   value: string;
 }
 
+export interface NodeConflictResolution {
+  signature?: string;
+  decision: 'select' | 'merge' | 'unresolved' | 'human';
+  resolved_by?: 'ai' | 'human';
+  value?: string;
+  primary_doc_id?: string;
+  adopted_doc_ids?: string[];
+  recommended_doc_id?: string;
+  reason?: string;
+  candidates?: NodeConflictOption[];
+  resolved_at?: string;
+}
+
 export interface NodeSourceSnapshot {
   doc_id: string;
   doc_title: string;
@@ -39,6 +52,7 @@ export interface MergeNodeRow {
   source_doc_ids?: string[];
   source_count?: number;
   conflicts?: Record<string, NodeConflictOption[]>;
+  conflict_resolutions?: Record<string, NodeConflictResolution>;
   sources?: NodeSourceSnapshot[];
 }
 
@@ -158,6 +172,7 @@ export const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
   basis_direction_contradicts_quote: '抽取方向与原文符号/表述矛盾',
   basis_evidence_mismatch: '原文引句未直接出现当前病种名（可能为上位词或跨章节归属）',
   basis_negation_context: '原文包含否定/排除/鉴别语境',
+  basis_treatment_context: '出自手术/消融/终末期治疗章节，非首诊诊断依据',
   basis_no_evidence: '缺少原文引句依据',
   basis_evidence_unaligned: '引句未精确对齐到原文切片',
   no_evidence: '没有原文出处（AI 归纳，非照抄）',
@@ -175,6 +190,12 @@ export const GRAPH_QUALITY_FLAG_LABELS: Record<string, string> = {
   low_quality: '抽取可信度偏低',
   unattached: '未挂接到主病种',
   multi_doc_conflict: '多篇文档的属性值存在差异，建议点开审核确认采纳版本',
+  differential_ref_node: '由鉴别诊断关系引入的轻量疾病端点（完整知识需另行抽指南）',
+  diff_self_loop: '鉴别诊断不能指向当前疾病本身',
+  diff_endpoint_no_code: '鉴别目标疾病缺少标准 ICD10 字典码（CDSS 按码关联可能失效）',
+  diff_no_evidence: '鉴别诊断关系缺少指南原文引句',
+  diff_evidence_unaligned: '鉴别诊断引句未精确对齐到原文切片',
+  diff_no_key_points: '鉴别诊断缺少核心鉴别要点和区分检查/检验',
 };
 
 export interface IssueTagInfo {
@@ -194,6 +215,7 @@ const SHORT_ISSUE_META: Record<string, { label: string; severity: 'error' | 'war
   basis_direction_contradicts_quote: { label: '方向冲突', severity: 'error' },
   basis_evidence_mismatch: { label: '原句未提该病名', severity: 'warn' },
   basis_negation_context: { label: '含否定语境', severity: 'warn' },
+  basis_treatment_context: { label: '手术/终末期语境', severity: 'warn' },
   basis_no_evidence: { label: '缺原文依据', severity: 'warn' },
   basis_evidence_unaligned: { label: '原文未对齐', severity: 'warn' },
   no_evidence: { label: '缺原文依据', severity: 'warn' },
@@ -209,9 +231,14 @@ const SHORT_ISSUE_META: Record<string, { label: string; severity: 'error' | 'war
   weak_quality: { label: '可信度偏低', severity: 'warn' },
   low_quality: { label: '可信度偏低', severity: 'warn' },
   unattached: { label: '未挂接主病种', severity: 'warn' },
+  diff_self_loop: { label: '鉴别自环', severity: 'error' },
+  diff_endpoint_no_code: { label: '鉴别病缺ICD码', severity: 'error' },
+  diff_no_evidence: { label: '缺鉴别原文', severity: 'warn' },
+  diff_evidence_unaligned: { label: '鉴别原文未对齐', severity: 'warn' },
+  diff_no_key_points: { label: '缺鉴别要点', severity: 'warn' },
 };
 
-const IGNORED_INFO_FLAGS = new Set(['name_only_class', 'non_codable', 'multi_doc_conflict', 'dict_suggested']);
+const IGNORED_INFO_FLAGS = new Set(['name_only_class', 'non_codable', 'multi_doc_conflict', 'dict_suggested', 'differential_ref_node']);
 
 export function parseQualityFlags(raw?: unknown): string[] {
   if (!raw) return [];
@@ -312,6 +339,8 @@ const RELATION_PROP_OPTION_LABELS: Record<string, string> = {
   DIAGNOSTIC: 'DIAGNOSTIC（诊断依据）',
   SUPPORT: 'SUPPORT（支持依据）',
   MONITOR: 'MONITOR（监测指标）',
+  MUST_RULE_OUT: 'MUST_RULE_OUT（高危必排）',
+  COMMON: 'COMMON（常见鉴别）',
 };
 
 const KNOWN_RELATION_PROP_SCHEMAS: Record<string, RelationPropertyDefinition> = {
@@ -322,11 +351,16 @@ const KNOWN_RELATION_PROP_SCHEMAS: Record<string, RelationPropertyDefinition> = 
   reference_range: { code: 'reference_range', name: '参考范围 (reference_range)', type: 'string' },
   evidence_text: { code: 'evidence_text', name: '依据原文 (evidence_text)', type: 'textarea' },
   source_name: { code: 'source_name', name: '出处章节 (source_name)', type: 'string' },
+  priority: { code: 'priority', name: '鉴别优先级 (priority)', type: 'select', options: ['MUST_RULE_OUT', 'COMMON'] },
+  overlap_points: { code: 'overlap_points', name: '共同表现 (overlap_points)', type: 'string' },
+  diff_points: { code: 'diff_points', name: '核心鉴别要点 (diff_points)', type: 'textarea' },
+  key_tests: { code: 'key_tests', name: '关键区分检查/检验 (key_tests)', type: 'string' },
 };
 
 const BUILTIN_RELATION_PROPERTIES: Record<string, string[]> = {
   DISEASE_HAS_LAB_BASIS: ['direction', 'role', 'strength', 'reference_range', 'evidence_text', 'source_name'],
   DISEASE_HAS_EXAM_BASIS: ['polarity', 'role', 'strength', 'evidence_text', 'source_name'],
+  DISEASE_HAS_DIFFERENTIAL: ['priority', 'overlap_points', 'diff_points', 'key_tests', 'evidence_text', 'source_name'],
 };
 
 /** 合并模板属性 + 依据关系内置契约属性 + 当前关系已有的扩展属性，确保编辑关系弹窗永不空壳。 */

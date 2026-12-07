@@ -263,6 +263,8 @@ class GraphQueryMixin:
 
         conflicts = self.db.json_loads(node.pop("conflicts_json", "{}"), {})
         node["conflicts"] = conflicts if isinstance(conflicts, dict) else {}
+        conflict_resolutions = self.db.json_loads(node.pop("conflict_resolutions_json", "{}"), {})
+        node["conflict_resolutions"] = conflict_resolutions if isinstance(conflict_resolutions, dict) else {}
 
         nid = str(node.get("id") or "")
         node["is_synced"] = nid in node_sync
@@ -300,7 +302,7 @@ class GraphQueryMixin:
             # ── 顶部统计：三个 COUNT，不逐行拉全表 ──────────────────────────
             counts = {
                 "all": 0, "active": 0, "pending": 0, "synced": 0, "unsynced": 0,
-                "rejected": 0, "relationships": 0, "ai_uncertain": 0,
+                "rejected": 0, "relationships": 0, "ai_uncertain": 0, "conflicts": 0,
             }
             label_counter: dict[str, int] = {}
             if include_summary:
@@ -313,7 +315,7 @@ class GraphQueryMixin:
                     conn.execute("SELECT COUNT(*) FROM kg_nodes WHERE status = 'rejected'").fetchone()[0]
                 )
                 rows = conn.execute(
-                    "SELECT status, label, ai_verdict, id FROM kg_nodes WHERE status IN ('active', 'pending')"
+                    "SELECT status, label, ai_verdict, id, conflicts_json FROM kg_nodes WHERE status IN ('active', 'pending')"
                 ).fetchall()
                 counts["all"] = len(rows)
                 for row in rows:
@@ -327,6 +329,11 @@ class GraphQueryMixin:
                         counts["synced"] += 1
                     else:
                         counts["unsynced"] += 1
+                    raw_conflicts = self.db.json_loads(row["conflicts_json"], {})
+                    if isinstance(raw_conflicts, dict) and any(
+                        isinstance(opts, list) and len(opts) >= 2 for opts in raw_conflicts.values()
+                    ):
+                        counts["conflicts"] += 1
                     stat_label = str(row["label"] or "")
                     if stat_label:
                         label_counter[stat_label] = label_counter.get(stat_label, 0) + 1

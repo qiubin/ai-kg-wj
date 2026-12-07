@@ -10,6 +10,7 @@ from app.schemas.knowledge import (
     KgReviewBatchRequest,
     KgReviewRestoreRequest,
     NodeRelationsAiReviewRequest,
+    ResolveConflictsRequest,
     ResolveExamBasisRequest,
     StandardizeNodesRequest,
 )
@@ -137,6 +138,19 @@ def standardize_kg_nodes(
 ):
     """AI 审核中一键按最新词典与同义词表归并标准词名、补码并合并同码重复节点。"""
     return service.standardize_nodes_by_dict(node_ids=payload.node_ids)
+
+
+@router.post("/kg/resolve-conflicts")
+async def resolve_kg_conflicts(
+    payload: ResolveConflictsRequest,
+    service: KnowledgeCenterService = Depends(get_knowledge_center_service),
+):
+    """AI 按内容合理性、完整性与指南时效性仲裁并自动确认多文档属性差异。"""
+    return await service.resolve_graph_conflicts(
+        node_ids=payload.node_ids,
+        force=payload.force,
+        allow_locked=True,
+    )
 
 
 @router.post("/kg/review-batch")

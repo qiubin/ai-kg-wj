@@ -196,6 +196,13 @@ class StandardizeNodesRequest(BaseModel):
     node_ids: list[str] | None = None
 
 
+class ResolveConflictsRequest(BaseModel):
+    """AI 按内容合理性、完整性与指南时效性仲裁并自动确认多文档属性差异。"""
+
+    node_ids: list[str] | None = None
+    force: bool = False
+
+
 class KgRelationshipCreate(BaseModel):
     doc_id: str | None = None
     start_node_id: str

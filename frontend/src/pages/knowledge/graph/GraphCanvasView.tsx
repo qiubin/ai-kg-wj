@@ -23,11 +23,11 @@ import {
 } from './panoramaTypes';
 
 const DEFAULT_READABLE_ZOOM = 0.94;
-const MIN_AUTO_ZOOM = 0.78;
+const MIN_AUTO_ZOOM = 0.7;
 const MAX_AUTO_ZOOM = 1.05;
 const DRAWER_WIDTH_PX = 392;
-/** 初始精选视角轻微上移，避开底部居中全局悬浮球 */
-const INITIAL_VERTICAL_OFFSET_PX = -24;
+/** 初始精选视角轻微上移，保持视觉居中 */
+const INITIAL_VERTICAL_OFFSET_PX = -10;
 
 interface GraphCanvasViewProps {
   index: SubgraphIndex;
@@ -58,11 +58,13 @@ export function GraphCanvasView({
   const containerRef = useRef<HTMLDivElement>(null);
   const cyRef = useRef<Core | null>(null);
   const pinnedPositionsRef = useRef<Map<string, Point2D>>(new Map());
-  const rootKeyRef = useRef<string>('');
+  const rootSignature = index.rootIds.join(',');
+  const rootKeyRef = useRef<string>(rootSignature);
   const inspectorOpenRef = useRef(inspectorOpen);
   inspectorOpenRef.current = inspectorOpen;
 
-  // 一次性相机聚焦指令：消费后立即置空，确保抽屉内确认/驳回刷新数据时画布纹丝不动、绝不跳镜头
+  // 一次性相机聚焦指令：仅在真正完成定位（容器尺寸就绪）后才消费置空，
+  // 既防止首屏二次渲染清掉定时器导致节点卡在左上角 (0,0)，又确保抽屉刷新时不跳镜头
   const pendingFocusAfterRenderRef = useRef<{
     type: 'root' | 'node' | 'fit_readable';
     nodeId?: string;
@@ -74,7 +76,6 @@ export function GraphCanvasView({
   const [expandedExternalNodes, setExpandedExternalNodes] = useState<Set<string>>(() => new Set());
   const [forcedVisibleNodes, setForcedVisibleNodes] = useState<Set<string>>(() => new Set());
 
-  const rootSignature = index.rootIds.join(',');
   useEffect(() => {
     if (rootKeyRef.current !== rootSignature) {
       rootKeyRef.current = rootSignature;
@@ -171,11 +172,11 @@ export function GraphCanvasView({
       targetNodeId?: string,
       animate = true,
       verticalOffset = 0,
-    ) => {
-      if (cy.nodes().length === 0) return;
+    ): boolean => {
+      if (cy.nodes().length === 0) return false;
       const w = cy.width();
       const h = cy.height();
-      if (w <= 0 || h <= 0) return;
+      if (w <= 0 || h <= 0) return false;
       const visibleW = inspectorOpenRef.current ? Math.max(360, w - DRAWER_WIDTH_PX) : w;
 
       if (mode === 'node' && targetNodeId) {
@@ -190,14 +191,14 @@ export function GraphCanvasView({
               : DEFAULT_READABLE_ZOOM;
           const nextZoom = Math.max(MIN_AUTO_ZOOM, Math.min(MAX_AUTO_ZOOM, fitZoom));
           panToModelCenter(cy, (bb.x1 + bb.x2) / 2, (bb.y1 + bb.y2) / 2, nextZoom, animate, 0);
-          return;
+          return true;
         }
       }
 
       const bb = cy.nodes().boundingBox({});
       const fitZoom =
         bb.w > 0 && bb.h > 0
-          ? Math.min((visibleW - 104) / bb.w, (h - 116) / bb.h)
+          ? Math.min((visibleW - 72) / bb.w, (h - 64) / bb.h)
           : DEFAULT_READABLE_ZOOM;
 
       if (mode !== 'root' && fitZoom >= MIN_AUTO_ZOOM) {
@@ -218,9 +219,12 @@ export function GraphCanvasView({
             : { x: (bb.x1 + bb.x2) / 2, y: (bb.y1 + bb.y2) / 2 };
         panToModelCenter(cy, anchorPos.x, anchorPos.y, DEFAULT_READABLE_ZOOM, animate, verticalOffset);
       }
+      return true;
     },
     [panToModelCenter],
   );
+  const focusCameraRef = useRef(focusCamera);
+  focusCameraRef.current = focusCamera;
 
   // 搜索自动展开对应节点路径并居中到清晰 1:1
   const lastSearchRef = useRef<string>('');
@@ -336,6 +340,8 @@ export function GraphCanvasView({
 
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
+  const hasInitialRenderRef = useRef(false);
+  const lastLayoutSigRef = useRef('');
 
   // 初始化 Cytoscape 实例 + 容器尺寸监听
   useEffect(() => {
@@ -354,7 +360,23 @@ export function GraphCanvasView({
     cyRef.current = cy;
 
     const ro = new ResizeObserver(() => {
-      if (cyRef.current) cyRef.current.resize();
+      const inst = cyRef.current;
+      if (!inst) return;
+      inst.resize();
+      const pendingReq = pendingFocusAfterRenderRef.current;
+      if (pendingReq && inst.nodes().length > 0 && inst.width() > 0 && inst.height() > 0) {
+        if (
+          focusCameraRef.current(
+            inst,
+            pendingReq.type,
+            pendingReq.nodeId,
+            false,
+            pendingReq.verticalOffset ?? 0,
+          )
+        ) {
+          pendingFocusAfterRenderRef.current = null;
+        }
+      }
     });
     ro.observe(el);
 
@@ -427,13 +449,12 @@ export function GraphCanvasView({
       ro.disconnect();
       cy.destroy();
       cyRef.current = null;
+      hasInitialRenderRef.current = false;
+      lastLayoutSigRef.current = '';
     };
   }, []);
 
   // 同步图谱元素 + 零重叠 Neo4j 布局动画（仅在存在显式聚焦指令时移动镜头，审核刷新绝不跳镜头）
-  const hasInitialRenderRef = useRef(false);
-  const lastLayoutSigRef = useRef('');
-
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy) return;
@@ -446,21 +467,28 @@ export function GraphCanvasView({
       else nextNodeIds.add(id);
     }
 
+    if (nextNodeIds.size === 0) {
+      cy.elements().remove();
+      lastLayoutSigRef.current = '';
+      return;
+    }
+
+    const prevCount = cy.nodes().length;
+    const isInitial = prevCount === 0 || !hasInitialRenderRef.current;
+
     const layoutSig = [...nextNodeIds].sort().join('|');
     const topologyChanged = layoutSig !== lastLayoutSigRef.current;
     lastLayoutSigRef.current = layoutSig;
 
-    const positions = topologyChanged
-      ? computeNeo4jLayout(built.layoutNodes, built.layoutEdges, pinnedPositionsRef.current)
-      : null;
+    const positions =
+      isInitial || topologyChanged
+        ? computeNeo4jLayout(built.layoutNodes, built.layoutEdges, pinnedPositionsRef.current)
+        : null;
 
     const parentLookup = new Map<string, string>();
     for (const ln of built.layoutNodes) {
       if (ln.parentId) parentLookup.set(ln.id, ln.parentId);
     }
-
-    const prevCount = cy.nodes().length;
-    const isInitial = prevCount === 0 || !hasInitialRenderRef.current;
 
     cy.batch(() => {
       cy.edges().forEach((e) => {
@@ -500,10 +528,8 @@ export function GraphCanvasView({
       }
     });
 
-    // 仅消费一次聚焦指令，避免后续原地审核刷新时触发镜头回跳
-    const focusReq = pendingFocusAfterRenderRef.current;
-    pendingFocusAfterRenderRef.current = null;
-
+    let focusTimer: number | null = null;
+    let rafId: number | null = null;
     if (isInitial) {
       if (positions) {
         cy.nodes().forEach((n) => {
@@ -512,13 +538,34 @@ export function GraphCanvasView({
         });
       }
       hasInitialRenderRef.current = true;
-      window.setTimeout(() => {
+      const initialReq = pendingFocusAfterRenderRef.current || {
+        type: 'fit_readable' as const,
+        verticalOffset: INITIAL_VERTICAL_OFFSET_PX,
+      };
+      pendingFocusAfterRenderRef.current = initialReq;
+
+      // 首帧同步居中，消除任何左上角 (0,0) 闪现；若此时容器尚未完成 flex 排版，
+      // 保留 pendingFocusAfterRenderRef 由下一帧 rAF 或 ResizeObserver 补齐居中。
+      cy.resize();
+      const initW = cy.width();
+      const initH = cy.height();
+      if (focusCamera(cy, initialReq.type, initialReq.nodeId, false, initialReq.verticalOffset ?? 0)) {
+        pendingFocusAfterRenderRef.current = null;
+      }
+      rafId = window.requestAnimationFrame(() => {
         const inst = cyRef.current;
         if (!inst) return;
         inst.resize();
-        const req = focusReq || { type: 'fit_readable' as const, verticalOffset: INITIAL_VERTICAL_OFFSET_PX };
-        focusCamera(inst, req.type, req.nodeId, false, req.verticalOffset ?? 0);
-      }, 30);
+        const stillPending = pendingFocusAfterRenderRef.current;
+        if (stillPending) {
+          if (focusCamera(inst, stillPending.type, stillPending.nodeId, false, stillPending.verticalOffset ?? 0)) {
+            pendingFocusAfterRenderRef.current = null;
+          }
+        } else if (inst.width() !== initW || inst.height() !== initH) {
+          // 顶部胶囊条首帧换行导致画布高度变化时，静默校正居中
+          focusCamera(inst, initialReq.type, initialReq.nodeId, false, initialReq.verticalOffset ?? 0);
+        }
+      });
     } else if (topologyChanged && positions) {
       cy.nodes().forEach((n) => {
         const p = positions.get(n.id());
@@ -527,16 +574,29 @@ export function GraphCanvasView({
           n.animate({ position: p }, { duration: 260, easing: 'ease-out-cubic' });
         }
       });
-      if (focusReq) {
-        window.setTimeout(() => {
+      if (pendingFocusAfterRenderRef.current) {
+        focusTimer = window.setTimeout(() => {
           const inst = cyRef.current;
-          if (!inst) return;
-          focusCamera(inst, focusReq.type, focusReq.nodeId, true, focusReq.verticalOffset ?? 0);
+          const req = pendingFocusAfterRenderRef.current;
+          if (!inst || !req) return;
+          inst.resize();
+          if (focusCamera(inst, req.type, req.nodeId, true, req.verticalOffset ?? 0)) {
+            pendingFocusAfterRenderRef.current = null;
+          }
         }, 280);
       }
-    } else if (focusReq) {
-      focusCamera(cy, focusReq.type, focusReq.nodeId, true, focusReq.verticalOffset ?? 0);
+    } else if (pendingFocusAfterRenderRef.current) {
+      const req = pendingFocusAfterRenderRef.current;
+      cy.resize();
+      if (focusCamera(cy, req.type, req.nodeId, true, req.verticalOffset ?? 0)) {
+        pendingFocusAfterRenderRef.current = null;
+      }
     }
+
+    return () => {
+      if (focusTimer !== null) window.clearTimeout(focusTimer);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
   }, [built, focusCamera]);
 
   // 同步外部 selection 高亮

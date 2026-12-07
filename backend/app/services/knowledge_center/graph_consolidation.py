@@ -19,6 +19,7 @@ Design:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -38,11 +39,31 @@ _NORM_SPACE_RE = re.compile(r"\s+")
 _UNION_PROP_KEYS = frozenset({
     "aliasSynonym",
     "aliases",
+    "别名/同义词",
     "commonSymptoms",
     "highRiskFactor",
     "contraindicatedPhysiology",
     "indication",
     "indication2",
+    "relatedOpDisease",
+})
+
+# 仅承载单文档/单病种原文出处的溯源字段：跨病种共享依据节点（ExamBasis/LabBasis）在
+# 不同指南里引句和章节天然不同（病种专属出处已落在依据边上），不应计入全局属性冲突。
+_PROVENANCE_NON_CONFLICT_KEYS = frozenset({
+    "evidence_text",
+    "source_name",
+})
+
+# 病种/文档专属的容器型节点（无标准字典码）：如「介入治疗」「随访推荐」「常规心电图检查方案」。
+# 不同病种的指南经常出现同名章节（例如急性心梗与肥厚型心肌病都有「介入治疗」），
+# 若按纯名称跨文档全局合并，会把心梗的 PTCA / CABG / IABP 污染到肥厚型心肌病名下。
+# 因此这类无码容器节点必须限定在同一文档（doc_id）内归并，绝不跨病种合并。
+DOC_SCOPED_CONTAINER_LABELS = frozenset({
+    "treatment_paln",
+    "treatmentplan",
+    "exam_plan",
+    "treatment_management",
 })
 
 
@@ -147,13 +168,22 @@ def find_canonical_node(
             return dict(row)
 
     if norm_name:
-        candidates = conn.execute(
-            "SELECT * FROM kg_nodes "
-            "WHERE lower(label) = ? AND status IN ('active', 'pending') "
-            "  AND COALESCE(merged_into, '') = '' "
-            "ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, source_count DESC, created_at ASC",
-            (lbl_low,),
-        ).fetchall()
+        if lbl_low in DOC_SCOPED_CONTAINER_LABELS and not code_clean and doc_id:
+            candidates = conn.execute(
+                "SELECT * FROM kg_nodes "
+                "WHERE doc_id = ? AND lower(label) = ? AND status IN ('active', 'pending') "
+                "  AND COALESCE(merged_into, '') = '' "
+                "ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, source_count DESC, created_at ASC",
+                (doc_id, lbl_low),
+            ).fetchall()
+        else:
+            candidates = conn.execute(
+                "SELECT * FROM kg_nodes "
+                "WHERE lower(label) = ? AND status IN ('active', 'pending') "
+                "  AND COALESCE(merged_into, '') = '' "
+                "ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, source_count DESC, created_at ASC",
+                (lbl_low,),
+            ).fetchall()
         for cand in candidates:
             if normalize_entity_name(cand["name"]) != norm_name:
                 continue
@@ -341,7 +371,26 @@ def _merge_union_value(values: list[Any]) -> Any:
 
 
 def _norm_compare(value: Any) -> str:
-    return re.sub(r"[\s,，;；。\.]+", "", str(value or "").strip()).casefold()
+    return re.sub(r"[\s,，;；。\.、：:（）()\[\]［］“”\"'‘’《》]+", "", str(value or "").strip()).casefold()
+
+
+def conflict_signature(entries: list[dict[str, Any]]) -> str:
+    """Deterministic fingerprint of a property's distinct multi-doc candidate set."""
+    pairs = sorted(
+        (str(e.get("doc_id") or "").strip(), _norm_compare(e.get("value")))
+        for e in (entries or [])
+        if str(e.get("value") or "").strip()
+    )
+    raw = json.dumps(pairs, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _has_conflict_resolutions_col(conn: Any) -> bool:
+    try:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(kg_nodes)").fetchall()}
+        return "conflict_resolutions_json" in cols
+    except Exception:
+        return False
 
 
 def _source_rank(src: dict[str, Any], doc_meta: dict[str, dict[str, Any]]) -> tuple:
@@ -387,9 +436,10 @@ def reduce_node(
             conn.execute("DELETE FROM kg_node_sources WHERE node_id = ?", (node_id,))
             conn.execute("DELETE FROM kg_nodes WHERE id = ?", (node_id,))
             return "deleted"
+        res_sql = ", conflict_resolutions_json = '{}'" if _has_conflict_resolutions_col(conn) else ""
         conn.execute(
-            "UPDATE kg_nodes SET status = 'rejected', source_doc_ids_json = '[]', "
-            "source_count = 0, conflicts_json = '{}', updated_at = ? WHERE id = ?",
+            f"UPDATE kg_nodes SET status = 'rejected', source_doc_ids_json = '[]', "
+            f"source_count = 0, conflicts_json = '{{}}'{res_sql}, updated_at = ? WHERE id = ?",
             (now, node_id),
         )
         return "updated"
@@ -444,17 +494,26 @@ def reduce_node(
                 if key not in merged_props:
                     merged_props[key] = text_val
                     prop_owner[key] = did
-                scalar_values[key].append({
-                    "doc_id": did,
-                    "doc_title": doc_title,
-                    "doc_year": year,
-                    "value": text_val,
-                })
+                if key not in _PROVENANCE_NON_CONFLICT_KEYS:
+                    scalar_values[key].append({
+                        "doc_id": did,
+                        "doc_title": doc_title,
+                        "doc_year": year,
+                        "value": text_val,
+                    })
 
     for key, vals in union_values.items():
         merged_props[key] = _merge_union_value(vals)
 
+    has_resolutions_col = _has_conflict_resolutions_col(conn)
+    existing_resolutions = (
+        _json_loads(node.get("conflict_resolutions_json"), {}) if has_resolutions_col else {}
+    )
+    if not isinstance(existing_resolutions, dict):
+        existing_resolutions = {}
+
     conflicts: dict[str, list[dict[str, Any]]] = {}
+    kept_resolutions: dict[str, dict[str, Any]] = {}
     for key, entries in scalar_values.items():
         distinct: dict[str, dict[str, Any]] = {}
         for entry in entries:
@@ -462,7 +521,23 @@ def reduce_node(
             if norm and norm not in distinct:
                 distinct[norm] = entry
         if len(distinct) >= 2:
-            conflicts[key] = list(distinct.values())
+            distinct_list = list(distinct.values())
+            sig = conflict_signature(distinct_list)
+            res = existing_resolutions.get(key)
+            if isinstance(res, dict) and str(res.get("signature") or "") == sig:
+                decision = str(res.get("decision") or "").strip().lower()
+                res_val = str(res.get("value") or "").strip()
+                if decision in ("select", "merge", "human") and (res_val or decision == "human"):
+                    if res_val:
+                        merged_props[key] = res_val
+                    primary_doc = str(res.get("primary_doc_id") or "").strip()
+                    if primary_doc:
+                        prop_owner[key] = primary_doc
+                    kept_resolutions[key] = res
+                    continue
+                if decision == "unresolved":
+                    kept_resolutions[key] = res
+            conflicts[key] = distinct_list
 
     # Merge evidence: primary mention + per-property best span + multi-doc summary.
     merged_ev: dict[str, Any] = {}
@@ -535,6 +610,12 @@ def reduce_node(
         quality_flags = []
     if conflicts and "multi_doc_conflict" not in quality_flags:
         quality_flags = [*quality_flags, "multi_doc_conflict"]
+    elif not conflicts and "multi_doc_conflict" in quality_flags:
+        quality_flags = [f for f in quality_flags if f != "multi_doc_conflict"]
+    resolved_section = next(
+        (str(s.get("source_section") or "").strip() for s in sources if str(s.get("source_section") or "").strip()),
+        "",
+    )
     confidence = max(float(s.get("confidence") or 0.0) for s in sources)
     new_status = "active" if any(s.get("status") == "active" for s in sources) else "pending"
 
@@ -552,21 +633,39 @@ def reduce_node(
                 if str(v or "").strip() and not str(existing_props.get(k) or "").strip():
                     existing_props[k] = v
             merged_props = existing_props
-        conn.execute(
-            "UPDATE kg_nodes SET doc_id = ?, source_doc_ids_json = ?, source_count = ?, "
-            "conflicts_json = ?, properties_json = ?, evidence_json = ?, updated_at = ? "
-            "WHERE id = ?",
-            (
-                primary["doc_id"],
-                _json_dumps(source_doc_ids),
-                source_count,
-                _json_dumps(conflicts),
-                _json_dumps(merged_props),
-                _json_dumps(merged_ev) if merged_ev else "",
-                now,
-                node_id,
-            ),
-        )
+        if has_resolutions_col:
+            conn.execute(
+                "UPDATE kg_nodes SET doc_id = ?, source_doc_ids_json = ?, source_count = ?, "
+                "conflicts_json = ?, conflict_resolutions_json = ?, properties_json = ?, "
+                "evidence_json = ?, updated_at = ? WHERE id = ?",
+                (
+                    primary["doc_id"],
+                    _json_dumps(source_doc_ids),
+                    source_count,
+                    _json_dumps(conflicts),
+                    _json_dumps(kept_resolutions),
+                    _json_dumps(merged_props),
+                    _json_dumps(merged_ev) if merged_ev else "",
+                    now,
+                    node_id,
+                ),
+            )
+        else:
+            conn.execute(
+                "UPDATE kg_nodes SET doc_id = ?, source_doc_ids_json = ?, source_count = ?, "
+                "conflicts_json = ?, properties_json = ?, evidence_json = ?, updated_at = ? "
+                "WHERE id = ?",
+                (
+                    primary["doc_id"],
+                    _json_dumps(source_doc_ids),
+                    source_count,
+                    _json_dumps(conflicts),
+                    _json_dumps(merged_props),
+                    _json_dumps(merged_ev) if merged_ev else "",
+                    now,
+                    node_id,
+                ),
+            )
         return "updated"
 
     ai_reset = (
@@ -575,34 +674,65 @@ def reduce_node(
         if clear_ai_review
         else ""
     )
-    conn.execute(
-        f"UPDATE kg_nodes SET doc_id = ?, name = ?, code = ?, dict_code = ?, dict_name = ?, "
-        f"dict_term_code = ?, properties_json = ?, evidence_json = ?, status = ?, "
-        f"quality_score = ?, quality_flags = ?, score_detail_json = ?, confidence = ?, "
-        f"source_section = ?, source_doc_ids_json = ?, source_count = ?, conflicts_json = ?, "
-        f"updated_at = ?{ai_reset} WHERE id = ?",
-        (
-            primary["doc_id"],
-            str(primary.get("name") or node.get("name") or ""),
-            code or str(node.get("code") or ""),
-            dict_code or str(node.get("dict_code") or ""),
-            dict_name or str(node.get("dict_name") or ""),
-            dict_term_code or str(node.get("dict_term_code") or ""),
-            _json_dumps(merged_props),
-            _json_dumps(merged_ev) if merged_ev else "",
-            new_status,
-            quality_score,
-            _json_dumps(quality_flags),
-            _json_dumps(score_detail if isinstance(score_detail, dict) else {}),
-            confidence,
-            str(primary.get("source_section") or ""),
-            _json_dumps(source_doc_ids),
-            source_count,
-            _json_dumps(conflicts),
-            now,
-            node_id,
-        ),
-    )
+    if has_resolutions_col:
+        conn.execute(
+            f"UPDATE kg_nodes SET doc_id = ?, name = ?, code = ?, dict_code = ?, dict_name = ?, "
+            f"dict_term_code = ?, properties_json = ?, evidence_json = ?, status = ?, "
+            f"quality_score = ?, quality_flags = ?, score_detail_json = ?, confidence = ?, "
+            f"source_section = ?, source_doc_ids_json = ?, source_count = ?, conflicts_json = ?, "
+            f"conflict_resolutions_json = ?, updated_at = ?{ai_reset} WHERE id = ?",
+            (
+                primary["doc_id"],
+                str(primary.get("name") or node.get("name") or ""),
+                code or str(node.get("code") or ""),
+                dict_code or str(node.get("dict_code") or ""),
+                dict_name or str(node.get("dict_name") or ""),
+                dict_term_code or str(node.get("dict_term_code") or ""),
+                _json_dumps(merged_props),
+                _json_dumps(merged_ev) if merged_ev else "",
+                new_status,
+                quality_score,
+                _json_dumps(quality_flags),
+                _json_dumps(score_detail if isinstance(score_detail, dict) else {}),
+                confidence,
+                resolved_section,
+                _json_dumps(source_doc_ids),
+                source_count,
+                _json_dumps(conflicts),
+                _json_dumps(kept_resolutions),
+                now,
+                node_id,
+            ),
+        )
+    else:
+        conn.execute(
+            f"UPDATE kg_nodes SET doc_id = ?, name = ?, code = ?, dict_code = ?, dict_name = ?, "
+            f"dict_term_code = ?, properties_json = ?, evidence_json = ?, status = ?, "
+            f"quality_score = ?, quality_flags = ?, score_detail_json = ?, confidence = ?, "
+            f"source_section = ?, source_doc_ids_json = ?, source_count = ?, conflicts_json = ?, "
+            f"updated_at = ?{ai_reset} WHERE id = ?",
+            (
+                primary["doc_id"],
+                str(primary.get("name") or node.get("name") or ""),
+                code or str(node.get("code") or ""),
+                dict_code or str(node.get("dict_code") or ""),
+                dict_name or str(node.get("dict_name") or ""),
+                dict_term_code or str(node.get("dict_term_code") or ""),
+                _json_dumps(merged_props),
+                _json_dumps(merged_ev) if merged_ev else "",
+                new_status,
+                quality_score,
+                _json_dumps(quality_flags),
+                _json_dumps(score_detail if isinstance(score_detail, dict) else {}),
+                confidence,
+                resolved_section,
+                _json_dumps(source_doc_ids),
+                source_count,
+                _json_dumps(conflicts),
+                now,
+                node_id,
+            ),
+        )
     return "updated"
 
 
@@ -715,6 +845,10 @@ def reduce_rel(
         if clear_ai_review
         else ""
     )
+    resolved_section = next(
+        (str(s.get("source_section") or "").strip() for s in sources if str(s.get("source_section") or "").strip()),
+        str(primary_ev.get("section_title") or "").strip(),
+    )
     conn.execute(
         f"UPDATE kg_relationships SET doc_id = ?, relation_name = ?, properties_json = ?, "
         f"evidence_json = ?, status = ?, quality_score = ?, quality_flags = ?, confidence = ?, "
@@ -729,7 +863,7 @@ def reduce_rel(
             best_score,
             _json_dumps(flags),
             confidence,
-            str(primary.get("source_section") or ""),
+            resolved_section,
             _json_dumps(source_doc_ids),
             source_count,
             now,
@@ -956,10 +1090,16 @@ def consolidate_existing_graph(db: Database) -> dict[str, int]:
                 if nm and key not in coded_name_to_key[(key[0], nm)]:
                     coded_name_to_key[(key[0], nm)].append(key)
 
-        by_name: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        by_name: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
         for n in uncoded:
             lbl = str(n["label"] or "").strip().lower()
             nm = normalize_entity_name(n["name"])
+            if lbl in DOC_SCOPED_CONTAINER_LABELS:
+                # 病种容器类节点绝不跨文档合并，仅允许同文档内去重
+                did = str(n.get("doc_id") or "")
+                if nm:
+                    by_name[(lbl, did, nm)].append(n)
+                continue
             matched_keys = coded_name_to_key.get((lbl, nm), [])
             if len(matched_keys) == 1:
                 by_code[matched_keys[0]].append(n)

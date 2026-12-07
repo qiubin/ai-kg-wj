@@ -92,6 +92,7 @@ class GraphPersistMixin:
         # 直接消费标准编码，不再回查业务库。
         dict_matches: dict[str, Any] = {}
         dict_text = ""
+        matcher: Any = None
         try:
             from app.services.dict_matcher import get_dict_matcher
 
@@ -147,6 +148,10 @@ class GraphPersistMixin:
         declared_edge_keys = {code for fields in property_schemas.values() for code in fields}
 
         parsed_nodes = parsed.get("nodes") or []
+        # 影像所见名称轻度空白归一化（如 "左室壁厚度 ≥ 15 mm" → "左室壁厚度≥15mm"），
+        # 在跨类同名折叠之前跑，避免同阈值因空格差异拆成重复节点。
+        self._normalize_imageology_names(parsed_nodes, parsed.get("relationships") or [])
+
         # 跨类同名归一：同一实体被分片判成多类别（"蛋白尿"=Disease+Symptom+
         # Complication 三节点）时按类别优先级折叠为一个——医学本体强的类别
         # 优先，其余节点的非空属性并入幸存者，关系端点名不变自然指向它。
@@ -357,6 +362,69 @@ class GraphPersistMixin:
                 return entry
             return {**entry, "start": s, "end": e, "quote": expanded[:200]}
 
+        # 关系级证据反哺索引：许多节点在关系抽取阶段才出现（或归名后 entity_info 未带原文），
+        # 导致有效节点被误标 no_evidence/source_section=''。提前收集结构合法关系的原文引句，
+        # 当节点自身缺 mention 时，按「原文可对齐 > 命中节点名/别名 > 节点作为客体」优先回填。
+        rel_quotes_by_node: dict[str, list[tuple[int, str]]] = {}
+        for item in rel_evaluated:
+            if not item.get("provisional_active"):
+                continue
+            rel_obj = item["rel"]
+            rel_props_raw = rel_obj.get("properties") if isinstance(rel_obj.get("properties"), dict) else {}
+            quote = str(rel_obj.get("evidence") or rel_props_raw.get("evidence_text") or "").strip()
+            if not quote:
+                continue
+            s_name = item["start_name"]
+            e_name = item["end_name"]
+            if e_name:
+                rel_quotes_by_node.setdefault(e_name, []).append((0, quote))
+            if s_name and s_name != e_name:
+                rel_quotes_by_node.setdefault(s_name, []).append((1, quote))
+
+        _rel_span_cache: dict[str, dict[str, Any] | None] = {}
+
+        def _cached_evidence_entry(text: str) -> dict[str, Any] | None:
+            if text not in _rel_span_cache:
+                _rel_span_cache[text] = _evidence_entry(text)
+            return _rel_span_cache[text]
+
+        def _backfill_mention_from_rels(
+            node_name: str,
+            node_props: dict[str, Any],
+            aliases: list[str],
+        ) -> tuple[str, str]:
+            prop_ev = str((node_props or {}).get("evidence_text") or "").strip()
+            prop_sec = str((node_props or {}).get("source_name") or "").strip()
+            candidates: list[tuple[int, str, str]] = []
+            seen_q: set[str] = set()
+            if prop_ev:
+                candidates.append((-1, prop_ev, prop_sec))
+                seen_q.add(prop_ev)
+            for role_prio, q in rel_quotes_by_node.get(node_name, ()):
+                if q not in seen_q:
+                    seen_q.add(q)
+                    candidates.append((role_prio, q, ""))
+            if not candidates:
+                return "", ""
+            terms = [
+                re.sub(r"\s+", "", str(t)).lower()
+                for t in [node_name, *aliases]
+                if str(t or "").strip()
+            ]
+            best_key: tuple[int, int, int, int] | None = None
+            best_res: tuple[str, str] = ("", "")
+            for role_prio, q, fallback_sec in candidates:
+                span = _cached_evidence_entry(q) if span_aligner is not None else None
+                aligned_rank = 0 if (span_aligner is None or span is not None) else 1
+                q_compact = re.sub(r"\s+", "", q).lower()
+                mentions_self = 0 if any(t and t in q_compact for t in terms) else 1
+                rank = (aligned_rank, mentions_self, role_prio, -len(q))
+                if best_key is None or rank < best_key:
+                    best_key = rank
+                    sec = str((span or {}).get("section_title") or fallback_sec or "").strip()[:100]
+                    best_res = (q[:200], sec)
+            return best_res
+
         # 改名/归并先同步到已落库的行，避免重抽时"新名字插一行、旧名字留一行"
         try:
             moved, dropped = self._reconcile_renamed_graph(doc_id, name_redirect)
@@ -385,7 +453,13 @@ class GraphPersistMixin:
                 if name in name_redirect:
                     # 已被同码归并到另一个节点：不建行，关系端点已重定向
                     continue
-                props = n.get("properties", {}) or {}
+                raw_props = n.get("properties", {}) or {}
+                if not isinstance(raw_props, dict):
+                    raw_props = {}
+                is_diff_ref = bool(n.get("_differential_ref")) and not any(
+                    str(v or "").strip() for v in raw_props.values()
+                )
+                props = {} if is_diff_ref else raw_props
                 info = entity_info.get((label, name)) or entity_info.get(
                     (label, re.sub(r"\s+", "", name)) or {}
                 ) or {}
@@ -399,17 +473,18 @@ class GraphPersistMixin:
                 if dm is not None and getattr(dm, "matched", False):
                     dict_code = dm.dict_code
                     dict_term_code = dm.term_code
-                    props = dict(props)
-                    # ICD10 命中回填模板的 icd10 属性（为空时）：标准编码
-                    # 归位到模板属性，不再让 icd10 空置。
-                    if (
-                        dm.dict_code == "ICD10_DICT"
-                        and "icd10" in (expected_map.get(label) or [])
-                        and not str(props.get("icd10") or "").strip()
-                        and dm.term_code
-                    ):
-                        props["icd10"] = dm.term_code
-                        dict_filled_props.add("icd10")
+                    if not is_diff_ref:
+                        props = dict(props)
+                        # ICD10 命中回填模板的 icd10 属性（为空时）：标准编码
+                        # 归位到模板属性，不再让 icd10 空置。
+                        if (
+                            dm.dict_code == "ICD10_DICT"
+                            and "icd10" in (expected_map.get(label) or [])
+                            and not str(props.get("icd10") or "").strip()
+                            and dm.term_code
+                        ):
+                            props["icd10"] = dm.term_code
+                            dict_filled_props.add("icd10")
                 else:
                     dict_code = ""
                     dict_term_code = ""
@@ -436,19 +511,38 @@ class GraphPersistMixin:
                     except Exception as exc:
                         logger.warning("exam basis dict lookup failed (pass-through): %s", exc)
 
+                merged_aliases = [str(a) for a in (info.get("merged_aliases") or []) if str(a).strip()]
+                prop_aliases = props.get("aliases") if isinstance(props.get("aliases"), list) else []
                 mention_quote = str(info.get("evidence") or "").strip()[:200]
+                mention_derived_from = ""
+                backfilled_section = ""
+                if not mention_quote:
+                    mention_quote, backfilled_section = _backfill_mention_from_rels(
+                        name, props, [*merged_aliases, *(str(a) for a in prop_aliases if str(a).strip())],
+                    )
+                    if mention_quote:
+                        mention_derived_from = "relationship"
 
                 # 质量分只回答“抽得可不可信”：身份/内容/证据。边数不参与
                 # 打分——它是入库后、过完关系门槛才产生的结果，用它倒推
                 # 节点分会让“有没有挂上”污染“抽得准不准”。
                 quality_score, quality_flags, score_detail = self._graph_node_quality(
-                    label, props, expected_map,
+                    label, props,
+                    {k: ([] if (is_diff_ref and k == label) else v) for k, v in expected_map.items()}
+                    if is_diff_ref else expected_map,
                     has_code=bool(dict_term_code or str(props.get("code") or "").strip()),
                     has_evidence=bool(mention_quote),
                     codable=self._dict_codable_label(label),
                     min_score=min_node_q,
                     reject_score=reject_node_q,
                 )
+                if is_diff_ref:
+                    quality_flags = [
+                        f for f in quality_flags
+                        if f not in {"name_only_class", "props_empty", "low_fill"}
+                    ]
+                    if "differential_ref_node" not in quality_flags:
+                        quality_flags.append("differential_ref_node")
                 if dm is not None and getattr(dm, "conflict", False):
                     # 同一写法命中多个标准码：没有自动挂码，显式标记待人工确认
                     quality_flags.append("dict_conflict")
@@ -466,9 +560,11 @@ class GraphPersistMixin:
                     and not props_filled
                     and node_rel_count == 0
                 )
-                if self._looks_like_measurement(name):
-                    # 名字里带阈值+单位（"血肌酐水平>265 μmol/L"）不是实体，是一条判断条件。
-                    # 这类节点进图谱只会变成谁也查不到的怪节点。
+                if self._looks_like_measurement(name) or self._looks_like_invalid_label_entity(
+                    label, name, dict_term_code=dict_term_code, dict_matcher=matcher, props=props,
+                ):
+                    # 名字里带阈值+单位（"血肌酐水平>265 μmol/L"）或形态与类别冲突
+                    # （如 DosageRegimen/EXAM_PLAN 抽进手术、Imageology 抽进纯症状/疾病、多词英文孤点），直接拒掉。
                     status = "rejected"
                     if "invalid_entity_name" not in quality_flags:
                         quality_flags.append("invalid_entity_name")
@@ -520,18 +616,20 @@ class GraphPersistMixin:
                 if dm is not None and getattr(dm, "business_id", "") and dict_term_code:
                     evidence_payload["dictionary"] = {"business_id": dm.business_id, "code": dict_term_code,
                                                       "dict_code": dict_code}
-                merged_aliases = [str(a) for a in (info.get("merged_aliases") or []) if str(a).strip()]
                 if merged_aliases:
                     # 同义归并的别名记录（抽取期自动归并 / 人工合并都会写这里），
                     # 审核页展示"已合并：xxx"用，同步侧不消费。
                     evidence_payload["aliases"] = merged_aliases
                 if dm is not None and getattr(dm, "suggestions", None):
                     evidence_payload["dictionary_suggestions"] = dm.suggestions
+                mention_section = str(info.get("section") or backfilled_section or "").strip()[:100]
                 if mention_quote:
                     evidence_payload["mention"] = {
                         "quote": mention_quote,
-                        "section": str(info.get("section") or "").strip()[:100],
+                        "section": mention_section,
                     }
+                    if mention_derived_from:
+                        evidence_payload["mention"]["derived_from"] = mention_derived_from
                     mention_span = _expand_to_sentence(_evidence_entry(mention_quote))
                     if mention_span is not None:
                         evidence_payload["mention"]["page_no"] = mention_span["page_no"]
@@ -540,6 +638,9 @@ class GraphPersistMixin:
                         evidence_payload["mention"]["quote"] = mention_span["quote"]
                         if mention_span["section_title"]:
                             evidence_payload["mention"]["section_title"] = mention_span["section_title"]
+                            if not mention_section:
+                                mention_section = str(mention_span["section_title"]).strip()[:100]
+                                evidence_payload["mention"]["section"] = mention_section
                 if lab_samples and label in {"LabBasis", "LabCheck"} and mention_quote:
                     aligned = _evidence_entry(mention_quote)
                     if aligned and aligned.get("status") in {"exact", "exact_ws"}:
@@ -566,7 +667,7 @@ class GraphPersistMixin:
                     evidence_payload["properties"] = prop_spans
                 evidence_json = self.db.json_dumps(evidence_payload) if evidence_payload else ""
                 confidence = float(info.get("candidate_score") or 0)
-                source_section = str(info.get("section") or "")
+                source_section = mention_section
 
                 if has_source_tables:
                     existing = find_canonical_node(
@@ -604,6 +705,32 @@ class GraphPersistMixin:
                         dict_term_code = str(existing["dict_term_code"] or dict_term_code)
                         props = self.db.json_loads(existing["properties_json"], props) or props
                         logger.info("graph persist skipped overwrite for published node %s (%s)", nid, name)
+                    elif is_diff_ref:
+                        # 鉴别诊断目标疾病仅作为轻量引用端点：若规范库中已存在主病节点，
+                        # 保留其已有属性、冲突状态与 AI 审核记录，不被鉴别引用的空属性冲刷。
+                        existing_status = str(existing.get("status") or "pending")
+                        dict_code = str(existing.get("dict_code") or dict_code)
+                        dict_term_code = str(existing.get("dict_term_code") or dict_term_code)
+                        props = self.db.json_loads(existing.get("properties_json"), {}) or {}
+                        existing_q = float(existing.get("quality_score") or quality_score or 0.0)
+                        existing_flags = self.db.json_loads(existing.get("quality_flags"), quality_flags)
+                        if not isinstance(existing_flags, list):
+                            existing_flags = list(quality_flags)
+                        if has_source_tables and status != "rejected":
+                            upsert_node_source(
+                                conn,
+                                node_id=nid, doc_id=doc_id, name=name, label=label,
+                                code="", dict_code=dict_code, dict_name="",
+                                dict_term_code=dict_term_code, properties={},
+                                evidence=evidence_json,
+                                status=(existing_status if existing_status in ("active", "pending") else status),
+                                quality_score=existing_q,
+                                quality_flags=existing_flags,
+                                score_detail=score_detail, confidence=confidence,
+                                source_section=source_section, doc_year=doc_year, now=now,
+                            )
+                            reduce_node(conn, nid, doc_meta=doc_meta, now=now, clear_ai_review=False)
+                        status = existing_status
                     elif has_source_tables:
                         if status == "rejected":
                             # 若有其它文档仍支撑该全局节点，仅移除本篇文档的快照并重算，绝不破坏其它文档。
@@ -709,12 +836,17 @@ class GraphPersistMixin:
                     property_schemas, str(rel_type), name_label.get(start_name, ""), name_label.get(end_name, ""),
                 ) or {}
                 basis_key = basis_edge_prop.get(rel_type)
+                diff_fields = {
+                    "priority", "overlap_points", "diff_points", "key_tests",
+                    "evidence_text", "source_name",
+                }
                 if declared_edge_keys:
                     basis_fields = {basis_key, "evidence_text", "source_name", "reference_range", "role", "strength"}
                     rel_props = {
                         code: value for code, value in rel_props.items()
                         if (code in fields and valid_relation_property(value, fields[code]))
                         or (basis_key and code in basis_fields and code not in fields)
+                        or (str(rel_type) == "DISEASE_HAS_DIFFERENTIAL" and code in diff_fields and code not in fields)
                         or (not fields and code not in declared_edge_keys)
                     }
                 if basis_key:
@@ -731,6 +863,9 @@ class GraphPersistMixin:
                     # 已有 DIAGNOSTIC/SUPPORT 两档、strength 0.75~0.95）。重定向
                     # 产生的 MONITOR 已在 _repoint_basis_start 里写好，不覆盖。
                     role = str(rel_props.get("role") or "").strip().upper() or self._classify_basis_role(end_name)
+                    section_for_role = str(rel_props.get("source_name") or node_section_by_name.get(end_name) or "")
+                    if section_for_role and self._SURGICAL_OR_ENDSTAGE_SECTION_RE.search(section_for_role):
+                        role = "MONITOR"
                     rel_props["role"] = role
                     if not str(rel_props.get("strength") or "").strip():
                         rel_props["strength"] = {"DIAGNOSTIC": 0.9, "MONITOR": 0.75}.get(role, 0.8)
@@ -809,6 +944,21 @@ class GraphPersistMixin:
                             # 临床指南每段都有"排除/鉴别/禁忌"，按段判定会全灭（实测 22/26 被拦）。
                             if self._BASIS_NEGATION_RE.search(quote_for_check):
                                 gate_flags.append("basis_negation_context")
+                            # 手术/消融/终末期章节里引出的禁忌或病情评估语句（如"已经存在左束支传导阻滞"、
+                            # "总胆红素升高等"）不是首诊依据，落 pending 待人工确认。
+                            aligned_section = str(
+                                (span.get("section_title") if span is not None else "")
+                                or rel_props.get("source_name")
+                                or node_section_by_name.get(end_name)
+                                or ""
+                            )
+                            if (
+                                aligned_section
+                                and self._SURGICAL_OR_ENDSTAGE_SECTION_RE.search(aligned_section)
+                            ):
+                                rel_props["role"] = "MONITOR"
+                                if self._BASIS_TREATMENT_CONTEXT_RE.search(quote_for_check):
+                                    gate_flags.append("basis_treatment_context")
                             # 方向与原文符号矛盾：原文是上限条件（≤/<）却说"升高"，
                             # 或原文是下限（≥/>）却说"降低"。实测 `肾功能不全→血钾`
                             # 引的是"血钾≤5.0 mmol/L"（用药条件），方向被抽成 HIGH。
@@ -824,6 +974,45 @@ class GraphPersistMixin:
                             for flag in gate_flags:
                                 if flag not in rel_flags:
                                     rel_flags.append(flag)
+                    elif str(rel_type) == "DISEASE_HAS_DIFFERENTIAL":
+                        # 鉴别诊断关系准确性硬闸：
+                        # - 禁止自环（含同 ICD10 标准码指向自身）-> rejected；
+                        # - 终点缺标准码 / 缺原文依据 / 原文未对齐 / 缺鉴别要点与检查 -> pending 待审。
+                        prio = str(rel_props.get("priority") or "").strip().upper()
+                        rel_props["priority"] = prio if prio in {"MUST_RULE_OUT", "COMMON"} else "COMMON"
+                        if rel_evidence and not str(rel_props.get("evidence_text") or "").strip():
+                            rel_props["evidence_text"] = rel_evidence
+                        if not str(rel_props.get("source_name") or "").strip():
+                            rel_props["source_name"] = node_section_by_name.get(start_name) or "鉴别诊断"
+                        start_code = node_code_map.get(start_name)
+                        end_code = node_code_map.get(end_name)
+                        is_self_loop = (
+                            start_id == end_id
+                            or (start_code and end_code and start_code == end_code)
+                        )
+                        if is_self_loop:
+                            rel_status = "rejected"
+                            if "diff_self_loop" not in rel_flags:
+                                rel_flags.append("diff_self_loop")
+                        elif rel_status == "active":
+                            diff_gate_flags: list[str] = []
+                            if not end_code:
+                                diff_gate_flags.append("diff_endpoint_no_code")
+                            quote_for_check = str(rel_props.get("evidence_text") or rel_evidence or "").strip()
+                            if not quote_for_check:
+                                diff_gate_flags.append("diff_no_evidence")
+                            elif span_aligner is not None and _evidence_entry(quote_for_check) is None:
+                                diff_gate_flags.append("diff_evidence_unaligned")
+                            if (
+                                not str(rel_props.get("diff_points") or "").strip()
+                                and not str(rel_props.get("key_tests") or "").strip()
+                            ):
+                                diff_gate_flags.append("diff_no_key_points")
+                            if diff_gate_flags:
+                                rel_status = "pending"
+                                for flag in diff_gate_flags:
+                                    if flag not in rel_flags:
+                                        rel_flags.append(flag)
 
                 else:
                     # 端点缺失或已被拒：关系拒绝，重抽时重新生成评估
@@ -973,10 +1162,22 @@ class GraphPersistMixin:
                 if n["status"] != "rejected":
                     n["status"] = "active" if n["id"] in attached else "pending"
 
+            pending_diff_node_ids = {
+                str(nid)
+                for r in relationships
+                if r.get("relation_type") == "DISEASE_HAS_DIFFERENTIAL"
+                and r.get("status") == "pending"
+                for nid in (r.get("start_node_id"), r.get("end_node_id"))
+                if nid
+            }
             detached_nodes = [
                 n for n in nodes
                 if n["status"] == "pending"
                 and "basis_no_dict_code" not in (n.get("quality_flags") or [])
+                and not (
+                    "differential_ref_node" in (n.get("quality_flags") or [])
+                    and str(n["id"]) in pending_diff_node_ids
+                )
             ]
             if detached_nodes:
                 # 未入图的节点不进实例列表，但名称要留给字典补充：

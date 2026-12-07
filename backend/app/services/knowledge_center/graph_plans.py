@@ -47,6 +47,11 @@ _PLAN_EXCLUDES = re.compile(
     r"|文件|体系|建设|技术要点|识别|影响|意义|概况|现状|背景|机制|病因|病理"
 )
 _PLAN_NAME_MAX_LEN = 16
+# 过于笼统的 2 字总章标题（例如「6 治疗」）只是大章节容器，本身不代表具体方案，避免建出空壳节点
+_GENERIC_PLAN_EXACT = frozenset({"治疗", "方案", "管理", "策略", "随访", "康复", "预防", "护理"})
+# 随访/复查类章节只关联检查、检验与维持用药，不把文中顺带提到的既往手术/有创治疗误挂为随访成员
+_FOLLOWUP_PLAN_RE = re.compile(r"随访|复查|监测")
+_FOLLOWUP_DISALLOWED_CATEGORIES = frozenset({"procedure", "treatment"})
 _TITLE_RE = re.compile(r"指南|共识|解读|规范|标准")
 # 以这些词结尾的标题说的是人群或时机，不是方案。
 _PLAN_TAIL_EXCLUDES = re.compile(r"(患者|人群|时机)$")
@@ -56,6 +61,16 @@ _SKIP_SECTION_RE = re.compile(r"禁忌|慎用|排除|不推荐|不宜|注意|副
 _INDICATION_RE = re.compile(r"适应证|指征")
 # 成员第一次出现所在分句里有这些词，是否定 / 禁忌语气，不算"方案包含这个成员"。
 _NEGATION_RE = re.compile(r"禁用|禁忌|不推荐|不宜|避免|慎用|不应|不主张|反对|禁止|忌用|不能|不可|无效")
+# 整句级强烈有害 / 国际临床指南 Ⅲ 类推荐（Class III = 有害或无益、禁止推荐）：
+# 跨逗号分句生效（如"采用硝苯地平……治疗有潜在的危险（Ⅲ，C）"、"4.Ⅲ类推荐：……可能有害（Ⅲ，B）"）。
+_SENTENCE_HARM_RE = re.compile(
+    r"(?:Ⅲ\s*类推荐|III\s*类推荐|Class\s*III|[（(]\s*(?:Ⅲ|III)\s*[,，、]\s*[A-C]\s*[）)]"
+    r"|可能有害|是有害的|有害|有潜在的?危险|潜在危害|增加死亡风险|加重梗阻)",
+    re.IGNORECASE,
+)
+# 当分句以"包括/如/例如/以及/及/和"承接上一分句列举时，向上回看前一分句的否定/避免语气。
+_CONTINUATION_CLAUSE_RE = re.compile(r"^\s*(?:包括|如|例如|以及|及|和|或|[（(]\s*如)")
+_SENTENCE_BREAKS = "。；;！!？?\n"
 _CLAUSE_BREAKS = "，,；;。：:！!？?\n"
 
 _CN = "一二三四五六七八九十"
@@ -192,6 +207,7 @@ def _is_plan_name(name: str, rank: float | None) -> bool:
     return (
         rank is not None and rank > 0
         and 2 <= len(compact) <= _PLAN_NAME_MAX_LEN
+        and compact not in _GENERIC_PLAN_EXACT
         and bool(_PLAN_KEYWORDS.search(compact))
         and not _PLAN_EXCLUDES.search(compact) and not _PLAN_TAIL_EXCLUDES.search(compact)
     )
@@ -334,16 +350,34 @@ def extract_plan_sections(
 
 
 def _negated_clause(content: str, key: str) -> bool:
-    """词条第一次出现所在分句是否定 / 禁忌语气。
+    """词条第一次出现所在分句/整句是否属于否定、禁忌或指南 Ⅲ 类有害推荐。
 
-    只看这一个分句："对阿司匹林不能耐受者，可改用氯吡格雷"里，氯吡格雷不受影响，阿司匹林被排除。
+    - 分句级：只看当前分句（"对阿司匹林不能耐受者，可改用氯吡格雷"里氯吡格雷不受影响）；
+    - 承接列举：若当前分句以"包括/如/例如/以及"承接前文，回看前一分句的否定词；
+    - 整句级：含指南 Ⅲ 类推荐（Class III /（Ⅲ，A/B/C））或"可能有害/有潜在危险"时整句判为禁忌。
     """
     matched = re.search(_surface_pattern(key), content, flags=re.IGNORECASE) if key else None
     if not matched:
         return False
+    # 1) 整句级强烈有害 / Ⅲ类推荐检查
+    sent_start = max((content.rfind(mark, 0, matched.start()) for mark in _SENTENCE_BREAKS), default=-1) + 1
+    sent_ends = [found for mark in _SENTENCE_BREAKS if (found := content.find(mark, matched.end())) >= 0]
+    sentence = content[sent_start : min(sent_ends) if sent_ends else len(content)]
+    if _SENTENCE_HARM_RE.search(sentence):
+        return True
+    # 2) 当前分句否定检查
     start = max(content.rfind(mark, 0, matched.start()) for mark in _CLAUSE_BREAKS) + 1
     ends = [found for mark in _CLAUSE_BREAKS if (found := content.find(mark, matched.end())) >= 0]
-    return bool(_NEGATION_RE.search(content[start:min(ends) if ends else len(content)]))
+    clause = content[start : min(ends) if ends else len(content)]
+    if _NEGATION_RE.search(clause):
+        return True
+    # 3) 列举承接分句（如"应避免使用扩张剂，包括硝酸盐类药物"）回看同一句内的前一分句
+    if start > sent_start and _CONTINUATION_CLAUSE_RE.match(clause):
+        prev_slice = content[sent_start:start]
+        prev_start = max((prev_slice.rfind(mark, 0, max(0, len(prev_slice) - 1)) for mark in _CLAUSE_BREAKS), default=-1) + 1
+        if _NEGATION_RE.search(prev_slice[prev_start:]):
+            return True
+    return False
 
 
 def _first_mention(
@@ -394,6 +428,7 @@ def build_plan_relations(
         if not plan_name:                                 # 方案节点没进图（被质量门 / 合并去掉）
             continue
         scope = set(plan.chunks)
+        is_followup_plan = bool(_FOLLOWUP_PLAN_RE.search(plan.name))
         diseases: list[tuple[int, int, DictHit]] = []     # (方案内切片数, 全文切片数, 词条)
         for term in hits or ():
             inside = [index for index in term.chunk_indexes if index in scope]
@@ -402,6 +437,8 @@ def build_plan_relations(
             if term.category == "disease":
                 if term.key in node_names:
                     diseases.append((len(inside), term.mentions, term))
+                continue
+            if is_followup_plan and term.category in _FOLLOWUP_DISALLOWED_CATEGORIES:
                 continue
             code = MEMBER_RELATIONS.get(term.category)
             target = node_names.get(term.key)

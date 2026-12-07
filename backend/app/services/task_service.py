@@ -361,6 +361,8 @@ class TaskService:
                     }
                     if focus_diseases:
                         extract_kwargs["focus_diseases"] = focus_diseases
+                    if len(doc_ids) > 1 and job["graph_template_id"]:
+                        extract_kwargs["defer_conflict_resolve"] = True
                     return await self.knowledge_center.extract_document(**extract_kwargs)
 
             failures: list[str] = []
@@ -395,6 +397,22 @@ class TaskService:
 
             if failures and len(failures) == len(doc_ids):
                 raise RuntimeError("; ".join(str(item) for item in failures))
+            if (
+                len(doc_ids) > 1
+                and job["graph_template_id"]
+                and graph_ids
+                and hasattr(self.knowledge_center, "resolve_graph_conflicts")
+                and bool(self.knowledge_center._get_config("graph_auto_resolve_conflicts", True))
+            ):
+                touched_node_ids = sorted({
+                    nid for nids, _rids in graph_ids.values() for nid in nids if nid
+                })
+                if touched_node_ids:
+                    try:
+                        self._set_status(job_id, JOB_EXTRACTING, "AI 仲裁多文档属性差异", 92)
+                        await self.knowledge_center.resolve_graph_conflicts(node_ids=touched_node_ids)
+                    except Exception as exc:
+                        logger.warning("batch graph conflict auto-resolve skipped: %s", exc)
             if (
                 len(doc_ids) > 1
                 and job["knowledge_template_id"]

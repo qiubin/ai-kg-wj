@@ -54,11 +54,18 @@ _ULN_PATTERNS = (
     # 「诊断标准值至少应是正常上限值的 2 倍」
     re.compile(r"上限(?:值)?[的之]?\s*([2-9]|10)\s*倍"),
 )
-# 绝对值：排除统计显著性（P<0.05）和年龄等纳入条件（≥18岁）
+# 绝对值：排除统计显著性（P<0.05）和年龄等纳入条件（≥18岁），并支持复合分母单位如 ml/(min·1.73m²)
 _ABSOLUTE_PATTERN = re.compile(
     r"(?<![PpＰｐ]\s)(?<![PpＰｐ])\s*(>=|<=|≥|≤|>|<)\s*(?![0-9]*\s*(?:岁|周岁))([0-9]+(?:\.[0-9]+)?)"
-    r"\s*([a-zA-Zμ/%·]{1,12})?"
+    r"\s*([a-zA-Zμ/%·]{1,12}(?:\s*[（(][a-zA-Z0-9\s·\.²³/\-]{2,24}[）)])?)?"
 )
+
+
+def _clean_unit(raw: str | None) -> str:
+    u = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    if "(" in u or "/" in u:
+        u = re.sub(r"\s+", "", u)
+    return u.rstrip("/")
 
 _CLAUSE_PUNCT = re.compile(r"[，。；：！？,.:;!?]")
 _TITLE_MARKERS = re.compile(
@@ -189,7 +196,7 @@ def judge_from_quote(
             "kind": "absolute",
             "operator": {">=": ">=", "≥": ">=", "<=": "<=", "≤": "<=", ">": ">", "<": "<"}.get(op, ">"),
             "value": float(m.group(2)),
-            "unit": (m.group(3) or "").strip(),
+            "unit": _clean_unit(m.group(3)),
         }
     return {"kind": "direction", "direction": str(direction or "").upper()}
 

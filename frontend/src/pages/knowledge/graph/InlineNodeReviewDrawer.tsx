@@ -1,6 +1,6 @@
 import { Alert, Button, Drawer, Form, Space, Spin, message } from 'antd';
 import { useEffect, useRef, useState, type ComponentProps } from 'react';
-import { getKgNodeDetail, updateKgNode } from '../../../api/knowledge';
+import { getKgNodeDetail, resolveKgConflicts, updateKgNode } from '../../../api/knowledge';
 import type { PropertyPatchItem } from '../NodeAiReview';
 import { errorText } from './constants';
 import { NodeInfoSection } from './NodeInfoSection';
@@ -40,12 +40,13 @@ export function InlineNodeReviewDrawer({
   const [retry, setRetry] = useState(0);
   const [saving, setSaving] = useState(false);
   const [adopting, setAdopting] = useState<string | null>(null);
+  const [resolvingConflicts, setResolvingConflicts] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
   const appliedPatches = useRef<PropertyPatchItem[] | undefined>(undefined);
   const { id, patches, propertyKey, focusCode } = target;
   const version = `${refreshKey}:${retry}`;
   const node = loaded?.version === version ? loaded.node : undefined;
-  const busy = saving || Boolean(adopting);
+  const busy = saving || Boolean(adopting) || resolvingConflicts;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -120,6 +121,30 @@ export function InlineNodeReviewDrawer({
     }
   };
 
+  const handleAiResolveConflicts = async () => {
+    if (!node || busy) return;
+    setResolvingConflicts(true);
+    try {
+      const res = await resolveKgConflicts({ node_ids: [id], force: true });
+      if (res.skipped_reason) {
+        message.warning(`未执行 AI 融合：${res.skipped_reason}`);
+      } else if (res.resolved_properties > 0) {
+        const extra = res.unresolved_properties > 0 ? `，另有 ${res.unresolved_properties} 项实质分歧保留供人工确认` : '';
+        message.success(`AI 已自动确认 ${res.resolved_properties} 项属性差异${extra}`);
+      } else if (res.unresolved_properties > 0) {
+        message.info(`AI 判定 ${res.unresolved_properties} 项存在实质医学分歧，已保留理由供人工确认`);
+      } else {
+        message.info('当前节点没有待消解的多文档属性差异');
+      }
+      onChanged(id);
+      setRetry((count) => count + 1);
+    } catch (err) {
+      message.error(`AI 融合确认失败：${errorText(err)}`);
+    } finally {
+      setResolvingConflicts(false);
+    }
+  };
+
   return (
     <Drawer
       open
@@ -148,6 +173,8 @@ export function InlineNodeReviewDrawer({
             onAiVerifyProperties={() => onAiVerify(node)}
             onAdoptConflict={(key, value, sourceId, sourceLabel) => save({ key, value, sourceId, sourceLabel })}
             adoptingConflictKey={adopting}
+            onAiResolveConflicts={handleAiResolveConflicts}
+            resolvingConflicts={resolvingConflicts}
           />
         </div>
       ) : error ? (

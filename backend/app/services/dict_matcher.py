@@ -26,6 +26,64 @@ from app.services import dict_bindings, dict_local_synonyms, exam_basis_dict
 # 查询键里视为噪声的字符：空白、连字符、下划线、间隔号、引号。
 # 字典词条写 "D-二聚体"，临床写 "D二聚体"；"β 受体阻滞剂" 也多带空格。
 _NOISE_RE = re.compile(r"[\s\-_·'\"“”‘’]")
+# 医学异体字 / PUA 造字 / PDF 拆字折叠：指南常写"地尔硫䓬"或被 PDF 拆成"地尔硫草卓"，
+# 药品库里既有"地尔硫卓"也有 PUA "\ue108"。
+_VARIANT_CHAR_FOLDS: dict[str, str] = {"䓬": "卓", "\ue108": "卓"}
+_VARIANT_CHAR_TRANS = str.maketrans(_VARIANT_CHAR_FOLDS)
+_VARIANT_CHAR_CLASSES: dict[str, str] = {"卓": "(?:草卓|[卓䓬\ue108])"}
+# 匹配器逻辑版本：变更词干派生/过滤/消歧策略时递增，使抽取缓存自动失效。
+_MATCHER_LOGIC_VERSION = 4
+
+# 西药中文名化学取代基/衍生前缀：紧贴在短药名前出现时代表完全不同的另一种药
+# （如"苯肾上腺素/去甲肾上腺素/异丙肾上腺素"≠"肾上腺素"、"去甲万古霉素"≠"万古霉素"、"羟氯喹"≠"氯喹"），
+# 全文扫描不得截断后缀短药名造成错挂。
+_DRUG_CHEM_PREFIX_2: tuple[str, ...] = (
+    "去甲", "去氧", "异丙", "左旋", "右旋", "二氢", "环丙", "氯苯", "甲泼", "氨氯", "羟乙", "消旋",
+)
+_DRUG_CHEM_PREFIX_1: frozenset[str] = frozenset("苯羟氯氟溴碘氨硝亚")
+
+# ICD-9-CM-3 第 16 章中非手术评估/检查/核素显像/康复理疗/量表测验编码段：
+# 87/88 诊断性放射学与超声/MRI/造影，89 心电图/检查评估，90/91 显微镜检验，
+# 92.0-92.1 诊断性核素显像，93 理疗康复训练，94 精神量表评估，95 眼耳检查。
+# 剔除后不再把"心电图""超声心动图""心肌核素显像""训练""康复"误抽为手术（Operation）。
+_NON_SURGICAL_ICD9_EXAM_RE = re.compile(r"^(?:87|88|89|90|91|93|94|95)\.|^92\.[01]")
+_STANDARD_EXAM_CODE_RE = re.compile(r"^E\d", re.IGNORECASE)
+_LEGACY_VJC_EXAM_CODE_RE = re.compile(r"^VJC", re.IGNORECASE)
+_STANDARD_LAB_CODE_RE = re.compile(r"^L\d", re.IGNORECASE)
+_LEGACY_JC_LAB_CODE_RE = re.compile(r"^JC\d", re.IGNORECASE)
+_STANDARD_LAB_SUBITEM_CODE_RE = re.compile(r"^S\d", re.IGNORECASE)
+_PURE_NUMERIC_CODE_RE = re.compile(r"^\d+$")
+_ICD10_CODE_PREFIX_RE = re.compile(r"^[A-Z]\d{2}")
+_ICD10_DAGGER_COMBO_RE = re.compile(r"^[A-Z]\d{2}.*\+[A-Z]\d{2}")
+_ICDO_MORPHOLOGY_RE = re.compile(r"M\d{4,5}/", re.IGNORECASE)
+_TIERED_CODE_CATEGORIES = frozenset({"disease", "exam", "lab", "lab_subitem"})
+
+# 药品通用名词干派生（覆盖盐基前缀 + 剂型后缀 + 末尾盐离子，如"盐酸普萘洛尔片"→"普萘洛尔"、
+# "富马酸比索洛尔片"→"比索洛尔"、"硫酸氢氯吡格雷片"→"氯吡格雷"、"华法林钠片"→"华法林"）。
+_DRUG_COMPOUND_RE = re.compile(r"(?:复方|[/+＋、与和])")
+_DRUG_TRAILING_PAREN_RE = re.compile(r"[（(][^（）()]{1,16}[）)]$")
+_DRUG_SALT_PREFIX_RE = re.compile(
+    r"^(?:注射用|口服|外用|滴眼用)?"
+    r"(?:硫酸氢|重酒石酸|酒石酸氢|酒石酸|富马酸氢|富马酸|琥珀酸|马来酸氢|马来酸|"
+    r"对甲苯磺酸|甲苯磺酸|苯磺酸|甲磺酸|乙磺酸|樟脑磺酸|羟苯磺酸|"
+    r"磷酸二氢|磷酸氢|磷酸|门冬氨酸|葡萄糖酸|枸橼酸|柠檬酸|乳糖酸|"
+    r"硝酸|硫酸|盐酸|氢溴酸|氢氯酸|醋酸|乙酸|草酸|苯甲酸|水杨酸|泛酸|烟酸|谷氨酸|精氨酸|赖氨酸)?"
+)
+_DRUG_DOSAGE_SUFFIX_RE = re.compile(
+    r"(?:缓释片|控释片|肠溶片|分散片|咀嚼片|口腔崩解片|口崩片|泡腾片|含片|薄膜衣片|糖衣片|双层片|舌下片|阴道片|"
+    r"缓释胶囊|肠溶胶囊|控释胶囊|软胶囊|硬胶囊|肠溶软胶囊|微丸胶囊|"
+    r"干混悬剂|混悬液|混悬剂|口服溶液|口服液|注射用浓溶液|注射液|冻干粉针|粉针剂|粉针|"
+    r"气雾剂|喷雾剂|吸入剂|粉吸入剂|滴眼液|滴耳液|滴鼻液|眼用凝胶|眼膏|软膏|乳膏|凝胶|透皮贴剂|贴剂|"
+    r"颗粒剂|颗粒|散剂|滴丸|丸剂|糖浆剂|糖浆|栓剂|栓|洗剂|搽剂|溶液剂|片|胶囊|针)$"
+)
+_DRUG_SALT_SUFFIX_RE = re.compile(r"(?<![化酸氧氢硫磷氮氨硅氯溴碘氟])(?:钠|钾|钙|镁|锌|酯)$")
+_DRUG_INJECTION_OR_TOPICAL_RE = re.compile(
+    r"注射|粉针|滴眼|滴耳|滴鼻|软膏|乳膏|凝胶|栓|贴|气雾|喷雾|洗剂|搽剂|吸入"
+)
+_DRUG_MODIFIED_RELEASE_RE = re.compile(r"(?:缓释|控释|肠溶|分散|咀嚼|崩解|泡腾|双层|舌下)")
+_DRUG_VALID_STEM_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9\-]+$")
+_DRUG_BAD_STEM_END_RE = re.compile(r"[用型类]$")
+
 # LabBasis 抽取时常把方向/状态词粘在指标名末尾（如"血清肌钙蛋白增高"、"肌钙蛋白升高"），
 # 匹配检验字典时剥离这些方向后缀，避免误判为无码或污染同义词表。
 _LAB_DIRECTION_SUFFIX_RE = re.compile(
@@ -34,21 +92,118 @@ _LAB_DIRECTION_SUFFIX_RE = re.compile(
 
 
 def _norm(surface: str) -> str:
-    """归一化查询键：NFKC 折叠 + 去噪声字符 + 小写。
+    """归一化查询键：NFKC 折叠 + 医学异体字归一 + 去噪声字符 + 小写。
 
     PDF 解析残留的空格（"急性 ST 段抬高型心肌梗死"）曾让全称精确匹配
     全部落空；连字符/全角/大小写差异（D-二聚体 vs D二聚体、STEMI vs
-    stemi）同样会让同一个概念对不上。索引与查询两侧统一走这里，
-    对干净名称是恒等变换。
+    stemi）以及异体字（地尔硫䓬 vs 地尔硫卓）同样会让同一个概念对不上。
+    索引与查询两侧统一走这里，对干净名称是恒等变换。
     """
-    s = unicodedata.normalize("NFKC", surface or "")
+    s = unicodedata.normalize("NFKC", surface or "").translate(_VARIANT_CHAR_TRANS)
+    s = s.replace("地尔硫草卓", "地尔硫卓")
     return _NOISE_RE.sub("", s).lower()
+
+
+def _extract_drug_generic_stem(term: str) -> str:
+    """从制剂全称剥离盐基与剂型，提取至少 3 字符的通用名词干（复方跳过）。"""
+    cleaned = unicodedata.normalize("NFKC", term or "").translate(_VARIANT_CHAR_TRANS).strip()
+    if not cleaned or _DRUG_COMPOUND_RE.search(cleaned):
+        return ""
+    base = _DRUG_TRAILING_PAREN_RE.sub("", cleaned).strip()
+    no_dosage = _DRUG_DOSAGE_SUFFIX_RE.sub("", base).strip()
+    stem = _DRUG_SALT_PREFIX_RE.sub("", no_dosage).strip()
+    if len(stem) >= 4:
+        ion_stripped = _DRUG_SALT_SUFFIX_RE.sub("", stem)
+        if len(ion_stripped) >= 3 and re.fullmatch(r"[\u4e00-\u9fff]+", ion_stripped):
+            stem = ion_stripped
+    if not stem or stem == cleaned or len(stem) < 3:
+        return ""
+    if _DRUG_BAD_STEM_END_RE.search(stem) or not _DRUG_VALID_STEM_RE.match(stem):
+        return ""
+    return stem
+
+
+def _drug_stem_rank(term: str, code: str) -> tuple[int, int, str]:
+    """为同一药品通用名词干选出唯一最具代表性的标准词条（避免多码冲突）。
+
+    优先级：纯原料/通用名（无剂型）> 普通口服片 > 普通胶囊 > 缓释/肠溶/控释口服 >
+    其他口服剂型 > 注射/外用剂型；同档取更短名称，再按编码稳定排序。
+    """
+    t = unicodedata.normalize("NFKC", term or "")
+    if _DRUG_INJECTION_OR_TOPICAL_RE.search(t):
+        form_rank = 5
+    elif _DRUG_MODIFIED_RELEASE_RE.search(t):
+        form_rank = 3
+    elif t.endswith("片"):
+        form_rank = 1
+    elif t.endswith("胶囊"):
+        form_rank = 2
+    elif not _DRUG_DOSAGE_SUFFIX_RE.search(_DRUG_TRAILING_PAREN_RE.sub("", t).strip()):
+        form_rank = 0
+    else:
+        form_rank = 4
+    return (form_rank, len(t), code)
 
 
 def _strip_lab_direction_suffix(surface: str) -> str:
     """剥离检验依据名称末尾的方向/状态修饰词（保留至少 2 个字符的主指标名）。"""
     cleaned = _LAB_DIRECTION_SUFFIX_RE.sub("", (surface or "").strip()).strip()
     return cleaned if len(_norm(cleaned)) >= 2 else ""
+
+
+def code_priority_tier(category: str, code: str) -> int:
+    """同一字典类别的新旧/标准/组合编码层级（越小越优先）。
+
+    仅在同名命中多个编码且跨层级时用于筛除低层级旧码/形态学码/单边星剑码；
+    同层级多标准码全部保留，继续作为真冲突交人工确认，绝不盲猜。
+    """
+    c = str(code or "").strip()
+    if not c:
+        return 9
+    if category == "exam":
+        if _STANDARD_EXAM_CODE_RE.match(c):
+            return 0
+        if _LEGACY_VJC_EXAM_CODE_RE.match(c):
+            return 1
+        return 2
+    if category == "lab":
+        if _STANDARD_LAB_CODE_RE.match(c):
+            return 0
+        if _LEGACY_JC_LAB_CODE_RE.match(c):
+            return 1
+        if _PURE_NUMERIC_CODE_RE.match(c):
+            return 2
+        return 3
+    if category == "lab_subitem":
+        if _STANDARD_LAB_SUBITEM_CODE_RE.match(c):
+            return 0
+        if _PURE_NUMERIC_CODE_RE.match(c):
+            return 1
+        return 2
+    if category == "disease":
+        if _ICDO_MORPHOLOGY_RE.search(c):
+            return 4
+        if _ICD10_DAGGER_COMBO_RE.match(c):
+            return 1
+        if _ICD10_CODE_PREFIX_RE.match(c):
+            if "+" in c:
+                return 2
+            if "*" in c:
+                return 3
+            return 0
+        return 4
+    return 0
+
+
+def filter_preferred_standard_codes(category: str, items: list[Any], code_getter: Any) -> list[Any]:
+    """同名命中多编码且跨层级时仅保留最高标准层级，避免新旧编码/形态学码造成的伪冲突。"""
+    if len(items) <= 1 or category not in _TIERED_CODE_CATEGORIES:
+        return items
+    tiers = [code_priority_tier(category, str(code_getter(item) or "").strip()) for item in items]
+    best = min(tiers)
+    if all(t == best for t in tiers):
+        return items
+    return [item for item, t in zip(items, tiers) if t == best]
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -156,9 +311,23 @@ def _scan_alias_allowed(key: str, start: int, end: int, text: str) -> bool:
     return True
 
 
+def _scan_drug_boundary_allowed(key: str, start: int, text: str) -> bool:
+    """西药中文词条的化学前缀边界检查：阻止从更长衍生物药名中截断出错误短药名。"""
+    if not key or start <= 0 or not ("\u3400" <= key[0] <= "\u9fff"):
+        return True
+    prev1 = text[start - 1]
+    if prev1 in _DRUG_CHEM_PREFIX_1:
+        return False
+    if start >= 2 and text[start - 2 : start] in _DRUG_CHEM_PREFIX_2:
+        return False
+    return True
+
+
 def _surface_pattern(key: str) -> str:
-    """匹配原文里该写法的正则：字符之间允许夹空白与 _norm 会去掉的噪声符（"ST 段抬高"、"D-二聚体"）。"""
-    return r"[\s\u3000\-_·'\"“”‘’]*".join(re.escape(ch) for ch in key)
+    """匹配原文里该写法的正则：字符之间允许夹空白与 _norm 会去掉的噪声符，兼容异体字。"""
+    return r"[\s\u3000\-_·'\"“”‘’]*".join(
+        _VARIANT_CHAR_CLASSES.get(ch, re.escape(ch)) for ch in key
+    )
 
 
 def _raw_surface(content: str, key: str) -> str:
@@ -252,8 +421,12 @@ class DictMatcher:
             dict_code = category_codes.get(category, "")
             if not dict_code:
                 continue  # 无字典身份的词条不参与（避免误挂）
-            idx = len(terms)
             norm_code = str(code or "").strip()
+            if category == "procedure" and _NON_SURGICAL_ICD9_EXAM_RE.match(norm_code):
+                # ICD-9 87/88/89 章是放射/超声/心电图等检查评估，不是手术（Operation），
+                # 剔除后不再把"心电图""超声心动图""心脏磁共振检查"误抽为手术节点。
+                continue
+            idx = len(terms)
             terms.append(
                 DictTerm(
                     code=norm_code,
@@ -316,11 +489,58 @@ class DictMatcher:
             if _norm(syn) not in existing_norms and _norm(syn) != _norm(terms[idx].term):
                 existing_aliases.append(syn)
 
+        # 药品通用名词干派生：指南几乎都写无盐基、无剂型的学术通用名（普萘洛尔、比索洛尔、
+        # 地尔硫䓬、华法林、利伐沙班…），而药品库只收制剂全称。为每个尚未被精确词条或显式
+        # 同义词占用的通用名词干，绑定到唯一最优代表词条，兼顾高召回与零多码冲突。
+        all_exact_norms = {norm for _cat, norm in term_to_idx}
+        explicit_drug_surfaces = {
+            norm for cat, norm in term_to_idx if cat == "drug"
+        }
+        for idx, entry in enumerate(terms):
+            if entry.category != "drug":
+                continue
+            for alias in alias_cache.get(idx, ()):
+                explicit_drug_surfaces.add(_norm(alias))
+        stem_best: dict[str, tuple[tuple[int, int, str], int, str]] = {}
+        for idx, entry in enumerate(terms):
+            if entry.category != "drug":
+                continue
+            stem = _extract_drug_generic_stem(entry.term)
+            if not stem:
+                continue
+            stem_norm = _norm(stem)
+            if not stem_norm or stem_norm in explicit_drug_surfaces or stem_norm in all_exact_norms:
+                continue
+            rank = _drug_stem_rank(entry.term, entry.code)
+            prev = stem_best.get(stem_norm)
+            if prev is None or rank < prev[0]:
+                stem_best[stem_norm] = (rank, idx, stem)
+        for _stem_norm, (_rank, idx, stem) in stem_best.items():
+            existing_aliases = alias_cache.setdefault(idx, [])
+            existing_norms = {_norm(a) for a in existing_aliases}
+            if _norm(stem) not in existing_norms and _norm(stem) != _norm(terms[idx].term):
+                existing_aliases.append(stem)
+
         self._alias_cache = alias_cache
         return terms
 
-    def signature(self) -> tuple[int, str, Any, Any]:
-        """字典内容指纹（不构建自动机）：词条数、最近更新时间、类绑定与同义词指纹。
+    def _prefer_standard_codes(self, idxs: list[int]) -> list[int]:
+        """同一类别出现新旧/标准/组合编码同名并存时，优先最高标准层级编码避免伪冲突。"""
+        if len(idxs) <= 1:
+            return idxs
+        cats = {self._terms[i].category for i in idxs}
+        if len(cats) != 1:
+            return idxs
+        return filter_preferred_standard_codes(
+            next(iter(cats)), idxs, lambda i: self._terms[i].code,
+        )
+
+    def _prefer_standard_exam_codes(self, idxs: list[int]) -> list[int]:
+        """兼容旧名：委派到通用的 4 类标准编码优先级过滤。"""
+        return self._prefer_standard_codes(idxs)
+
+    def signature(self) -> tuple[int, str, Any, Any, int]:
+        """字典内容指纹（不构建自动机）：词条数、最近更新时间、类绑定、同义词指纹与匹配逻辑版本。
 
         字典先行的识别结果取决于字典内容，抽取缓存键必须带上它，否则导入字典
         或补充同义词之后重抽仍会命中旧结果。
@@ -342,6 +562,7 @@ class DictMatcher:
             str(latest or ""),
             dict_bindings.current_signature(self._db),
             dict_local_synonyms.fingerprint(self._db),
+            _MATCHER_LOGIC_VERSION,
         )
 
     def categories(self) -> set[str]:
@@ -480,6 +701,7 @@ class DictMatcher:
                     )) if built else []
                     standard_hits = [i for i in idxs if _norm(self._terms[i].term) == query_key]
                     idxs = standard_hits or idxs
+                    idxs = self._prefer_standard_codes(idxs)
                     codes = {self._terms[i].business_id or self._terms[i].code for i in idxs}
                     codes.discard("")
                     if len(codes) > 1:
@@ -569,8 +791,12 @@ class DictMatcher:
                 continue                                   # 纯英文/数字写法的噪声规则
             # 自动机同一个写法只存一个值；该写法的全部词条（各字典同名 + 共用别名）在 _alias_to_idx。
             for idx in self._alias_to_idx.get(key, []):
-                if category_whitelist is None or self._terms[idx].category in category_whitelist:
-                    hits.append((start, end, idx, key))
+                cat = self._terms[idx].category
+                if category_whitelist is not None and cat not in category_whitelist:
+                    continue
+                if cat == "drug" and not _scan_drug_boundary_allowed(key, start, joined):
+                    continue
+                hits.append((start, end, idx, key))
         if not hits:
             return []
 
@@ -637,12 +863,14 @@ class DictMatcher:
                 for key, count in per_term[idx]["surfaces"].items():
                     surfaces[key] = surfaces.get(key, 0) + count
                 chunk_set |= per_term[idx]["chunks"]
+            effective_members = self._prefer_standard_codes(members)
+            for idx in effective_members:
                 code = self._terms[idx].code
                 if code and code not in codes:
                     codes.append(code)
-            lead = min(members, key=lambda i: (min(per_term[i]["chunks"]), self._term_norms[i]))
+            lead = min(effective_members, key=lambda i: (min(per_term[i]["chunks"]), self._term_norms[i]))
             # 节点名：标准名在文中出现就用出现最多的标准名，否则用出现最多的写法（保持原文形式）
-            present = [i for i in members if self._term_norms[i] in surfaces]
+            present = [i for i in effective_members if self._term_norms[i] in surfaces]
             if present:
                 anchor = max(present, key=lambda i: (surfaces[self._term_norms[i]], -len(self._term_norms[i])))
                 name, name_key = self._terms[anchor].term, self._term_norms[anchor]

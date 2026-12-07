@@ -46,6 +46,7 @@ import {
   listKnowledgeTemplates,
   mergeGraphNodes,
   resolveExamBasisNode,
+  resolveKgConflicts,
   syncGraphToBusiness,
   updateKgNode,
   updateKgRelationship,
@@ -155,6 +156,8 @@ export function GraphData() {
   const [workspaceRefreshKey, setWorkspaceRefreshKey] = useState(0);
   const [savingNode, setSavingNode] = useState(false);
   const [adoptingConflictKey, setAdoptingConflictKey] = useState<string | null>(null);
+  const [resolvingNodeConflicts, setResolvingNodeConflicts] = useState(false);
+  const [batchResolvingConflicts, setBatchResolvingConflicts] = useState(false);
   const hydratedFormKeyRef = useRef<string>('');
 
   // 关系编辑弹窗
@@ -452,6 +455,54 @@ export function GraphData() {
       message.error(`采纳失败：${errorText(err)}`);
     } finally {
       setAdoptingConflictKey(null);
+    }
+  };
+
+  const handleAiResolveNodeConflicts = async () => {
+    if (!reviewNode || resolvingNodeConflicts || adoptingConflictKey) return;
+    setResolvingNodeConflicts(true);
+    try {
+      const res = await resolveKgConflicts({ node_ids: [reviewNode.id], force: true });
+      if (res.skipped_reason) {
+        message.warning(`未执行 AI 融合：${res.skipped_reason}`);
+      } else if (res.resolved_properties > 0) {
+        const extra = res.unresolved_properties > 0 ? `，另有 ${res.unresolved_properties} 项实质分歧保留供人工确认` : '';
+        message.success(`AI 已自动确认 ${res.resolved_properties} 项属性差异${extra}`);
+      } else if (res.unresolved_properties > 0) {
+        message.info(`AI 判定 ${res.unresolved_properties} 项存在实质医学分歧，已保留理由供人工确认`);
+      } else {
+        message.info('当前节点没有待消解的多文档属性差异');
+      }
+      hydratedFormKeyRef.current = '';
+      bumpAllRefresh();
+    } catch (err) {
+      message.error(`AI 融合确认失败：${errorText(err)}`);
+    } finally {
+      setResolvingNodeConflicts(false);
+    }
+  };
+
+  const handleBatchResolveConflicts = async () => {
+    if (batchResolvingConflicts) return;
+    const targetIds = selectedNodes.length > 0 ? selectedNodes.map((n) => n.id) : undefined;
+    setBatchResolvingConflicts(true);
+    try {
+      const res = await resolveKgConflicts({ node_ids: targetIds, force: true });
+      if (res.skipped_reason) {
+        message.warning(`未执行 AI 消解：${res.skipped_reason}`);
+      } else if (res.resolved_properties > 0) {
+        const extra = res.unresolved_properties > 0 ? `，另有 ${res.unresolved_properties} 项实质分歧留待人工确认` : '';
+        message.success(`已处理 ${res.processed_nodes} 个节点，AI 自动确认 ${res.resolved_properties} 项属性差异${extra}`);
+      } else if (res.unresolved_properties > 0) {
+        message.info(`已评估 ${res.processed_nodes} 个节点，${res.unresolved_properties} 项存在实质医学分歧，已保留理由供人工确认`);
+      } else {
+        message.info('当前范围内没有待消解的多文档属性差异');
+      }
+      bumpAllRefresh();
+    } catch (err) {
+      message.error(`AI 消解属性差异失败：${errorText(err)}`);
+    } finally {
+      setBatchResolvingConflicts(false);
     }
   };
 
@@ -1039,6 +1090,8 @@ export function GraphData() {
           openSourceView={openSourceView}
           onAdoptConflict={handleAdoptConflict}
           adoptingConflictKey={adoptingConflictKey}
+          onAiResolveConflicts={handleAiResolveNodeConflicts}
+          resolvingConflicts={resolvingNodeConflicts}
         />
       ) : panoramaTarget ? (
         <Suspense
@@ -1167,6 +1220,17 @@ export function GraphData() {
               <Button icon={<ReloadOutlined />} loading={listLoading} onClick={() => bumpAllRefresh()}>
                 刷新
               </Button>
+              {(counts.conflicts || 0) > 0 && filters.status !== 'rejected' && (
+                <Tooltip title="由 AI 按内容合理性、完整性与指南时效性自动仲裁融合多文档属性差异；实质医学冲突保留给人工">
+                  <Button
+                    icon={<RobotOutlined />}
+                    loading={batchResolvingConflicts}
+                    onClick={() => void handleBatchResolveConflicts()}
+                  >
+                    AI 消解差异 ({counts.conflicts})
+                  </Button>
+                </Tooltip>
+              )}
               {selectedDiseaseNodes.length >= 2 && selectedDiseaseNodes.length === selectedNodes.length && (
                 <Button
                   type="primary"

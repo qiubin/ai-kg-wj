@@ -39,21 +39,78 @@ class GraphBasisMixin:
         "镜像性ST段压低": "ST段压低",
         "ST段弓背向下抬高": "ST段呈弓背向下型抬高",
         "抬高的ST段回落": "ST段回落",
-        "T波改变": "T波倒置",
     }
 
     # 依据边 role：区分诊断依据 / 支持性依据 / 治疗监测指标。
     # 业务侧 recommendBasis 按 role 区分用法，演示批已有 DIAGNOSTIC/SUPPORT 两档。
     _BASIS_MONITOR_RE = re.compile(
         r"(回落|峰值提前|目标值|监测|eGFR|糖化血红蛋白|HbA1c|LVEF|射血分数|血糖|血压|"
-        r"血小板|ACT|SaO2|PaO2|心指数|楔压|肌酐)",
+        r"血小板|ACT|SaO2|PaO2|心指数|楔压|肌酐|胆红素)",
         re.IGNORECASE,
     )
     _BASIS_DIAGNOSTIC_RE = re.compile(
         r"(ST\s*段.{0,6}抬高|病理性Q波|异常Q波|肌钙蛋白|cTn|CK-?MB|肌酸激酶同工酶|"
-        r"肌红蛋白|R\s*波减低)",
+        r"肌红蛋白|R\s*波减低|室壁厚度|室间隔肥厚|室壁增厚|心肌异常肥厚|心肌肥厚|"
+        r"SAM征?|左心室流出道梗阻|LVOTG|钆对比剂延迟强化|LGE)",
         re.IGNORECASE,
     )
+
+    # 手术/消融/终末期治疗章节中出现的依据词条（如"消融术前已经存在左束支传导阻滞"、
+    # "终末期移植指征：总胆红素升高"）属于手术禁忌或病情评估指标，不是疾病首诊诊断依据。
+    _SURGICAL_OR_ENDSTAGE_SECTION_RE = re.compile(
+        r"(?:消融术|切除术|减容术|终末期|移植术?|搭桥术?|外科手术|禁忌证?|并发症处理)"
+    )
+    _BASIS_TREATMENT_CONTEXT_RE = re.compile(
+        r"(?:已经存在|既往存在|术前|术后|适应证|手术指征|移植指征|终末期|消融)"
+    )
+    # DosageRegimen（用药方案）不得接收外科/介入手术及器械/复律操作（如"改良扩大Morrow手术""室间隔减容术""心脏复律""ICD植入"）。
+    _DOSAGE_SURGERY_NAME_RE = re.compile(
+        r"(?:手术|术|植入|置入|电?复律|电除颤|导管消融|机械通气)$"
+        r"|^(?:PCI|PTCA|CABG|IABP|ICD|CRT|PTSMA|PIMSRA|PESA)$",
+        re.IGNORECASE,
+    )
+    _DOSAGE_NAME_CUE_RE = re.compile(
+        r"(?:\d|剂量|负荷|维持|口服|静脉|静注|静滴|皮下|肌注|舌下|吸入|滴注|推注|联合|双联|二联|三联|起始|加量|每日|次/)"
+    )
+    _DOSAGE_EMPTY_SHELL_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9\-]{2,18}(?:用药方案|给药方案)$")
+    _DOSAGE_META_PROP_KEYS = frozenset({
+        "evidenceLevel", "证据等级", "versionAuditStatus", "relatedDrug", "clinicalManifestation", "notes", "remark",
+    })
+    # EXAM_PLAN / TREATMENT_MANAGEMENT 不得接收纯外科/介入手术及急救操作（如"Morrow手术/PTSMA/导管消融/
+    # 直接PCI/直接PTCA/同步直流电复律/非同步直流电除颤/人工机械通气"）。
+    _EXAM_PLAN_SURGERY_RE = re.compile(
+        r"(?:手术|切除术|消融术|移植术|搭桥术|减容术|成形术|置换术|植入术?|置入术?|修补术|疏通术|"
+        r"导管消融|电?复律|电除颤|机械通气|直接\s*PCI|直接\s*PTCA|"
+        r"^(?:PCI|PTCA|CABG|IABP|ICD|CRT|PTSMA|PIMSRA|PESA)$)",
+        re.IGNORECASE,
+    )
+    _MANAGEMENT_TIMING_CUE_RE = re.compile(
+        r"(?:后\d|内|小时|分钟|个月|每年|每\d|时间|随访|咨询|监测|测定|检查|管理|策略|不使用|不宜|避免)"
+    )
+    _NON_IMAGEOLOGY_HISTORY_RE = re.compile(
+        r"(?:家族史|既往史|现病史|个人史|过敏史|吸烟史|饮酒史|用药史|病史)$"
+    )
+    # 自由文本类（Imageology/EXAM_PLAN/DosageRegimen/TREATMENT_MANAGEMENT）与无码中文疾病中的
+    # 多词纯英文幽灵短语（如"hypertrophic cardiomyopathy""cardiopulmonary stress testing"）。
+    # 单词缩写（HCM/STEMI/CMR/GRACE/LVEF/PGT/ARB/rt-PA）不受此规则影响。
+    _MULTI_WORD_ENGLISH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\-]*(?:\s+[A-Za-z][A-Za-z0-9\-]*){1,}$")
+    # Imageology 合理影像/形态/电生理特征词：含此类词的一律放行；不含且精确命中症状/疾病/药品/手术
+    # 标准字典的（如"不明原因的晕厥""非持续性室性心动过速（NSVT）"）则判为跨本体误标。
+    _IMAGEOLOGY_CUE_RE = re.compile(
+        r"(?:壁厚|肥厚|增厚|增大|扩大|缩小|狭窄|反流|梗阻|显像|强化|LGE|SAM|回声|信号|密度|阴影|影$|"
+        r"积液|结节|肿块|纤维化|排列紊乱|室壁瘤|心腔|心室|心房|瓣膜|导联|ST|T波|Q波|电压|压力阶差|"
+        r"钙化|斑块|水肿|实变|磨玻璃|渗出|空洞|占位|出血灶|梗死灶|移位|断裂|骨折|积气|增粗|增宽|"
+        r"变形|缺损|影像|超声|CT|MRI|X线|造影)",
+        re.IGNORECASE,
+    )
+    _IMAGEOLOGY_LEAD_MOD_RE = re.compile(
+        r"^(?:不明原因的?|原因不明的?|非持续性|持续性|阵发性|急性|慢性|重度|中度|轻度|明显|严重|可疑|疑似)"
+    )
+    _TRAILING_ASCII_PAREN_RE = re.compile(r"[（(]\s*[A-Za-z0-9\s,\-_/·]{2,60}\s*[）)]$")
+    _FREE_TEXT_NORM_LABELS = frozenset({"Imageology", "EXAM_PLAN", "DosageRegimen", "TREATMENT_MANAGEMENT"})
+    _CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff\d])\s+(?=[\u4e00-\u9fff])|(?<=[\u4e00-\u9fff])\s+(?=[\dA-Za-z])")
+    _IMAGEOLOGY_OP_SPACE_RE = re.compile(r"\s*([≥≤><＝=])\s*")
+    _IMAGEOLOGY_UNIT_SPACE_RE = re.compile(r"(\d)\s+(mmHg|mm|cm|ml|mL|ms|次/分|%)", re.IGNORECASE)
 
     # 实体名合法性：把阈值/单位写进名字的不是实体，是一条判断条件
     # （实测出现 LabBasis「血肌酐水平>265 μmol/L」「血钾≤5.0 mmol/L」）。
@@ -81,13 +138,122 @@ class GraphBasisMixin:
             return True
         return bool(self._MEASUREMENT_NAME_RE.search(text))
 
-    def _classify_basis_role(self, end_name: str) -> str:
-        """按依据名判定 role：MONITOR > DIAGNOSTIC > SUPPORT。
+    def _looks_like_invalid_label_entity(
+        self,
+        label: str,
+        name: str,
+        *,
+        dict_term_code: str = "",
+        dict_matcher: Any = None,
+        props: dict[str, Any] | None = None,
+    ) -> bool:
+        """实体标签与形态/本体明显冲突（全病种通用质量闸）。
 
-        顺序有意义：「肌酸激酶同工酶**峰值提前**」是溶栓再通的监测指标，
-        不能因为含"肌酸激酶"就算诊断依据，所以 MONITOR 先判。
+        - DosageRegimen 不得接收外科手术/复律/植入器械操作，也不得接收无任何剂量属性的裸药名或空壳"XX用药方案"；
+        - EXAM_PLAN 不得接收手术/介入操作/电复律/机械通气等治疗项目；
+        - TREATMENT_MANAGEMENT 不得接收不带管理/时机语义的纯急诊/手术操作名；
+        - 中文图谱中，无标准码的多词纯英文短语（常源自参考文献或未合并的英文译名）不作为 active 实体；
+        - Imageology 无影像形态线索且为病史/家族史，或核心名精确命中 Symptom/Disease/Drug/Operation 强字典时拒收。
+        """
+        lbl = str(label or "").strip()
+        nm = str(name or "").strip()
+        if not nm:
+            return False
+        if lbl == "DosageRegimen":
+            if self._DOSAGE_SURGERY_NAME_RE.search(nm):
+                return True
+            has_dosage_props = any(
+                str(v or "").strip()
+                for k, v in (props or {}).items()
+                if k not in self._DOSAGE_META_PROP_KEYS
+            )
+            if not has_dosage_props and not self._DOSAGE_NAME_CUE_RE.search(nm):
+                if self._DOSAGE_EMPTY_SHELL_RE.match(nm):
+                    return True
+                if dict_matcher is not None:
+                    try:
+                        res = dict_matcher.match_nodes([{"id": "p_drug", "label": "Drug", "name": nm}], "")
+                        if any(m.matched and m.exact for m in res.values()):
+                            return True
+                    except Exception:
+                        pass
+        if lbl == "EXAM_PLAN":
+            if self._EXAM_PLAN_SURGERY_RE.search(nm):
+                return True
+        if lbl == "TREATMENT_MANAGEMENT":
+            if self._EXAM_PLAN_SURGERY_RE.search(nm) and not self._MANAGEMENT_TIMING_CUE_RE.search(nm):
+                return True
+        if (
+            lbl in {"Disease", "Imageology", "EXAM_PLAN", "TREATMENT_MANAGEMENT"}
+            and not str(dict_term_code or "").strip()
+            and self._MULTI_WORD_ENGLISH_RE.match(nm)
+        ):
+            return True
+        if lbl == "Imageology" and not self._IMAGEOLOGY_CUE_RE.search(nm):
+            if self._NON_IMAGEOLOGY_HISTORY_RE.search(nm):
+                return True
+            if dict_matcher is not None:
+                core = self._TRAILING_ASCII_PAREN_RE.sub("", nm).strip()
+                core = self._IMAGEOLOGY_LEAD_MOD_RE.sub("", core).strip()
+                if core and len(core) >= 2:
+                    probe = [
+                        {"id": f"p_{pl}", "label": pl, "name": core}
+                        for pl in ("Symptom", "Disease", "Drug", "Operation")
+                    ]
+                    try:
+                        res = dict_matcher.match_nodes(probe, "")
+                        if any(m.matched and m.exact for m in res.values()):
+                            return True
+                    except Exception:
+                        pass
+        return False
+
+    def _normalize_imageology_names(self, parsed_nodes: list[dict[str, Any]], relationships: list[dict[str, Any]]) -> int:
+        """折叠自由文本节点（Imageology/EXAM_PLAN/DosageRegimen/TREATMENT_MANAGEMENT）中的多余空格，
+        避免「12 导联心电图」与「12导联心电图」、「左室壁厚度 ≥ 15 mm」与「左室壁厚度≥15mm」重复建点。
+        """
+        renamed: dict[str, str] = {}
+        for node in parsed_nodes:
+            if str(node.get("label") or "").strip() not in self._FREE_TEXT_NORM_LABELS:
+                continue
+            raw = str(node.get("name") or "").strip()
+            if not raw:
+                continue
+            cleaned = self._IMAGEOLOGY_OP_SPACE_RE.sub(r"\1", raw)
+            cleaned = self._IMAGEOLOGY_UNIT_SPACE_RE.sub(r"\1\2", cleaned)
+            # 仅在含中文字符时折叠汉字/数字间的 PDF 残余空格，保留纯英文多词短语词间空格。
+            if re.search(r"[\u4e00-\u9fff]", cleaned):
+                cleaned = self._CJK_SPACE_RE.sub("", cleaned)
+            cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+            if cleaned and cleaned != raw:
+                node["name"] = cleaned
+                renamed[raw] = cleaned
+        if not renamed:
+            return 0
+        for rel in relationships:
+            for endpoint in ("start", "end"):
+                target = str(rel.get(endpoint) or "").strip()
+                if target in renamed:
+                    rel[endpoint] = renamed[target]
+        return len(renamed)
+
+    def _classify_basis_role(self, end_name: str) -> str:
+        """按依据元数据与形态判定 role：字典元数据(default_role) > MONITOR > DIAGNOSTIC > SUPPORT。
+
+        优先读取 exam_basis 词表自带的 default_role 元数据（全科室可配置，无需往代码堆正则）；
+        未配置元数据时回落通用监测/诊断正则。
         """
         name = str(end_name or "")
+        db = getattr(self, "db", None)
+        if db is not None and name:
+            try:
+                from app.services.exam_basis_dict import ExamBasisDict
+
+                meta_role = ExamBasisDict.metadata(db, name).get("default_role")
+                if meta_role in {"DIAGNOSTIC", "SUPPORT", "MONITOR"}:
+                    return meta_role
+            except Exception:
+                pass
         if self._BASIS_MONITOR_RE.search(name):
             return "MONITOR"
         if self._BASIS_DIAGNOSTIC_RE.search(name):
@@ -120,10 +286,13 @@ class GraphBasisMixin:
             return 0
         nodes = data.get("nodes") or []
         label_of: dict[str, str] = {}
+        compact_en_nodes: dict[str, list[str]] = {}
         for node in nodes:
             name = str(node.get("name") or "").strip()
             if name and name not in label_of:
                 label_of[name] = str(node.get("label") or "")
+                if self._ASCII_ONLY_RE.match(name):
+                    compact_en_nodes.setdefault(re.sub(r"\s+", "", name).lower(), []).append(name)
 
         parent: dict[str, str] = {}
 
@@ -162,6 +331,48 @@ class GraphBasisMixin:
                 if acronym in label_of and acronym != term and label_of[acronym] == label_of[term]:
                     union(term, acronym)
                     linked += 1
+            # 同一括号里的英文全称（如"肥厚型心肌病（hypertrophic cardiomyopathy，HCM）"）：
+            # 原文压掉空白后与英文节点去空白小写比对，同标签则一并归入中文主名。
+            for part in re.split(r"[,，;；、]", inside):
+                compact_part = re.sub(r"\s+", "", part).lower()
+                if len(compact_part) < 4:
+                    continue
+                for en_name in compact_en_nodes.get(compact_part, ()):
+                    if en_name != term and label_of.get(en_name) == label_of.get(term):
+                        union(term, en_name)
+                        linked += 1
+        # 兜底：若某个纯英文节点自带的 aliases/aliasSynonym（如 "HCM"）与本篇同标签中文节点
+        # 在文档中定义的缩写一致，也并入该中文主名（防止无码英文译名独立建点）。
+        if compact_en_nodes:
+            cn_by_acronym: dict[tuple[str, str], str] = {}
+            for match in self._ABBREV_DEF_RE.finditer(flat):
+                cn = match.group(1).strip()
+                inside = match.group(2)
+                cands = [n for n in label_of if not self._ASCII_ONLY_RE.match(n) and (cn == n or cn.endswith(n))]
+                if not cands:
+                    continue
+                term = max(cands, key=len)
+                for acr in self._ACRONYM_RE.findall(inside):
+                    cn_by_acronym.setdefault((label_of[term], acr.lower()), term)
+            for node in nodes:
+                nm = str(node.get("name") or "").strip()
+                lbl = str(node.get("label") or "")
+                if not nm or not self._ASCII_ONLY_RE.match(nm):
+                    continue
+                props = node.get("properties") or {}
+                raw_als: list[str] = []
+                for field in ("aliases", "aliasSynonym"):
+                    val = props.get(field)
+                    if isinstance(val, list):
+                        raw_als.extend(str(v).strip() for v in val if str(v).strip())
+                    elif isinstance(val, str) and val.strip():
+                        raw_als.extend(p.strip() for p in re.split(r"[,，;；、\n]+", val) if p.strip())
+                for al in raw_als:
+                    target_cn = cn_by_acronym.get((lbl, al.lower()))
+                    if target_cn and target_cn != nm:
+                        union(target_cn, nm)
+                        linked += 1
+                        break
         if not linked:
             return 0
 

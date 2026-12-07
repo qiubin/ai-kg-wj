@@ -24,7 +24,11 @@ from app.services.knowledge_center.normalization import (
     normalize_graph_output,
 )
 from app.templating import SchemaValidator, compile_graph_schema
-from app.templating.v3_graph_schema import basis_relation_codes
+from app.templating.v3_graph_schema import (
+    DIFFERENTIAL_RELATION_CODE,
+    basis_relation_codes,
+    differential_relation_codes,
+)
 from app.services.knowledge_center.graph_plans import PLAN_CLASS, PlanSection
 from app.templating.graph_relation_properties import (
     relation_fields_for_edge,
@@ -38,6 +42,91 @@ logger = logging.getLogger("zoe-cdss")
 # 字典先行：相关性判断调用失败（或模型漏答某条）时的兜底——出现在这么多个切片以上的
 # 字典词条默认保留，其余丢弃。
 DICT_DEFAULT_KEEP_MENTIONS = 3
+
+# 指南非正文区块（参考文献 / 致谢 / 编写组 / 利益冲突等）：全病种通用过滤，
+# 避免文末几百条英文参考文献污染实体图谱并白白消耗 LLM Token。
+_NON_BODY_SECTION_RE = re.compile(
+    r"^(?:[\d一二三四五六七八九十\.、\s]*)"
+    r"(?:参考文献|references|致谢|鸣谢|利益冲突|利益声明|作者贡献|"
+    r"编写委员会|编写组|专家组成员|起草专家|通信作者|通讯作者|缩略语表?)"
+    r"(?:\s|$|[:：])",
+    re.IGNORECASE,
+)
+_REF_HEADER_IN_BODY_RE = re.compile(
+    r"(?:^|\n)\s*(?:(?:参考文献|References)\s*(?:[\[［\(（]?\s*1\s*[\]］\)）]?|\n|$)"
+    r"|(?:指南写作组|专家委员会|编写委员会|编写组成员|执笔专家)\s*[（(:：])",
+    re.IGNORECASE,
+)
+_BIB_CITATION_MARKER_RE = re.compile(
+    r"(?:\[\s*\d{1,3}\s*\]|［\s*J\s*］|\[J\]|［\s*OL\s*］|et\s+al\.|\bdoi\s*[:：]|"
+    r"(?:19|20)\d{2}\s*[,，;；]\s*\d+\s*[（(]\s*\d+\s*[）)])",
+    re.IGNORECASE,
+)
+_BIB_EXPLICIT_MARKER_RE = re.compile(
+    r"(?:［\s*J\s*］|\[J\]|［\s*OL\s*］|et\s+al\.|\bdoi\s*[:：])",
+    re.IGNORECASE,
+)
+_DIFFERENTIAL_CHUNK_RE = re.compile(
+    r"(?:鉴别诊断|需与.{0,16}鉴别|应与.{0,16}鉴别|注意与.{0,16}鉴别|相鉴别|"
+    r"鉴别要点|(?:首先|必须)?排除.{0,12}(?:疾病|可能)|differential\s+diagnosis)",
+    re.IGNORECASE,
+)
+
+
+def filter_non_body_chunks(
+    chunks: list[dict[str, Any]], fallback_text: str = "",
+) -> tuple[list[dict[str, Any]], str]:
+    """剔除临床指南中的参考文献、致谢、编写组等非正文切片。
+
+    - 若所有切片都命中过滤（例如极短测试样例），保留原样以防误清空；
+    - 检测到正文内出现独立「参考文献」起头时，保留该起头前的正文并截断后续文献列表；
+    - 对文档后半段出现高密度英文期刊引文（[J]/et al./年份卷期 + 高 ASCII 占比）的切片一并剔除。
+    """
+    if not chunks:
+        return chunks, fallback_text
+    total = len(chunks)
+    kept: list[dict[str, Any]] = []
+    in_references = False
+    dropped = 0
+    for idx, chunk in enumerate(chunks):
+        section = str(chunk.get("section_title") or "").strip()
+        content = str(chunk.get("content") or "")
+        if _NON_BODY_SECTION_RE.match(section):
+            if re.search(r"参考文献|references", section, re.IGNORECASE):
+                in_references = True
+            dropped += 1
+            continue
+        if in_references:
+            dropped += 1
+            continue
+        ref_match = _REF_HEADER_IN_BODY_RE.search(content)
+        if ref_match is not None:
+            in_references = True
+            prefix = content[: ref_match.start()].strip()
+            if len(prefix) >= 30:
+                kept.append({**chunk, "content": prefix})
+            else:
+                dropped += 1
+            continue
+        # 兜底检测（PDF 解析丢掉「参考文献」标题行时）：文档后半段的高密度引文块
+        if idx >= total // 2 and len(content) >= 60:
+            non_ws = re.sub(r"\s+", "", content)
+            ascii_ratio = sum(1 for ch in non_ws if ch.isascii() and ch.isalpha()) / max(1, len(non_ws))
+            if (
+                ascii_ratio >= 0.40
+                and _BIB_EXPLICIT_MARKER_RE.search(content)
+                and len(_BIB_CITATION_MARKER_RE.findall(content)) >= 2
+            ):
+                dropped += 1
+                continue
+        kept.append(chunk)
+    if not kept:
+        return chunks, fallback_text
+    if dropped:
+        logger.info("non-body chunk filter: dropped %d/%d bibliography/meta chunk(s)", dropped, total)
+        body_text = "\n\n".join(str(c.get("content") or "") for c in kept)
+        return kept, body_text
+    return chunks, fallback_text
 
 
 class GraphExtractionMixin:
@@ -53,7 +142,7 @@ class GraphExtractionMixin:
         g-v6: 关系属性参与抽取与校验。
         """
         base = (
-            f"g-v6:tpl={self._payload_fingerprint(payload)}:"
+            f"g-v7:tpl={self._payload_fingerprint(payload)}:"
             f"merge={1 if self._get_config('graph_auto_merge_enabled', True) else 0}:"
             f"minq={self._get_config('graph_min_node_quality', 0.6)}:"
             f"rej={self._get_config('graph_reject_node_quality', 0.3)}:"
@@ -85,6 +174,7 @@ class GraphExtractionMixin:
         pack_categories: list[str] | None = None,
         focus_diseases: list[str] | None = None,
         candidate_job_id: str = "",
+        defer_conflict_resolve: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """LLM graph extraction with cache + optional long-doc map-reduce."""
         clean_focus = normalize_focus_diseases(focus_diseases)
@@ -141,6 +231,22 @@ class GraphExtractionMixin:
             entity_info=entity_info,
             pack_categories=pack_categories,
         )
+        if (
+            not defer_conflict_resolve
+            and bool(self._get_config("graph_auto_resolve_conflicts", True))
+            and nodes
+        ):
+            touched_ids = [
+                str(n["id"]) for n in nodes
+                if n.get("id") and n.get("status") != "rejected"
+            ]
+            if touched_ids:
+                try:
+                    if progress:
+                        progress("resolving multi-doc property conflicts", 93)
+                    await self.resolve_graph_conflicts(node_ids=touched_ids)
+                except Exception as exc:
+                    logger.warning("graph conflict auto-resolve skipped for doc=%s: %s", doc_id, exc)
         try:
             from app.services.dict_candidates import collect_document
 
@@ -173,6 +279,7 @@ class GraphExtractionMixin:
         node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
         chunks = self._retrieval_chunks(doc_id, text)
+        chunks, text = filter_non_body_chunks(chunks, text)
         layout_info = self._detect_document_layout(chunks, text)
         doc_layout = layout_info.get("layout", "single_entity_focus")
         retriever = EvidenceRetriever(chunks)
@@ -490,6 +597,14 @@ class GraphExtractionMixin:
             self._apply_plan_structure(
                 merged, chunks, plan_context["plans"], plan_context["hits"], relation_templates,
             )
+        try:
+            diff_added = await self._extract_differential_relations(
+                merged, chunks, relation_templates, model, focus_ctx=focus_ctx,
+            )
+            if diff_added:
+                logger.info("differential extraction doc=%s added %d relation(s)", doc_id, diff_added)
+        except Exception as exc:
+            logger.warning("differential extraction skipped (non-fatal): %s", exc)
         if focus_ctx is not None:
             merged = self._scope_focused_graph(merged, chunks, focus_ctx)
         # 识别证据快照进 parsed：外层抽取缓存命中后 _graph_entity_info 已被
@@ -500,6 +615,43 @@ class GraphExtractionMixin:
             for (label, name), info in self._graph_entity_info.items()
         }
         return merged
+
+    @staticmethod
+    def _doc_defined_abbreviations(
+        names: Any, chunks: list[dict[str, Any]],
+    ) -> dict[str, set[str]]:
+        """提取文档内显式定义的疾病缩写（如「肥厚型心肌病（hypertrophic cardiomyopathy，HCM）」→ hcm）。
+
+        中文医学指南多在首节写一次全称，正文 80%+ 切片改用缩写。聚焦过滤与共现候选若不认
+        文档自带的括号缩写定义，会把绝大多数有效诊疗切片整片漏掉。
+        """
+        result: dict[str, set[str]] = {}
+        cn_names = sorted(
+            {str(n).strip() for n in (names or ()) if str(n).strip() and re.search(r"[\u3400-\u9fff]", str(n))},
+            key=len,
+            reverse=True,
+        )
+        if not cn_names or not chunks:
+            return result
+        flat = re.sub(
+            r"\s+", "",
+            "".join(
+                f"{c.get('section_title') or ''}{c.get('content') or ''}"
+                for c in chunks
+            ),
+        )
+        for name in cn_names:
+            compact_name = re.sub(r"\s+", "", name)
+            if len(compact_name) < 2:
+                continue
+            pat = re.compile(rf"{re.escape(compact_name)}[（(]([^）)]{{2,90}})[）)]")
+            for match in pat.finditer(flat):
+                inside = match.group(1)
+                for raw_part in re.split(r"[,，;；、]", inside):
+                    tok = re.sub(r"^(?:英文)?(?:简称|缩写为?|以下称|以下简称)[:：]?", "", raw_part.strip())
+                    if re.fullmatch(r"[A-Z][A-Z0-9\-]{1,9}", tok):
+                        result.setdefault(name, set()).add(tok.lower())
+        return result
 
     def _scope_focused_graph(
         self,
@@ -520,7 +672,13 @@ class GraphExtractionMixin:
 
         source_texts = [str(chunk.get("content") or "") for chunk in chunks]
         passages = [normalized(source) for source in source_texts]
-        target_terms = (focus_ctx.get("names", set()) | {normalized(name) for name in roots}) - focus_ctx.get("codes", set())
+        doc_abbrevs = self._doc_defined_abbreviations(roots, chunks)
+        extra_abbrevs = {acr for vals in doc_abbrevs.values() for acr in vals}
+        target_terms = (
+            focus_ctx.get("names", set())
+            | {normalized(name) for name in roots}
+            | extra_abbrevs
+        ) - focus_ctx.get("codes", set())
         ascii_terms = sorted(term for term in target_terms if re.fullmatch(r"[a-z0-9]+", term))
         chinese_terms = sorted(term for term in target_terms if re.search(r"[\u3400-\u9fff]", term))
         ascii_mentions = (
@@ -574,7 +732,7 @@ class GraphExtractionMixin:
                         continue
                 edges.append(edge)
                 kept.update((start, end))
-                if start in roots:
+                if start in roots and str(edge.get("type") or "").strip() not in differential_relation_codes():
                     continuations.setdefault(end, set()).update(locations)
             else:
                 supporting_edges.append((edge, start, end, locations))
@@ -1054,6 +1212,16 @@ class GraphExtractionMixin:
                 )
                 candidates = candidates[:section_limit]
             if isinstance(data, dict) and isinstance(data.get("dictionary_mentions"), list):
+                _sample_keyword_re = re.compile(
+                    r"(?:血|尿|便|粪|液|痰|拭子|髓|组织|标本|样本|分泌物|涂片|穿刺物|活检)"
+                )
+                _analyte_not_sample_re = re.compile(
+                    r"(?:^|\b)(?:NT-?proBNP|BNP|eGFR|GFR|cTn[IT]?|CK-?MB|LDL|HDL|HbA1c|INR|CRP|PCT|ALT|AST)(?:\b|$)"
+                    r"|(?:内皮素|尿酸|肌酐|胆红素|转氨酶|肌钙蛋白|钠尿肽|白蛋白|球蛋白|血红蛋白|"
+                    r"血糖|血钾|血钠|血钙|血镁|血磷|血氯|血脂|胆固醇|甘油三酯|二聚体|"
+                    r"因子|抗体|抗原|细胞计数|比值|比率|指数|浓度|水平|活性)$",
+                    re.IGNORECASE,
+                )
                 for item in data["dictionary_mentions"][:5]:
                     if not isinstance(item, dict):
                         continue
@@ -1061,6 +1229,11 @@ class GraphExtractionMixin:
                     label = {"lab_sample": "LabSample", "clinical_term": "ClinicalTerm"}.get(str(category))
                     name = str(item.get("name") or "").strip()
                     evidence = str(item.get("evidence") or "").strip()
+                    if str(category) == "lab_sample":
+                        # 检验标本候选只收真正的标本类型（血清/静脉血/尿液/组织…），
+                        # 拦截 NT-proBNP、eGFR、血尿酸、血浆内皮素等检验指标误入标本候选池。
+                        if _analyte_not_sample_re.search(name) or not _sample_keyword_re.search(name):
+                            continue
                     if label and name and evidence and name in evidence and evidence in segment:
                         candidates.append({"label": label, "name": name, "evidence": evidence,
                                            "candidate_category": str(category)})
@@ -1387,6 +1560,12 @@ class GraphExtractionMixin:
         raw_texts = [f"{c.get('section_title') or ''} {c.get('content') or ''}" for c in chunks]
         occurrence: dict[str, list[int]] = {}
         by_label: dict[str, list[dict[str, Any]]] = {}
+        disease_names = [
+            str(n.get("name", "")).strip()
+            for n in nodes
+            if str(n.get("label", "")).strip() == "Disease" and str(n.get("name", "")).strip()
+        ]
+        doc_abbrevs = self._doc_defined_abbreviations(disease_names, chunks)
         for node in nodes:
             name = str(node.get("name", "")).strip()
             label = str(node.get("label", "")).strip()
@@ -1394,7 +1573,15 @@ class GraphExtractionMixin:
                 continue
             if name not in occurrence:
                 key = re.sub(r"\s+", "", name)
-                occurrence[name] = [i for i, t in enumerate(norm_texts) if key and key in t]
+                abbrevs = doc_abbrevs.get(name, set()) if label == "Disease" else set()
+                acr_re = (
+                    re.compile(rf"(?<![a-z0-9非])(?:{'|'.join(map(re.escape, sorted(abbrevs)))})(?![a-z0-9])", re.I)
+                    if abbrevs else None
+                )
+                occurrence[name] = [
+                    i for i, (t, raw_t) in enumerate(zip(norm_texts, raw_texts))
+                    if (key and key in t) or (acr_re is not None and acr_re.search(raw_t))
+                ]
             by_label.setdefault(label, []).append(node)
 
         matched_focus_diseases = self._focus_disease_names(nodes, focus_ctx) if focus_ctx is not None else set()
@@ -1467,13 +1654,18 @@ class GraphExtractionMixin:
         # 依据边是规则中心的数据源：每种依据关系单独配额，不与高频的疾病→症状/用药
         # 关系抢名额（原来 57 种关系类型均分 80 条，依据边每种只保底 1 条）。
         basis_types = basis_relation_codes()
-        other_types = [rel_type for rel_type in by_type if rel_type not in basis_types]
+        diff_types = differential_relation_codes()
+        reserved_types = basis_types | diff_types
+        other_types = [rel_type for rel_type in by_type if rel_type not in reserved_types]
         per_type_quota = max(1, cap // max(1, len(other_types))) if cap > 0 else 0
+        diff_quota = min(20, basis_quota) if basis_quota > 0 else 0
         kept: list[dict[str, Any]] = []
         rest: list[dict[str, Any]] = []
         for rel_type, group in by_type.items():
             if rel_type in basis_types:
                 kept.extend(group[:basis_quota] if basis_quota > 0 else group)
+            elif rel_type in diff_types:
+                kept.extend(group[:diff_quota] if diff_quota > 0 else group)
             elif cap <= 0:
                 kept.extend(group)
             else:
@@ -1482,13 +1674,15 @@ class GraphExtractionMixin:
                 kept.extend(group[:per_type_quota])
                 rest.extend(group[per_type_quota:])
         rest.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
-        other_kept = sum(1 for cand in kept if cand["type"] not in basis_types)
+        other_kept = sum(1 for cand in kept if cand["type"] not in reserved_types)
         kept.extend(rest[: max(0, cap - other_kept)])
         kept.sort(key=lambda c: (c["trigger"], c["shared"]), reverse=True)
         logger.info(
-            "relation candidates capped: %d -> %d (basis=%d, other=%d, per-type floor=%d)",
+            "relation candidates capped: %d -> %d (basis=%d, diff=%d, other=%d, per-type floor=%d)",
             len(candidates), len(kept),
-            sum(1 for cand in kept if cand["type"] in basis_types), other_kept, per_type_quota,
+            sum(1 for cand in kept if cand["type"] in basis_types),
+            sum(1 for cand in kept if cand["type"] in diff_types),
+            other_kept, per_type_quota,
         )
         candidates = kept
         return candidates
@@ -1597,6 +1791,13 @@ class GraphExtractionMixin:
                             clean_props["strength"] = 0.5  # 默认中等强度
                     if "evidence_text" in properties:
                         clean_props["evidence_text"] = str(properties["evidence_text"])
+                elif rel_type in differential_relation_codes():
+                    prio = str(properties.get("priority") or "").strip().upper()
+                    clean_props["priority"] = prio if prio in {"MUST_RULE_OUT", "COMMON"} else "COMMON"
+                    for field_key in ("overlap_points", "diff_points", "key_tests", "evidence_text", "source_name"):
+                        val = str(properties.get(field_key) or "").strip()
+                        if val:
+                            clean_props[field_key] = val
                 confirmed.append({
                     "start": cand["start"], "type": rel_type, "end": cand["end"],
                     # 模型逐字摘录的原文优先；没给就退回候选生成的共现片段。
@@ -1617,6 +1818,160 @@ class GraphExtractionMixin:
             if isinstance(r, list):
                 verified.extend(r)
         return verified
+
+    async def _extract_differential_relations(
+        self,
+        merged: dict[str, Any],
+        chunks: list[dict[str, Any]],
+        relation_templates: list[dict[str, Any]],
+        model: str,
+        focus_ctx: dict[str, set[str]] | None = None,
+    ) -> int:
+        """Dedicated pollution-free extraction of Disease -> Disease differential relations.
+
+        Only runs on chunks explicitly mentioning differential diagnosis; adds
+        target diseases as lightweight `_differential_ref` nodes (empty props) so
+        main-disease extraction remains unpolluted.
+        """
+        if not chunks or not relation_templates:
+            return 0
+        has_diff_tpl = any(
+            relation_template_key(rt)[0] == DIFFERENTIAL_RELATION_CODE
+            for rt in relation_templates
+        )
+        if not has_diff_tpl:
+            return 0
+
+        nodes = merged.get("nodes") or []
+        if focus_ctx is not None:
+            source_diseases = sorted(self._focus_disease_names(nodes, focus_ctx))
+        else:
+            source_diseases = []
+            seen_src: set[str] = set()
+            for node in nodes:
+                if str(node.get("label") or "").strip() != "Disease" or node.get("_differential_ref"):
+                    continue
+                name = str(node.get("name") or "").strip()
+                norm = re.sub(r"\s+", "", name).casefold()
+                if name and norm not in seen_src:
+                    seen_src.add(norm)
+                    source_diseases.append(name)
+        if not source_diseases:
+            return 0
+
+        scored_chunks: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, chunk in enumerate(chunks):
+            sec = str(chunk.get("section_title") or "")
+            body = str(chunk.get("content") or "")
+            sec_hit = 1 if _DIFFERENTIAL_CHUNK_RE.search(sec) else 0
+            body_hit = 1 if _DIFFERENTIAL_CHUNK_RE.search(body) else 0
+            if sec_hit or body_hit:
+                scored_chunks.append((sec_hit, -idx, chunk))
+        if not scored_chunks:
+            return 0
+        scored_chunks.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        diff_chunks = [item[2] for item in scored_chunks[:8]]
+
+        system, prompt = self.prompt_service.build_graph_differential_extract_prompt(
+            source_diseases, diff_chunks,
+        )
+        try:
+            async with self._llm_gate:
+                try:
+                    result_text = await self.llm._chat(
+                        prompt, system=system, model=model, temperature=0.0,
+                        max_tokens=2560, json_mode=True, allow_partial=True,
+                    )
+                except LLMTransientError:
+                    self._llm_gate.on_failure()
+                    raise
+            self._llm_gate.on_success()
+            try:
+                data = SchemaValidator.parse_llm_json(result_text)
+            except ValueError:
+                data = self._salvage_truncated_identify_json(result_text)
+                if data is None:
+                    raise
+        except Exception as exc:
+            logger.warning("differential relation extraction failed: %s", exc)
+            return 0
+
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
+            return 0
+
+        src_by_norm = {re.sub(r"\s+", "", s).casefold(): s for s in source_diseases}
+        existing_diseases_by_norm = {
+            re.sub(r"\s+", "", str(n.get("name") or "")).casefold(): str(n.get("name") or "").strip()
+            for n in nodes
+            if str(n.get("label") or "").strip() == "Disease" and str(n.get("name") or "").strip()
+        }
+        existing_rels = {
+            (
+                str(r.get("start") or "").strip(),
+                str(r.get("type") or "").strip(),
+                str(r.get("end") or "").strip(),
+            )
+            for r in (merged.get("relationships") or [])
+        }
+        added = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_src = str(item.get("source_disease") or "").strip()
+            raw_tgt = str(item.get("target_disease") or "").strip()
+            src_canon = src_by_norm.get(re.sub(r"\s+", "", raw_src).casefold())
+            if not src_canon and len(source_diseases) == 1 and not raw_src:
+                src_canon = source_diseases[0]
+            if not src_canon or not raw_tgt:
+                continue
+            tgt_norm = re.sub(r"\s+", "", raw_tgt).casefold()
+            if not tgt_norm or tgt_norm == re.sub(r"\s+", "", src_canon).casefold():
+                continue
+            evidence_text = str(item.get("evidence_text") or "").strip()
+            if not evidence_text:
+                continue
+            tgt_canon = existing_diseases_by_norm.get(tgt_norm, raw_tgt)
+            if tgt_norm not in existing_diseases_by_norm:
+                existing_diseases_by_norm[tgt_norm] = tgt_canon
+                nodes.append({
+                    "label": "Disease",
+                    "name": tgt_canon,
+                    "properties": {},
+                    "_differential_ref": True,
+                })
+                info_key = ("Disease", re.sub(r"\s+", "", tgt_canon))
+                self._graph_entity_info.setdefault(info_key, {
+                    "label": "Disease",
+                    "name": tgt_canon,
+                    "evidence": evidence_text[:200],
+                    "section": str(item.get("source_name") or "")[:100],
+                    "mentions": 1,
+                    "candidate_score": 0.7,
+                })
+            triple = (src_canon, DIFFERENTIAL_RELATION_CODE, tgt_canon)
+            if triple in existing_rels:
+                continue
+            existing_rels.add(triple)
+            prio = str(item.get("priority") or "").strip().upper()
+            props: dict[str, Any] = {
+                "priority": prio if prio in {"MUST_RULE_OUT", "COMMON"} else "COMMON",
+                "evidence_text": evidence_text,
+            }
+            for field_key in ("overlap_points", "diff_points", "key_tests", "source_name"):
+                val = str(item.get(field_key) or "").strip()
+                if val:
+                    props[field_key] = val
+            merged.setdefault("relationships", []).append({
+                "start": src_canon,
+                "type": DIFFERENTIAL_RELATION_CODE,
+                "end": tgt_canon,
+                "evidence": evidence_text,
+                "confidence": 0.9,
+                "properties": props,
+            })
+            added += 1
+        return added
 
     async def _extract_graph_entities_batch(
         self,

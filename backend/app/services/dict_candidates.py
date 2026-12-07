@@ -9,7 +9,12 @@ from typing import Any
 
 from app.db.database import utc_now
 from app.services import dict_bindings, dict_mirror, dict_sources
-from app.services.dict_matcher import DictMatch, _norm, _strip_lab_direction_suffix
+from app.services.dict_matcher import (
+    DictMatch,
+    _norm,
+    _strip_lab_direction_suffix,
+    filter_preferred_standard_codes,
+)
 
 
 def ensure_tables(conn: Any) -> None:
@@ -286,11 +291,14 @@ def collect_document(
                 hits = list({(t["business_id"], t["code"]): t for t in term_index[category][normalized]}.values())
                 standard_hits = [hit for hit in hits if _norm(hit["term"]) == normalized]
                 hits = standard_hits or hits
+                # 与 DictMatcher._prefer_standard_codes 同口径：统一 4 类标准编码优先级
+                # （ICD-10 > 剑星组合 > 形态学；E* > VJC*；L* > JC* > 纯数字；S* > 纯数字）。
+                hits = filter_preferred_standard_codes(category, hits, lambda h: h.get("code") or "")
                 code = node.get("dict_term_code") or ""
                 if len(hits) == 1 and (hits[0]["code"] == code or label in {"LabSample", "ClinicalTerm"}):
                     conflict_id = pending_conflicts.get((category, normalized))
-                    if conflict_id and len(standard_hits) == 1 and code:
-                        resolve_standard_name_conflict(conn, conflict_id, standard_hits[0])
+                    if conflict_id and _norm(hits[0]["term"]) == normalized and code:
+                        resolve_standard_name_conflict(conn, conflict_id, hits[0])
                     continue
                 located = _find_source(chunks, raw, preferred)
                 if not located:

@@ -25,8 +25,9 @@ def make_prop(
     order: int,
     field_type: str = "string",
     display: str = "展示",
+    options: list[str] | None = None,
 ) -> dict[str, Any]:
-    return {
+    prop: dict[str, Any] = {
         "id": code,
         "code": code,
         "label": name,
@@ -36,6 +37,9 @@ def make_prop(
         "type": field_type,
         "display": display,
     }
+    if options is not None:
+        prop["options"] = list(options)
+    return prop
 
 
 def make_rel(code: str, name: str, source: str, target: str, order: int) -> dict[str, Any]:
@@ -149,3 +153,35 @@ def build_v3_graph_templates() -> list[dict[str, Any]]:
 def basis_relation_codes() -> set[str]:
     """依据关系码集合（同步侧断言/归一层校验用）。"""
     return {"DISEASE_HAS_LAB_BASIS", "DISEASE_HAS_EXAM_BASIS"}
+
+
+DIFFERENTIAL_RELATION_CODE = "DISEASE_HAS_DIFFERENTIAL"
+
+
+def get_differential_rel_properties(start_order: int = 1) -> list[dict[str, Any]]:
+    """鉴别诊断边属性（Disease -> Disease 指向待鉴别病，要点与依据落在边上）。"""
+    return [
+        make_prop("priority", "鉴别优先级", start_order + 0, "select", "展示", options=["MUST_RULE_OUT", "COMMON"]),
+        make_prop("overlap_points", "共同表现", start_order + 1, "string", "展示"),
+        make_prop("diff_points", "核心鉴别要点", start_order + 2, "textarea", "展示"),
+        make_prop("key_tests", "关键区分检查/检验", start_order + 3, "string", "展示"),
+        make_prop("evidence_text", "指南引句", start_order + 4, "textarea", "展示"),
+        make_prop("source_name", "出处", start_order + 5, "string", "展示"),
+    ]
+
+
+def make_differential_rel(order: int = 29) -> dict[str, Any]:
+    """构建 Disease -> Disease 鉴别诊断关系模板定义。"""
+    return make_basis_rel(
+        DIFFERENTIAL_RELATION_CODE,
+        "鉴别诊断",
+        "Disease",
+        "Disease",
+        order,
+        get_differential_rel_properties(),
+    )
+
+
+def differential_relation_codes() -> set[str]:
+    """鉴别诊断关系码集合。"""
+    return {DIFFERENTIAL_RELATION_CODE}

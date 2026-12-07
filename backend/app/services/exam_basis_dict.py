@@ -37,6 +37,8 @@ _CSV_PATH = Path(__file__).resolve().parents[3] / "docs" / "knowledge-production
 CATEGORY = "exam_basis"
 DICT_TYPE = "EXAM_BASIS"          # K_DICT_MAPPING_WORDS.DICT_TYPE（与 CDSS 侧约定一致）
 _ALIASES_SPLIT_RE = re.compile(r"[|,，;；]")
+# 仅剥离末尾纯英文/数字缩写或全称括号（如"钆对比剂延迟强化（LGE）"），保留中文形态限定（如"ST段抬高(弓背向上)"）。
+_TRAILING_ASCII_PAREN_RE = re.compile(r"[（(]\s*[A-Za-z0-9\s,\-_/·]{2,60}\s*[）)]$")
 
 
 def _norm(surface: str) -> str:
@@ -68,7 +70,17 @@ def load_csv_rows(path: Path | None = None) -> list[dict[str, Any]]:
                 for a in _ALIASES_SPLIT_RE.split(str(raw.get("aliases") or ""))
                 if a.strip() and a.strip() not in (name, code)
             ]
-            rows.append({"code": code, "name": name, "aliases": aliases})
+            default_role = str(raw.get("default_role") or "").strip().upper()
+            specificity = str(raw.get("specificity") or "").strip().lower()
+            concept_family = str(raw.get("concept_family") or "").strip().lower()
+            rows.append({
+                "code": code,
+                "name": name,
+                "aliases": aliases,
+                "default_role": default_role if default_role in {"DIAGNOSTIC", "SUPPORT", "MONITOR"} else "",
+                "specificity": specificity if specificity in {"high", "low"} else "",
+                "concept_family": concept_family,
+            })
     return rows
 
 
@@ -94,12 +106,16 @@ def seed_into_mirror(db: Any, path: Path | None = None) -> dict[str, int]:
             "term TEXT NOT NULL, synonyms_json TEXT NOT NULL DEFAULT '[]', "
             "category TEXT NOT NULL, icd_category TEXT NOT NULL DEFAULT '', "
             "is_core INTEGER NOT NULL DEFAULT 0, "
+            "extra_json TEXT NOT NULL DEFAULT '{}', "
             "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
         )
-        existing: dict[str, str] = {
-            str(r["term"]): str(r["id"])
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(nlp_lexicon_terms)").fetchall()}
+        has_extra = "extra_json" in cols
+        existing: dict[str, tuple[str, str]] = {
+            str(r["term"]): (str(r["id"]), str(r["extra_json"] or "{}") if has_extra else "{}")
             for r in conn.execute(
-                "SELECT id, term FROM nlp_lexicon_terms WHERE category = ?", (CATEGORY,)
+                f"SELECT id, term{', extra_json' if has_extra else ''} FROM nlp_lexicon_terms WHERE category = ?",
+                (CATEGORY,),
             ).fetchall()
         }
         import json as _json
@@ -109,20 +125,57 @@ def seed_into_mirror(db: Any, path: Path | None = None) -> dict[str, int]:
         for i, row in enumerate(rows):
             term = row["name"]
             synonyms = _json.dumps(row["aliases"], ensure_ascii=False)
+            meta_patch = {
+                k: row[k]
+                for k in ("default_role", "specificity", "concept_family")
+                if row.get(k)
+            }
             if term in existing:
-                conn.execute(
-                    "UPDATE nlp_lexicon_terms SET code = ?, synonyms_json = ?, updated_at = ? "
-                    "WHERE id = ?",
-                    (row["code"], synonyms, now, existing[term]),
-                )
+                row_id, prev_extra_raw = existing[term]
+                if has_extra and meta_patch:
+                    try:
+                        prev_extra = _json.loads(prev_extra_raw or "{}")
+                        if not isinstance(prev_extra, dict):
+                            prev_extra = {}
+                    except (TypeError, ValueError):
+                        prev_extra = {}
+                    merged_extra = _json.dumps({**prev_extra, **meta_patch}, ensure_ascii=False)
+                    conn.execute(
+                        "UPDATE nlp_lexicon_terms SET code = ?, synonyms_json = ?, extra_json = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (row["code"], synonyms, merged_extra, now, row_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE nlp_lexicon_terms SET code = ?, synonyms_json = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (row["code"], synonyms, now, row_id),
+                    )
                 updated += 1
             else:
-                conn.execute(
-                    "INSERT INTO nlp_lexicon_terms"
-                    "(id, code, term, synonyms_json, category, icd_category, is_core, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, '', 1, ?, ?)",
-                    (f"exam_basis_{stamp}_{i}", row["code"], term, synonyms, CATEGORY, now, now),
-                )
+                if has_extra:
+                    conn.execute(
+                        "INSERT INTO nlp_lexicon_terms"
+                        "(id, code, term, synonyms_json, category, icd_category, is_core, extra_json, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, '', 1, ?, ?, ?)",
+                        (
+                            f"exam_basis_{stamp}_{i}",
+                            row["code"],
+                            term,
+                            synonyms,
+                            CATEGORY,
+                            _json.dumps(meta_patch, ensure_ascii=False),
+                            now,
+                            now,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO nlp_lexicon_terms"
+                        "(id, code, term, synonyms_json, category, icd_category, is_core, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, '', 1, ?, ?)",
+                        (f"exam_basis_{stamp}_{i}", row["code"], term, synonyms, CATEGORY, now, now),
+                    )
                 seeded += 1
     logger.info("exam basis dict seeded: %d new, %d refreshed (from %s)", seeded, updated, path or _CSV_PATH)
     return {"seeded": seeded, "updated": updated}
@@ -138,11 +191,13 @@ class ExamBasisDict:
     """
 
     _cache: dict[str, tuple[str, str]] | None = None   # norm(name/alias) -> (code, canonical_name)
+    _meta_cache: dict[str, dict[str, str]] = {}         # norm(code/name/alias) -> {default_role, specificity, concept_family}
     _cache_key: tuple[str, tuple[int, int, str, int]] | None = None
 
     @classmethod
     def invalidate(cls) -> None:
         cls._cache = None
+        cls._meta_cache = {}
         cls._cache_key = None
 
     @classmethod
@@ -153,22 +208,26 @@ class ExamBasisDict:
         if cls._cache is not None and cls._cache_key == cache_key:
             return cls._cache
         mapping: dict[str, tuple[str, str]] = {}
+        meta_map: dict[str, dict[str, str]] = {}
         code_to_canonical: dict[str, tuple[str, str]] = {}
         import json as _json
 
         try:
             with db.connect() as conn:
+                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(nlp_lexicon_terms)").fetchall()}
+                extra_sel = ", extra_json" if "extra_json" in cols else ", '{}'"
                 rows = conn.execute(
-                    "SELECT code, term, synonyms_json FROM nlp_lexicon_terms "
+                    f"SELECT code, term, synonyms_json{extra_sel} FROM nlp_lexicon_terms "
                     "WHERE category = ? AND code != ''",
                     (CATEGORY,),
                 ).fetchall()
         except Exception as exc:  # 表未建/库不可用：返回空表，闸门按"无字典"降级放行
             logger.warning("exam basis dict load failed (degraded): %s", exc)
             cls._cache = mapping
+            cls._meta_cache = meta_map
             cls._cache_key = cache_key
             return mapping
-        for code, term, synonyms_json in rows:
+        for code, term, synonyms_json, extra_raw in rows:
             code = str(code or "").strip()
             name = str(term or "").strip()
             if not code or not name:
@@ -177,6 +236,20 @@ class ExamBasisDict:
             code_to_canonical.setdefault(code, canonical)
             mapping.setdefault(_norm(name), canonical)
             try:
+                extra_obj = _json.loads(extra_raw or "{}")
+                if not isinstance(extra_obj, dict):
+                    extra_obj = {}
+            except (TypeError, ValueError):
+                extra_obj = {}
+            meta = {
+                "default_role": str(extra_obj.get("default_role") or "").strip().upper(),
+                "specificity": str(extra_obj.get("specificity") or "").strip().lower(),
+                "concept_family": str(extra_obj.get("concept_family") or "").strip().lower(),
+            }
+            if any(meta.values()):
+                meta_map.setdefault(_norm(code), meta)
+                meta_map.setdefault(_norm(name), meta)
+            try:
                 aliases = _json.loads(synonyms_json or "[]")
             except (TypeError, ValueError):
                 aliases = []
@@ -184,6 +257,8 @@ class ExamBasisDict:
                 alias = str(alias or "").strip()
                 if alias:
                     mapping.setdefault(_norm(alias), canonical)
+                    if any(meta.values()):
+                        meta_map.setdefault(_norm(alias), meta)
         # 叠加独立本地同义词表 dict_synonyms（category='exam_basis'）
         for syn_row in dict_local_synonyms.load_enabled_rows(db, category=CATEGORY):
             tcode = syn_row["target_code"]
@@ -192,9 +267,12 @@ class ExamBasisDict:
             canonical = code_to_canonical.get(tcode) or (tcode, tterm or syn)
             if canonical[0] and syn:
                 mapping[_norm(syn)] = canonical
+                if _norm(tcode) in meta_map:
+                    meta_map[_norm(syn)] = meta_map[_norm(tcode)]
         if not mapping:
             logger.warning("exam basis dict empty — EXAM basis gate will pass-through")
         cls._cache = mapping
+        cls._meta_cache = meta_map
         cls._cache_key = cache_key
         return mapping
 
@@ -202,7 +280,28 @@ class ExamBasisDict:
     def lookup(cls, db: Any, name: str) -> tuple[str, str] | None:
         """写法（canonical 名或别名）→ (canonical_code, canonical_name)；未命中 None。"""
         table = cls._ensure(db)
-        return table.get(_norm(name))
+        hit = table.get(_norm(name))
+        if hit is not None:
+            return hit
+        stripped = _TRAILING_ASCII_PAREN_RE.sub("", str(name or "").strip()).strip()
+        if stripped and stripped != str(name or "").strip():
+            return table.get(_norm(stripped))
+        return None
+
+    @classmethod
+    def metadata(cls, db: Any, name_or_code: str) -> dict[str, str]:
+        """按标准码、标准名或别名查询所见元数据（default_role / specificity / concept_family）。"""
+        cls._ensure(db)
+        key = _norm(name_or_code)
+        meta = cls._meta_cache.get(key)
+        if meta is not None:
+            return dict(meta)
+        stripped = _TRAILING_ASCII_PAREN_RE.sub("", str(name_or_code or "").strip()).strip()
+        if stripped and stripped != str(name_or_code or "").strip():
+            meta = cls._meta_cache.get(_norm(stripped))
+            if meta is not None:
+                return dict(meta)
+        return {"default_role": "", "specificity": "", "concept_family": ""}
 
     @classmethod
     def all_codes(cls, db: Any) -> set[str]:

@@ -255,7 +255,8 @@ class GraphSchemaMixin:
             tgt = str(rel.get("targetClassCode") or rel.get("target_class_code") or "").strip()
             if src:
                 sources.add(src)
-            if tgt:
+            # 自反关系（如 Disease -> Disease 鉴别诊断）不把自身消出根类集合
+            if tgt and tgt != src:
                 targets.add(tgt)
         return (sources - targets) or sources
 

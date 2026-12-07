@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from app.db.database import utc_now
 from app.services.knowledge_center.graph_consolidation import (
+    conflict_signature,
     ensure_source_tables_exist,
     load_doc_meta_map,
     reduce_node,
@@ -1234,19 +1235,68 @@ class AssetsMixin:
             # 若显式传入 resolved_conflict_keys（单条多文档差异采纳），仅消除对应键的差异，其余未裁定差异保留。
             effective_reviewer = new_reviewed_by or "human"
             node_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kg_nodes)").fetchall()}
+            has_res_col = "conflict_resolutions_json" in node_cols
+            existing_conflicts = (
+                self.db.json_loads(row["conflicts_json"], {}) if "conflicts_json" in node_cols else {}
+            ) or {}
+            if not isinstance(existing_conflicts, dict):
+                existing_conflicts = {}
+            existing_resolutions = (
+                self.db.json_loads(row["conflict_resolutions_json"], {}) if has_res_col else {}
+            ) or {}
+            if not isinstance(existing_resolutions, dict):
+                existing_resolutions = {}
+
             remaining_conflicts: dict[str, Any] = {}
-            if "conflicts_json" in node_cols and resolved_conflict_keys is not None:
-                existing_conflicts = self.db.json_loads(row["conflicts_json"], {}) or {}
-                if isinstance(existing_conflicts, dict):
+            resolved_keys_for_log: set[str] = set()
+            if "conflicts_json" in node_cols:
+                if resolved_conflict_keys is not None:
                     resolved_set = {str(k).strip() for k in resolved_conflict_keys if str(k).strip()}
-                    remaining_conflicts = {
-                        k: v
-                        for k, v in existing_conflicts.items()
-                        if k not in resolved_set and isinstance(v, list) and len(v) >= 2
+                    for k, v in existing_conflicts.items():
+                        if k in resolved_set:
+                            resolved_keys_for_log.add(k)
+                        elif isinstance(v, list) and len(v) >= 2:
+                            remaining_conflicts[k] = v
+                else:
+                    resolved_keys_for_log = {
+                        k for k, v in existing_conflicts.items()
+                        if isinstance(v, list) and len(v) >= 2
                     }
+
+            if has_res_col:
+                for k in resolved_keys_for_log:
+                    opts = existing_conflicts.get(k)
+                    if not isinstance(opts, list) or len(opts) < 2:
+                        continue
+                    adopted_doc = str((adopted_property_sources or {}).get(k) or "").strip()
+                    existing_resolutions[k] = {
+                        "signature": conflict_signature(opts),
+                        "decision": "human",
+                        "resolved_by": "human",
+                        "value": str(curr_props.get(k) or "").strip(),
+                        "primary_doc_id": adopted_doc,
+                        "adopted_doc_ids": [adopted_doc] if adopted_doc else [],
+                        "recommended_doc_id": adopted_doc,
+                        "reason": "人工审核确认采纳",
+                        "candidates": opts,
+                        "resolved_at": now,
+                    }
+
             if remaining_conflicts and "multi_doc_conflict" not in quality_flags:
                 quality_flags = [*quality_flags, "multi_doc_conflict"]
-            if "conflicts_json" in node_cols:
+            if "conflicts_json" in node_cols and has_res_col:
+                conn.execute(
+                    "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, "
+                    "reviewed_by = ?, quality_score = ?, quality_flags = ?, score_detail_json = ?, "
+                    "dict_term_code = ?, dict_code = ?, conflicts_json = ?, conflict_resolutions_json = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (new_name, new_label, new_code, self.db.json_dumps(curr_props), new_status,
+                     effective_reviewer, quality_score, self.db.json_dumps(quality_flags),
+                     self.db.json_dumps(score_detail), dict_term, dict_code,
+                     self.db.json_dumps(remaining_conflicts), self.db.json_dumps(existing_resolutions),
+                     now, node_id),
+                )
+            elif "conflicts_json" in node_cols:
                 conn.execute(
                     "UPDATE kg_nodes SET name = ?, label = ?, code = ?, properties_json = ?, status = ?, "
                     "reviewed_by = ?, quality_score = ?, quality_flags = ?, score_detail_json = ?, "
@@ -1295,7 +1345,32 @@ class AssetsMixin:
             if "conflicts_json" in updated_row:
                 conflicts_val = self.db.json_loads(updated_row.pop("conflicts_json"), {}) or {}
                 updated_row["conflicts"] = conflicts_val if isinstance(conflicts_val, dict) else {}
+            if "conflict_resolutions_json" in updated_row:
+                res_val = self.db.json_loads(updated_row.pop("conflict_resolutions_json"), {}) or {}
+                updated_row["conflict_resolutions"] = res_val if isinstance(res_val, dict) else {}
             return updated_row
+
+    async def resolve_graph_conflicts(
+        self,
+        node_ids: list[str] | None = None,
+        *,
+        force: bool = False,
+        allow_locked: bool = False,
+    ) -> dict[str, Any]:
+        """AI 仲裁并自动确认多文档节点属性差异（综合内容合理性、完整性与时效性）。"""
+        from app.services.knowledge_center.graph_conflict_resolver import (
+            resolve_node_conflicts_with_llm,
+        )
+
+        return await resolve_node_conflicts_with_llm(
+            self.db,
+            self.llm,
+            self.prompt_service,
+            node_ids=node_ids,
+            force=force,
+            allow_locked=allow_locked,
+            llm_gate=getattr(self, "_llm_gate", None),
+        )
 
     def _validate_relationship_properties(
         self, conn: Any, relation_type: str, start_id: str, end_id: str, properties: dict[str, Any],
@@ -1360,6 +1435,7 @@ class AssetsMixin:
                 resolved_flags.update({
                     "basis_evidence_mismatch",
                     "basis_negation_context",
+                    "basis_treatment_context",
                     "basis_direction_contradicts_quote",
                     "basis_evidence_unaligned",
                 })
@@ -1596,6 +1672,8 @@ class AssetsMixin:
             node["sources"] = src_details
             conflicts = self.db.json_loads(node.pop("conflicts_json", "{}"), {}) or {}
             node["conflicts"] = conflicts if isinstance(conflicts, dict) else {}
+            resolutions = self.db.json_loads(node.pop("conflict_resolutions_json", "{}"), {}) or {}
+            node["conflict_resolutions"] = resolutions if isinstance(resolutions, dict) else {}
             node["is_synced"] = (node["id"], "kg_node") in sync_log_map
             node["synced_at"] = sync_log_map.get((node["id"], "kg_node"))
 
