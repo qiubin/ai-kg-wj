@@ -21,6 +21,7 @@ from app.services.knowledge_center.graph_consolidation import (
 from app.services.knowledge_center.graph_plans import build_plan_relations, extract_plan_sections
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.rule_generation_service import RuleGenerationService
+from tests.test_rule_generation import _seed_symptom_relation_template
 
 
 LEXICON_DDL = (
@@ -585,6 +586,7 @@ class RuleConfirmGateTest(unittest.IsolatedAsyncioTestCase):
         settings = _make_settings(Path(self._tmp.name))
         self.db = Database(settings.sqlite_path)
         KnowledgeCenterService(self.db, settings)
+        _seed_symptom_relation_template(self.db)
         BasisStandardService(self.db)
 
     def tearDown(self):
@@ -929,6 +931,247 @@ class CoreExtractionClosureTest(unittest.TestCase):
             # Surgical section regex covers 切除术 / 减容术
             self.assertIsNotNone(mixin._SURGICAL_OR_ENDSTAGE_SECTION_RE.search("（三）外科室间隔心肌切除术"))
             invalidate_dict_matcher(db)
+
+    def test_cross_disease_contextual_props_isolated_and_projected(self):
+        from app.services.knowledge_center.graph_consolidation import reduce_node, upsert_node_source
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp))
+            db = Database(settings.sqlite_path)
+            svc = KnowledgeCenterService(db, settings)
+            now = utc_now()
+            with db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO documents(id, filename, title, file_path, status, created_at, updated_at) VALUES "
+                    "('doc_ami', 'stemi.pdf', '急性ST段抬高型心肌梗死指南2019', '/tmp/stemi.pdf', 'parsed', ?, ?),"
+                    "('doc_hcm', 'hcm.pdf', '中国成人肥厚型心肌病诊断与治疗指南2023', '/tmp/hcm.pdf', 'parsed', ?, ?)",
+                    (now, now, now, now),
+                )
+                conn.execute(
+                    "INSERT INTO kg_nodes(id, doc_id, label, name, code, dict_term_code, properties_json, source_doc_ids_json, source_count, status, created_at, updated_at) VALUES "
+                    "('d_ami', 'doc_ami', 'Disease', '急性ST段抬高型心肌梗死', 'I21.300x004', 'I21.300x004', '{}', '[\"doc_ami\"]', 1, 'active', ?, ?),"
+                    "('d_hcm', 'doc_hcm', 'Disease', '肥厚型心肌病', 'I42.200', 'I42.200', '{}', '[\"doc_hcm\"]', 1, 'active', ?, ?),"
+                    "('drug_dgx', 'doc_ami', 'Drug', '地高辛片', 'D102049', 'D102049', '{}', '[\"doc_ami\",\"doc_hcm\"]', 2, 'active', ?, ?)",
+                    (now, now, now, now, now, now),
+                )
+                conn.execute(
+                    "INSERT INTO kg_relationships(id, doc_id, start_node_id, start_node_name, end_node_id, end_node_name, relation_type, relation_name, properties_json, status, created_at, updated_at) VALUES "
+                    "('r_ami', 'doc_ami', 'd_ami', '急性ST段抬高型心肌梗死', 'drug_dgx', '地高辛片', 'DISEASE_HAS_CONTRAINDICATED_DRUG', '禁忌用药', '{}', 'active', ?, ?),"
+                    "('r_hcm', 'doc_hcm', 'd_hcm', '肥厚型心肌病', 'drug_dgx', '地高辛片', 'DISEASE_HAS_INDICATED_DRUG', '推荐用药', '{}', 'active', ?, ?)",
+                    (now, now, now, now),
+                )
+                upsert_node_source(
+                    conn, node_id="drug_dgx", doc_id="doc_ami", name="地高辛片", label="Drug",
+                    dict_term_code="D102049",
+                    properties={"clinicalManifestation": "洋地黄制剂在AMI发病24小时内使用有增加室性心律失常的危险", "singleDoseMin": "0.25"},
+                    source_section="AMI药物治疗", doc_year=2024, now=now,
+                )
+                upsert_node_source(
+                    conn, node_id="drug_dgx", doc_id="doc_hcm", name="地高辛片", label="Drug",
+                    dict_term_code="D102049",
+                    properties={"clinicalManifestation": "无左心室流出道梗阻的HCM合并房颤时可考虑控制室率", "indication": "非梗阻性HCM合并房颤"},
+                    source_section="6.4.1.2 节律和室率控制", doc_year=2023, now=now,
+                )
+                reduce_node(conn, "drug_dgx", now=now)
+                row = dict(conn.execute("SELECT * FROM kg_nodes WHERE id='drug_dgx'").fetchone())
+                g_props = json.loads(row["properties_json"])
+                # 全局共享节点不混入跨病种专属文案与剂量，也不报假跨病种冲突
+                self.assertNotIn("clinicalManifestation", g_props)
+                self.assertNotIn("singleDoseMin", g_props)
+                self.assertEqual(json.loads(row["conflicts_json"]), {})
+
+            # 专病全景（HCM）下，共享节点自动按 HCM 文档快照投影出 HCM 专属文案，零 STEMI/AMI 污染
+            sub = svc.get_disease_subgraph("d_hcm", max_depth=2)
+            dgx_nodes = [n for n in sub["nodes"] if n["id"] == "drug_dgx"]
+            self.assertEqual(len(dgx_nodes), 1)
+            self.assertIn("HCM", dgx_nodes[0]["properties"].get("clinicalManifestation", ""))
+            self.assertNotIn("AMI", dgx_nodes[0]["properties"].get("clinicalManifestation", ""))
+            self.assertEqual(dgx_nodes[0]["source_section"], "6.4.1.2 节律和室率控制")
+
+    def test_differential_section_tree_and_focus_root_guards(self):
+        from app.services.knowledge_center.graph_extract import classify_chunk_roles
+
+        chunks = [
+            {"section_title": "4.2.2 心电信息检查", "content": "HCM患者常见T波倒置。"},
+            {"section_title": "4.4 鉴别诊断", "content": "HCM需要与以下引起左心室肥厚的疾病相鉴别。"},
+            {"section_title": "4.4.6 药物因素", "content": "长期使用羟氯喹、他克莫司可导致左心室壁肥厚。"},
+            {"section_title": "4.4.7 淀粉样变", "content": "淀粉样变常有尿蛋白或肾功能不全。"},
+            {"section_title": "4.4.8 法布雷病", "content": "下壁导联ST段压低对该病诊断有提示作用。"},
+            {"section_title": "4.5 诊断流程", "content": "肥厚型心肌病诊断流程推荐超声心动图。"},
+            {"section_title": "6.2.2 介入治疗", "content": "心肌梗死：与前降支撕裂、酒精泄露、注入部位不当等有关。"},
+        ]
+        roles = classify_chunk_roles(chunks)
+        self.assertEqual(roles["differential"], {1, 2, 3, 4})
+        self.assertNotIn(0, roles["differential"])
+        self.assertNotIn(5, roles["differential"])
+        self.assertIn(6, roles["surgical_comp"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp))
+            db = Database(settings.sqlite_path)
+            svc = KnowledgeCenterService(db, settings)
+            focus_ctx = {"names": {"肥厚型心肌病"}, "codes": {"i42.200"}, "raw": {"肥厚型心肌病"}}
+            # LLM 给上位泛称"心肌病"自填了 I42.200，不得将其拉成平行聚焦根
+            nodes = [
+                {"label": "Disease", "name": "肥厚型心肌病", "dict_term_code": "I42.200", "properties": {"icd10": "I42.200"}},
+                {"label": "Disease", "name": "心肌病", "properties": {"icd10": "I42.200"}},
+                {"label": "Disease", "name": "法布雷病", "properties": {}},
+                {"label": "Drug", "name": "他克莫司", "properties": {}},
+                {"label": "Complication", "name": "心肌梗死", "properties": {}},
+                {"label": "Check", "name": "超声心动图", "properties": {}},
+            ]
+            roots = svc._focus_disease_names(nodes, focus_ctx)
+            self.assertEqual(roots, {"肥厚型心肌病"})
+
+            graph = {
+                "nodes": nodes,
+                "relationships": [
+                    # 鉴别章节产出的非鉴别边 -> 拦
+                    {"start": "肥厚型心肌病", "type": "DISEASE_HAS_CONTRAINDICATED_DRUG", "end": "他克莫司",
+                     "evidence": "长期使用羟氯喹、他克莫司可导致左心室壁肥厚。"},
+                    # 反向鉴别边 -> 拦
+                    {"start": "法布雷病", "type": "DISEASE_HAS_DIFFERENTIAL", "end": "肥厚型心肌病",
+                     "evidence": "HCM需要与以下引起左心室肥厚的疾病相鉴别。"},
+                    # 正向鉴别边 -> 留
+                    {"start": "肥厚型心肌病", "type": "DISEASE_HAS_DIFFERENTIAL", "end": "法布雷病",
+                     "evidence": "HCM需要与以下引起左心室肥厚的疾病相鉴别。"},
+                    # 手术并发症引句 -> 拦
+                    {"start": "肥厚型心肌病", "type": "DISEASE_HAS_COMPLICATION", "end": "心肌梗死",
+                     "evidence": "心肌梗死：与前降支撕裂、酒精泄露、注入部位不当等有关。"},
+                    # 正常诊断流程推荐检查 -> 留
+                    {"start": "肥厚型心肌病", "type": "RECOMMEND_CHECK", "end": "超声心动图",
+                     "evidence": "肥厚型心肌病诊断流程推荐超声心动图。"},
+                ],
+            }
+            scoped = svc._scope_focused_graph(graph, chunks, focus_ctx)
+            kept_triples = {(r["start"], r["type"], r["end"]) for r in scoped["relationships"]}
+            self.assertEqual(
+                kept_triples,
+                {
+                    ("肥厚型心肌病", "DISEASE_HAS_DIFFERENTIAL", "法布雷病"),
+                    ("肥厚型心肌病", "RECOMMEND_CHECK", "超声心动图"),
+                },
+            )
+
+    def test_plan_relations_block_harm_anywhere_and_unintended_lab(self):
+        from app.services.dict_matcher import DictHit
+        from app.services.knowledge_center.graph_plans import PlanSection, _clean_body, build_plan_relations
+
+        self.assertEqual(_clean_body("关于妊娠期药物治疗的建议"), "妊娠期药物治疗")
+
+        chunks = [
+            {
+                "section_title": "6.2.1 药物治疗",
+                "content": "梗阻性HCM患者应评估血管扩张剂使用情况，如卡托普利。梗阻性HCM使用卡托普利可能有害（Ⅲ，B）。",
+            },
+            {
+                "section_title": "6.4.1 房颤的药物治疗",
+                "content": "均建议口服抗凝药如维生素K拮抗剂（华法林），将INR控制在2.0~3.0。",
+            },
+        ]
+        plans = [
+            PlanSection(name="药物治疗", title="6.2.1 药物治疗", rank=2.0, first_chunk=0, chunks=[0]),
+            PlanSection(name="房颤的药物治疗", title="6.4.1 房颤的药物治疗", rank=2.0, first_chunk=1, chunks=[1]),
+        ]
+        hits = [
+            DictHit(name="卡托普利", category="drug", codes=("D1",), standard_term="卡托普利",
+                    mentions=2, first_chunk=0, chunk_indexes=(0,), surfaces={"卡托普利": 2}, section="6.2.1 药物治疗", context=""),
+            DictHit(name="维生素K", category="lab", codes=("L1",), standard_term="维生素K",
+                    mentions=1, first_chunk=1, chunk_indexes=(1,), surfaces={"维生素K": 1}, section="6.4.1 房颤的药物治疗", context=""),
+            DictHit(name="华法林", category="drug", codes=("D2",), standard_term="华法林",
+                    mentions=1, first_chunk=1, chunk_indexes=(1,), surfaces={"华法林": 1}, section="6.4.1 房颤的药物治疗", context=""),
+        ]
+        nodes = [
+            {"label": "TREATMENT_PALN", "name": "药物治疗"},
+            {"label": "TREATMENT_PALN", "name": "房颤的药物治疗"},
+            {"label": "Drug", "name": "卡托普利"},
+            {"label": "Drug", "name": "华法林"},
+            {"label": "LabCheck", "name": "维生素K"},
+        ]
+        rel_tpls = [
+            {"relationCode": "TREATMENT_PALN_HAS_DRUG", "sourceClassCode": "TREATMENT_PALN", "targetClassCode": "Drug"},
+            {"relationCode": "TREATMENT_PALN_HAS_LAB", "sourceClassCode": "TREATMENT_PALN", "targetClassCode": "LabCheck"},
+            {"relationCode": "DISEASE_HAS_TREATMENT_PALN", "sourceClassCode": "Disease", "targetClassCode": "TREATMENT_PALN"},
+        ]
+        nodes_with_root = [*nodes, {"label": "Disease", "name": "肥厚型心肌病"}]
+        rels = build_plan_relations(plans, hits, nodes_with_root, rel_tpls, chunks, focus_roots={"肥厚型心肌病"})
+        triples = {(r["start"], r["type"], r["end"]) for r in rels}
+        self.assertNotIn(("药物治疗", "TREATMENT_PALN_HAS_DRUG", "卡托普利"), triples)
+        self.assertNotIn(("房颤的药物治疗", "TREATMENT_PALN_HAS_LAB", "维生素K"), triples)
+        self.assertIn(("房颤的药物治疗", "TREATMENT_PALN_HAS_DRUG", "华法林"), triples)
+        # 聚焦病种下，即使方案章节里只写英文缩写 HCM，也能精准挂到目标主病种
+        self.assertIn(("肥厚型心肌病", "DISEASE_HAS_TREATMENT_PALN", "药物治疗"), triples)
+
+    def test_extended_entity_and_polarity_gates(self):
+        mixin = GraphBasisMixin()
+        # 新增实体形态兜底闸
+        self.assertTrue(mixin._looks_like_invalid_label_entity("DosageRegimen", "植入双腔起搏器", props={"evidenceLevel": "Ⅱb"}))
+        self.assertTrue(mixin._looks_like_invalid_label_entity("EXAM_PLAN", "肥厚心肌切除"))
+        self.assertTrue(mixin._looks_like_invalid_label_entity("AdverseReaction", "多巴胺、多巴酚丁胺、去甲肾上腺素"))
+        self.assertFalse(mixin._looks_like_invalid_label_entity("AdverseReaction", "严重低血压、室性心律失常"))
+        self.assertTrue(mixin._looks_like_invalid_label_entity("Complication", "呼吸困难", dict_term_code="R06.000"))
+        self.assertFalse(mixin._looks_like_invalid_label_entity("Complication", "猝死", dict_term_code="R96.000"))
+        self.assertTrue(mixin._looks_like_invalid_label_entity("Imageology", "NSVT"))
+        self.assertTrue(mixin._looks_like_invalid_label_entity("TREATMENT_MANAGEMENT", "经过规范药物治疗3个月静息或轻度活动后仍出现临床症状"))
+        self.assertIsNotNone(mixin._BASIS_NEGATION_RE.search("通常不合并左心房增大、严重的左心室舒张功能异常"))
+
+        # 落库关系去重（HAS_DRUG 消去）+ 极性冲突硬闸（降 pending + polarity_conflict）
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp))
+            db = Database(settings.sqlite_path)
+            svc = KnowledgeCenterService(db, settings)
+            now = utc_now()
+            with db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO documents(id, filename, title, file_path, status, created_at, updated_at) VALUES "
+                    "('doc_p', 'hcm.pdf', 'HCM指南2023', '/tmp/hcm.pdf', 'parsed', ?, ?)",
+                    (now, now),
+                )
+            text = "肥厚型心肌病可使用地高辛片控制房颤室率，但梗阻性肥厚型心肌病禁用地高辛片。美托洛尔为肥厚型心肌病一线推荐用药。"
+            with db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at) "
+                    "VALUES ('c_p0', 'doc_p', 'HCM指南2023', ?, 1, '药物治疗', 0, '{}', ?)",
+                    (text, now),
+                )
+            parsed = {
+                "nodes": [
+                    {"label": "Disease", "name": "肥厚型心肌病", "properties": {"icd10": "I42.200"}},
+                    {"label": "Drug", "name": "地高辛片", "properties": {"route": "口服"}},
+                    {"label": "Drug", "name": "美托洛尔", "properties": {"route": "口服"}},
+                ],
+                "relationships": [
+                    {"start": "肥厚型心肌病", "type": "HAS_DRUG", "end": "美托洛尔",
+                     "evidence": "美托洛尔为肥厚型心肌病一线推荐用药。"},
+                    {"start": "肥厚型心肌病", "type": "DISEASE_HAS_INDICATED_DRUG", "end": "美托洛尔",
+                     "evidence": "美托洛尔为肥厚型心肌病一线推荐用药。"},
+                    {"start": "肥厚型心肌病", "type": "DISEASE_HAS_INDICATED_DRUG", "end": "地高辛片",
+                     "evidence": "肥厚型心肌病可使用地高辛片控制房颤室率"},
+                    {"start": "肥厚型心肌病", "type": "DISEASE_HAS_CONTRAINDICATED_DRUG", "end": "地高辛片",
+                     "evidence": "梗阻性肥厚型心肌病禁用地高辛片"},
+                ],
+            }
+            node_classes = [
+                {"classCode": "Disease", "className": "疾病"},
+                {"classCode": "Drug", "className": "药品"},
+            ]
+            relation_templates = [
+                {"relationCode": "HAS_DRUG", "relationName": "相关用药", "sourceClassCode": "Disease", "targetClassCode": "Drug"},
+                {"relationCode": "DISEASE_HAS_INDICATED_DRUG", "relationName": "推荐用药", "sourceClassCode": "Disease", "targetClassCode": "Drug"},
+                {"relationCode": "DISEASE_HAS_CONTRAINDICATED_DRUG", "relationName": "禁忌用药", "sourceClassCode": "Disease", "targetClassCode": "Drug"},
+            ]
+            svc._persist_graph("doc_p", parsed, node_classes=node_classes, relation_templates=relation_templates)
+            with db.connect() as conn:
+                rels = [dict(r) for r in conn.execute("SELECT relation_type, end_node_name, status, quality_flags FROM kg_relationships WHERE status IN ('active','pending')").fetchall()]
+            by_key = {(r["relation_type"], r["end_node_name"]): r for r in rels}
+            # 冗余 HAS_DRUG 已被消去，只留 INDICATED
+            self.assertNotIn(("HAS_DRUG", "美托洛尔"), by_key)
+            self.assertEqual(by_key[("DISEASE_HAS_INDICATED_DRUG", "美托洛尔")]["status"], "active")
+            # 地高辛片同时存在推荐与禁忌 -> 双方降 pending 且打 polarity_conflict
+            self.assertEqual(by_key[("DISEASE_HAS_INDICATED_DRUG", "地高辛片")]["status"], "pending")
+            self.assertEqual(by_key[("DISEASE_HAS_CONTRAINDICATED_DRUG", "地高辛片")]["status"], "pending")
+            self.assertIn("polarity_conflict", by_key[("DISEASE_HAS_INDICATED_DRUG", "地高辛片")]["quality_flags"])
+            self.assertIn("polarity_conflict", by_key[("DISEASE_HAS_CONTRAINDICATED_DRUG", "地高辛片")]["quality_flags"])
 
 
 if __name__ == "__main__":

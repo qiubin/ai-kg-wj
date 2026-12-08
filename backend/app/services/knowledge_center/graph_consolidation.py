@@ -55,6 +55,42 @@ _PROVENANCE_NON_CONFLICT_KEYS = frozenset({
     "source_name",
 })
 
+# 强病种语境属性：当非 Disease 共享实体（Drug/Complication/Check/Treatment/ExamBasis/LabBasis 等）
+# 同时被多个不同病种（如 HCM 与 STEMI/AMI）引用时，这类属性承载的是某个特定病种的用法、
+# 剂量、警示窗、适应证描述或出处，绝不能跨病种互相覆写到全局 kg_nodes.properties_json，
+# 而应保存在各文档的 kg_node_sources 快照中，在专病视图按当前病种文档投影展示。
+DISEASE_CONTEXTUAL_PROP_KEYS = frozenset({
+    "examPlanDesc",
+    "warningWindow",
+    "clinicalManifestation",
+    "typicalManifestation",
+    "indication",
+    "contraindication",
+    "usageNote",
+    "condition",
+    "population",
+    "recommendation_class",
+    "evidence_level",
+    "singleDoseMin",
+    "singleDoseMax",
+    "singleDoseDefault",
+    "singleDoseRange",
+    "freqCode",
+    "route",
+    "doseUnit",
+    "treatmentPrinciple",
+    "treatmentDescribe",
+    "drugTreatment",
+    "evidence_text",
+    "source_name",
+})
+
+_ICD10_CAT_RE = re.compile(r"^([A-Za-z]\d{2})(?:\.|$)")
+_DOC_TITLE_NOISE_RE = re.compile(
+    r"(?:^\d+[_\-\s]*|(?:19|20)\d{2}(?:版|年)?|[（(][^（）()]{0,24}[）)]|"
+    r"中国(?:成人|儿童)?|中华心血管病杂志|诊断[与和]治疗指南|诊疗指南|专家共识|溶栓治疗|指南|共识|历史|·|_|\s+)"
+)
+
 # 病种/文档专属的容器型节点（无标准字典码）：如「介入治疗」「随访推荐」「常规心电图检查方案」。
 # 不同病种的指南经常出现同名章节（例如急性心梗与肥厚型心肌病都有「介入治疗」），
 # 若按纯名称跨文档全局合并，会把心梗的 PTCA / CABG / IABP 污染到肥厚型心肌病名下。
@@ -169,12 +205,35 @@ def find_canonical_node(
 
     if norm_name:
         if lbl_low in DOC_SCOPED_CONTAINER_LABELS and not code_clean and doc_id:
+            # 优先同文档匹配；若无则仅在拥有明确相同 ICD-10 三位类目（如 icd:I42）的同病种指南间归并，
+            # 跨病种指南（如 icd:I42 vs icd:I21）与无明确 ICD 分组的文档仍严格隔离。
+            allowed_doc_ids: list[str] = [doc_id]
+            try:
+                doc_meta = load_doc_meta_map(conn)
+                cur_group = _infer_doc_disease_groups(conn, [doc_id], doc_meta).get(doc_id, "")
+                if cur_group.startswith("icd:"):
+                    other_doc_rows = conn.execute(
+                        "SELECT DISTINCT doc_id FROM kg_nodes "
+                        "WHERE lower(label) = ? AND status IN ('active', 'pending') "
+                        "  AND COALESCE(merged_into, '') = '' AND doc_id != ?",
+                        (lbl_low, doc_id),
+                    ).fetchall()
+                    other_dids = [str(r["doc_id"]) for r in other_doc_rows if r["doc_id"]]
+                    if other_dids:
+                        other_groups = _infer_doc_disease_groups(conn, other_dids, doc_meta)
+                        for odid, ogrp in other_groups.items():
+                            if ogrp == cur_group and odid not in allowed_doc_ids:
+                                allowed_doc_ids.append(odid)
+            except Exception:
+                pass
+            ph = ",".join("?" * len(allowed_doc_ids))
             candidates = conn.execute(
-                "SELECT * FROM kg_nodes "
-                "WHERE doc_id = ? AND lower(label) = ? AND status IN ('active', 'pending') "
-                "  AND COALESCE(merged_into, '') = '' "
-                "ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, source_count DESC, created_at ASC",
-                (doc_id, lbl_low),
+                f"SELECT * FROM kg_nodes "
+                f"WHERE doc_id IN ({ph}) AND lower(label) = ? AND status IN ('active', 'pending') "
+                f"  AND COALESCE(merged_into, '') = '' "
+                f"ORDER BY CASE WHEN doc_id = ? THEN 0 ELSE 1 END, "
+                f"  CASE WHEN status = 'active' THEN 0 ELSE 1 END, source_count DESC, created_at ASC",
+                (*allowed_doc_ids, lbl_low, doc_id),
             ).fetchall()
         else:
             candidates = conn.execute(
@@ -403,6 +462,100 @@ def _source_rank(src: dict[str, Any], doc_meta: dict[str, dict[str, Any]]) -> tu
     return (is_active, year, has_code, score, updated)
 
 
+def _disease_group_from_code_or_name(code: str, name: str) -> str:
+    c = str(code or "").strip().upper()
+    m = _ICD10_CAT_RE.match(c)
+    if m:
+        return f"icd:{m.group(1)}"
+    if c:
+        return f"code:{c}"
+    norm = normalize_entity_name(name)
+    return f"name:{norm}" if norm else ""
+
+
+def _infer_doc_disease_groups(
+    conn: Any,
+    doc_ids: list[str],
+    doc_meta: dict[str, dict[str, Any]],
+) -> dict[str, str]:
+    """推断每篇文档所属的主病种分组（以 ICD-10 三位类目优先，如 I42 vs I21）。
+
+    同病种多篇指南（如 HCM 2017/2023/儿童2019，或 STEMI 2019/AMI 2001/溶栓 2024）落入
+    同一分组，保持正常的同病种多文档合并与冲突检测；跨不同病种分组的共享实体则自动隔离
+    强病种语境属性，防止 A 病种文案/剂量覆写污染 B 病种。
+    """
+    groups: dict[str, str] = {}
+    unique_ids = [d for d in dict.fromkeys(doc_ids) if d]
+    if not unique_ids:
+        return groups
+
+    # 1) 优先取每篇文档在 kg_relationships 中出度最大的主 Disease 节点
+    try:
+        ph = ",".join("?" * len(unique_ids))
+        rows = conn.execute(
+            f"SELECT r.doc_id, n.dict_term_code, n.code, n.name, COUNT(*) AS deg "
+            f"FROM kg_relationships r "
+            f"JOIN kg_nodes n ON n.id = r.start_node_id "
+            f"WHERE r.doc_id IN ({ph}) AND r.status IN ('active', 'pending') "
+            f"  AND lower(n.label) = 'disease' "
+            f"GROUP BY r.doc_id, n.id "
+            f"ORDER BY r.doc_id, deg DESC, n.source_count DESC",
+            tuple(unique_ids),
+        ).fetchall()
+        for row in rows:
+            did = str(row["doc_id"] or "")
+            if did and did not in groups:
+                g = _disease_group_from_code_or_name(
+                    str(row["dict_term_code"] or row["code"] or ""),
+                    str(row["name"] or ""),
+                )
+                if g:
+                    groups[did] = g
+    except Exception:
+        pass
+
+    # 2) 退化到 kg_node_sources 中该文档非鉴别引用的高分 Disease 节点（应对首轮节点先于关系落库）
+    missing = [d for d in unique_ids if d not in groups]
+    if missing:
+        try:
+            ph = ",".join("?" * len(missing))
+            rows = conn.execute(
+                f"SELECT doc_id, dict_term_code, code, name, quality_flags, quality_score "
+                f"FROM kg_node_sources "
+                f"WHERE doc_id IN ({ph}) AND lower(label) = 'disease' "
+                f"  AND status IN ('active', 'pending') "
+                f"ORDER BY doc_id, CASE WHEN trim(COALESCE(dict_term_code, '')) <> '' THEN 1 ELSE 0 END DESC, "
+                f"  quality_score DESC",
+                tuple(missing),
+            ).fetchall()
+            for row in rows:
+                did = str(row["doc_id"] or "")
+                if not did or did in groups:
+                    continue
+                if "differential_ref_node" in str(row["quality_flags"] or ""):
+                    continue
+                g = _disease_group_from_code_or_name(
+                    str(row["dict_term_code"] or row["code"] or ""),
+                    str(row["name"] or ""),
+                )
+                if g:
+                    groups[did] = g
+        except Exception:
+            pass
+
+    # 3) 若文档在 documents 表中有标题元数据，再用文档标题主题兜底
+    for did in unique_ids:
+        if did in groups:
+            continue
+        meta = doc_meta.get(did) or {}
+        raw_title = str(meta.get("title") or meta.get("filename") or "").strip()
+        if raw_title:
+            topic = normalize_entity_name(_DOC_TITLE_NOISE_RE.sub("", raw_title))
+            if len(topic) >= 2:
+                groups[did] = f"doc_topic:{topic}"
+    return groups
+
+
 def reduce_node(
     conn: Any,
     node_id: str,
@@ -454,6 +607,15 @@ def reduce_node(
             source_doc_ids.append(did)
     source_count = len(source_doc_ids)
 
+    # 检测共享非疾病节点是否跨越多个不同病种：若是，强病种语境属性保留在
+    # kg_node_sources 中按专病视图投影，不写入全局节点避免 A 病种覆写污染 B 病种。
+    lbl_low = str(primary.get("label") or node.get("label") or "").strip().lower()
+    is_cross_disease = False
+    if lbl_low != "disease" and source_count >= 2:
+        doc_groups = _infer_doc_disease_groups(conn, source_doc_ids, doc_meta)
+        distinct_groups = {g for g in doc_groups.values() if g}
+        is_cross_disease = len(distinct_groups) >= 2
+
     # Merge properties & collect scalar conflicts across documents.
     merged_props: dict[str, Any] = {}
     prop_owner: dict[str, str] = {}  # prop_key -> winning doc_id
@@ -477,6 +639,8 @@ def reduce_node(
 
         for key, value in props.items():
             if value is None:
+                continue
+            if is_cross_disease and key in DISEASE_CONTEXTUAL_PROP_KEYS:
                 continue
             if isinstance(value, list):
                 if not [x for x in value if str(x or "").strip()]:
@@ -566,6 +730,8 @@ def reduce_node(
         merged_ev["doc_mentions"] = doc_mentions
     if merged_aliases:
         merged_ev["aliases"] = sorted(merged_aliases)
+    if is_cross_disease:
+        merged_ev["cross_disease_scoped"] = True
 
     merged_prop_spans: dict[str, Any] = {}
     for prop_key in merged_props:

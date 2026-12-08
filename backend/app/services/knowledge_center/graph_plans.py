@@ -60,7 +60,14 @@ _PLAN_TAIL_EXCLUDES = re.compile(r"(患者|人群|时机)$")
 _SKIP_SECTION_RE = re.compile(r"禁忌|慎用|排除|不推荐|不宜|注意|副作用|不良反应")
 _INDICATION_RE = re.compile(r"适应证|指征")
 # 成员第一次出现所在分句里有这些词，是否定 / 禁忌语气，不算"方案包含这个成员"。
-_NEGATION_RE = re.compile(r"禁用|禁忌|不推荐|不宜|避免|慎用|不应|不主张|反对|禁止|忌用|不能|不可|无效")
+_NEGATION_RE = re.compile(
+    r"禁用|禁忌|不推荐|不宜|避免|慎用|不应|不主张|反对|禁止|忌用|不能|不可|无效"
+    r"|而不是|而非|停用|停药|尚不确定|安全性顾虑|稀释|溶解|替代|无明确证据|缺乏证据|未证实"
+)
+# 方案章节内检验词条（TREATMENT_PALN_HAS_LAB）极易由子串或背景提及误挂（如"维生素K拮抗剂"→维生素K），
+# 必须所在分句明确含检验/监测动作，且词条不紧跟药理后缀（拮抗剂/抑制剂/受体等）才允许确定性建边。
+_PLAN_LAB_INTENT_RE = re.compile(r"监测|复查|检测|测定|检查|化验|筛查|评估")
+_PLAN_LAB_DRUG_SUFFIX_RE = re.compile(r"(?:拮抗剂|抑制剂|受体|阻滞剂|激动剂|制剂|类药物)")
 # 整句级强烈有害 / 国际临床指南 Ⅲ 类推荐（Class III = 有害或无益、禁止推荐）：
 # 跨逗号分句生效（如"采用硝苯地平……治疗有潜在的危险（Ⅲ，C）"、"4.Ⅲ类推荐：……可能有害（Ⅲ，B）"）。
 _SENTENCE_HARM_RE = re.compile(
@@ -125,8 +132,15 @@ def _heading_number(title: str) -> int | None:
     return int(matched.group(0)) if matched else None
 
 
+_PLAN_WRAPPER_RE = re.compile(r"^关于(.+?)(?:的建议|的推荐|的专家建议)$")
+
+
 def _clean_body(body: str) -> str:
-    return body.strip(_BODY_TRIM)
+    cleaned = body.strip(_BODY_TRIM)
+    m = _PLAN_WRAPPER_RE.match(cleaned)
+    if m and len(m.group(1).strip()) >= 2:
+        cleaned = m.group(1).strip(_BODY_TRIM)
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -380,6 +394,29 @@ def _negated_clause(content: str, key: str) -> bool:
     return False
 
 
+def _any_harm_in_scope(
+    chunks: Sequence[dict[str, Any]], indexes: Iterable[int], surfaces: Iterable[str],
+) -> bool:
+    """检查词条在方案覆盖的全部切片中，是否存在任意一句属于强烈有害 / Ⅲ 类禁忌推荐。
+
+    仅查首句会漏掉"前文中性提及、后文明确写『可能有害（Ⅲ，B）』"的情况（如梗阻性 HCM 的 ACEI/ARB）。
+    """
+    for index in sorted(set(indexes)):
+        if not 0 <= index < len(chunks):
+            continue
+        content = unicodedata.normalize("NFKC", str(chunks[index].get("content") or ""))
+        for key in surfaces:
+            if not key:
+                continue
+            for matched in re.finditer(_surface_pattern(key), content, flags=re.IGNORECASE):
+                sent_start = max((content.rfind(mark, 0, matched.start()) for mark in _SENTENCE_BREAKS), default=-1) + 1
+                sent_ends = [found for mark in _SENTENCE_BREAKS if (found := content.find(mark, matched.end())) >= 0]
+                sentence = content[sent_start : min(sent_ends) if sent_ends else len(content)]
+                if _SENTENCE_HARM_RE.search(sentence):
+                    return True
+    return False
+
+
 def _first_mention(
     chunks: Sequence[dict[str, Any]], indexes: Iterable[int], surfaces: Iterable[str],
 ) -> tuple[str, bool]:
@@ -400,6 +437,9 @@ def build_plan_relations(
     nodes: Sequence[dict[str, Any]],
     relation_templates: Sequence[dict[str, Any]],
     chunks: Sequence[dict[str, Any]],
+    *,
+    contraindicated_targets: set[str] | None = None,
+    focus_roots: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """按章节归属生成"方案→成员"与"疾病→方案"关系（确定性，不经 LLM 验证）。
 
@@ -444,15 +484,58 @@ def build_plan_relations(
             target = node_names.get(term.key)
             if not code or code not in codes or not target or target == plan_name:
                 continue
+            if contraindicated_targets and term.key in contraindicated_targets:
+                continue
+            if _any_harm_in_scope(chunks, inside, term.surfaces):
+                continue
             evidence, negated = _first_mention(chunks, inside, term.surfaces)
             if not evidence or negated:
                 continue
+            if term.category == "lab":
+                # 排除药理名称中的子串（如"维生素K拮抗剂"），且要求当前分句具备检验/监测意图
+                ev_norm = unicodedata.normalize("NFKC", evidence)
+                lab_ok = False
+                for key in term.surfaces:
+                    if not key:
+                        continue
+                    m_lab = re.search(_surface_pattern(key), ev_norm, flags=re.IGNORECASE)
+                    if not m_lab:
+                        continue
+                    tail = ev_norm[m_lab.end() : m_lab.end() + 8]
+                    if _PLAN_LAB_DRUG_SUFFIX_RE.match(tail):
+                        continue
+                    c_start = max((ev_norm.rfind(mark, 0, m_lab.start()) for mark in _CLAUSE_BREAKS), default=-1) + 1
+                    c_ends = [found for mark in _CLAUSE_BREAKS if (found := ev_norm.find(mark, m_lab.end())) >= 0]
+                    lab_clause = ev_norm[c_start : min(c_ends) if c_ends else len(ev_norm)]
+                    if _PLAN_LAB_INTENT_RE.search(lab_clause):
+                        lab_ok = True
+                        break
+                if not lab_ok:
+                    continue
             relations.append({
                 "start": plan_name, "type": code, "end": target, "evidence": evidence,
                 "properties": {}, "confidence": 0.6, "structural": "plan_chapter",
             })
         if DISEASE_HAS_PLAN not in codes:
             continue
+        # 聚焦病种模式下，优先锚定到目标聚焦病种根（如「肥厚型心肌病」），
+        # 避免正文多用英文缩写（如 HCM）导致方案被高频泛称/合并症（心肌肥厚/心房颤动）抢走。
+        focus_target = ""
+        if focus_roots:
+            for r_name in sorted(focus_roots, key=len, reverse=True):
+                matched_root = node_names.get(_norm(r_name))
+                if matched_root and matched_root != plan_name:
+                    focus_target = matched_root
+                    break
+        if focus_target and plan.first_chunk < len(chunks):
+            content = unicodedata.normalize("NFKC", str(chunks[plan.first_chunk].get("content") or ""))
+            evidence = _context_around(content, "")[:200]
+            if evidence:
+                relations.append({
+                    "start": focus_target, "type": DISEASE_HAS_PLAN, "end": plan_name, "evidence": evidence,
+                    "properties": {}, "confidence": 0.75, "structural": "plan_chapter",
+                })
+                continue
         disease, evidence = None, ""
         if diseases:
             # 主疾病：方案内出现切片数最多者；并列时取全文出现更多的（合并症只是顺带提到）。
@@ -506,6 +589,8 @@ class GraphPlanMixin:
         plans: list[PlanSection],
         hits: list[DictHit],
         relation_templates: list[dict[str, Any]],
+        *,
+        focus_roots: set[str] | None = None,
     ) -> dict[str, int]:
         """LLM 抽取结果合并后的清理与挂接（字典先行策略下方案只来自章节）。
 
@@ -535,16 +620,42 @@ class GraphPlanMixin:
             start, end = _norm(str(relation.get("start") or "")), _norm(str(relation.get("end") or ""))
             if start not in labels or end not in labels:   # 端点已被丢弃
                 return False
-            allowed = pairs.get(str(relation.get("type") or ""))
+            rel_type = str(relation.get("type") or "")
+            allowed = pairs.get(rel_type)
             if allowed and (start in plan_keys or end in plan_keys):
-                return (labels[start], labels[end]) in allowed
+                if (labels[start], labels[end]) not in allowed:
+                    return False
+            # 正向方案成员边的 usage_note 或引句若明确写"可能有害/禁用/Ⅲ类推荐"，绝不放行
+            if rel_type in MEMBER_RELATIONS.values():
+                rprops = relation.get("properties") or {}
+                note = str(rprops.get("usage_note") or rprops.get("notes") or "")
+                ev = str(relation.get("evidence") or "")
+                if (note and (_SENTENCE_HARM_RE.search(note) or _NEGATION_RE.search(note))) or (
+                    ev and _SENTENCE_HARM_RE.search(ev)
+                ):
+                    return False
             return True
 
         kept_relations = [r for r in merged.get("relationships") or () if usable(r)]
         dropped_relations = len(merged.get("relationships") or ()) - len(kept_relations)
+        # 已在同文档中被明确判为纯禁忌（且无正向适应证）的药品，禁止方案规则反向强行挂为正向用药
+        indicated_drugs = {
+            _norm(str(r.get("end") or ""))
+            for r in kept_relations
+            if str(r.get("type") or "") == "DISEASE_HAS_INDICATED_DRUG"
+        }
+        pure_contraindicated = {
+            _norm(str(r.get("end") or ""))
+            for r in kept_relations
+            if str(r.get("type") or "").startswith("DISEASE_HAS_CONTRAINDICATED_")
+        } - indicated_drugs
         existing = {(_norm(str(r.get("start") or "")), str(r.get("type") or ""), _norm(str(r.get("end") or ""))) for r in kept_relations}
         added = 0
-        for relation in build_plan_relations(plans, hits, kept_nodes, relation_templates, chunks):
+        for relation in build_plan_relations(
+            plans, hits, kept_nodes, relation_templates, chunks,
+            contraindicated_targets=pure_contraindicated,
+            focus_roots=focus_roots,
+        ):
             signature = (_norm(relation["start"]), relation["type"], _norm(relation["end"]))
             if signature not in existing:
                 kept_relations.append(relation)

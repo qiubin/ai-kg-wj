@@ -7,10 +7,12 @@ import {
   approveGeneratedRule,
   listBasisStandards,
   listGeneratedRules,
+  listRuleCategoryConfigs,
   rejectBasisStandard,
   rejectGeneratedRule,
   type BasisStandard,
   type GeneratedRule,
+  type RuleCategoryConfig,
 } from '../../../api/knowledge';
 import { RuleDetailDrawer } from '../ruleWorkbench/RuleDetailDrawer';
 import { ReviewNote } from '../ruleWorkbench/ReviewNote';
@@ -55,6 +57,8 @@ export function DiseaseRulesSection({
   const [page, setPage] = useReviewViewState(`${viewKey}:page`, 1);
   const [pageSize, setPageSize] = useReviewViewState(`${viewKey}:size`, DEFAULT_TABLE_PAGE_SIZE);
   const [status, setStatus] = useReviewViewState<string | undefined>(`${viewKey}:status`, undefined);
+  const [ruleCategory, setRuleCategory] = useReviewViewState<string | undefined>(`${viewKey}:cat`, undefined);
+  const [categoryConfigs, setCategoryConfigs] = useState<RuleCategoryConfig[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [total, setTotal] = useState(0);
@@ -115,6 +119,10 @@ export function DiseaseRulesSection({
   };
 
   useEffect(() => {
+    listRuleCategoryConfigs().then(setCategoryConfigs).catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (!diseaseCode) {
       setStandards([]);
       setRules([]);
@@ -141,7 +149,14 @@ export function DiseaseRulesSection({
           if (!cancelled) setLoading(false);
         });
     } else {
-      listGeneratedRules({ disease_code: diseaseCode, page, page_size: pageSize, status, exclude_rejected: true })
+      listGeneratedRules({
+        disease_code: diseaseCode,
+        page,
+        page_size: pageSize,
+        status,
+        rule_category: ruleCategory as 'suspected' | 'differential' | undefined,
+        exclude_rejected: true,
+      })
         .then((res) => {
           if (cancelled) return;
           setRules(res.items || []);
@@ -159,7 +174,7 @@ export function DiseaseRulesSection({
     return () => {
       cancelled = true;
     };
-  }, [section, diseaseCode, page, pageSize, status, refreshKey, setPage]);
+  }, [section, diseaseCode, page, pageSize, status, ruleCategory, refreshKey, setPage]);
 
   if (!diseaseCode) {
     return (
@@ -174,23 +189,44 @@ export function DiseaseRulesSection({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <Select
-        size="small"
-        allowClear
-        showSearch={SEARCHABLE_SELECT}
-        placeholder="全部审核状态"
-        style={{ width: 165 }}
-        value={status}
-        onChange={(value) => {
-          setStatus(value);
-          setPage(1);
-        }}
-        options={[
-          { value: 'pending', label: STATUS_LABELS.pending.text },
-          { value: 'stale', label: STATUS_LABELS.stale.text },
-          { value: 'active', label: STATUS_LABELS.active.text },
-        ]}
-      />
+      <Space size={8} wrap>
+        <Select
+          size="small"
+          allowClear
+          showSearch={SEARCHABLE_SELECT}
+          placeholder="全部审核状态"
+          style={{ width: 165 }}
+          value={status}
+          onChange={(value) => {
+            setStatus(value);
+            setPage(1);
+          }}
+          options={[
+            { value: 'pending', label: STATUS_LABELS.pending.text },
+            { value: 'stale', label: STATUS_LABELS.stale.text },
+            { value: 'active', label: STATUS_LABELS.active.text },
+          ]}
+        />
+        <Select
+          size="small"
+          allowClear
+          placeholder="全部规则分类"
+          style={{ width: 155 }}
+          value={ruleCategory}
+          onChange={(value) => {
+            setRuleCategory(value);
+            setPage(1);
+          }}
+          options={
+            categoryConfigs.length > 0
+              ? categoryConfigs.map((c) => ({ value: c.category, label: c.display_name }))
+              : [
+                  { value: 'suspected', label: '疑似疾病规则' },
+                  { value: 'differential', label: '鉴别诊断规则' },
+                ]
+          }
+        />
+      </Space>
       {error && <Alert type="error" showIcon message="加载失败" description={error} />}
 
       {section === 'standards' ? (
@@ -292,9 +328,28 @@ export function DiseaseRulesSection({
           locale={{ emptyText: status ? '没有符合该状态的组合规则' : '该病种暂无组合规则' }}
           columns={[
             {
-              title: '组合判定条件',
+              title: '规则分类',
+              width: 112,
+              render: (_, row) => {
+                const cat = row.rule_category || (row.condition?.logic_mode === 'differential' ? 'differential' : 'suspected');
+                const matched = categoryConfigs.find((c) => c.category === cat);
+                const label = matched?.display_name || (cat === 'differential' ? '鉴别诊断' : cat === 'suspected' ? '疑似疾病' : cat);
+                const color = cat === 'differential' ? 'purple' : cat === 'suspected' ? 'blue' : 'cyan';
+                return (
+                  <Tag color={color} style={{ margin: 0 }}>
+                    {label}
+                  </Tag>
+                );
+              },
+            },
+            {
+              title: '判定条件 / 鉴别要点',
               dataIndex: 'condition_text',
-              render: (v: string) => <span style={{ fontSize: 12.5, color: '#0F172A', lineHeight: 1.6 }}>{v}</span>,
+              render: (v: string) => (
+                <span style={{ fontSize: 12.5, color: '#0F172A', lineHeight: 1.6, wordBreak: 'break-word' }}>
+                  {v}
+                </span>
+              ),
             },
             {
               title: '状态',

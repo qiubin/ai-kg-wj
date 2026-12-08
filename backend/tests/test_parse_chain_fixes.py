@@ -440,5 +440,360 @@ class ParseLeftoverFixTest(unittest.TestCase):
         self.assertEqual([b.text for b in spliced], ["表前段落", "表1", "表后段落"])
 
 
+class ParseV12AuditFixTest(unittest.TestCase):
+    """解析链路全面梳理修复回归测试（v12）。"""
+
+    def test_docling_empty_table_preserves_caption_and_nonempty_binds_caption(self):
+        from app.parsing.base import BLOCK_TABLE, BLOCK_TEXT
+        from app.parsing.docling_engine import DoclingEngine
+
+        class FakeList:
+            pass
+
+        class FakeHeader:
+            pass
+
+        class FakeTable:
+            prov = []
+            def __init__(self, matrix):
+                self._matrix = matrix
+
+        class FakeText:
+            prov = []
+            def __init__(self, text, label="text"):
+                self.text = text
+                self.label = label
+
+        class FakeDoc:
+            pages = {}
+            def __init__(self, seq):
+                self._seq = seq
+            def iterate_items(self):
+                return self._seq
+
+        eng = DoclingEngine(Path("dummy.pdf"))
+        eng._table_to_matrix = lambda item: item._matrix
+
+        # Case 1: empty TableItem (image table under ocr=False) must NOT drop its caption.
+        doc_empty = FakeDoc([
+            (FakeTable([]), 1),
+            (FakeText("表 3 激发/负荷超声心动图检查观测方法和测量指标", label="caption"), 2),
+        ])
+        with mock.patch.object(
+            DoclingEngine, "_doc_types", return_value=(FakeList, FakeHeader, FakeTable, FakeText)
+        ):
+            blocks, _ = eng._blocks_from_document(doc_empty, 0, 0, "")
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0].type, BLOCK_TEXT)
+        self.assertIn("激发/负荷超声心动图", blocks[0].text)
+
+        # Case 2: non-empty TableItem captures child caption while skipping cell text.
+        doc_full = FakeDoc([
+            (FakeTable([["目的", "模式"], ["评估SAM", "二维"]]), 1),
+            (FakeText("表 3 观测方法", label="caption"), 2),
+            (FakeText("目的", label="text"), 3),
+            (FakeText("表后正文", label="text"), 1),
+        ])
+        with mock.patch.object(
+            DoclingEngine, "_doc_types", return_value=(FakeList, FakeHeader, FakeTable, FakeText)
+        ):
+            blocks2, _ = eng._blocks_from_document(doc_full, 0, 0, "")
+        self.assertEqual([b.type for b in blocks2], [BLOCK_TABLE, BLOCK_TEXT])
+        self.assertEqual(blocks2[0].text, "表 3 观测方法")
+        self.assertEqual(blocks2[0].metadata.get("table_caption"), "表 3 观测方法")
+        self.assertEqual(blocks2[1].text, "表后正文")
+
+    def test_replace_mode_keeps_base_page_when_docling_returns_empty(self):
+        import fitz as fitz_lib
+        import app.parsing.router as router_module
+        from app.parsing.base import BLOCK_TEXT, ParseBlock, ParseResult
+        from app.parsing.router import ParseRouter
+
+        class FakeDoclingEmptyP2:
+            name = "docling"
+            def __init__(self, file_path, mime_type=None, ocr=False, timeout_seconds=300, batch_pages=24):
+                self.file_path = Path(file_path)
+                self.ocr = ocr
+            def parse(self):
+                # Only returns blocks for subset page 1 (original p1), nothing for subset page 2 (original p2)
+                return ParseResult(
+                    title="sub",
+                    blocks=[ParseBlock(type=BLOCK_TEXT, text="Docling 重解析第一页", page_no=1, order=1)],
+                    file_name=self.file_path.name,
+                    parser_name="docling",
+                    text="Docling 重解析第一页",
+                )
+            @staticmethod
+            def _blocks_to_markdown(blocks):
+                return "\n".join(b.text for b in blocks if b.text)
+            @staticmethod
+            def _blocks_to_text(blocks):
+                return "\n".join(b.text for b in blocks if b.text)
+            @staticmethod
+            def _build_pages(blocks, source_page_count=None):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two.pdf"
+            doc = fitz_lib.open()
+            for p in range(2):
+                page = doc.new_page()
+                page.insert_text((72, 100), f"第{p+1}页文本", fontsize=12, fontname="china-s")
+            doc.save(str(path))
+            doc.close()
+
+            base = ParseResult(
+                title="two",
+                blocks=[
+                    ParseBlock(type=BLOCK_TEXT, text="原始第一页", page_no=1, order=1),
+                    ParseBlock(type=BLOCK_TEXT, text="表3 原始第二页标题", page_no=2, order=2),
+                ],
+                file_name="two.pdf",
+                parser_name="fitz-text",
+                metadata={"source_page_count": 2, "processed_page_count": 2, "failed_pages": []},
+            )
+            router = ParseRouter(make_settings(Path(tmp)))
+            orig = router_module.DoclingEngine
+            router_module.DoclingEngine = FakeDoclingEmptyP2
+            try:
+                outcome = router._retry_pages_with_docling(
+                    path, "application/pdf", base, [1, 2], ocr=False, replace=True
+                )
+            finally:
+                router_module.DoclingEngine = orig
+
+            self.assertIsNotNone(outcome)
+            merged, quality = outcome
+            by_page = {b.page_no: b.text for b in merged.blocks}
+            self.assertEqual(by_page[1], "Docling 重解析第一页")
+            self.assertEqual(by_page[2], "表3 原始第二页标题", "Docling 空输出不得擦除原页块")
+            self.assertEqual(merged.metadata["docling_recovered_pages"], [1])
+            self.assertEqual(quality["failed_pages"], [])
+            self.assertEqual(quality["coverage_ratio"], 1.0)
+
+    def test_fitz_image_heavy_page_triggers_per_page_ocr_recovery(self):
+        import fitz as fitz_lib
+        import app.parsing.router as router_module
+        from app.parsing.base import BLOCK_TABLE, BLOCK_TEXT, ParseBlock, ParseResult
+        from app.parsing.router import ParseRouter
+
+        ocr_calls: list[tuple[list[int], bool]] = []
+
+        class FakeFitzWithImagePage:
+            name = "fitz-text"
+            def __init__(self, file_path, mime_type=None, timeout_seconds=300):
+                self.file_path = file_path
+                self.probe_result = {}
+            def parse(self):
+                blocks = [
+                    ParseBlock(type=BLOCK_TEXT, text="正常正文段落内容" * 30, page_no=p, order=p)
+                    for p in range(1, 6)
+                ]
+                # Page 5 only has a short caption (image table underneath).
+                blocks[4] = ParseBlock(type=BLOCK_TEXT, text="表3 检查指标", page_no=5, order=5)
+                return ParseResult(
+                    title="guide",
+                    blocks=blocks,
+                    file_name="guide.pdf",
+                    parser_name="fitz-text",
+                    metadata={"source_page_count": 5, "processed_page_count": 5, "failed_pages": []},
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guide.pdf"
+            doc = fitz_lib.open()
+            for p in range(5):
+                page = doc.new_page()
+                page.insert_text((72, 100), "正常医学指南正文" * 20, fontsize=12, fontname="china-s")
+            doc.save(str(path))
+            doc.close()
+
+            settings = make_settings(Path(tmp))
+            settings.parser_table_page_detection = False
+            settings.parser_text_layer_min_chars_per_page = 1
+            router = ParseRouter(settings)
+
+            def fake_probe(_path):
+                return {
+                    "page_count": 5,
+                    "chars_per_page": 300.0,
+                    "low_text_pages": [],
+                    "table_like_pages": [],
+                    "image_heavy_pages": [5],
+                    "is_text_layer": True,
+                    "is_scanned": False,
+                }
+
+            def fake_retry(file_path, mime_type, base, failed_pages, ocr, replace=False, keep_pages=None):
+                ocr_calls.append((list(failed_pages), bool(ocr)))
+                new_blocks = [b for b in base.blocks if b.page_no != 5]
+                new_blocks.append(
+                    ParseBlock(
+                        type=BLOCK_TABLE,
+                        text="表3 检查指标",
+                        page_no=5,
+                        order=5,
+                        table=[["目的", "模式"], ["评估SAM征", "二维超声"]],
+                    )
+                )
+                meta = dict(base.metadata or {})
+                meta["ocr_recovered_pages"] = [5]
+                merged = ParseResult(
+                    title=base.title,
+                    blocks=new_blocks,
+                    file_name=base.file_name,
+                    parser_name=base.parser_name,
+                    metadata=meta,
+                )
+                from app.parsing.quality import assess_quality
+                q = assess_quality(new_blocks, source_page_count=5, processed_page_count=5, failed_pages=[], image_heavy_pages=[5])
+                return merged, q
+
+            orig_fitz = router_module.FitzEngine
+            router_module.FitzEngine = FakeFitzWithImagePage
+            try:
+                with mock.patch.object(router, "_probe_text_layer", side_effect=fake_probe), \
+                     mock.patch.object(router, "_retry_pages_with_docling", side_effect=fake_retry), \
+                     mock.patch.object(ParseRouter, "_dependency_version", return_value="2.119.0"):
+                    data = router.parse(path)
+            finally:
+                router_module.FitzEngine = orig_fitz
+
+            self.assertEqual(ocr_calls, [([5], True)])
+            self.assertEqual(data["metadata"]["ocr_recovered_pages"], [5])
+            self.assertTrue(any(b["type"] == "table" and b["page_no"] == 5 for b in data["blocks"]))
+
+    def test_quality_includes_table_text_and_explains_real_reason(self):
+        from app.parsing.base import BLOCK_TABLE, ParseBlock
+        from app.parsing.quality import assess_quality, explain_low_quality, is_low_quality
+
+        # Table-only clinical scoring PDF must not fail quality gate.
+        table_blocks = [
+            ParseBlock(
+                type=BLOCK_TABLE,
+                text="表1 危险分层评分表",
+                page_no=1,
+                order=1,
+                table=[
+                    ["项目", "标准", "分值"],
+                    ["左心室最大壁厚", "≥30 mm 提示高危猝死风险", "2分"],
+                    ["不明原因晕厥", "近6个月内发生无明显诱因晕厥", "2分"],
+                    ["非持续性室性心动过速", "动态心电图监测≥3次连续室早", "1分"],
+                    ["左心室流出道压差", "静息或激发后 LVOTG ≥ 50 mmHg", "1分"],
+                ],
+            )
+        ]
+        q_table = assess_quality(table_blocks, source_page_count=1, processed_page_count=1, failed_pages=[])
+        self.assertTrue(q_table["has_text"])
+        self.assertGreater(q_table["char_count"], 80)
+        self.assertFalse(is_low_quality(q_table))
+
+        # High-score document with missing page must report coverage reason, not score reason.
+        q_cov = {
+            "score": 0.9,
+            "coverage_ratio": 0.9286,
+            "effective_coverage_ratio": 0.9286,
+            "failed_pages": [5],
+            "garbled_ratio": 0.0,
+            "source_page_count": 14,
+        }
+        reasons = explain_low_quality(q_cov, threshold=0.3)
+        self.assertTrue(any("覆盖率" in r for r in reasons), reasons)
+        self.assertFalse(any("可读性评分低于阈值" in r for r in reasons), reasons)
+
+    def test_csv_and_json_parse_cleanly_matching_upload_whitelist(self):
+        from app.parsing.router import ParseRouter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            router = ParseRouter(make_settings(Path(tmp)))
+            csv_path = Path(tmp) / "labs.csv"
+            csv_path.write_text("指标,正常值,异常意义\n肌钙蛋白I,<0.04ng/mL,提示急性心肌损伤或梗死\n" * 10, encoding="utf-8")
+            json_path = Path(tmp) / "rules.json"
+            json_path.write_text('{"disease": "肥厚型心肌病", "criteria": "室壁厚度≥15mm"}' * 6, encoding="utf-8")
+            self.assertEqual(router.parse(csv_path)["metadata"]["parser"], "raw-text")
+            self.assertEqual(router.parse(json_path)["metadata"]["parser"], "raw-text")
+
+    def test_fitz_merge_paragraphs_blocks_backward_y_running_header(self):
+        from app.parsing.base import BLOCK_TEXT, ParseBlock
+        from app.parsing.fitz_engine import FitzEngine
+
+        bottom = ParseBlock(
+            type=BLOCK_TEXT, text="这是一段尚未句号结尾的页底正文内容", page_no=2, order=1,
+            metadata={"bbox": [272.0, 710.0, 512.0, 734.0]},
+        )
+        running_head = ParseBlock(
+            type=BLOCK_TEXT, text="·943·中华超声影像学杂志2024年8月第33卷第8期", page_no=2, order=2,
+            metadata={"bbox": [14.0, 5.3, 517.0, 24.8]},
+        )
+        merged = FitzEngine._merge_paragraphs([bottom, running_head])
+        self.assertEqual(len(merged), 2, "页眉(y=5.3)不得倒粘到页底正文(y=710)")
+
+    def test_caption_regions_respects_narrow_page_margin(self):
+        import fitz as fitz_lib
+        from app.parsing.table_rec import find_caption_regions
+
+        doc = fitz_lib.open()
+        page = doc.new_page(width=522, height=736)
+        page.insert_text((10, 40), "表2 适应证及禁忌证", fontsize=10, fontname="china-s")
+        page.insert_text((10, 70), "适应证", fontsize=10, fontname="china-s")
+        page.insert_text((120, 70), "禁忌证", fontsize=10, fontname="china-s")
+        page.insert_text((10, 95), "LVOTG<50mmHg", fontsize=10, fontname="china-s")
+        page.insert_text((120, 95), "重度主动脉狭窄", fontsize=10, fontname="china-s")
+        bands = find_caption_regions(page)
+        doc.close()
+        self.assertTrue(bands)
+        self.assertLess(bands[0][0], 12.0, f"窄边距页面左边界不应被硬编码36pt裁切: {bands[0]}")
+
+    def test_residual_unrecoverable_single_page_degrades_to_dropped_pages(self):
+        import fitz as fitz_lib
+        import app.parsing.router as router_module
+        from app.parsing.base import BLOCK_TEXT, ParseBlock, ParseResult
+        from app.parsing.router import ParseRouter
+
+        class FakeFitzWithOneEmpty:
+            name = "fitz-text"
+            def __init__(self, file_path, mime_type=None, timeout_seconds=300):
+                self.file_path = file_path
+                self.probe_result = {}
+            def parse(self):
+                # 10 pages, page 5 failed even after Docling/OCR retry -> 10% <= 20%
+                return ParseResult(
+                    title="guide",
+                    blocks=[
+                        ParseBlock(type=BLOCK_TEXT, text="正常临床医学正文内容。" * 25, page_no=p, order=p)
+                        for p in range(1, 11) if p != 5
+                    ],
+                    file_name="guide.pdf",
+                    parser_name="fitz-text",
+                    metadata={"source_page_count": 10, "processed_page_count": 9, "failed_pages": [5]},
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guide.pdf"
+            doc = fitz_lib.open()
+            for p in range(10):
+                page = doc.new_page()
+                page.insert_text((72, 100), "正常临床医学指南文本内容" * 15, fontsize=12, fontname="china-s")
+            doc.save(str(path))
+            doc.close()
+
+            settings = make_settings(Path(tmp))
+            settings.parser_table_page_detection = False
+            settings.parser_text_layer_min_chars_per_page = 1
+            router = ParseRouter(settings)
+            orig_fitz = router_module.FitzEngine
+            router_module.FitzEngine = FakeFitzWithOneEmpty
+            try:
+                with mock.patch.object(router, "_retry_pages_with_docling", return_value=None), \
+                     mock.patch.object(ParseRouter, "_dependency_version", return_value="2.119.0"):
+                    data = router.parse(path)
+            finally:
+                router_module.FitzEngine = orig_fitz
+
+            self.assertEqual(data["metadata"]["dropped_pages"], [5])
+            self.assertEqual(data["quality"]["dropped_pages"], [5])
+            self.assertEqual(data["quality"]["effective_coverage_ratio"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

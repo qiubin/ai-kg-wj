@@ -13,7 +13,10 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from app.services.knowledge_center.graph_consolidation import ensure_source_tables_exist
+from app.services.knowledge_center.graph_consolidation import (
+    DISEASE_CONTEXTUAL_PROP_KEYS,
+    ensure_source_tables_exist,
+)
 from app.services.knowledge_center.graph_queries import (
     HARD_NODE_ISSUE_FLAGS,
     _classify_node_issues,
@@ -587,8 +590,20 @@ class DiseasePanoramaMixin:
             sub_rel_map = self._fetch_rels_by_ids(conn, [str(r["id"]) for r in sub_skel_rels])
             sub_rels = [sub_rel_map[str(r["id"])] for r in sub_skel_rels if str(r["id"]) in sub_rel_map]
 
-            # 加载根节点的来源快照（用于多文档差异展示）
+            # 预收集根病种的来源文档集合，用于对跨病种共享节点按当前病种文档投影属性
+            root_doc_ids: set[str] = set()
+            for rid in root_ids:
+                rraw = all_nodes.get(rid) or {}
+                sdocs = self.db.json_loads(rraw.get("source_doc_ids_json"), [])
+                if not isinstance(sdocs, list) or not sdocs:
+                    sdocs = [rraw["doc_id"]] if rraw.get("doc_id") else []
+                for did in sdocs:
+                    if str(did or "").strip():
+                        root_doc_ids.add(str(did).strip())
+
+            # 加载根节点的来源快照（用于多文档差异展示）及跨病种共享节点在本病种文档下的快照
             root_sources_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            scoped_sources_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
             try:
                 if ensure_source_tables_exist(conn):
                     ph = ",".join("?" * len(root_ids))
@@ -612,6 +627,41 @@ class DiseasePanoramaMixin:
                             "source_section": str(sr["source_section"] or ""),
                             "updated_at": str(sr["updated_at"] or ""),
                         })
+                    # 非根跨文档共享节点：仅拉取属于当前病种文档的快照，防他病种文案串入本专病视图
+                    shared_non_root_ids: list[str] = []
+                    if root_doc_ids:
+                        for nid in node_depth:
+                            if nid in root_ids:
+                                continue
+                            raw_n = all_nodes.get(nid) or {}
+                            sdocs = self.db.json_loads(raw_n.get("source_doc_ids_json"), [])
+                            if not isinstance(sdocs, list):
+                                sdocs = []
+                            if len(sdocs) >= 2 or (sdocs and any(str(d) not in root_doc_ids for d in sdocs)):
+                                shared_non_root_ids.append(nid)
+                    if shared_non_root_ids and root_doc_ids:
+                        doc_ph = ",".join("?" * len(root_doc_ids))
+                        doc_params = tuple(sorted(root_doc_ids))
+                        for start_i in range(0, len(shared_non_root_ids), 400):
+                            batch_ids = shared_non_root_ids[start_i : start_i + 400]
+                            n_ph = ",".join("?" * len(batch_ids))
+                            for sr in conn.execute(
+                                f"SELECT node_id, doc_id, properties_json, evidence_json, "
+                                f"quality_score, source_section, doc_year, updated_at "
+                                f"FROM kg_node_sources "
+                                f"WHERE node_id IN ({n_ph}) AND doc_id IN ({doc_ph}) "
+                                f"  AND status IN ('active', 'pending') "
+                                f"ORDER BY doc_year DESC, quality_score DESC, updated_at DESC",
+                                tuple(batch_ids) + doc_params,
+                            ).fetchall():
+                                did = str(sr["doc_id"] or "")
+                                scoped_sources_map[str(sr["node_id"])].append({
+                                    "doc_id": did,
+                                    "doc_title": doc_titles.get(did) or did,
+                                    "properties": self.db.json_loads(sr["properties_json"], {}) or {},
+                                    "evidence": self.db.json_loads(sr["evidence_json"], {}) or {},
+                                    "source_section": str(sr["source_section"] or ""),
+                                })
             except Exception:
                 pass
 
@@ -628,18 +678,45 @@ class DiseasePanoramaMixin:
 
             # 构造节点清单
             root_disease_codes: list[str] = []
-            root_doc_ids: set[str] = set()
             root_nodes_out: list[dict[str, Any]] = []
             nodes_out: list[dict[str, Any]] = []
             pending_nodes = 0
             coded_nodes = 0
             codable_nodes = 0
+            scoped_prop_keys = DISEASE_CONTEXTUAL_PROP_KEYS | {
+                "indication", "indication2", "highRiskFactor",
+                "contraindicatedPhysiology", "relatedOpDisease",
+            }
 
             for nid, depth in sorted(node_depth.items(), key=lambda kv: (kv[1], str(all_nodes[kv[0]].get("label") or ""), str(all_nodes[kv[0]].get("name") or ""))):
                 raw = all_nodes[nid]
                 sources = root_sources_map.get(nid) if nid in root_ids else None
                 hydrated = self._hydrate_node_row(raw, node_sync, sources=sources)
                 props = hydrated["properties"]
+                # 跨病种共享非根节点：用当前病种文档快照投影病种语境属性与出处，隔离他病种污染
+                node_scoped_srcs = scoped_sources_map.get(nid)
+                if nid not in root_ids and node_scoped_srcs:
+                    projected = {k: v for k, v in props.items() if k not in scoped_prop_keys}
+                    for sc in node_scoped_srcs:
+                        sc_props = sc.get("properties") or {}
+                        if not isinstance(sc_props, dict):
+                            continue
+                        for pk, pv in sc_props.items():
+                            if pk in scoped_prop_keys and pk not in projected and pv not in (None, "", [], {}):
+                                projected[pk] = pv
+                    hydrated["properties"] = projected
+                    props = projected
+                    primary_sc = node_scoped_srcs[0]
+                    if primary_sc.get("source_section"):
+                        hydrated["source_section"] = primary_sc["source_section"]
+                    sc_ev = primary_sc.get("evidence") or {}
+                    if isinstance(sc_ev, dict) and isinstance(sc_ev.get("mention"), dict):
+                        ev_copy = dict(hydrated.get("evidence") or {})
+                        m_copy = dict(sc_ev["mention"])
+                        m_copy["doc_id"] = primary_sc["doc_id"]
+                        m_copy["doc_title"] = primary_sc["doc_title"]
+                        ev_copy["mention"] = m_copy
+                        hydrated["evidence"] = ev_copy
                 code, code_from_dict = _extract_node_code(hydrated, props)
                 flags = _parse_flags(self.db, hydrated.get("quality_flags"))
                 has_hard, hard_flags, soft_flags, conflict_count = _classify_node_issues(

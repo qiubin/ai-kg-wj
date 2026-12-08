@@ -19,7 +19,25 @@ _VISIBLE_PATTERN = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z0-
 
 
 def _text_of(blocks: list[ParseBlock]) -> str:
-    return "\n".join(b.text for b in blocks if b.type != BLOCK_TABLE)
+    """Collect readable text across both prose and table blocks.
+
+    Table-only clinical documents (scoring tables, dosing tables) carry all
+    their readable text inside `block.table`; excluding tables caused them to
+    score 0.2 and hard-fail the quality gate despite clean extraction.
+    """
+    parts: list[str] = []
+    for b in blocks:
+        if b.type == BLOCK_TABLE:
+            if b.text and b.text != "表格":
+                parts.append(b.text)
+            if b.table:
+                for row in b.table:
+                    row_text = " ".join(str(cell).strip() for cell in row if str(cell).strip())
+                    if row_text:
+                        parts.append(row_text)
+        elif b.text:
+            parts.append(b.text)
+    return "\n".join(parts)
 
 
 def assess_quality(
@@ -155,11 +173,21 @@ def is_garbled(quality: dict[str, Any], threshold: float = 0.05) -> bool:
 
 def is_low_quality(quality: dict[str, Any], threshold: float = 0.3) -> bool:
     """True when the overall readability score is below the threshold."""
+    return bool(explain_low_quality(quality, threshold))
+
+
+def explain_low_quality(quality: dict[str, Any], threshold: float = 0.3) -> list[str]:
+    """Return human-readable reasons why `quality` failed the gate (empty = pass)."""
+    reasons: list[str] = []
     # 回归：一票否决用 effective_coverage_ratio——降级路径按设计丢弃的页
     # （dropped_pages）不应再把整档打成低质硬失败。
     coverage = quality.get("effective_coverage_ratio", quality.get("coverage_ratio"))
     if coverage is not None and float(coverage) < 0.98:
-        return True
+        raw_cov = quality.get("coverage_ratio")
+        failed = quality.get("failed_pages") or []
+        reasons.append(
+            f"有效页覆盖率不足（effective={coverage}，raw={raw_cov}，要求 ≥ 0.98，失败页 {failed}）"
+        )
     # 回归（复查实报）：10 页只读到 1 页时 coverage 0.1 + dropped 0.9，
     # effective 被丢弃页补到 1.0 照样过闸——丢弃占比超 20% 属灾难性缺页
     # （复查复现 10 页读 7 页=30% 仍放行），必须硬失败；小幅丢弃豁免的
@@ -167,5 +195,15 @@ def is_low_quality(quality: dict[str, Any], threshold: float = 0.3) -> bool:
     dropped = quality.get("dropped_pages") or []
     source_pages = int(quality.get("source_page_count") or 0)
     if dropped and source_pages and len(dropped) / source_pages > 0.2:
-        return True
-    return float(quality.get("score") or 0) < threshold
+        ratio_pct = round(len(dropped) / source_pages * 100, 1)
+        reasons.append(
+            f"缺失/丢弃页占比过高（{len(dropped)}/{source_pages} 页 = {ratio_pct}%，上限 20%，丢弃页 {dropped}）"
+        )
+    score = float(quality.get("score") or 0)
+    if is_garbled(quality):
+        reasons.append(
+            f"乱码率过高（garbled_ratio={quality.get('garbled_ratio')} > 0.05）"
+        )
+    elif score < threshold:
+        reasons.append(f"可读性评分低于阈值（score={score} < {threshold}）")
+    return reasons

@@ -66,6 +66,7 @@ class RuleSyncRequest(BaseModel):
     rule_ids: list[str] | None = None
     doc_id: str | None = None
     disease_code: str | None = None
+    rule_category: str | None = None
     dry_run: bool = False
 
 
@@ -86,6 +87,7 @@ def sync_rules_to_business(
             rule_ids=payload.rule_ids,
             doc_id=payload.doc_id,
             disease_code=payload.disease_code,
+            rule_category=payload.rule_category,
             dry_run=payload.dry_run,
         )
     except ValueError as exc:

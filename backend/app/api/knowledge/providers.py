@@ -9,6 +9,7 @@ from app.services.document_service import DocumentService
 from app.services.graph_template_group_service import GraphTemplateGroupService
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.publish_service import PublishService
+from app.services.rule_category_config_service import RuleCategoryConfigService
 from app.services.rule_source_service import RuleSourceService
 from app.services.sys_config_service import SysConfigService
 
@@ -27,6 +28,10 @@ def get_business_sync_service() -> BusinessSyncService:
 
 def get_publish_service() -> PublishService:
     return PublishService(get_db(), get_settings(), get_business_sync_service())
+
+
+def get_rule_category_config_service() -> RuleCategoryConfigService:
+    return RuleCategoryConfigService(get_db())
 
 _basis_standard_instance: BasisStandardService | None = None
 

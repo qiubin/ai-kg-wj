@@ -49,6 +49,7 @@ export function Documents() {
   const [loading, setLoading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<{ completed: number; total: number } | null>(null);
   const uploadingRef = useRef(false);
+  const hasPendingParseRef = useRef(false);
   const refreshSequence = useRef(0);
   const jobsRefreshSequence = useRef(0);
   const activeExtractionNotices = useRef(new Set<string>());
@@ -205,6 +206,10 @@ export function Documents() {
   }
 
   useEffect(() => {
+    hasPendingParseRef.current = docs.some((d) => d.status === 'uploaded' || d.status === 'parsing');
+  }, [docs]);
+
+  useEffect(() => {
     refresh();
     fetchTemplates();
     
@@ -301,11 +306,16 @@ export function Documents() {
       }
     };
 
-    // Polling fallback: if the WebSocket drops, keep the extraction status
-    // and progress fresh by reading the job list from the backend.
+    // Polling fallback: if the WebSocket drops, keep both extraction jobs
+    // and in-flight document parses fresh by reading from the backend.
     const pollTimer = window.setInterval(() => {
       refreshJobs();
-    }, 15000);
+      if (hasPendingParseRef.current) {
+        listDocuments()
+          .then((documentList) => setDocs(documentList))
+          .catch(() => {});
+      }
+    }, 5000);
     
     return () => {
       ws.close();
@@ -546,6 +556,13 @@ export function Documents() {
         if (failure) {
           return <Tooltip title={failure}><Tag color="error">图谱抽取失败</Tag></Tooltip>;
         }
+        if (v === 'failed') {
+          return (
+            <Tooltip title={record.error || '文档解析失败，请点击重新解析'}>
+              <Tag color="red">解析失败</Tag>
+            </Tooltip>
+          );
+        }
         if (record.dropped_pages?.length) {
           return (
             <Tooltip title={`解析时缺 ${record.dropped_pages.length} 页（第 ${record.dropped_pages.join('、')} 页），内容不完整，抽取结果可能缺失`}>
@@ -563,6 +580,13 @@ export function Documents() {
       render: (_, record) => {
         const moreItems: MenuProps['items'] = [
           {
+            key: 'reparse',
+            icon: <PlayCircleOutlined />,
+            label: '重新解析',
+            disabled: record.status === 'parsing',
+            onClick: () => handleParse(record.id)
+          },
+          {
             key: 'view',
             icon: <EyeOutlined />,
             label: '查看切片',
@@ -579,22 +603,24 @@ export function Documents() {
 
         return (
           <Space>
-            {/* 隐藏单独的解析按钮 
-            <Button
-              icon={<PlayCircleOutlined />}
-              onClick={() => handleParse(record.id)}
-            >
-              解析
-            </Button>
-            */}
-            <Button
-              type="primary"
-              style={{ background: '#722ed1', borderColor: '#722ed1' }}
-              icon={<BuildOutlined />}
-              onClick={() => openExtractModal(record)}
-            >
-              ✨ 图谱抽取
-            </Button>
+            {record.status === 'failed' ? (
+              <Button
+                icon={<ReloadOutlined />}
+                danger
+                onClick={() => handleParse(record.id)}
+              >
+                重新解析
+              </Button>
+            ) : (
+              <Button
+                type="primary"
+                style={{ background: '#722ed1', borderColor: '#722ed1' }}
+                icon={<BuildOutlined />}
+                onClick={() => openExtractModal(record)}
+              >
+                ✨ 图谱抽取
+              </Button>
+            )}
             <Button icon={<LinkOutlined />} onClick={() => openSourceModal(record)}>
               溯源
             </Button>
@@ -610,7 +636,13 @@ export function Documents() {
   return (
     <div>
       <Space style={{ marginBottom: 16 }}>
-        <Upload multiple beforeUpload={handleBeforeUpload} showUploadList={false} disabled={Boolean(uploadProgress)}>
+        <Upload
+          multiple
+          accept=".pdf,.docx,.txt,.md,.csv,.json"
+          beforeUpload={handleBeforeUpload}
+          showUploadList={false}
+          disabled={Boolean(uploadProgress)}
+        >
           <Button icon={<UploadOutlined />} loading={Boolean(uploadProgress)}>
             {uploadProgress ? `上传中（${uploadProgress.completed}/${uploadProgress.total}）` : '上传文档'}
           </Button>

@@ -126,7 +126,8 @@ async def parse_document(doc_id: str, service: DocumentService = Depends(get_doc
         doc = service.get_document(doc_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    if doc.get("status") == "parsing":
+    in_flight = doc_id in _parse_tasks and not _parse_tasks[doc_id].done()
+    if doc.get("status") == "parsing" or in_flight:
         raise HTTPException(status_code=409, detail="该文档正在解析中，请勿重复触发")
     try:
         return await service.parse_document(doc_id)

@@ -579,9 +579,17 @@ class PublishService:
                     str(s.get("item_code") or ""), "pending", "", "", now,
                 ))
             for r in active_rules:
+                is_diff = str(r.get("rule_category") or "suspected").strip().lower() == "differential"
+                tgt_name = str(r.get("target_disease_name") or "").strip()
+                rule_label = (
+                    f"{r.get('disease_name') or r['id']} → {tgt_name}"
+                    if is_diff and tgt_name
+                    else str(r.get("disease_name") or r["id"])
+                )
                 item_rows.append((
                     batch_id, "generated_rule", str(r["id"]), str(r.get("disease_code") or ""),
-                    str(r.get("rule_type") or "combination"), str(r.get("disease_name") or r["id"]),
+                    "differential" if is_diff else str(r.get("rule_type") or "combination"),
+                    rule_label,
                     "", "pending", "", "", now,
                 ))
             conn.executemany(

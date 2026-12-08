@@ -1,4 +1,4 @@
-import type { GeneratedRule, GeneratedRuleLeaf, StandardJudgment } from '../api/knowledge';
+import type { DiffStatus, GeneratedRule, GeneratedRuleLeaf, StandardJudgment } from '../api/knowledge';
 
 export interface SimLeafInput {
   available: boolean;
@@ -16,6 +16,10 @@ export interface LeafEvalResult {
 
 export interface RuleEvalSummary {
   triggered: boolean;
+  diffStatus?: DiffStatus;
+  supports?: string[];
+  againsts?: string[];
+  missingTests?: string[];
   leafResults: LeafEvalResult[];
   hitLeaves: number;
   unknownLeaves: number;
@@ -148,7 +152,11 @@ export function buildPresetInputs(
 }
 
 export function leafKey(leaf: GeneratedRuleLeaf, idx: number): string {
-  return String(leaf.edge_id || `${leaf.lab_code}_${idx}`);
+  // 鉴别诊断规则的多条叶子常来自同一条 DISEASE_HAS_DIFFERENTIAL 边（共享同一个 edge_id），
+  // 必须纳入 leaf_role / lab_code / idx，避免多张模拟卡片串用同一个状态 key 导致“选一个影响其他”。
+  const role = leaf.leaf_role || 'MATCH';
+  const code = leaf.lab_code || leaf.lab_name || '';
+  return `${role}:${code}:${leaf.edge_id || ''}:${idx}`;
 }
 
 export function evaluateLeaf(
@@ -233,6 +241,80 @@ export function evaluateRule(
   inputs: Record<string, SimLeafInput>,
 ): RuleEvalSummary {
   const leaves = rule.condition.leaves || [];
+  const isDiff = rule.rule_category === 'differential' || rule.condition.logic_mode === 'differential';
+  if (isDiff) {
+    const supports: string[] = [];
+    const againsts: string[] = [];
+    const missingTests: string[] = [];
+    let ruleOutHits = 0;
+    const leafResults: LeafEvalResult[] = leaves.map((leaf, i) => {
+      const inp = inputs[leafKey(leaf, i)];
+      const role = leaf.leaf_role || 'SUPPORT_TARGET';
+      if (role === 'SUGGEST_TEST') {
+        const done = Boolean(inp && inp.available);
+        if (!done && leaf.lab_name && !missingTests.includes(leaf.lab_name)) {
+          missingTests.push(leaf.lab_name);
+        }
+        return { matched: done ? true : null, detail: done ? '已完成该检查' : '尚未检查，建议补查' };
+      }
+      const res = evaluateLeaf(leaf, inp);
+      if (res.matched === true) {
+        if (role === 'RULE_OUT_TARGET') {
+          ruleOutHits += 1;
+          againsts.push(`${leaf.lab_name}（${res.detail}）`);
+        } else {
+          supports.push(`${leaf.lab_name}（${res.detail}）`);
+        }
+      } else if (res.matched === false) {
+        if (role === 'SUPPORT_TARGET') {
+          againsts.push(`${leaf.lab_name}未达标（${res.detail}）`);
+        }
+      } else if ((leaf.item_kind === 'lab' || leaf.item_kind === 'exam') && !missingTests.includes(leaf.lab_name)) {
+        missingTests.push(leaf.lab_name);
+      }
+      return res;
+    });
+    const hitLeaves = leafResults.filter((r) => r.matched === true).length;
+    const unknownLeaves = leafResults.filter((r) => r.matched === null).length;
+    const targetName = rule.target_disease_name || rule.condition.target_disease_name || rule.disease_name;
+    const priority = String(rule.priority || rule.condition.priority || 'COMMON').toUpperCase();
+    let diffStatus: DiffStatus;
+    let triggered: boolean;
+    let explanation: string;
+    if (supports.length > 0 && ruleOutHits === 0) {
+      diffStatus = 'HIGH_SUSPICION';
+      triggered = true;
+      explanation = `命中支持「${targetName}」依据 ${supports.length} 项，建议重点考虑并鉴别。`;
+    } else if (ruleOutHits > 0 && supports.length === 0) {
+      diffStatus = 'LOW_LIKELIHOOD';
+      triggered = false;
+      explanation = `命中排除依据 ${ruleOutHits} 项，暂不支持「${targetName}」。`;
+    } else if (priority === 'MUST_RULE_OUT' && ruleOutHits === 0) {
+      diffStatus = 'MUST_RULE_OUT';
+      triggered = true;
+      explanation = `「${targetName}」为高危必排疾病，当前尚未充分排除${missingTests.length ? `，建议补查：${missingTests.join('、')}` : ''}。`;
+    } else {
+      diffStatus = 'PENDING_CHECK';
+      triggered = false;
+      explanation = missingTests.length
+        ? `当前「${targetName}」依据尚不充分，建议补查：${missingTests.join('、')}。`
+        : `当前未命中「${targetName}」关键鉴别证据。`;
+    }
+    return {
+      triggered,
+      diffStatus,
+      supports,
+      againsts,
+      missingTests,
+      leafResults,
+      hitLeaves,
+      unknownLeaves,
+      groupHits: supports.length,
+      totalGroups: leaves.length,
+      explanation,
+    };
+  }
+
   const leafResults = leaves.map((leaf, i) => evaluateLeaf(leaf, inputs[leafKey(leaf, i)]));
   const hitLeaves = leafResults.filter((r) => r.matched === true).length;
   const unknownLeaves = leafResults.filter((r) => r.matched === null).length;

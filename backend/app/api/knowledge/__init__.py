@@ -12,6 +12,7 @@ from app.api.knowledge.providers import (
     get_business_sync_service,
     get_knowledge_center_service,
     get_publish_service,
+    get_rule_category_config_service,
     get_rule_source_service,
     get_template_group_service,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "get_rule_source_service",
     "get_business_sync_service",
     "get_publish_service",
+    "get_rule_category_config_service",
     "get_basis_standard_service",
     "get_template_group_service",
     "get_ai_review_service",

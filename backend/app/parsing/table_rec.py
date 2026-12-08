@@ -635,16 +635,26 @@ def find_caption_regions(page: Any) -> list[tuple[float, float, float, float]]:
         if _caption_text(row):
             caption_bands.append((row["x0"], row["y0"], row["x1"], row["y1"]))
 
+    body_x0s = [float(r["x0"]) for r in visual if float(r["x0"]) >= 0.0]
+    body_x1s = [float(r["x1"]) for r in visual if float(r["x1"]) <= page_rect.width]
+    left_margin = max(4.0, min(36.0, min(body_x0s) - 2.0)) if body_x0s else 36.0
+    right_margin = (
+        min(page_rect.width - 4.0, max(page_rect.width - 36.0, max(body_x1s) + 2.0))
+        if body_x1s
+        else page_rect.width - 36.0
+    )
+
     bands: list[tuple[float, float, float, float]] = []
     for cx0, cy0, cx1, _cy1 in sorted(caption_bands, key=lambda c: (c[1], c[0])):
         caption_row = next((r for r in visual if abs(r["y0"] - cy0) < 1 and abs(r["x0"] - cx0) < 1), None)
-        # caption 所在栏（左/右半页）近似为表格横向范围。
+        # caption 所在栏（左/右半页）近似为表格横向范围；使用页面实际内容边距，
+        # 避免窄边距期刊（文本起点 x≈8pt）被硬编码 36pt 切掉左侧字符。
         if cx1 <= mid + 20:
-            x0, x1 = 36.0, mid - 8
+            x0, x1 = left_margin, mid - 8
         elif cx0 >= mid - 20:
-            x0, x1 = mid + 8, page_rect.width - 36
+            x0, x1 = mid + 8, right_margin
         else:
-            x0, x1 = 36.0, page_rect.width - 36
+            x0, x1 = left_margin, right_margin
         y_max = page_rect.height * 0.92
         # 表格行 vs 正文行判别：表格数据行的同 baseline 上有多个独立片段
         #（单元格起点 308/347/485/491…）；正文行只有 1-2 个连续片段。表头行

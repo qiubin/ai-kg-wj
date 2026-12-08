@@ -336,7 +336,8 @@ class GraphRootClassDerivationTest(unittest.TestCase):
                 ],
                 "relationships": [
                     {"start": "血常规检验方案", "type": "plan_has_item", "end": "白细胞计数"},
-                    {"start": "白细胞计数", "type": "item_has_basis", "end": "白细胞升高"},
+                    {"start": "白细胞计数", "type": "item_has_basis", "end": "白细胞升高",
+                     "evidence": "血常规示白细胞升高"},
                 ],
             }
             nodes, _ = service._persist_graph(

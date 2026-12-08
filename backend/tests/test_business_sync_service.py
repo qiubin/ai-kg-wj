@@ -461,6 +461,19 @@ class BusinessSyncServiceTest(unittest.TestCase):
             self.assertEqual(result["total_relationships"], 1)
             self.assertEqual(len(result["preview"]["nodes"]), 2)
 
+    def test_concurrent_graph_sync_is_rejected_instead_of_duplicating(self):
+        """已有同步在跑时第二次提交必须直接拒绝，避免并发查重失效插入重复节点。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            _, service = self.make_service(tmp)
+            lock = BusinessSyncService._graph_sync_lock
+            self.assertTrue(lock.acquire(blocking=False))
+            try:
+                with self.assertRaises(ValueError) as ctx:
+                    service.sync_graph()
+            finally:
+                lock.release()
+            self.assertIn("正在执行", str(ctx.exception))
+
     def test_sync_knowledge_doc_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
             db, service = self.make_service(tmp)
@@ -752,6 +765,25 @@ class RulesStandardsSyncTest(unittest.TestCase):
 
             with self.assertRaises(RuntimeError):
                 service._ensure_rule_tables(Cursor())
+
+    def test_ensure_rule_tables_retries_ora_14411(self):
+        """ORA-14411（DDL 并发冲突）按退避重试，不向调用方抛错。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+
+            class Cursor:
+                alter_calls = 0
+
+                def execute(self, sql, params=None):
+                    if sql.strip().upper().startswith("ALTER"):
+                        Cursor.alter_calls += 1
+                        if Cursor.alter_calls <= 2:
+                            raise RuntimeError("ORA-14411: The DDL cannot be run concurrently with other DDLs")
+
+            with patch.object(BusinessSyncService, "_RULE_TABLE_DDL", ()):
+                with patch("time.sleep"):
+                    service._ensure_rule_tables(Cursor())
+            self.assertEqual(Cursor.alter_calls, 12)
 
     def test_sync_standards_inserts_and_invalidates(self):
         with tempfile.TemporaryDirectory() as tmp:

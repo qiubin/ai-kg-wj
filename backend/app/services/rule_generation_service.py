@@ -38,6 +38,10 @@ from typing import Any
 from app.clients.llm_client import LLMClient
 from app.db.database import Database
 from app.db.schema import ensure_once
+from app.services.rule_category_config_service import (
+    EVIDENCE_SOURCES,
+    RuleCategoryConfigService,
+)
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -61,6 +65,16 @@ _LLM_TIMEOUT = 60
 # 只认 role=DIAGNOSTIC 的边参与组合（MONITOR/SUPPORT 是随访/佐证，不构成组合判定）
 _REQUIRED_ROLE = "DIAGNOSTIC"
 
+# ── 入选规则（内置质量门槛，非配置项）───────────────────────────────
+# 起草候选池与手工候选池共用同一套过滤，页面不再开放开关：
+# 关掉它们会让无原文依据/佐证角色的边混进规则草稿，属知识库质量红线。
+DEFAULT_EVIDENCE_FILTERS = {
+    "basis_role_only_diagnostic": True,      # 只取 role=DIAGNOSTIC 的依据边
+    "symptom_requires_quote": True,          # 症状边必须有指南原文引句
+    "symptom_requires_objective_basis": True, # 症状仅补给已有检验/检查依据的疾病
+    "symptom_per_disease_limit": 3,          # 每病最多补充的症状边数（0=不限）
+}
+
 # 低特异性通用心电图/检查所见：单独 1 项搭配症状时不能构成「确诊级（confirm +35）」规则，
 # 硬闸自动降级为「早期疑似（early +25）」（例如肥厚型心肌病的「病理性Q波 + 晕厥/呼吸困难」）。
 _LOW_SPECIFICITY_EXAM_NAMES = frozenset({
@@ -79,10 +93,11 @@ FLAG_UPSTREAM_EDGE_NOT_DIAGNOSTIC = "upstream_edge_not_diagnostic"
 FLAG_LEAF_STANDARD_MISSING = "leaf_standard_missing"
 FLAG_LEAF_STANDARD_REJECTED = "leaf_standard_rejected"
 FLAG_LEAF_STANDARD_BLOCKED = "leaf_standard_blocked"
+FLAG_MUST_RULE_OUT_REVIEW = "must_rule_out_requires_human_review"
 RULE_GATE_FLAGS = {
     FLAG_OR_INTENT_MISMATCH, FLAG_UPSTREAM_EDGE_MISSING, FLAG_UPSTREAM_EDGE_INACTIVE,
     FLAG_UPSTREAM_EDGE_NOT_DIAGNOSTIC, FLAG_LEAF_STANDARD_MISSING, FLAG_LEAF_STANDARD_REJECTED,
-    FLAG_LEAF_STANDARD_BLOCKED,
+    FLAG_LEAF_STANDARD_BLOCKED, FLAG_MUST_RULE_OUT_REVIEW,
 }
 RULE_FLAG_LABELS = {
     FLAG_OR_INTENT_MISMATCH: "说明写的是任一满足，规则却是全部满足",
@@ -92,6 +107,14 @@ RULE_FLAG_LABELS = {
     FLAG_LEAF_STANDARD_MISSING: "引用的单项标准已不存在",
     FLAG_LEAF_STANDARD_REJECTED: "引用的单项标准已被驳回",
     FLAG_LEAF_STANDARD_BLOCKED: "引用的单项标准被质量闸拦下",
+    FLAG_MUST_RULE_OUT_REVIEW: "高危必排鉴别规则需人工确认",
+}
+DIFF_LEAF_ROLES = ("SUPPORT_TARGET", "RULE_OUT_TARGET", "SUGGEST_TEST")
+LEAF_ROLE_LABELS = {
+    "MATCH": "触发依据",
+    "SUPPORT_TARGET": "支持",
+    "RULE_OUT_TARGET": "排除",
+    "SUGGEST_TEST": "建议补查",
 }
 # 模型说明里的「任一 / 或」：互替关系没有落成分组时，规则结构和模型意图相反
 _OR_INTENT = re.compile(r"任一|任意|任何一|其中之一|或")
@@ -174,17 +197,33 @@ def _utc_now() -> str:
     return utc_now()
 
 
-def _dedup_key(disease_code: str, leaves: list[dict[str, Any]]) -> str:
-    """Stable identity of a rule = disease + sorted source-edge set.
+def _dedup_key(
+    disease_code: str,
+    leaves: list[dict[str, Any]],
+    *,
+    rule_category: str = "suspected",
+    target_disease_code: str = "",
+) -> str:
+    """Stable identity of a rule.
 
-    概念（direction→ABOVE_ULN_N 等）不进 identity：依据边语义变化时
-    dedup_key 命中同一条规则，content_hash 不同 → 走 stale 复审，
-    而不是新插一条平行规则。
+    For suspected rules without target_disease_code, keeps exact historical hash format
+    (`disease_code||lab_code|edge_id`) for full backward compatibility.
+    For differential rules, hashes category + anchor disease + target disease + role-scoped leaves.
     """
+    cat = str(rule_category or "suspected").strip().lower()
+    tgt = str(target_disease_code or "").strip()
+    if cat == "suspected" and not tgt:
+        parts = sorted(
+            f"{leaf.get('lab_code')}|{leaf.get('edge_id')}" for leaf in leaves
+        )
+        raw = f"{disease_code}||" + ";;".join(parts)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
     parts = sorted(
-        f"{leaf.get('lab_code')}|{leaf.get('edge_id')}" for leaf in leaves
+        f"{leaf.get('leaf_role') or 'SUPPORT_TARGET'}|{leaf.get('item_kind') or 'exam'}|"
+        f"{leaf.get('lab_code')}|{leaf.get('edge_id') or ''}"
+        for leaf in leaves
     )
-    raw = f"{disease_code}||" + ";;".join(parts)
+    raw = f"{cat}||{disease_code}||{tgt}||" + ";;".join(parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
@@ -193,10 +232,15 @@ def _content_hash(
     min_hit: int,
     evidence_texts: list[str],
     logic_mode: str = "k_of_n",
+    *,
+    rule_category: str = "suspected",
+    target_disease_code: str = "",
+    priority: str = "",
+    diff_summary: str = "",
 ) -> str:
     """Content fingerprint excluding source refs (engine metadata.py 纪律：
     溯源增长不使已审条目失效，只有判定语义变化才 stale)。"""
-    payload = {
+    payload: dict[str, Any] = {
         "leaves": sorted(
             json.dumps(
                 {k: v for k, v in leaf.items() if k not in ("edge_id", "evidence_text", "standard_status", "judgment_text")},
@@ -208,6 +252,15 @@ def _content_hash(
         "min_hit": min_hit,
         "logic_mode": logic_mode,
     }
+    if rule_category != "suspected" or target_disease_code or priority or diff_summary:
+        payload.update(
+            {
+                "rule_category": rule_category,
+                "target_disease_code": target_disease_code,
+                "priority": priority,
+                "diff_summary": diff_summary,
+            }
+        )
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:32]
@@ -215,12 +268,40 @@ def _content_hash(
 
 def _leaf_label(leaf: dict[str, Any]) -> str:
     """叶子的判定语义 → 人读文本（判定来自依据标准快照 judgment）。"""
-    return f"{leaf.get('lab_name') or leaf.get('lab_code')} {judgment_text(leaf.get('judgment') or {})}"
+    role = str(leaf.get("leaf_role") or "MATCH").upper()
+    name = str(leaf.get("lab_name") or leaf.get("lab_code") or "")
+    if role == "SUGGEST_TEST":
+        return f"建议补查 {name}"
+    return f"{name} {judgment_text(leaf.get('judgment') or {})}".strip()
 
 
-def format_condition_text(condition: dict[str, Any]) -> str:
-    """渲染组合条件文本：支持两层分组（组间 AND、组内 OR）与扁平 K-of-N。"""
+def format_condition_text(condition: dict[str, Any], row_meta: dict[str, Any] | None = None) -> str:
+    """渲染组合条件文本：支持鉴别诊断分角色摘要、两层分组（组间 AND、组内 OR）与扁平 K-of-N。"""
     leaves = condition.get("leaves") or []
+    is_diff = (
+        str((row_meta or {}).get("rule_category") or "").lower() == "differential"
+        or condition.get("logic_mode") == "differential"
+    )
+    if is_diff:
+        tgt = str((row_meta or {}).get("target_disease_name") or condition.get("target_disease_name") or "").strip()
+        prefix = f"鉴别「{tgt}」：" if tgt else ""
+        buckets: dict[str, list[str]] = {"SUPPORT_TARGET": [], "RULE_OUT_TARGET": [], "SUGGEST_TEST": []}
+        for leaf in leaves:
+            role = str(leaf.get("leaf_role") or "SUPPORT_TARGET").upper()
+            label = str(leaf.get("lab_name") or leaf.get("lab_code") or "")
+            txt = label if role == "SUGGEST_TEST" else f"{label} {judgment_text(leaf.get('judgment') or {})}".strip()
+            buckets.setdefault(role, []).append(txt)
+        segments: list[str] = []
+        if buckets["SUPPORT_TARGET"]:
+            segments.append("支持：" + "、".join(buckets["SUPPORT_TARGET"]))
+        if buckets["RULE_OUT_TARGET"]:
+            segments.append("排除：" + "、".join(buckets["RULE_OUT_TARGET"]))
+        if buckets["SUGGEST_TEST"]:
+            segments.append("建议补查：" + "、".join(buckets["SUGGEST_TEST"]))
+        diff_summary = str((row_meta or {}).get("diff_summary") or "").strip()
+        if segments:
+            return prefix + "；".join(segments)
+        return prefix + (diff_summary or "；".join(_leaf_label(l) for l in leaves))
     if condition.get("logic_mode") == "all_groups":
         groups: dict[int, list[dict[str, Any]]] = {}
         for leaf in leaves:
@@ -242,6 +323,7 @@ class RuleGenerationService:
     def __init__(self, db: Database, llm: LLMClient | None = None):
         self.db = db
         self.llm = llm
+        self.category_configs = RuleCategoryConfigService(self.db)
         self._ensure_tables()
 
     # ── 存储 ──────────────────────────────────────────────────────────
@@ -259,6 +341,11 @@ class RuleGenerationService:
                     disease_code TEXT NOT NULL,
                     disease_name TEXT NOT NULL,
                     rule_type TEXT NOT NULL DEFAULT 'combination',
+                    rule_category TEXT NOT NULL DEFAULT 'suspected',
+                    target_disease_code TEXT NOT NULL DEFAULT '',
+                    target_disease_name TEXT NOT NULL DEFAULT '',
+                    priority TEXT NOT NULL DEFAULT '',
+                    diff_summary TEXT NOT NULL DEFAULT '',
                     condition_json TEXT NOT NULL,
                     min_hit INTEGER NOT NULL DEFAULT 2,
                     dedup_key TEXT NOT NULL UNIQUE,
@@ -286,9 +373,18 @@ class RuleGenerationService:
                 ("quality_flags", "TEXT NOT NULL DEFAULT '[]'"),
                 ("reviewed_by", "TEXT NOT NULL DEFAULT ''"),
                 ("reviewed_at", "TEXT"),
+                ("rule_category", "TEXT NOT NULL DEFAULT 'suspected'"),
+                ("target_disease_code", "TEXT NOT NULL DEFAULT ''"),
+                ("target_disease_name", "TEXT NOT NULL DEFAULT ''"),
+                ("priority", "TEXT NOT NULL DEFAULT ''"),
+                ("diff_summary", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if column not in cols:
                     conn.execute(f"ALTER TABLE generated_rules ADD COLUMN {column} {decl}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_generated_rules_category "
+                "ON generated_rules(rule_category, disease_code)"
+            )
 
     # ── 数据加载：依据边与核心症状候选 ─────────────────────────────────
 
@@ -301,34 +397,36 @@ class RuleGenerationService:
         disease_code_filter: str | None = None,
         edge_ids: set[str] | None = None,
         local_only: bool = False,
+        enabled_item_kinds: set[str] | None = None,
+        filters: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """加载疾病的检验/检查依据标准边（及可选的有原句核心症状边）。
 
+        - enabled_item_kinds：按规则分类配置动态过滤证据来源（默认读取 suspected 配置）。
+        - filters：入选质量门槛（DEFAULT_EVIDENCE_FILTERS）：
+          只取确诊角色、症状须有引句、症状仅补给有客观依据的疾病、每病症状上限。
+          仅测试代码可传不同值；生产路径一律走内置默认。
         - include_pending_standards=True：允许在抽取后直接串联起草 pending 规则草稿，
           无需人工先批完所有标准再手动二次点生成；审批规则时会连带激活所引标准。
         - include_symptoms=True：将带指南引句的 HAS_SYMPTOM 纳入跨模态候选（如胸痛+ST抬高）。
         """
         if edge_ids is not None and not edge_ids:
             return []
+        if enabled_item_kinds is None:
+            cfg = self.category_configs.get_config("suspected")
+            enabled_item_kinds = {str(k).lower() for k in (cfg.get("enabled_item_kinds") or ["lab", "exam", "symptom"])}
+        filters = filters or DEFAULT_EVIDENCE_FILTERS
+        only_diagnostic = bool(filters["basis_role_only_diagnostic"])
+        symptom_needs_quote = bool(filters["symptom_requires_quote"])
+        symptom_needs_basis = bool(filters["symptom_requires_objective_basis"])
+        symptom_limit = int(filters["symptom_per_disease_limit"] or 0)
+        basis_rel_types: list[str] = []
+        if "lab" in enabled_item_kinds:
+            basis_rel_types.append("DISEASE_HAS_LAB_BASIS")
+        if "exam" in enabled_item_kinds:
+            basis_rel_types.append("DISEASE_HAS_EXAM_BASIS")
         local_only = bool(doc_id and (local_only or edge_ids is not None))
         statuses = "('active', 'pending', 'stale')" if include_pending_standards else "('active')"
-        sql = (
-            "SELECT r.id AS edge_id, r.doc_id, r.relation_type, r.properties_json, "
-            "       s.name AS disease_name, s.code AS disease_code, s.dict_term_code AS disease_dict_code, "
-            "       s.properties_json AS sprops, "
-            "       e.name AS lab_name, e.code AS lab_code, e.dict_term_code AS lab_dict_code, "
-            "       e.properties_json AS eprops, "
-            "       b.id AS standard_id, b.item_kind AS item_kind, b.status AS standard_status, "
-            "       b.judgment_json AS standard_judgment, "
-            "       b.evidence_text AS standard_evidence, b.source_name AS standard_source "
-            "FROM kg_relationships r "
-            "JOIN kg_nodes s ON s.id = r.start_node_id "
-            "JOIN kg_nodes e ON e.id = r.end_node_id "
-            f"JOIN basis_standards b ON b.edge_id = r.id AND b.status IN {statuses} "
-            "WHERE r.status = 'active' "
-            "AND r.relation_type IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS')"
-        )
-        params: list[Any] = []
         rows: list[dict[str, Any]] = []
         diseases_with_basis: set[str] = set()
         with self.db.connect() as conn:
@@ -337,98 +435,117 @@ class RuleGenerationService:
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kg_rel_sources'"
                 ).fetchone()
             )
-            if doc_id:
-                if has_rel_sources:
-                    sql += " AND (r.doc_id = ? OR EXISTS (SELECT 1 FROM kg_rel_sources s WHERE s.rel_id = r.id AND s.doc_id = ?))"
-                    params.extend([doc_id, doc_id])
-                else:
-                    sql += " AND r.doc_id = ?"
-                    params.append(doc_id)
-            if edge_ids is not None:
-                sql += " AND r.id IN (SELECT value FROM json_each(?))"
-                params.append(json.dumps(sorted(edge_ids)))
-            if local_only:
-                sql += " AND b.doc_id = ?"
-                params.append(doc_id)
             source_sql = (
                 "SELECT properties_json, evidence_json FROM kg_rel_sources "
                 "WHERE rel_id = ? AND doc_id = ? AND status = 'active'"
             )
-            for r in conn.execute(sql, params).fetchall():
-                rel = dict(r)
-                if local_only and has_rel_sources:
-                    source = conn.execute(source_sql, (rel["edge_id"], doc_id)).fetchone()
-                    if source is not None:
-                        rel.update(dict(source))
-                    elif rel["doc_id"] != doc_id:
+            if basis_rel_types:
+                rel_ph = ",".join("?" * len(basis_rel_types))
+                sql = (
+                    "SELECT r.id AS edge_id, r.doc_id, r.relation_type, r.properties_json, "
+                    "       s.name AS disease_name, s.code AS disease_code, s.dict_term_code AS disease_dict_code, "
+                    "       s.properties_json AS sprops, "
+                    "       e.name AS lab_name, e.code AS lab_code, e.dict_term_code AS lab_dict_code, "
+                    "       e.properties_json AS eprops, "
+                    "       b.id AS standard_id, b.item_kind AS item_kind, b.status AS standard_status, "
+                    "       b.judgment_json AS standard_judgment, "
+                    "       b.evidence_text AS standard_evidence, b.source_name AS standard_source "
+                    "FROM kg_relationships r "
+                    "JOIN kg_nodes s ON s.id = r.start_node_id "
+                    "JOIN kg_nodes e ON e.id = r.end_node_id "
+                    f"JOIN basis_standards b ON b.edge_id = r.id AND b.status IN {statuses} "
+                    "WHERE r.status = 'active' "
+                    f"AND r.relation_type IN ({rel_ph})"
+                )
+                params: list[Any] = list(basis_rel_types)
+                if doc_id:
+                    if has_rel_sources:
+                        sql += " AND (r.doc_id = ? OR EXISTS (SELECT 1 FROM kg_rel_sources s WHERE s.rel_id = r.id AND s.doc_id = ?))"
+                        params.extend([doc_id, doc_id])
+                    else:
+                        sql += " AND r.doc_id = ?"
+                        params.append(doc_id)
+                if edge_ids is not None:
+                    sql += " AND r.id IN (SELECT value FROM json_each(?))"
+                    params.append(json.dumps(sorted(edge_ids)))
+                if local_only:
+                    sql += " AND b.doc_id = ?"
+                    params.append(doc_id)
+                for r in conn.execute(sql, params).fetchall():
+                    rel = dict(r)
+                    if local_only and has_rel_sources:
+                        source = conn.execute(source_sql, (rel["edge_id"], doc_id)).fetchone()
+                        if source is not None:
+                            rel.update(dict(source))
+                        elif rel["doc_id"] != doc_id:
+                            continue
+                    props = json.loads(rel.get("properties_json") or "{}")
+                    direction = str(
+                        props.get(BASIS_EDGE_PROP.get(rel["relation_type"], "direction")) or ""
+                    ).strip().upper()
+                    if direction not in DIRECTIONS:
                         continue
-                props = json.loads(rel.get("properties_json") or "{}")
-                direction = str(
-                    props.get(BASIS_EDGE_PROP.get(rel["relation_type"], "direction")) or ""
-                ).strip().upper()
-                if direction not in DIRECTIONS:
-                    continue
-                if str(props.get("role") or "").strip().upper() != _REQUIRED_ROLE:
-                    continue
-                sprops = json.loads(rel.get("sprops") or "{}")
-                eprops = json.loads(rel.get("eprops") or "{}")
-                disease_code = str(
-                    rel.get("disease_dict_code")
-                    or rel.get("disease_code")
-                    or sprops.get("code")
-                    or sprops.get("dictTermCode")
-                    or sprops.get("icd10")
-                    or ""
-                ).strip()
-                if disease_code_filter and disease_code != disease_code_filter:
-                    continue
-                lab_code = str(
-                    rel.get("lab_dict_code")
-                    or rel.get("lab_code")
-                    or eprops.get("code")
-                    or eprops.get("dictTermCode")
-                    or _normalize_term_code(str(rel.get("lab_name") or ""))
-                ).strip()
-                if not disease_code or not lab_code:
-                    continue
-                judgment = json.loads(rel.get("standard_judgment") or "{}")
-                item_kind = str(
-                    rel.get("item_kind")
-                    or ("lab" if rel["relation_type"].endswith("LAB_BASIS") else "exam")
-                )
-                exam_meta = {"default_role": "", "specificity": "", "concept_family": ""}
-                if item_kind == "exam":
-                    try:
-                        from app.services.exam_basis_dict import ExamBasisDict
+                    if only_diagnostic and str(props.get("role") or "").strip().upper() != _REQUIRED_ROLE:
+                        continue
+                    sprops = json.loads(rel.get("sprops") or "{}")
+                    eprops = json.loads(rel.get("eprops") or "{}")
+                    disease_code = str(
+                        rel.get("disease_dict_code")
+                        or rel.get("disease_code")
+                        or sprops.get("code")
+                        or sprops.get("dictTermCode")
+                        or sprops.get("icd10")
+                        or ""
+                    ).strip()
+                    if disease_code_filter and disease_code != disease_code_filter:
+                        continue
+                    lab_code = str(
+                        rel.get("lab_dict_code")
+                        or rel.get("lab_code")
+                        or eprops.get("code")
+                        or eprops.get("dictTermCode")
+                        or _normalize_term_code(str(rel.get("lab_name") or ""))
+                    ).strip()
+                    if not disease_code or not lab_code:
+                        continue
+                    judgment = json.loads(rel.get("standard_judgment") or "{}")
+                    item_kind = str(
+                        rel.get("item_kind")
+                        or ("lab" if rel["relation_type"].endswith("LAB_BASIS") else "exam")
+                    )
+                    exam_meta = {"default_role": "", "specificity": "", "concept_family": ""}
+                    if item_kind == "exam":
+                        try:
+                            from app.services.exam_basis_dict import ExamBasisDict
 
-                        exam_meta = ExamBasisDict.metadata(self.db, lab_code)
-                        if not any(exam_meta.values()):
-                            exam_meta = ExamBasisDict.metadata(self.db, str(rel.get("lab_name") or ""))
-                    except Exception:
-                        pass
-                diseases_with_basis.add(disease_code)
-                rows.append(
-                    {
-                        "edge_id": rel["edge_id"],
-                        "doc_id": doc_id if local_only else rel["doc_id"],
-                        "disease_code": disease_code,
-                        "disease_name": str(rel.get("disease_name") or disease_code),
-                        "item_kind": item_kind,
-                        "lab_code": lab_code,
-                        "lab_name": str(rel.get("lab_name") or lab_code),
-                        "direction": direction,
-                        "strength": float(props.get("strength") or 0.8),
-                        "evidence_text": str(rel.get("standard_evidence") or props.get("evidence_text") or "").strip(),
-                        "source_name": str(rel.get("standard_source") or props.get("source_name") or "").strip(),
-                        "standard_id": rel["standard_id"],
-                        "standard_status": rel.get("standard_status") or "active",
-                        "judgment": judgment,
-                        "specificity": exam_meta.get("specificity") or "",
-                        "concept_family": exam_meta.get("concept_family") or "",
-                    }
-                )
+                            exam_meta = ExamBasisDict.metadata(self.db, lab_code)
+                            if not any(exam_meta.values()):
+                                exam_meta = ExamBasisDict.metadata(self.db, str(rel.get("lab_name") or ""))
+                        except Exception:
+                            pass
+                    diseases_with_basis.add(disease_code)
+                    rows.append(
+                        {
+                            "edge_id": rel["edge_id"],
+                            "doc_id": doc_id if local_only else rel["doc_id"],
+                            "disease_code": disease_code,
+                            "disease_name": str(rel.get("disease_name") or disease_code),
+                            "item_kind": item_kind,
+                            "lab_code": lab_code,
+                            "lab_name": str(rel.get("lab_name") or lab_code),
+                            "direction": direction,
+                            "strength": float(props.get("strength") or 0.8),
+                            "evidence_text": str(rel.get("standard_evidence") or props.get("evidence_text") or "").strip(),
+                            "source_name": str(rel.get("standard_source") or props.get("source_name") or "").strip(),
+                            "standard_id": rel["standard_id"],
+                            "standard_status": rel.get("standard_status") or "active",
+                            "judgment": judgment,
+                            "specificity": exam_meta.get("specificity") or "",
+                            "concept_family": exam_meta.get("concept_family") or "",
+                        }
+                    )
 
-            if include_symptoms and (diseases_with_basis or disease_code_filter):
+            if include_symptoms and ("symptom" in enabled_item_kinds) and (not symptom_needs_basis or diseases_with_basis or disease_code_filter):
                 sym_sql = (
                     "SELECT r.id AS edge_id, r.doc_id, r.properties_json, r.evidence_json, "
                     "       s.name AS disease_name, s.code AS disease_code, s.dict_term_code AS disease_dict_code, "
@@ -474,16 +591,16 @@ class RuleGenerationService:
                     if disease_code_filter:
                         if d_code != disease_code_filter:
                             continue
-                    elif d_code not in diseases_with_basis:
+                    elif symptom_needs_basis and d_code not in diseases_with_basis:
                         continue
                     rprops = json.loads(srel.get("properties_json") or "{}")
                     ev_obj = json.loads(srel.get("evidence_json") or "{}") if srel.get("evidence_json") else {}
                     quote = str(
                         rprops.get("evidence_text") or ev_obj.get("quote") or ""
                     ).strip()
-                    if not quote:
+                    if symptom_needs_quote and not quote:
                         continue
-                    if not disease_code_filter and per_disease_sym.get(d_code, 0) >= 3:
+                    if symptom_limit and not disease_code_filter and per_disease_sym.get(d_code, 0) >= symptom_limit:
                         continue
                     eprops = json.loads(srel.get("eprops") or "{}")
                     sym_code = str(
@@ -593,13 +710,22 @@ class RuleGenerationService:
         reason: str,
         groups: list[int] | None = None,
         tier: str | None = None,
+        *,
+        cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Validate one LLM candidate against the real edges; None = rejected."""
+        constraints = (cfg or {}).get("constraints") or {}
+        min_leaves_cfg = max(1, int(constraints.get("min_leaves") or MIN_LEAVES))
+        max_leaves_cfg = max(min_leaves_cfg, int(constraints.get("max_leaves") or MAX_LEAVES))
+        require_objective = bool(constraints.get("require_objective_leaf", True))
+        tier_scores = constraints.get("default_tiers") or {}
+        confirm_score = int(tier_scores.get("confirm") or 35)
+        early_score = int(tier_scores.get("early") or 25)
         try:
             idx = [int(i) for i in leaf_indexes]
         except (TypeError, ValueError):
             return None
-        if len(idx) < MIN_LEAVES or len(idx) > MAX_LEAVES or len(set(idx)) != len(idx):
+        if len(idx) < min_leaves_cfg or len(idx) > max_leaves_cfg or len(set(idx)) != len(idx):
             return None
         if any(i < 1 or i > len(edges) for i in idx):
             return None
@@ -607,12 +733,12 @@ class RuleGenerationService:
             mh = int(min_hit)
         except (TypeError, ValueError):
             mh = len(idx)
-        if mh < MIN_LEAVES or mh > len(idx):
+        if mh < min_leaves_cfg or mh > len(idx):
             mh = len(idx)
 
         picked = [edges[i - 1] for i in idx]
         # 禁止纯症状组进检验检查组合规则（至少含 1 条检验/检查标准）
-        if all(e.get("item_kind") == "symptom" for e in picked):
+        if require_objective and all(e.get("item_kind") == "symptom" for e in picked):
             return None
 
         parsed_groups: list[int] = []
@@ -683,7 +809,7 @@ class RuleGenerationService:
 
             if all(_is_low_spec_exam(lf, e) for lf, e in non_symptom_pairs):
                 norm_tier = "early"
-        boost_score = 25 if norm_tier == "early" else 35
+        boost_score = early_score if norm_tier == "early" else confirm_score
 
         flags: list[str] = []
         if logic_mode == "k_of_n" and min_hit_final >= len(leaves) and _OR_INTENT.search(str(reason or "")):
@@ -696,6 +822,11 @@ class RuleGenerationService:
             "disease_code": disease["disease_code"],
             "disease_name": disease["disease_name"],
             "rule_type": "combination",
+            "rule_category": "suspected",
+            "target_disease_code": "",
+            "target_disease_name": "",
+            "priority": "",
+            "diff_summary": "",
             "logic_mode": logic_mode,
             "tier": norm_tier,
             "boost_score": boost_score,
@@ -766,23 +897,57 @@ class RuleGenerationService:
         """幂等落库。人工锁定（审批、修改、驳回过）的规则一律不动：结论归人，模型重跑不覆盖。"""
         now = _utc_now()
         leaves = rule["leaves"]
-        logic_mode = rule.get("logic_mode") or "k_of_n"
-        condition = {
-            "type": "and",
+        rule_category = str(rule.get("rule_category") or "suspected").strip().lower()
+        target_code = str(rule.get("target_disease_code") or "").strip()
+        target_name = str(rule.get("target_disease_name") or "").strip()
+        priority = str(rule.get("priority") or "").strip()
+        diff_summary = str(rule.get("diff_summary") or "").strip()
+        logic_mode = rule.get("logic_mode") or ("differential" if rule_category == "differential" else "k_of_n")
+        condition: dict[str, Any] = {
+            "type": "differential" if rule_category == "differential" else "and",
             "logic_mode": logic_mode,
             "tier": rule.get("tier") or "confirm",
             "boost_score": int(rule.get("boost_score") or 35),
             "leaves": leaves,
             "min_hit": rule["min_hit"],
         }
-        dedup = _dedup_key(rule["disease_code"], leaves)
-        content = _content_hash(leaves, rule["min_hit"], rule["evidence_texts"], logic_mode)
+        if target_name:
+            condition["target_disease_name"] = target_name
+        if target_code:
+            condition["target_disease_code"] = target_code
+        if priority:
+            condition["priority"] = priority
+        dedup = _dedup_key(
+            rule["disease_code"],
+            leaves,
+            rule_category=rule_category,
+            target_disease_code=target_code or target_name,
+        )
+        content = _content_hash(
+            leaves,
+            rule["min_hit"],
+            rule["evidence_texts"],
+            logic_mode,
+            rule_category=rule_category,
+            target_disease_code=target_code or target_name,
+            priority=priority,
+            diff_summary=diff_summary,
+        )
         flags_json = json.dumps(rule.get("quality_flags") or [], ensure_ascii=False)
         with self.db.connect() as conn:
             existing = conn.execute(
                 "SELECT * FROM generated_rules WHERE dedup_key = ?",
                 (dedup,),
             ).fetchone()
+            if existing is None and rule_category == "differential" and (target_code or target_name):
+                existing = conn.execute(
+                    "SELECT * FROM generated_rules "
+                    "WHERE COALESCE(NULLIF(rule_category, ''), 'suspected') = 'differential' "
+                    "AND disease_code = ? AND (target_disease_code = ? OR target_disease_name = ?) "
+                    "AND status != 'rejected' "
+                    "ORDER BY human_locked DESC, updated_at DESC LIMIT 1",
+                    (rule["disease_code"], target_code, target_name),
+                ).fetchone()
             if existing:
                 if existing["human_locked"]:
                     return "skipped"
@@ -796,18 +961,28 @@ class RuleGenerationService:
                             (flags_json, existing["id"]),
                         )
                     return "skipped"
+                next_status = "pending" if existing["status"] == "pending" else "stale"
                 conn.execute(
-                    "UPDATE generated_rules SET condition_json = ?, min_hit = ?, "
+                    "UPDATE generated_rules SET condition_json = ?, min_hit = ?, dedup_key = ?, "
+                    "rule_category = ?, target_disease_code = ?, target_disease_name = ?, "
+                    "priority = ?, diff_summary = ?, "
                     "evidence_texts = ?, llm_reason = ?, test_case_json = ?, "
-                    "source_edge_ids = ?, status = 'stale', content_hash = ?, quality_flags = ?, "
+                    "source_edge_ids = ?, status = ?, content_hash = ?, quality_flags = ?, "
                     "reviewed_by = '', updated_at = ? WHERE id = ?",
                     (
                         json.dumps(condition, ensure_ascii=False),
                         rule["min_hit"],
+                        dedup,
+                        rule_category,
+                        target_code,
+                        target_name,
+                        priority,
+                        diff_summary,
                         json.dumps(rule["evidence_texts"], ensure_ascii=False),
                         rule["llm_reason"],
                         json.dumps(rule["test_case"], ensure_ascii=False),
                         json.dumps(rule["source_edge_ids"], ensure_ascii=False),
+                        next_status,
                         content,
                         flags_json,
                         now,
@@ -817,16 +992,22 @@ class RuleGenerationService:
                 return "staled"
             conn.execute(
                 "INSERT INTO generated_rules(id, doc_id, disease_code, disease_name, "
-                "rule_type, condition_json, min_hit, dedup_key, source_edge_ids, "
+                "rule_type, rule_category, target_disease_code, target_disease_name, "
+                "priority, diff_summary, condition_json, min_hit, dedup_key, source_edge_ids, "
                 "evidence_texts, llm_reason, test_case_json, status, content_hash, "
                 "human_locked, quality_flags, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0, ?, ?, ?)",
                 (
                     f"kgrule_{uuid.uuid4().hex[:12]}",
                     rule["doc_id"],
                     rule["disease_code"],
                     rule["disease_name"],
                     rule["rule_type"],
+                    rule_category,
+                    target_code,
+                    target_name,
+                    priority,
+                    diff_summary,
                     json.dumps(condition, ensure_ascii=False),
                     rule["min_hit"],
                     dedup,
@@ -844,12 +1025,33 @@ class RuleGenerationService:
 
     # ── 对外入口 ──────────────────────────────────────────────────────
 
-    async def generate_for_doc(self, doc_id: str, *, local_only: bool = False) -> dict[str, int]:
-        """为指定文档起草组合规则（包含待审依据标准与有引句症状边，一步到位）。"""
-        edges = self._load_basis_edges(
-            doc_id, include_pending_standards=True, include_symptoms=True, local_only=local_only,
-        )
-        return await self._generate(edges)
+    async def generate_for_doc(
+        self,
+        doc_id: str,
+        *,
+        local_only: bool = False,
+        rule_category: str | None = None,
+    ) -> dict[str, int]:
+        """为指定文档起草组合规则（按 rule_category 起草疑似或鉴别规则，None 则两类均起草）。"""
+        cat = str(rule_category).strip().lower() if rule_category else None
+        result = {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
+        diseases_seen: set[str] = set()
+        if cat in (None, "suspected"):
+            edges = self._load_basis_edges(
+                doc_id, include_pending_standards=True, include_symptoms=True, local_only=local_only,
+            )
+            res = await self._generate(edges, diseases_out=diseases_seen)
+            for k in ("candidates", "created", "staled", "skipped"):
+                result[k] = result.get(k, 0) + res.get(k, 0)
+        if cat in (None, "differential"):
+            diff_res = await self._generate_differential(
+                doc_id=doc_id, local_only=local_only, diseases_out=diseases_seen,
+            )
+            for k in ("candidates", "created", "staled", "skipped"):
+                result[k] = result.get(k, 0) + diff_res.get(k, 0)
+            result["diff_created"] = diff_res.get("created", 0)
+        result["diseases"] = len(diseases_seen)
+        return result
 
     def _touched_diseases_for_docs(self, doc_ids: list[str]) -> dict[str, str]:
         """查询这批文档涉及到的全部病种 {disease_code: disease_name}（兼容全局多文档来源快照表）。"""
@@ -881,7 +1083,7 @@ class RuleGenerationService:
                 "FROM kg_relationships r "
                 "JOIN kg_nodes s ON s.id = r.start_node_id "
                 "WHERE r.status = 'active' "
-                "AND UPPER(r.relation_type) IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS', 'HAS_SYMPTOM') "
+                "AND UPPER(r.relation_type) IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS', 'HAS_SYMPTOM', 'DISEASE_HAS_DIFFERENTIAL') "
                 f"AND {rel_filter}",
                 params,
             ).fetchall()
@@ -905,12 +1107,15 @@ class RuleGenerationService:
         *,
         focus_diseases: list[str] | None = None,
         edge_ids_by_doc: dict[str, set[str]] | None = None,
+        rule_category: str | None = None,
     ) -> dict[str, int]:
-        """按病种维度跨文档汇总全部有效依据边后统一起草组合规则。
+        """按病种维度跨文档汇总全部有效依据边与鉴别边后统一起草组合规则。
 
         - 先定位本批文档涉及的病种（若指定 focus_diseases 则仅保留命中的目标病种）；
-        - 再对每个目标病种加载全局跨文档依据边与症状边，避免多份指南拆分孤立起草导致凑不齐组合。
+        - 疑似规则：对每个目标病种加载跨文档依据边与症状边，避免多份指南拆分孤立起草导致凑不齐组合；
+        - 鉴别规则：对每个目标病种汇总本批/跨文档 `DISEASE_HAS_DIFFERENTIAL` 边起草鉴别规则。
         """
+        cat = str(rule_category).strip().lower() if rule_category else None
         touched = self._touched_diseases_for_docs(doc_ids)
         if focus_diseases:
             from app.services.knowledge_center.normalization import (
@@ -928,37 +1133,118 @@ class RuleGenerationService:
         if not touched:
             return {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
 
-        combined: list[dict[str, Any]] = []
-        seen_edges: set[str] = set()
-        sources = doc_ids if edge_ids_by_doc is not None else [None]
-        for disease_code in sorted(touched):
-            for doc_id in sources:
-                edge_ids = edge_ids_by_doc.get(doc_id, set()) if edge_ids_by_doc is not None else None
-                for edge in self._load_basis_edges(
-                    doc_id=doc_id,
-                    include_pending_standards=True,
-                    include_symptoms=True,
-                    disease_code_filter=disease_code,
-                    edge_ids=edge_ids,
-                ):
-                    eid = str(edge.get("edge_id") or "")
-                    if eid and eid in seen_edges:
-                        continue
-                    if eid:
-                        seen_edges.add(eid)
-                    combined.append(edge)
-        return await self._generate(combined)
+        result = {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
+        diseases_seen: set[str] = set()
 
-    async def generate_all(self, disease_code: str | None = None) -> dict[str, int]:
-        """全量或按单个病种重新起草组合规则（一步串联待审标准与核心症状）。"""
-        edges = self._load_basis_edges(
-            include_pending_standards=True,
-            include_symptoms=True,
-            disease_code_filter=disease_code,
+        if cat in (None, "suspected"):
+            combined: list[dict[str, Any]] = []
+            seen_edges: set[str] = set()
+            sources = doc_ids if edge_ids_by_doc is not None else [None]
+            for disease_code in sorted(touched):
+                for doc_id in sources:
+                    edge_ids = edge_ids_by_doc.get(doc_id, set()) if edge_ids_by_doc is not None else None
+                    for edge in self._load_basis_edges(
+                        doc_id=doc_id,
+                        include_pending_standards=True,
+                        include_symptoms=True,
+                        disease_code_filter=disease_code,
+                        edge_ids=edge_ids,
+                    ):
+                        eid = str(edge.get("edge_id") or "")
+                        if eid and eid in seen_edges:
+                            continue
+                        if eid:
+                            seen_edges.add(eid)
+                        combined.append(edge)
+            sus_res = await self._generate(combined, diseases_out=diseases_seen)
+            for k in ("candidates", "created", "staled", "skipped"):
+                result[k] = result.get(k, 0) + sus_res.get(k, 0)
+
+        if cat in (None, "differential"):
+            batch_edge_ids: set[str] | None = None
+            if edge_ids_by_doc is not None:
+                batch_edge_ids = {
+                    str(eid)
+                    for did in doc_ids
+                    for eid in (edge_ids_by_doc.get(did) or ())
+                    if eid
+                }
+            diff_created = 0
+            for disease_code in sorted(touched):
+                diff_res = await self._generate_differential(
+                    disease_code=disease_code,
+                    edge_ids=batch_edge_ids,
+                    diseases_out=diseases_seen,
+                )
+                for k in ("candidates", "created", "staled", "skipped"):
+                    result[k] = result.get(k, 0) + diff_res.get(k, 0)
+                diff_created += diff_res.get("created", 0)
+            result["diff_created"] = diff_created
+
+        result["diseases"] = len(diseases_seen)
+        return result
+
+    async def generate_all(
+        self,
+        disease_code: str | None = None,
+        rule_category: str | None = None,
+    ) -> dict[str, int]:
+        """全量或按单个病种重新起草规则（支持按 rule_category 区分疑似/鉴别或全量）。"""
+        cat = str(rule_category).strip().lower() if rule_category else None
+        result = {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
+        diseases_seen: set[str] = set()
+        if cat in (None, "suspected"):
+            edges = self._load_basis_edges(
+                include_pending_standards=True,
+                include_symptoms=True,
+                disease_code_filter=disease_code,
+            )
+            res = await self._generate(edges, diseases_out=diseases_seen)
+            for k in ("candidates", "created", "staled", "skipped"):
+                result[k] = result.get(k, 0) + res.get(k, 0)
+        if cat in (None, "differential"):
+            diff_res = await self._generate_differential(
+                disease_code=disease_code, diseases_out=diseases_seen,
+            )
+            for k in ("candidates", "created", "staled", "skipped"):
+                result[k] = result.get(k, 0) + diff_res.get(k, 0)
+            result["diff_created"] = diff_res.get("created", 0)
+        result["diseases"] = len(diseases_seen)
+        return result
+
+    async def _generate_differential(
+        self,
+        *,
+        doc_id: str | None = None,
+        disease_code: str | None = None,
+        edge_ids: set[str] | None = None,
+        local_only: bool = False,
+        diseases_out: set[str] | None = None,
+    ) -> dict[str, int]:
+        try:
+            from app.services.differential_rule_drafter import generate_differential_drafts
+        except ImportError:
+            return {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
+        return await generate_differential_drafts(
+            self,
+            doc_id=doc_id,
+            disease_code=disease_code,
+            edge_ids=edge_ids,
+            local_only=local_only,
+            diseases_out=diseases_out,
         )
-        return await self._generate(edges)
 
-    async def _generate(self, edges: list[dict[str, Any]]) -> dict[str, int]:
+    async def _generate(
+        self,
+        edges: list[dict[str, Any]],
+        *,
+        diseases_out: set[str] | None = None,
+    ) -> dict[str, int]:
+        cfg = self.category_configs.get_config("suspected")
+        constraints = cfg.get("constraints") or {}
+        min_leaves_cfg = max(1, int(constraints.get("min_leaves") or MIN_LEAVES))
+        max_rules_cfg = max(1, int(constraints.get("max_rules_per_disease") or MAX_RULES_PER_DISEASE))
+        require_objective = bool(constraints.get("require_objective_leaf", True))
         result = {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
         by_disease: dict[str, dict[str, Any]] = {}
         for e in edges:
@@ -973,12 +1259,14 @@ class RuleGenerationService:
                 disease["edges"],
                 key=lambda x: (1 if x.get("item_kind") == "symptom" else 0, -x["strength"], x["lab_code"]),
             )
-            if len(disease_edges) < MIN_LEAVES:
+            if len(disease_edges) < min_leaves_cfg:
                 continue
-            if all(e.get("item_kind") == "symptom" for e in disease_edges):
+            if require_objective and all(e.get("item_kind") == "symptom" for e in disease_edges):
                 continue
             disease_edges = disease_edges[:10]
             result["diseases"] += 1
+            if diseases_out is not None:
+                diseases_out.add(disease_code)
             candidates = await self._draft_via_llm(
                 disease_code, disease["disease_name"], disease_edges
             )
@@ -990,10 +1278,11 @@ class RuleGenerationService:
                     disease,
                     disease_edges,
                     cand.get("leaf_indexes") or [],
-                    cand.get("min_hit") or MIN_LEAVES,
+                    cand.get("min_hit") or min_leaves_cfg,
                     str(cand.get("reason") or ""),
                     groups=cand.get("groups") if isinstance(cand.get("groups"), list) else None,
                     tier=str(cand.get("tier") or "") or None,
+                    cfg=cfg,
                 )
                 if rule is None:
                     continue
@@ -1001,7 +1290,7 @@ class RuleGenerationService:
                 result["candidates"] += 1
                 result[action] = result.get(action, 0) + 1
                 count_this_disease += 1
-                if count_this_disease >= MAX_RULES_PER_DISEASE:
+                if count_this_disease >= max_rules_cfg:
                     break
         logger.info(
             "rule generation done diseases=%s candidates=%s created=%s staled=%s skipped=%s",
@@ -1009,12 +1298,24 @@ class RuleGenerationService:
         )
         return result
 
-    def list_disease_candidates(self, disease_code: str) -> list[dict[str, Any]]:
-        """返回某病种可用于组装/修改组合规则的全部有出处候选节点（依据标准 + 症状边）。"""
-        edges = self._load_basis_edges(
-            include_pending_standards=True,
-            include_symptoms=True,
-            disease_code_filter=disease_code,
+    def list_disease_candidates(self, disease_code: str, rule_category: str = "suspected") -> list[dict[str, Any]]:
+        """返回某病种可用于组装/修改规则的全部有出处候选节点（依据标准 + 症状边 + 区分检查）。"""
+        cat = str(rule_category or "suspected").strip().lower()
+        try:
+            cfg = self.category_configs.get_config(cat)
+        except ValueError:
+            cfg = self.category_configs.get_config("suspected")
+        enabled_kinds = {str(k).lower() for k in (cfg.get("enabled_item_kinds") or ["lab", "exam", "symptom"])}
+        basis_kinds = {k for k in ("lab", "exam", "symptom") if k in enabled_kinds}
+        edges = (
+            self._load_basis_edges(
+                include_pending_standards=True,
+                include_symptoms=("symptom" in basis_kinds),
+                disease_code_filter=disease_code,
+                enabled_item_kinds=basis_kinds,
+            )
+            if basis_kinds
+            else []
         )
         out = []
         for e in edges:
@@ -1032,6 +1333,135 @@ class RuleGenerationService:
                     "source_name": e.get("source_name") or "",
                 }
             )
+        is_diff_tpl = cfg.get("rule_template") == "differential" or cat == "differential"
+        if is_diff_tpl and bool((cfg.get("constraints") or {}).get("include_suggest_tests", False)):
+            out.extend(self._load_diff_key_test_candidates(disease_code, seen_names={c["item_name"] for c in out}))
+        return out
+
+    def evidence_eligible_counts(self, rule_category: str | None = None) -> dict[str, int]:
+        """按分类配置的入选规则现算：每个证据来源有多少条边能进候选池。
+
+        与 _load_basis_edges 同口径（同过滤、同 per-disease 限制），供配置页展示
+        「图谱 N 条 → 可用 M 条」。rule_category 为空时用 suspected 配置。
+        """
+        try:
+            cfg = self.category_configs.get_config(rule_category or "suspected")
+        except ValueError:
+            cfg = self.category_configs.get_config("suspected")
+        enabled_kinds = {str(k).lower() for k in (cfg.get("enabled_item_kinds") or [])}
+        edges = self._load_basis_edges(
+            include_pending_standards=True,
+            include_symptoms="symptom" in enabled_kinds,
+            enabled_item_kinds=enabled_kinds,
+        )
+        counts: dict[str, int] = {key: 0 for key in EVIDENCE_SOURCES}
+        for e in edges:
+            kind = str(e.get("item_kind") or "").lower()
+            if kind in counts:
+                counts[kind] += 1
+        return counts
+
+    def differential_edge_stats(self) -> dict[str, int]:
+        """统计图谱中的鉴别诊断边（DISEASE_HAS_DIFFERENTIAL）：总数 / 已入图 / 通过质量门禁可用 / 已生成规则数。"""
+        from app.services.differential_rule_drafter import (
+            _NON_DISEASE_STOPWORDS,
+            _is_parent_or_self_target,
+            _resolve_node_code,
+        )
+
+        edges_total = 0
+        edges_active = 0
+        eligible_pairs: set[tuple[str, str]] = set()
+        rules_count = 0
+        with self.db.connect() as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "kg_relationships" in tables and "kg_nodes" in tables:
+                rows = conn.execute(
+                    "SELECT r.status, r.properties_json, "
+                    "       s.name AS s_name, s.code AS s_code, s.dict_term_code AS s_dict, s.properties_json AS sprops, "
+                    "       t.name AS t_name, t.code AS t_code, t.dict_term_code AS t_dict, t.properties_json AS tprops "
+                    "FROM kg_relationships r "
+                    "JOIN kg_nodes s ON s.id = r.start_node_id "
+                    "JOIN kg_nodes t ON t.id = r.end_node_id "
+                    "WHERE UPPER(r.relation_type) = 'DISEASE_HAS_DIFFERENTIAL' "
+                    "AND s.status != 'rejected' AND t.status != 'rejected'"
+                ).fetchall()
+                for r in rows:
+                    edges_total += 1
+                    if str(r["status"] or "") != "active":
+                        continue
+                    edges_active += 1
+                    props = _json_object(r["properties_json"])
+                    sprops = _json_object(r["sprops"])
+                    tprops = _json_object(r["tprops"])
+                    d_code = _resolve_node_code(r["s_code"], r["s_dict"], sprops)
+                    d_name = str(r["s_name"] or d_code).strip()
+                    t_name = str(r["t_name"] or "").strip()
+                    raw_t_code = _resolve_node_code(r["t_code"], r["t_dict"], tprops)
+                    if not d_code or not t_name or t_name in _NON_DISEASE_STOPWORDS or t_name.endswith("因素"):
+                        continue
+                    if _is_parent_or_self_target(d_name, t_name, d_code, raw_t_code, str(props.get("overlap_points") or "").strip()):
+                        continue
+                    if not str(props.get("diff_points") or "").strip():
+                        continue
+                    eligible_pairs.add((d_code, raw_t_code or _normalize_term_code(t_name)))
+            if "generated_rules" in tables:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM generated_rules "
+                    "WHERE COALESCE(NULLIF(rule_category, ''), 'suspected') = 'differential' "
+                    "AND status != 'rejected'"
+                ).fetchone()
+                rules_count = int(row["c"] or 0) if row else 0
+        return {
+            "edges_total": edges_total,
+            "edges_active": edges_active,
+            "eligible": len(eligible_pairs),
+            "rules_count": rules_count,
+        }
+
+    def _load_diff_key_test_candidates(self, disease_code: str, *, seen_names: set[str]) -> list[dict[str, Any]]:
+        """Extract key_test candidates referenced on DISEASE_HAS_DIFFERENTIAL edges for anchor disease."""
+        out: list[dict[str, Any]] = []
+        with self.db.connect() as conn:
+            has_rel = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_relationships'").fetchone()
+            if not has_rel:
+                return out
+            rows = conn.execute(
+                "SELECT r.id AS edge_id, r.properties_json, s.code AS s_code, s.dict_term_code AS s_dict, "
+                "       s.properties_json AS sprops "
+                "FROM kg_relationships r "
+                "JOIN kg_nodes s ON s.id = r.start_node_id "
+                "WHERE r.status = 'active' AND r.relation_type = 'DISEASE_HAS_DIFFERENTIAL'"
+            ).fetchall()
+        for r in rows:
+            sp = json.loads(r["sprops"] or "{}")
+            d_code = str(r["s_dict"] or r["s_code"] or sp.get("code") or sp.get("dictTermCode") or sp.get("icd10") or "").strip()
+            if d_code != disease_code:
+                continue
+            props = json.loads(r["properties_json"] or "{}")
+            raw_tests = str(props.get("key_tests") or "").strip()
+            if not raw_tests:
+                continue
+            for token in re.split(r"[、,，；;]+", raw_tests):
+                clean = re.sub(r"[（(][^）)]*[）)]", "", token).strip()
+                clean = re.sub(r"等(?:影像学|辅助|实验室)?检查$", "", clean).strip()
+                if not clean or clean in seen_names:
+                    continue
+                seen_names.add(clean)
+                out.append(
+                    {
+                        "edge_id": "",
+                        "standard_id": None,
+                        "standard_status": "active",
+                        "item_kind": "exam",
+                        "item_code": _normalize_term_code(clean),
+                        "item_name": clean,
+                        "judgment": {"kind": "direction", "direction": "POS"},
+                        "judgment_text": judgment_text({"kind": "direction", "direction": "POS"}),
+                        "evidence_text": str(props.get("evidence_text") or "").strip(),
+                        "source_name": str(props.get("source_name") or "").strip(),
+                    }
+                )
         return out
 
     # ── 查询 / 编辑 / 审批 ────────────────────────────────────────────
@@ -1041,6 +1471,7 @@ class RuleGenerationService:
         doc_id: str | None = None,
         status: str | None = None,
         disease_code: str | None = None,
+        rule_category: str | None = None,
         page: int = 1,
         page_size: int = 20,
         exclude_rejected: bool = False,
@@ -1055,6 +1486,10 @@ class RuleGenerationService:
         if disease_code:
             where.append("disease_code = ?")
             params.append(disease_code)
+        if rule_category:
+            cat = str(rule_category).strip().lower()
+            where.append("COALESCE(NULLIF(rule_category, ''), 'suspected') = ?")
+            params.append(cat)
         if exclude_rejected:
             where.append("status != 'rejected'")
         clause = ("WHERE " + " AND ".join(where)) if where else ""
@@ -1076,6 +1511,11 @@ class RuleGenerationService:
             parsed_rows = []
             for r in rows:
                 item = dict(r)
+                item["rule_category"] = str(item.get("rule_category") or "suspected").strip().lower()
+                item["target_disease_code"] = str(item.get("target_disease_code") or "").strip()
+                item["target_disease_name"] = str(item.get("target_disease_name") or "").strip()
+                item["priority"] = str(item.get("priority") or "").strip()
+                item["diff_summary"] = str(item.get("diff_summary") or "").strip()
                 item["condition"] = json.loads(item.pop("condition_json") or "{}")
                 for leaf in item["condition"].get("leaves", []):
                     if leaf.get("standard_id"):
@@ -1116,7 +1556,8 @@ class RuleGenerationService:
             item["evidence_texts"] = json.loads(item.pop("evidence_texts") or "[]")
             item["test_case"] = json.loads(item.pop("test_case_json") or "null")
             cond = item["condition"]
-            cond.setdefault("logic_mode", "k_of_n")
+            default_logic = "differential" if item["rule_category"] == "differential" else "k_of_n"
+            cond.setdefault("logic_mode", default_logic)
             cond.setdefault("tier", "confirm")
             cond.setdefault("boost_score", 25 if cond["tier"] == "early" else 35)
             for pos, leaf in enumerate(cond.get("leaves", []), start=1):
@@ -1131,7 +1572,7 @@ class RuleGenerationService:
                 else:
                     leaf.setdefault("item_kind", "symptom" if not leaf.get("standard_id") else "lab")
                     leaf.setdefault("standard_status", "active")
-                    leaf.setdefault("evidence_text", edge_quote_map.get(eid, ""))
+                    leaf.setdefault("evidence_text", leaf.get("evidence_text") or edge_quote_map.get(eid, ""))
                     ref_r = edge_ref_map.get(eid, "")
                 if not ref_r and leaf.get("item_kind") == "lab":
                     ref_r = infer_lab_reference_range(
@@ -1139,8 +1580,9 @@ class RuleGenerationService:
                     )
                 leaf["reference_range"] = ref_r
                 leaf.setdefault("group_no", pos)
+                leaf["leaf_role"] = str(leaf.get("leaf_role") or ("SUPPORT_TARGET" if item["rule_category"] == "differential" else "MATCH")).upper()
                 leaf["judgment_text"] = judgment_text(leaf.get("judgment") or {})
-            item["condition_text"] = format_condition_text(cond)
+            item["condition_text"] = format_condition_text(cond, item)
             flags = list(item.pop("_stored_flags", []))
             for extra in (*self.own_flags(item, flags), *gate_by_id.get(item["id"], [])):
                 if extra not in flags:
@@ -1157,27 +1599,61 @@ class RuleGenerationService:
     def simulate_rule(
         self, rule_id: str, findings: list[dict[str, Any]]
     ) -> dict[str, Any] | None:
-        """规则试算（回归新增）：逐叶走 evaluate_judgment，组合语义对齐前端 evaluateRule。
-
-        - k_of_n：命中叶数 ≥ min_hit（min_hit 下限 2，与前端一致）
-        - all_groups：组间 AND、组内 OR（每组至少 1 叶命中）
-        - 单叶 matched=None = 信息缺失/待查，不参与命中
-        """
+        """规则试算：同时支持疑似疾病组合规则（k_of_n / all_groups）与鉴别诊断规则。"""
         with self.db.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM generated_rules WHERE id = ?", (rule_id,)
             ).fetchone()
         if row is None:
             return None
-        cond = json.loads(row["condition_json"] or "{}")
-        cond.setdefault("logic_mode", "k_of_n")
+        row_dict = dict(row)
+        cond = json.loads(row_dict.get("condition_json") or "{}")
+        rule_category = str(row_dict.get("rule_category") or "suspected").strip().lower()
+        cond.setdefault("logic_mode", "differential" if rule_category == "differential" else "k_of_n")
         leaves = cond.get("leaves") or []
-        finding_map = {str(f.get("code") or ""): f for f in findings}
+        by_index: dict[int, dict[str, Any]] = {}
+        by_role_code: dict[tuple[str, str], dict[str, Any]] = {}
+        by_code: dict[str, dict[str, Any]] = {}
+        by_name: dict[str, dict[str, Any]] = {}
+        for f in findings:
+            raw_idx = f.get("leaf_index")
+            if raw_idx is not None:
+                try:
+                    by_index[int(raw_idx)] = f
+                except (TypeError, ValueError):
+                    pass
+            code_v = str(f.get("code") or "").lower()
+            role_v = str(f.get("leaf_role") or "").strip().upper()
+            if code_v:
+                if role_v:
+                    by_role_code[(role_v, code_v)] = f
+                by_code[code_v] = f
+            name_v = _normalize_term_code(str(f.get("name") or ""))
+            if name_v:
+                by_name[name_v] = f
+
+        def _find_input(lf: dict[str, Any], idx: int | None = None) -> dict[str, Any] | None:
+            if idx is not None and idx in by_index:
+                return by_index[idx]
+            code_k = str(lf.get("lab_code") or "").lower()
+            role_k = str(lf.get("leaf_role") or "").strip().upper()
+            if role_k and code_k and (role_k, code_k) in by_role_code:
+                return by_role_code[(role_k, code_k)]
+            if code_k and code_k in by_code:
+                return by_code[code_k]
+            name_k = _normalize_term_code(str(lf.get("lab_name") or ""))
+            if name_k and name_k in by_name:
+                return by_name[name_k]
+            return None
+
+        if rule_category == "differential" or cond.get("logic_mode") == "differential":
+            return self._simulate_differential(row_dict, cond, leaves, _find_input)
 
         leaf_results: list[dict[str, Any]] = []
         hit = 0
-        for pos, leaf in enumerate(leaves, start=1):
-            f = finding_map.get(str(leaf.get("lab_code") or ""))
+        for idx, leaf in enumerate(leaves):
+            pos = idx + 1
+            f = _find_input(leaf, idx)
             result = evaluate_judgment(leaf.get("judgment") or {}, f)
             if result.get("matched") is True:
                 hit += 1
@@ -1186,6 +1662,7 @@ class RuleGenerationService:
                     "code": leaf.get("lab_code"),
                     "lab_name": leaf.get("lab_name"),
                     "group_no": int(leaf.get("group_no") or pos),
+                    "leaf_role": str(leaf.get("leaf_role") or "MATCH"),
                     "matched": result.get("matched"),
                     "detail": result.get("detail", ""),
                 }
@@ -1193,14 +1670,19 @@ class RuleGenerationService:
 
         if cond.get("logic_mode") == "all_groups":
             groups: dict[int, list[dict[str, Any]]] = {}
-            for lr, leaf in zip(leaf_results, leaves):
+            for lr in leaf_results:
                 groups.setdefault(lr["group_no"], []).append(lr)
             group_hits = sum(
                 1 for g in groups.values() if any(r["matched"] is True for r in g)
             )
             triggered = len(groups) > 0 and group_hits == len(groups)
+        elif cond.get("logic_mode") == "single":
+            min_hit = 1
+            group_hits = hit
+            triggered = hit >= 1
         else:
-            min_hit = max(2, int(row["min_hit"] or cond.get("min_hit") or 2))
+            default_min = 1 if len(leaves) == 1 else 2
+            min_hit = max(1, int(row_dict.get("min_hit") or cond.get("min_hit") or default_min))
             group_hits = hit
             triggered = hit >= min_hit
 
@@ -1208,7 +1690,7 @@ class RuleGenerationService:
         if triggered:
             explanation = (
                 f"已满足 {hit}/{len(leaves)} 项条件，触发"
-                f"「{row['disease_name']}」疑似推荐。"
+                f"「{row_dict['disease_name']}」疑似推荐。"
             )
         elif missing:
             explanation = f"当前满足 {hit} 项；待查项：{'、'.join(str(m) for m in missing)}。"
@@ -1218,6 +1700,95 @@ class RuleGenerationService:
             "triggered": triggered,
             "hit_leaves": hit,
             "group_hits": group_hits,
+            "leaf_results": leaf_results,
+            "explanation": explanation,
+        }
+
+    @staticmethod
+    def _simulate_differential(
+        row: dict[str, Any],
+        cond: dict[str, Any],
+        leaves: list[dict[str, Any]],
+        finder: Any,
+    ) -> dict[str, Any]:
+        target_name = str(row.get("target_disease_name") or cond.get("target_disease_name") or row.get("disease_name") or "").strip()
+        priority = str(row.get("priority") or cond.get("priority") or "COMMON").upper()
+        supports: list[str] = []
+        againsts: list[str] = []
+        missing_tests: list[str] = []
+        rule_out_hits = 0
+        leaf_results: list[dict[str, Any]] = []
+        hit = 0
+        for idx, leaf in enumerate(leaves):
+            pos = idx + 1
+            role = str(leaf.get("leaf_role") or "SUPPORT_TARGET").upper()
+            name = str(leaf.get("lab_name") or leaf.get("lab_code") or "")
+            f = finder(leaf, idx)
+            if role == "SUGGEST_TEST":
+                available = bool(f and f.get("available"))
+                matched = True if available else None
+                detail = "已完成该检查" if available else "尚未检查，建议补查"
+                if not available and name not in missing_tests:
+                    missing_tests.append(name)
+            else:
+                res = evaluate_judgment(leaf.get("judgment") or {}, f)
+                matched = res.get("matched")
+                detail = str(res.get("detail") or "")
+                if matched is True:
+                    hit += 1
+                    if role == "RULE_OUT_TARGET":
+                        rule_out_hits += 1
+                        againsts.append(f"{name}（{detail or '支持排除'}）")
+                    else:
+                        supports.append(f"{name}（{detail or '命中'}）")
+                elif matched is False:
+                    if role == "SUPPORT_TARGET":
+                        againsts.append(f"{name}未达标（{detail or '阴性/正常'}）")
+                else:
+                    if leaf.get("item_kind") in ("lab", "exam") and name not in missing_tests:
+                        missing_tests.append(name)
+            leaf_results.append(
+                {
+                    "code": leaf.get("lab_code"),
+                    "lab_name": name,
+                    "group_no": int(leaf.get("group_no") or pos),
+                    "leaf_role": role,
+                    "matched": matched,
+                    "detail": detail,
+                }
+            )
+
+        if supports and rule_out_hits == 0:
+            diff_status = "HIGH_SUSPICION"
+            triggered = True
+            explanation = f"命中支持「{target_name}」依据 {len(supports)} 项，建议重点考虑并鉴别。"
+        elif rule_out_hits > 0 and not supports:
+            diff_status = "LOW_LIKELIHOOD"
+            triggered = False
+            explanation = f"命中排除依据 {rule_out_hits} 项，暂不支持「{target_name}」。"
+        elif priority == "MUST_RULE_OUT" and rule_out_hits == 0:
+            diff_status = "MUST_RULE_OUT"
+            triggered = True
+            explanation = (
+                f"「{target_name}」为高危必排疾病，当前尚未充分排除"
+                + (f"，建议尽快补查：{'、'.join(missing_tests)}。" if missing_tests else "。")
+            )
+        else:
+            diff_status = "PENDING_CHECK"
+            triggered = False
+            explanation = (
+                f"当前「{target_name}」依据尚不充分，建议补查：{'、'.join(missing_tests)}。"
+                if missing_tests
+                else f"当前未命中「{target_name}」关键鉴别证据。"
+            )
+        return {
+            "triggered": triggered,
+            "diff_status": diff_status,
+            "supports": supports,
+            "againsts": againsts,
+            "missing_tests": missing_tests,
+            "hit_leaves": hit,
+            "group_hits": len(supports),
             "leaf_results": leaf_results,
             "explanation": explanation,
         }
@@ -1253,11 +1824,38 @@ class RuleGenerationService:
     def save_rule(
         self, payload: dict[str, Any], rule_id: str | None = None
     ) -> dict[str, Any]:
-        """人工新建或修改组合规则（节点必须来自本病种真实依据池，保血缘且支持分组与直接审批）。"""
+        """人工新建或修改规则：按 rule_category 配置路由至条件组合型或鉴别对比型。"""
         disease_code = str(payload.get("disease_code") or "").strip()
         if not disease_code:
             return {"ok": False, "error": "缺少 disease_code"}
-        pool = {c["edge_id"]: c for c in self.list_disease_candidates(disease_code)}
+        rule_category = str(payload.get("rule_category") or "suspected").strip().lower()
+        try:
+            cfg = self.category_configs.get_config(rule_category)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if cfg.get("rule_template") == "differential":
+            return self._save_differential_rule(payload, rule_id=rule_id, cfg=cfg)
+        return self._save_combination_rule(payload, rule_id=rule_id, cfg=cfg)
+
+    def _save_combination_rule(
+        self,
+        payload: dict[str, Any],
+        rule_id: str | None = None,
+        cfg: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        disease_code = str(payload.get("disease_code") or "").strip()
+        cfg = cfg or self.category_configs.get_config("suspected")
+        rule_category = str(cfg.get("category") or "suspected").strip().lower()
+        constraints = cfg.get("constraints") or {}
+        min_l = max(1, int(constraints.get("min_leaves") or (MIN_LEAVES if rule_category == "suspected" else 1)))
+        max_l = max(min_l, int(constraints.get("manual_max_leaves") or 6))
+        tier_scores = constraints.get("default_tiers") or {}
+
+        pool = {
+            c["edge_id"]: c
+            for c in self.list_disease_candidates(disease_code, rule_category=rule_category)
+            if c.get("edge_id")
+        }
         if not pool and rule_id:
             # 兜底：测试环境或手工种子边未走完整图谱时，允许保留原规则内已有叶子
             with self.db.connect() as conn:
@@ -1269,58 +1867,94 @@ class RuleGenerationService:
                     old_cond = json.loads(old_row["condition_json"] or "{}")
                     for l in old_cond.get("leaves") or []:
                         eid = str(l.get("edge_id") or l.get("lab_code") or "")
-                        pool[eid] = {
-                            "edge_id": eid,
-                            "standard_id": l.get("standard_id"),
-                            "item_kind": l.get("item_kind") or "lab",
-                            "item_code": l["lab_code"],
-                            "item_name": l.get("lab_name") or l["lab_code"],
-                            "judgment": l.get("judgment") or {"kind": "direction", "direction": "POS"},
-                            "evidence_text": l.get("evidence_text") or "",
-                        }
+                        if eid:
+                            pool[eid] = {
+                                "edge_id": eid,
+                                "standard_id": l.get("standard_id"),
+                                "item_kind": l.get("item_kind") or "lab",
+                                "item_code": l["lab_code"],
+                                "item_name": l.get("lab_name") or l["lab_code"],
+                                "judgment": l.get("judgment") or {"kind": "direction", "direction": "POS"},
+                                "evidence_text": l.get("evidence_text") or "",
+                            }
         raw_leaves = payload.get("leaves") or []
-        if not isinstance(raw_leaves, list) or len(raw_leaves) < MIN_LEAVES or len(raw_leaves) > 6:
-            return {"ok": False, "error": f"组合规则需包含 {MIN_LEAVES}–6 个条件节点"}
+        if not isinstance(raw_leaves, list) or len(raw_leaves) < min_l or len(raw_leaves) > max_l:
+            return {"ok": False, "error": f"组合规则需包含 {min_l}–{max_l} 个条件节点"}
 
-        seen_edges: set[str] = set()
+        seen_keys: set[tuple[str, str]] = set()
         built_leaves: list[dict[str, Any]] = []
         evidence_texts: list[str] = []
         source_edge_ids: list[str] = []
         for idx, item in enumerate(raw_leaves, start=1):
             edge_id = str(item.get("edge_id") or "").strip()
-            cand = pool.get(edge_id)
-            if not cand:
-                return {"ok": False, "error": f"节点 {edge_id or idx} 不属于该病种已抽取的依据池"}
-            if edge_id in seen_edges:
-                return {"ok": False, "error": "同一依据节点不能重复加入同一条规则"}
-            seen_edges.add(edge_id)
+            cand = pool.get(edge_id) if edge_id else None
             gno = max(1, min(6, int(item.get("group_no") or idx)))
+            if cand:
+                leaf_kind = str(cand["item_kind"] or "lab").lower()
+                leaf_code = str(cand["item_code"])
+                leaf_name = str(cand["item_name"])
+                leaf_edge_id = str(cand["edge_id"])
+                leaf_std_id = cand.get("standard_id")
+                leaf_judgment = cand["judgment"]
+                leaf_ev = str(cand.get("evidence_text") or "").strip()
+                leaf_src = str(cand.get("source_name") or "").strip()
+            else:
+                leaf_kind = str(item.get("item_kind") or "").strip().lower()
+                leaf_name = str(item.get("item_name") or "").strip()
+                if leaf_kind not in ("lab", "exam", "symptom") or not leaf_name:
+                    return {
+                        "ok": False,
+                        "error": f"节点 {edge_id or idx} 不属于该病种依据池，且缺少完整手工条件信息（类型与名称）",
+                    }
+                leaf_code = str(item.get("item_code") or _normalize_term_code(leaf_name)).strip()
+                leaf_edge_id = ""
+                leaf_std_id = item.get("standard_id")
+                leaf_judgment = (
+                    item.get("judgment")
+                    if isinstance(item.get("judgment"), dict) and item["judgment"].get("kind")
+                    else {"kind": "direction", "direction": "HIGH" if leaf_kind == "lab" else "POS"}
+                )
+                leaf_ev = str(item.get("evidence_text") or "").strip()
+                leaf_src = str(item.get("source_name") or "").strip()
+
+            dedup_leaf = (leaf_kind, leaf_edge_id or leaf_code.lower())
+            if dedup_leaf in seen_keys:
+                return {"ok": False, "error": f"存在重复条件：{leaf_name}"}
+            seen_keys.add(dedup_leaf)
             built_leaves.append(
                 {
-                    "item_kind": cand["item_kind"],
-                    "lab_code": cand["item_code"],
-                    "lab_name": cand["item_name"],
-                    "edge_id": cand["edge_id"],
-                    "standard_id": cand.get("standard_id"),
+                    "item_kind": leaf_kind,
+                    "lab_code": leaf_code,
+                    "lab_name": leaf_name,
+                    "edge_id": leaf_edge_id,
+                    "standard_id": leaf_std_id,
                     "group_no": gno,
-                    "judgment": cand["judgment"],
+                    "leaf_role": "MATCH",
+                    "judgment": leaf_judgment,
+                    "evidence_text": leaf_ev,
+                    "source_name": leaf_src,
                 }
             )
-            source_edge_ids.append(cand["edge_id"])
-            if cand.get("evidence_text"):
-                evidence_texts.append(cand["evidence_text"])
+            if leaf_edge_id:
+                source_edge_ids.append(leaf_edge_id)
+            if leaf_ev and leaf_ev not in evidence_texts:
+                evidence_texts.append(leaf_ev)
 
-        logic_mode = "all_groups" if payload.get("logic_mode") == "all_groups" else "k_of_n"
+        req_mode = str(payload.get("logic_mode") or "k_of_n").strip().lower()
         distinct_groups = len({l["group_no"] for l in built_leaves})
-        if logic_mode == "all_groups" and distinct_groups < 2:
-            logic_mode = "k_of_n"
-        if logic_mode == "all_groups":
+        if len(built_leaves) == 1:
+            logic_mode = "single"
+            mh = 1
+        elif req_mode == "all_groups" and distinct_groups >= 2:
+            logic_mode = "all_groups"
             mh = distinct_groups
         else:
-            mh = max(MIN_LEAVES, min(len(built_leaves), int(payload.get("min_hit") or len(built_leaves))))
+            logic_mode = "k_of_n"
+            mh = max(min_l, min(len(built_leaves), int(payload.get("min_hit") or len(built_leaves))))
 
         tier = "early" if str(payload.get("tier") or "") == "early" else "confirm"
-        boost_score = max(5, min(100, int(payload.get("boost_score") or (25 if tier == "early" else 35))))
+        default_boost = int(tier_scores.get("early") or 25) if tier == "early" else int(tier_scores.get("confirm") or 35)
+        boost_score = max(5, min(100, int(payload.get("boost_score") or default_boost)))
         reason = str(payload.get("llm_reason") or "").strip()[:500] or None
         approve_now = bool(payload.get("approve"))
         disease_name = str(payload.get("disease_name") or disease_code).strip()
@@ -1336,11 +1970,218 @@ class RuleGenerationService:
         test_case = self._build_test_case(
             {"disease_code": disease_code, "disease_name": disease_name}, built_leaves
         )
-        dedup = _dedup_key(disease_code, built_leaves)
-        content = _content_hash(built_leaves, mh, evidence_texts, logic_mode)
+        dedup = _dedup_key(disease_code, built_leaves, rule_category=rule_category)
+        content = _content_hash(
+            built_leaves, mh, evidence_texts, logic_mode, rule_category=rule_category
+        )
+        return self._write_saved_rule(
+            rule_id=rule_id,
+            disease_code=disease_code,
+            disease_name=disease_name,
+            rule_type="combination",
+            rule_category=rule_category,
+            target_disease_code="",
+            target_disease_name="",
+            priority="",
+            diff_summary="",
+            condition=condition,
+            min_hit=mh,
+            dedup=dedup,
+            content=content,
+            source_edge_ids=source_edge_ids,
+            evidence_texts=evidence_texts,
+            reason=reason,
+            test_case=test_case,
+            built_leaves=built_leaves,
+            approve_now=approve_now,
+        )
+
+    def _save_suspected_rule(
+        self, payload: dict[str, Any], rule_id: str | None = None
+    ) -> dict[str, Any]:
+        return self._save_combination_rule(payload, rule_id=rule_id)
+
+    def _resolve_disease_code_by_name(self, name: str) -> str:
+        clean = str(name or "").strip()
+        if not clean:
+            return ""
+        with self.db.connect() as conn:
+            has_nodes = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_nodes'").fetchone()
+            if has_nodes:
+                row = conn.execute(
+                    "SELECT code, dict_term_code, properties_json FROM kg_nodes "
+                    "WHERE label = 'Disease' AND status != 'rejected' AND name = ? LIMIT 1",
+                    (clean,),
+                ).fetchone()
+                if row:
+                    props = _json_object(row["properties_json"])
+                    found = str(
+                        row["dict_term_code"] or row["code"] or props.get("code") or props.get("dictTermCode") or props.get("icd10") or ""
+                    ).strip()
+                    if found:
+                        return found
+        return _normalize_term_code(clean)
+
+    def _save_differential_rule(
+        self,
+        payload: dict[str, Any],
+        rule_id: str | None = None,
+        cfg: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        disease_code = str(payload.get("disease_code") or "").strip()
+        disease_name = str(payload.get("disease_name") or disease_code).strip()
+        cfg = cfg or self.category_configs.get_config("differential")
+        rule_category = str(cfg.get("category") or "differential").strip().lower()
+        target_name = str(payload.get("target_disease_name") or "").strip()
+        target_code = str(payload.get("target_disease_code") or "").strip()
+        if not target_name and target_code:
+            target_name = target_code
+        if not target_name:
+            return {"ok": False, "error": "请填写待鉴别疾病名称"}
+        if not target_code:
+            target_code = self._resolve_disease_code_by_name(target_name)
+        priority = "MUST_RULE_OUT" if str(payload.get("priority") or "").upper() == "MUST_RULE_OUT" else "COMMON"
+        diff_summary = str(payload.get("diff_summary") or "").strip()[:1000]
+        constraints = cfg.get("constraints") or {}
+        min_l = max(1, int(constraints.get("min_leaves") or 1))
+        max_l = max(min_l, int(constraints.get("manual_max_leaves") or constraints.get("max_leaves") or 8))
+
+        raw_leaves = payload.get("leaves") or []
+        if not isinstance(raw_leaves, list) or len(raw_leaves) < min_l or len(raw_leaves) > max_l:
+            return {"ok": False, "error": f"鉴别诊断规则需包含 {min_l}–{max_l} 个条件项"}
+
+        pool = {
+            c["edge_id"]: c
+            for c in self.list_disease_candidates(disease_code, rule_category=rule_category)
+            if c.get("edge_id")
+        }
+        seen_keys: set[tuple[str, str, str]] = set()
+        built_leaves: list[dict[str, Any]] = []
+        evidence_texts: list[str] = []
+        source_edge_ids: list[str] = []
+        for idx, item in enumerate(raw_leaves, start=1):
+            role = str(item.get("leaf_role") or "SUPPORT_TARGET").strip().upper()
+            if role not in DIFF_LEAF_ROLES:
+                return {"ok": False, "error": f"第 {idx} 项角色无效：{role}"}
+            edge_id = str(item.get("edge_id") or "").strip()
+            cand = pool.get(edge_id) if edge_id else None
+            item_name = str(item.get("item_name") or (cand["item_name"] if cand else "")).strip()
+            item_kind = str(item.get("item_kind") or (cand["item_kind"] if cand else "exam")).strip().lower()
+            if item_kind == "key_test":
+                item_kind = "exam"
+            if not item_name:
+                return {"ok": False, "error": f"第 {idx} 项缺少指标/症状/检查名称"}
+            item_code = str(item.get("item_code") or (cand["item_code"] if cand else "") or _normalize_term_code(item_name)).strip()
+            key = (role, item_kind, item_code.lower())
+            if key in seen_keys:
+                return {"ok": False, "error": f"存在重复条件项：{item_name}"}
+            seen_keys.add(key)
+            judgment = item.get("judgment") if isinstance(item.get("judgment"), dict) and item["judgment"].get("kind") else (
+                dict(cand["judgment"]) if cand and cand.get("judgment") else {
+                    "kind": "direction",
+                    "direction": "NEG" if role == "RULE_OUT_TARGET" else "POS",
+                }
+            )
+            ev = str(item.get("evidence_text") or (cand.get("evidence_text") if cand else "") or "").strip()
+            src = str(item.get("source_name") or (cand.get("source_name") if cand else "") or "").strip()
+            built_leaves.append(
+                {
+                    "item_kind": item_kind,
+                    "lab_code": item_code,
+                    "lab_name": item_name,
+                    "edge_id": edge_id,
+                    "standard_id": item.get("standard_id") or (cand.get("standard_id") if cand else None),
+                    "group_no": idx,
+                    "leaf_role": role,
+                    "judgment": judgment,
+                    "evidence_text": ev,
+                    "source_name": src,
+                }
+            )
+            if edge_id and edge_id not in source_edge_ids:
+                source_edge_ids.append(edge_id)
+            if ev and ev not in evidence_texts:
+                evidence_texts.append(ev)
+
+        reason = str(payload.get("llm_reason") or "").strip()[:500] or None
+        approve_now = bool(payload.get("approve"))
+        condition = {
+            "type": "differential",
+            "logic_mode": "differential",
+            "tier": "confirm",
+            "boost_score": 25,
+            "target_disease_code": target_code,
+            "target_disease_name": target_name,
+            "priority": priority,
+            "leaves": built_leaves,
+            "min_hit": 1,
+        }
+        test_case = self._build_test_case(
+            {"disease_code": disease_code, "disease_name": target_name}, built_leaves
+        )
+        dedup = _dedup_key(
+            disease_code,
+            built_leaves,
+            rule_category=rule_category,
+            target_disease_code=target_code or target_name,
+        )
+        content = _content_hash(
+            built_leaves,
+            1,
+            evidence_texts,
+            "differential",
+            rule_category=rule_category,
+            target_disease_code=target_code or target_name,
+            priority=priority,
+            diff_summary=diff_summary,
+        )
+        return self._write_saved_rule(
+            rule_id=rule_id,
+            disease_code=disease_code,
+            disease_name=disease_name,
+            rule_type="differential",
+            rule_category=rule_category,
+            target_disease_code=target_code,
+            target_disease_name=target_name,
+            priority=priority,
+            diff_summary=diff_summary,
+            condition=condition,
+            min_hit=1,
+            dedup=dedup,
+            content=content,
+            source_edge_ids=source_edge_ids,
+            evidence_texts=evidence_texts,
+            reason=reason,
+            test_case=test_case,
+            built_leaves=built_leaves,
+            approve_now=approve_now,
+        )
+
+    def _write_saved_rule(
+        self,
+        *,
+        rule_id: str | None,
+        disease_code: str,
+        disease_name: str,
+        rule_type: str,
+        rule_category: str,
+        target_disease_code: str,
+        target_disease_name: str,
+        priority: str,
+        diff_summary: str,
+        condition: dict[str, Any],
+        min_hit: int,
+        dedup: str,
+        content: str,
+        source_edge_ids: list[str],
+        evidence_texts: list[str],
+        reason: str | None,
+        test_case: dict[str, Any],
+        built_leaves: list[dict[str, Any]],
+        approve_now: bool,
+    ) -> dict[str, Any]:
         now = _utc_now()
         target_status = "active" if approve_now else "pending"
-
         with self.db.connect() as conn:
             if rule_id:
                 cur_row = conn.execute(
@@ -1355,13 +2196,21 @@ class RuleGenerationService:
                 if conflict:
                     return {"ok": False, "error": "相同节点组合的规则已存在"}
                 conn.execute(
-                    "UPDATE generated_rules SET condition_json = ?, min_hit = ?, dedup_key = ?, "
+                    "UPDATE generated_rules SET rule_type = ?, rule_category = ?, "
+                    "target_disease_code = ?, target_disease_name = ?, priority = ?, diff_summary = ?, "
+                    "condition_json = ?, min_hit = ?, dedup_key = ?, "
                     "source_edge_ids = ?, evidence_texts = ?, llm_reason = ?, test_case_json = ?, "
                     "status = ?, content_hash = ?, human_locked = 1, quality_flags = '[]', "
                     "reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?",
                     (
+                        rule_type,
+                        rule_category,
+                        target_disease_code,
+                        target_disease_name,
+                        priority,
+                        diff_summary,
                         json.dumps(condition, ensure_ascii=False),
-                        mh,
+                        min_hit,
                         dedup,
                         json.dumps(source_edge_ids, ensure_ascii=False),
                         json.dumps(evidence_texts, ensure_ascii=False),
@@ -1385,16 +2234,23 @@ class RuleGenerationService:
                 saved_id = f"kgrule_{uuid.uuid4().hex[:12]}"
                 conn.execute(
                     "INSERT INTO generated_rules(id, doc_id, disease_code, disease_name, "
-                    "rule_type, condition_json, min_hit, dedup_key, source_edge_ids, "
+                    "rule_type, rule_category, target_disease_code, target_disease_name, "
+                    "priority, diff_summary, condition_json, min_hit, dedup_key, source_edge_ids, "
                     "evidence_texts, llm_reason, test_case_json, status, content_hash, "
                     "human_locked, quality_flags, reviewed_by, reviewed_at, created_at, updated_at) "
-                    "VALUES (?, NULL, ?, ?, 'combination', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?, ?, ?)",
+                    "VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?, ?, ?)",
                     (
                         saved_id,
                         disease_code,
                         disease_name,
+                        rule_type,
+                        rule_category,
+                        target_disease_code,
+                        target_disease_name,
+                        priority,
+                        diff_summary,
                         json.dumps(condition, ensure_ascii=False),
-                        mh,
+                        min_hit,
                         dedup,
                         json.dumps(source_edge_ids, ensure_ascii=False),
                         json.dumps(evidence_texts, ensure_ascii=False),
@@ -1416,7 +2272,7 @@ class RuleGenerationService:
     def approve_rule(
         self, rule_id: str, min_hit: int | None = None, drop_leaf_index: int | None = None
     ) -> dict[str, Any]:
-        """审批通过组合规则，并连带激活其引用的待审依据标准（一处审批闭环）。"""
+        """审批通过规则（疑似与鉴别共用，连带激活引用的待审依据标准）。"""
         now = _utc_now()
         with self.db.connect() as conn:
             row = conn.execute(
@@ -1446,20 +2302,25 @@ class RuleGenerationService:
                             "ok": False,
                             "error": f"上游依据边缺失或未审核通过（{', '.join(bad_edges[:3])}），不能启用该规则",
                         }
-            condition = json.loads(row["condition_json"] or "{}")
+            row_dict = dict(row)
+            rule_cat = str(row_dict.get("rule_category") or "suspected").strip().lower()
+            try:
+                cat_cfg = self.category_configs.get_config(rule_cat)
+            except ValueError:
+                cat_cfg = {}
+            is_diff = (cat_cfg.get("rule_template") == "differential") or (rule_cat == "differential")
+            min_required = int((cat_cfg.get("constraints") or {}).get("min_leaves") or (1 if is_diff else MIN_LEAVES))
+            condition = json.loads(row_dict["condition_json"] or "{}")
             leaves = condition.get("leaves") or []
-            edited = False
             if drop_leaf_index is not None:
                 if not (0 <= drop_leaf_index < len(leaves)):
                     return {"ok": False, "error": "leaf index out of range"}
                 leaves = [l for i, l in enumerate(leaves) if i != drop_leaf_index]
-                if len(leaves) < MIN_LEAVES:
-                    return {"ok": False, "error": "至少保留 2 个叶子；更少请直接拒绝"}
-                edited = True
-            if min_hit is not None:
-                edited = True
-            mh = int(min_hit) if min_hit else int(condition.get("min_hit") or MIN_LEAVES)
-            mh = max(MIN_LEAVES, min(mh, len(leaves)))
+                if len(leaves) < min_required:
+                    return {"ok": False, "error": f"至少保留 {min_required} 个条件项；更少请直接拒绝"}
+            mh = 1 if is_diff else (int(min_hit) if min_hit else int(condition.get("min_hit") or min_required))
+            if not is_diff:
+                mh = max(min_required, min(mh, len(leaves)))
             condition["leaves"] = leaves
             condition["min_hit"] = mh
             conn.execute(
@@ -1492,7 +2353,12 @@ class RuleGenerationService:
             cond = _json_object(rule.get("condition_json"))
         leaves = (cond or {}).get("leaves") or []
         min_hit = int(rule.get("min_hit") or (cond or {}).get("min_hit") or 0)
-        requires_all = (cond or {}).get("logic_mode", "k_of_n") != "all_groups" and min_hit >= len(leaves) > 0
+        rule_cat = str(rule.get("rule_category") or "suspected").strip().lower()
+        requires_all = (
+            rule_cat != "differential"
+            and (cond or {}).get("logic_mode", "k_of_n") != "all_groups"
+            and min_hit >= len(leaves) > 0
+        )
         flags = list(stored if stored is not None else _json_list(rule.get("quality_flags")))
         if requires_all and _OR_INTENT.search(str(rule.get("llm_reason") or "")):
             if FLAG_OR_INTENT_MISMATCH not in flags:
@@ -1503,7 +2369,7 @@ class RuleGenerationService:
     def _gate_reasons(cls, conn: Any, rule: dict[str, Any]) -> list[str]:
         """自动确认前对单条规则把关，返回拦截标记（空 = 可以自动通过）。
 
-        规则自身、上游依据边（存在、已入图、是诊断依据）、引用的单项标准任一有问题就不放行。
+        规则自身、上游依据边（存在、已入图、是诊断依据）、引用的单项标准、高危必排人工确认要求。
         """
         reasons = [flag for flag in cls.own_flags(rule) if flag in RULE_GATE_FLAGS]
         cond = rule.get("condition")
@@ -1514,6 +2380,19 @@ class RuleGenerationService:
         edge_ids = [str(e) for e in edge_ids if str(e or "").strip()]
         std_ids = [str(lf.get("standard_id")) for lf in (cond or {}).get("leaves") or [] if lf.get("standard_id")]
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        rule_cat = str(rule.get("rule_category") or "suspected").strip().lower()
+        priority = str(rule.get("priority") or (cond or {}).get("priority") or "").strip().upper()
+        if rule_cat == "differential" and priority == "MUST_RULE_OUT":
+            require_human = True
+            if "rule_category_configs" in tables:
+                cfg_row = conn.execute(
+                    "SELECT constraints_json FROM rule_category_configs WHERE category = 'differential'"
+                ).fetchone()
+                if cfg_row:
+                    c_obj = _json_object(cfg_row["constraints_json"])
+                    require_human = bool(c_obj.get("require_human_review_for_must_rule_out", True))
+            if require_human and FLAG_MUST_RULE_OUT_REVIEW not in reasons:
+                reasons.append(FLAG_MUST_RULE_OUT_REVIEW)
         if edge_ids and "kg_relationships" in tables:
             ph = ",".join("?" * len(edge_ids))
             edges = {

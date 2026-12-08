@@ -1,29 +1,116 @@
 """规则中心：组合规则起草/审批 + 检验检查依据标准判定。"""
 
+from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.api.deps import get_rule_generation_service
-from app.api.knowledge.providers import get_basis_standard_service
+from app.api.knowledge.providers import (
+    get_basis_standard_service,
+    get_rule_category_config_service,
+)
 
 router = APIRouter()
 
 
+# ── 规则分类证据来源配置（rule_category_configs）────────────────────
+# 分类固定为内置的 suspected / differential；页面唯一可改的是「启用哪些证据来源」。
+
+class RuleCategoryConfigUpdateRequest(BaseModel):
+    enabled_item_kinds: list[str]
+
+
+@router.get("/rule-category-configs")
+def list_rule_category_configs(
+    service=Depends(get_rule_category_config_service),
+    rule_service=Depends(get_rule_generation_service),
+):
+    """每个分类附各来源实时统计（可用数按内置入选规则现算）。"""
+    return {"items": _with_stats(service, rule_service, service.list_configs())}
+
+
+@router.get("/rule-leaf-kinds")
+def list_rule_leaf_kinds(
+    service=Depends(get_rule_category_config_service),
+    rule_service=Depends(get_rule_generation_service),
+):
+    """全部候选证据来源（含未接入引擎的登记项），附各来源统计，供配置页渲染选项。"""
+    stats = service.source_stats(rule_service.evidence_eligible_counts("suspected"))
+    return {"items": [{**src, "stats": stats.get(src["kind"], {})} for src in service.list_sources()]}
+
+
+def _with_stats(service, rule_service, configs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = []
+    for cfg in configs:
+        cat = str(cfg.get("category") or "suspected").lower()
+        try:
+            eligible = rule_service.evidence_eligible_counts(cat)
+        except Exception:  # 统计失败不影响配置读取
+            eligible = {}
+        enriched = {**cfg, "stats": service.source_stats(eligible, rule_category=cat)}
+        if cat == "differential":
+            try:
+                enriched["differential_stats"] = rule_service.differential_edge_stats()
+            except Exception:
+                enriched["differential_stats"] = {"edges_total": 0, "edges_active": 0, "eligible": 0, "rules_count": 0}
+        out.append(enriched)
+    return out
+
+
+@router.put("/rule-category-configs/{category}")
+def update_rule_category_config(
+    category: str,
+    payload: RuleCategoryConfigUpdateRequest,
+    service=Depends(get_rule_category_config_service),
+):
+    try:
+        return service.update_config(category, payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rule-category-configs/{category}/reset")
+def reset_rule_category_config(
+    category: str,
+    service=Depends(get_rule_category_config_service),
+):
+    try:
+        return service.reset_config(category)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 # ── 组合规则（generated_rules）───────────────────────────────────
+
 
 class RuleGenerateRequest(BaseModel):
     doc_id: str | None = None
     disease_code: str | None = None
+    rule_category: str | None = None
 
 
 class RuleLeafInput(BaseModel):
-    edge_id: str
+    edge_id: str | None = None
     group_no: int | None = None
+    leaf_role: str | None = None
+    item_kind: str | None = None
+    item_code: str | None = None
+    item_name: str | None = None
+    standard_id: str | None = None
+    judgment: dict[str, Any] | None = None
+    evidence_text: str | None = None
+    source_name: str | None = None
 
 
 class RuleSaveRequest(BaseModel):
     disease_code: str
     disease_name: str | None = None
+    rule_category: str = "suspected"
+    target_disease_code: str | None = None
+    target_disease_name: str | None = None
+    priority: str | None = None
+    diff_summary: str | None = None
     leaves: list[RuleLeafInput]
     logic_mode: str = "k_of_n"
     min_hit: int | None = None
@@ -35,6 +122,9 @@ class RuleSaveRequest(BaseModel):
 
 class RuleSimulateFinding(BaseModel):
     code: str
+    name: str = ""
+    leaf_index: int | None = None
+    leaf_role: str = ""
     available: bool = True
     dir: str = ""                        # POS/NEG/HIGH/LOW（回报方向）
     value: float | None = None           # 定量实测值
@@ -67,9 +157,14 @@ async def generate_rule_drafts(
     try:
         std_stats = std_service.generate_from_edges(payload.doc_id)
         if payload.doc_id:
-            rule_stats = await service.generate_for_doc(payload.doc_id)
+            rule_stats = await service.generate_for_doc(
+                payload.doc_id, rule_category=payload.rule_category
+            )
         else:
-            rule_stats = await service.generate_all(disease_code=payload.disease_code)
+            rule_stats = await service.generate_all(
+                disease_code=payload.disease_code,
+                rule_category=payload.rule_category,
+            )
         return {**rule_stats, "standards_created": std_stats.get("created", 0), "standards_staled": std_stats.get("staled", 0)}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"规则起草失败: {exc}") from exc
@@ -78,9 +173,10 @@ async def generate_rule_drafts(
 @router.get("/generated-rules/candidates")
 def list_disease_rule_candidates(
     disease_code: str,
+    rule_category: str = "suspected",
     service=Depends(get_rule_generation_service),
 ):
-    return {"items": service.list_disease_candidates(disease_code)}
+    return {"items": service.list_disease_candidates(disease_code, rule_category=rule_category)}
 
 
 @router.get("/generated-rules")
@@ -88,13 +184,20 @@ def list_rule_drafts(
     doc_id: str | None = None,
     status: str | None = None,
     disease_code: str | None = None,
+    rule_category: str | None = None,
     page: int = 1,
     exclude_rejected: bool = False,
     page_size: int = 20,
     service=Depends(get_rule_generation_service),
 ):
     return service.list_rules(
-        doc_id=doc_id, status=status, disease_code=disease_code, page=page, page_size=page_size, exclude_rejected=exclude_rejected
+        doc_id=doc_id,
+        status=status,
+        disease_code=disease_code,
+        rule_category=rule_category,
+        page=page,
+        page_size=page_size,
+        exclude_rejected=exclude_rejected,
     )
 
 

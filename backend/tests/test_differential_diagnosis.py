@@ -344,9 +344,10 @@ class DifferentialExtractionAndGatesTest(unittest.IsolatedAsyncioTestCase):
             )
             by_end = {r["end_node_name"]: r for r in rels}
             self.assertEqual(by_end["主动脉夹层"]["status"], "active")
-            self.assertEqual(by_end["肺栓塞"]["status"], "pending")
+            # 未通过质量闸的鉴别边直接拒绝，不留 pending 空壳病种
+            self.assertEqual(by_end["肺栓塞"]["status"], "rejected")
             self.assertIn("diff_no_key_points", by_end["肺栓塞"]["quality_flags"])
-            self.assertEqual(by_end["未编码罕见病"]["status"], "pending")
+            self.assertEqual(by_end["未编码罕见病"]["status"], "rejected")
             self.assertIn("diff_endpoint_no_code", by_end["未编码罕见病"]["quality_flags"])
             self.assertEqual(by_end["急性ST段抬高型心肌梗死"]["status"], "rejected")
             self.assertIn("diff_self_loop", by_end["急性ST段抬高型心肌梗死"]["quality_flags"])
@@ -358,9 +359,11 @@ class DifferentialExtractionAndGatesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ad_row["ai_verdict"], "approve")
                 self.assertEqual(json.loads(ad_row["properties_json"])["diagnosticCriteria"], "主动脉CTA可见真假双腔征")
                 self.assertEqual(json.loads(ad_row["conflicts_json"]), {})
-                # pending 鉴别边不能被 detached_nodes 连带拒掉
+                # 未编码空壳鉴别病种被联动清理（rejected），不再留在 pending 队列
                 pe_rel = dict(conn.execute("SELECT status FROM kg_relationships WHERE end_node_name = '肺栓塞'").fetchone())
-                self.assertEqual(pe_rel["status"], "pending")
+                self.assertEqual(pe_rel["status"], "rejected")
+                uncoded_node = dict(conn.execute("SELECT status FROM kg_nodes WHERE name = '未编码罕见病'").fetchone())
+                self.assertEqual(uncoded_node["status"], "rejected")
 
 
 class DifferentialShallowSyncTest(unittest.TestCase):
@@ -446,11 +449,12 @@ class DifferentialShallowSyncTest(unittest.TestCase):
             # 同步到业务库时：已存在的 d_ad 节点只复用 bid，绝不执行 UPDATE neo4j_node 覆写其原有属性
             from tests.test_business_sync_service import FakeOracleConn
 
-            # d_stemi: dict lookup -> (B_STEMI, ...), find_neo_node_by_dict -> None -> INSERT
+            # d_stemi: dict lookup -> (B_STEMI, ...), find_neo_node_by_dict -> None,
+            #           同名无码兜底 -> None -> INSERT
             # d_ad (_shallow_ref): dict lookup -> (B_AD, ...), find_neo_node_by_dict -> 99002 -> REUSE without UPDATE!
             # s_chest: find_neo_node -> None -> INSERT
             fake_conn = FakeOracleConn(fetchone_results=[
-                ("B_STEMI", "急性ST段抬高型心肌梗死"), None,
+                ("B_STEMI", "急性ST段抬高型心肌梗死"), None, None,
                 ("B_AD", "主动脉夹层"), (99002,),
                 None,
                 None, None,
@@ -464,3 +468,46 @@ class DifferentialShallowSyncTest(unittest.TestCase):
                 if sql.startswith("UPDATE zycdss.neo4j_node ")
             ]
             self.assertEqual(update_node_sqls, [])
+
+    def test_shallow_target_without_dict_code_syncs_by_name_instead_of_failing(self):
+        """无标准码的鉴别目标（"高血压引起的心肌肥厚"）不再硬拦截：按名称插入最小锚定节点并保留鉴别边。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp))
+            db = Database(settings.sqlite_path)
+            sync_svc = BusinessSyncService(db, settings)
+            base = {
+                "doc_id": "doc-1", "status": "active", "code": "", "dict_code": "",
+                "dict_term_code": "", "properties_json": "{}", "evidence_json": "{}",
+            }
+            nodes = [
+                {**base, "id": "d_stemi", "label": "Disease", "name": "急性ST段抬高型心肌梗死",
+                 "dict_code": "ICD10_DICT", "dict_term_code": "I21.300x004"},
+                {**base, "id": "d_htn_hcm", "label": "Disease", "name": "高血压引起的心肌肥厚",
+                 "_shallow_ref": True},
+            ]
+            rels = [{
+                "id": "r_diff", "doc_id": "doc-1", "status": "active",
+                "start_node_id": "d_stemi", "start_node_name": "急性ST段抬高型心肌梗死",
+                "end_node_id": "d_htn_hcm", "end_node_name": "高血压引起的心肌肥厚",
+                "relation_type": "DISEASE_HAS_DIFFERENTIAL", "relation_name": "鉴别诊断",
+                "properties_json": "{}", "evidence_json": "{}",
+            }]
+            from tests.test_business_sync_service import FakeOracleConn
+
+            # d_stemi: 字典命中 (B_STEMI)，按码查重未命中；d_htn_hcm: 无码按名称查重未命中；r_diff: 边查重未命中。
+            fake_conn = FakeOracleConn(fetchone_results=[
+                ("B_STEMI", "急性ST段抬高型心肌梗死"), None, None, None,
+            ])
+            with patch.object(sync_svc, "_load_graph_data", return_value=(nodes, rels)), \
+                    patch.object(sync_svc, "_connect", return_value=fake_conn):
+                res = sync_svc.sync_graph(node_ids=["d_stemi"], include_rules=False)
+            self.assertEqual(res["failed"], [])
+            self.assertEqual(res["inserted_nodes"], 2)
+            self.assertEqual(res["inserted_relationships"], 1)
+            node_inserts = [
+                params for sql, params in fake_conn.cursor_obj.executed
+                if sql.startswith("INSERT INTO zycdss.neo4j_node ")
+            ]
+            shallow_insert = next(p for p in node_inserts if p[2] == "高血压引起的心肌肥厚")
+            self.assertIsNone(shallow_insert[4])  # DICT_ID：无码目标写 NULL，不写空串
+            self.assertIsNone(shallow_insert[5])

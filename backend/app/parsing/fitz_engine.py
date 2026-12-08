@@ -359,9 +359,18 @@ class FitzEngine(ParseEngine):
                     min(run_bbox[2], float(bbox[2])) - max(run_bbox[0], float(bbox[0])) > 8.0
                 )
                 gap = float(bbox[1]) - run_bbox[3] if run_bbox else 999.0
+                prev_bbox = prev.metadata.get("bbox") if isinstance(prev.metadata, dict) else None
+                prev_y0 = float(prev_bbox[1]) if prev_bbox else (run_bbox[1] if run_bbox else 0.0)
                 line_height = max(6.0, float(bbox[3] - bbox[1]) / max(1, block.text.count("\n") + 1))
+                # Prevent backward Y jumps (e.g. a top-of-page running header
+                # stored at the end of the PDF stream, where gap is -700pt)
+                # from gluing into the bottom paragraph of the page.
+                in_vertical_flow = (
+                    float(bbox[1]) >= prev_y0 - 4.0
+                    and -max(line_height * 1.25, 28.0) <= gap <= line_height * 1.6
+                )
                 ends_sentence = bool(_SENTENCE_PUNCT_RE.search(prev.text.strip()[-2:] if prev.text.strip() else "")) or prev.text.strip().endswith(("。", "；", "！", "？", "：", ".", ";", "!", "?", ":", ")"))
-                if x_overlap and gap <= line_height * 1.6 and not ends_sentence:
+                if x_overlap and in_vertical_flow and not ends_sentence:
                     run.append(block)
                     if run_bbox:
                         run_bbox = (

@@ -31,6 +31,136 @@ logger = logging.getLogger("zoe-cdss")
 
 
 class GraphPersistMixin:
+    _DRUG_EDGE_TYPES = frozenset({
+        "HAS_DRUG",
+        "DISEASE_HAS_INDICATED_DRUG",
+        "DISEASE_HAS_CONTRAINDICATED_DRUG",
+        "TREATMENT_PALN_HAS_DRUG",
+        "EXAM_PLAN_HAS_DRUG",
+    })
+    _POSITIVE_DRUG_EDGE_TYPES = frozenset({
+        "HAS_DRUG",
+        "DISEASE_HAS_INDICATED_DRUG",
+        "TREATMENT_PALN_HAS_DRUG",
+        "EXAM_PLAN_HAS_DRUG",
+    })
+    _CONTRA_POPULATION_EDGE_TYPE = "DRUG_CONTRAINDICATED_FOR_POPULATION_STRATUM"
+    _RECOMMEND_TONE_RE = re.compile(
+        r"应(?:尽早|给予|使用|服用|口服)|推荐(?:使用|应用|给予|采用)|建议(?:使用|应用|给予|口服)|首选|应考虑(?:使用|应用|给予)"
+    )
+    _HEADING_LIKE_MAX_LEN = 14
+    _SENTENCE_PUNCT_RE = re.compile(r"[。；;！？]")
+    _CHECKBOX_RE = re.compile(r"[□☐☑]")
+    _BARE_HEADING_RE = re.compile(
+        r"^\s*(?:[（(]?[一二三四五六七八九十\d]+[）)．.、，,：:\s]|第[一二三四五六七八九十\d]+[章节部分条])"
+    )
+    _LIST_ITEM_LABELS = frozenset({
+        "Disease", "ICD10", "Symptom", "Complication", "Drug",
+        "Check", "LabCheck", "ExamBasis", "LabBasis",
+        "Operation", "Treatment", "AdverseReaction",
+    })
+    _ENUM_SEPARATOR_RE = re.compile(r"[、，,]")
+    _SLASH_LIST_LABELS = frozenset({
+        "Disease", "Symptom", "Complication", "Drug", "ExamBasis", "LabBasis",
+    })
+    _EXPLICIT_CONTRAST_RE = re.compile(r"而不是|而非")
+
+    @staticmethod
+    def _name_after_contrast(quote: str, name: str) -> bool:
+        from app.services.dict_matcher import _norm
+
+        def _keys(surface: str) -> set[str]:
+            norm = _norm(surface)
+            if not norm:
+                return set()
+            from app.services.dict_matcher import _DRUG_DOSAGE_SUFFIX_RE
+
+            no_form = _norm(_DRUG_DOSAGE_SUFFIX_RE.sub("", surface))
+            no_salt = re.sub(r"(?:钠|钾|钙|镁|锌|酯)$", "", no_form)
+            return {k for k in (norm, no_form, no_salt) if len(k) >= 3}
+
+        name_keys = _keys(name)
+        if not name_keys:
+            return False
+        for contrast in GraphPersistMixin._EXPLICIT_CONTRAST_RE.finditer(quote):
+            tail = _norm(quote[contrast.end():contrast.end() + 24])
+            head = tail[:16]
+            for key in name_keys:
+                if key in head or head.startswith(key):
+                    return True
+        return False
+
+    @classmethod
+    def _is_heading_like_quote(cls, quote: str) -> bool:
+        stripped = str(quote or "").strip()
+        if not stripped:
+            return False
+        if cls._CHECKBOX_RE.search(stripped):
+            return True
+        if "\t" in stripped:
+            return False
+        return (
+            len(stripped) <= cls._HEADING_LIKE_MAX_LEN
+            and cls._BARE_HEADING_RE.match(stripped) is not None
+            and not cls._SENTENCE_PUNCT_RE.search(stripped)
+        )
+
+    def _relation_counter_evidence_flags(
+        self,
+        rel_type: str,
+        quote: str,
+        end_label: str,
+        end_name: str,
+    ) -> list[str]:
+        flags: list[str] = []
+        rel_type = str(rel_type or "").strip()
+        quote = str(quote or "")
+        if not quote.strip():
+            return flags
+        if self._is_heading_like_quote(quote):
+            flags.append("quote_not_sentence")
+        end_name = str(end_name or "").strip()
+        if rel_type in self._DRUG_EDGE_TYPES and end_name:
+            try:
+                from app.services.dict_matcher import _SCAN_CATEGORY_STOPWORDS, _norm
+
+                drug_stops = _SCAN_CATEGORY_STOPWORDS.get("drug") or frozenset()
+                key = _norm(end_name)
+                if key and (key in drug_stops or any(stop in key for stop in drug_stops if len(stop) >= 3)):
+                    flags.append("drug_edge_non_drug_target")
+            except Exception:
+                pass
+        if rel_type in self._POSITIVE_DRUG_EDGE_TYPES and end_name:
+            if self._EXPLICIT_CONTRAST_RE.search(quote) and self._name_after_contrast(quote, end_name):
+                flags.append("drug_edge_negated_in_quote")
+        if rel_type == self._CONTRA_POPULATION_EDGE_TYPE and self._RECOMMEND_TONE_RE.search(quote):
+            flags.append("polarity_reversed_in_quote")
+        return flags
+
+    def _node_counter_evidence_label(self, node: dict[str, Any]) -> str | None:
+        label = str(node.get("label") or "").strip()
+        name = str(node.get("name") or "").strip()
+        if label != "Complication" or not name:
+            return None
+        code = str(node.get("dict_term_code") or node.get("code") or "").strip()
+        if not code:
+            return None
+        try:
+            from app.services.dict_matcher import is_icd10_r_symptom_code
+
+            return "Symptom" if is_icd10_r_symptom_code(code) else None
+        except Exception:
+            return None
+
+    def _multi_item_node_flag(self, node: dict[str, Any]) -> bool:
+        label = str(node.get("label") or "").strip()
+        name = str(node.get("name") or "").strip()
+        if not name or label not in self._LIST_ITEM_LABELS:
+            return False
+        if self._ENUM_SEPARATOR_RE.search(name):
+            return True
+        return label in self._SLASH_LIST_LABELS and "/" in name
+
     def _persist_graph(
         self,
         doc_id: str,
@@ -305,18 +435,27 @@ class GraphPersistMixin:
         # 结构化 evidence_json（mention + properties / quote spans），本地审核
         # 反查用；同步期由 BusinessSyncService 脱水为自包含 source/evidence。
         span_aligner = self._build_evidence_aligner(doc_id)
+        _span_cache: dict[str, dict[str, Any] | None] = {}
 
         def _evidence_entry(value: Any) -> dict[str, Any] | None:
             """One aligned property/evidence record, or None (no source basis)."""
             if span_aligner is None:
                 return None
+            cleaned = str(value or "").strip()
+            if not cleaned:
+                return None
+            if cleaned in _span_cache:
+                cached = _span_cache[cleaned]
+                return dict(cached) if cached is not None else None
             try:
-                match = span_aligner.locate(str(value or "").strip())
+                match = span_aligner.locate(cleaned)
             except Exception:  # 溯源是增强，绝不让它失败抽取
+                _span_cache[cleaned] = None
                 return None
             if match is None:
+                _span_cache[cleaned] = None
                 return None
-            return {
+            entry = {
                 "chunk_index": match.chunk_index,
                 "page_no": match.page_no,
                 "section_title": match.section_title,
@@ -326,6 +465,8 @@ class GraphPersistMixin:
                 "score": match.score,
                 "status": match.status,
             }
+            _span_cache[cleaned] = entry
+            return dict(entry)
 
         def _expand_to_sentence(entry: dict[str, Any] | None) -> dict[str, Any] | None:
             """Extend a short span to its surrounding sentence(s) in the chunk.
@@ -381,12 +522,8 @@ class GraphPersistMixin:
             if s_name and s_name != e_name:
                 rel_quotes_by_node.setdefault(s_name, []).append((1, quote))
 
-        _rel_span_cache: dict[str, dict[str, Any] | None] = {}
-
         def _cached_evidence_entry(text: str) -> dict[str, Any] | None:
-            if text not in _rel_span_cache:
-                _rel_span_cache[text] = _evidence_entry(text)
-            return _rel_span_cache[text]
+            return _evidence_entry(text)
 
         def _backfill_mention_from_rels(
             node_name: str,
@@ -434,6 +571,73 @@ class GraphPersistMixin:
         except Exception as exc:  # 历史数据异常不应该阻断本次抽取
             logger.warning("graph rename reconcile skipped (non-fatal): %s", exc)
 
+        # 在开启 SQLite 写事务之前，把耗时数十秒的 CPU 原文对齐和只读查表全部预热完，
+        # 避免持有写锁跑几百次模糊匹配把并发抽取和轮询请求堵成 database is locked。
+        if span_aligner is not None:
+            for item in rel_evaluated:
+                rel_obj = item["rel"]
+                rel_ev = str(rel_obj.get("evidence") or "").strip()
+                if rel_ev:
+                    _evidence_entry(rel_ev)
+                    if len(rel_ev) > 200:
+                        _evidence_entry(rel_ev[:200])
+                raw_rp = rel_obj.get("properties")
+                if isinstance(raw_rp, dict):
+                    rp_ev = str(raw_rp.get("evidence_text") or "").strip()
+                    if rp_ev:
+                        _evidence_entry(rp_ev)
+                        if len(rp_ev) > 200:
+                            _evidence_entry(rp_ev[:200])
+            for n in parsed_nodes:
+                n_label = str(n.get("label", ""))
+                n_name = str(n.get("name", ""))
+                if not n_name or n_name in name_redirect:
+                    continue
+                n_info = entity_info.get((n_label, n_name)) or entity_info.get(
+                    (n_label, re.sub(r"\s+", "", n_name))
+                ) or {}
+                m_quote = str(n_info.get("evidence") or "").strip()[:200]
+                if m_quote:
+                    _evidence_entry(m_quote)
+                n_props = n.get("properties")
+                if isinstance(n_props, dict):
+                    for pv in n_props.values():
+                        pv_s = str(pv or "").strip()
+                        if pv_s:
+                            _evidence_entry(pv_s)
+                            if len(pv_s) > 200:
+                                _evidence_entry(pv_s[:200])
+
+        # 预查 ExamBasis 绑定与本地所见词典（不在写事务内再开嵌套连接）
+        prefetched_exam_binding: Any = None
+        prefetched_exam_in_pack = False
+        prefetched_exam_canonical: dict[str, Any] = {}
+        prefetched_exam_gate_ready = False
+        exam_basis_names = [
+            str(n.get("name", ""))
+            for n in parsed_nodes
+            if str(n.get("label", "")).strip() == "ExamBasis"
+            and str(n.get("name", ""))
+            and str(n.get("name", "")) not in name_redirect
+        ]
+        if exam_basis_names:
+            try:
+                from app.services import dict_bindings
+                from app.services.exam_basis_dict import ExamBasisDict
+
+                prefetched_exam_binding = dict_bindings.binding_for(self.db, "ExamBasis")
+                prefetched_exam_in_pack = (
+                    not pack_categories
+                    or (prefetched_exam_binding is not None and prefetched_exam_binding.category in pack_categories)
+                )
+                if prefetched_exam_binding is not None and prefetched_exam_in_pack:
+                    for eb_name in dict.fromkeys(exam_basis_names):
+                        prefetched_exam_canonical[eb_name] = ExamBasisDict.lookup(self.db, eb_name)
+                prefetched_exam_gate_ready = bool(ExamBasisDict.all_codes(self.db))
+            except Exception as exc:
+                logger.warning("exam basis dict prefetch failed (pass-through): %s", exc)
+
+        exam_basis_dict_dirty = False
         with self.db.connect() as conn:
             has_source_tables = ensure_source_tables_exist(conn)
             doc_meta = load_doc_meta_map(conn) if has_source_tables else {}
@@ -445,6 +649,7 @@ class GraphPersistMixin:
             node_section_by_name: dict[str, str] = {}
             # name -> dict_term_code（依据边码域闸用：终点无码 → 边 pending）
             node_code_map: dict[str, str] = {}
+            relabeled_symptom_names: set[str] = set()
             for n in parsed_nodes:
                 label = str(n.get("label", ""))
                 name = str(n.get("name", ""))
@@ -495,21 +700,17 @@ class GraphPersistMixin:
                 # 所见名"（那种 code 只有本节点自己认识，NLP 词表和患者
                 # 报告永远写不出，等于死数据），改由下方闸门降 pending。
                 if str(label).strip() == "ExamBasis":
-                    try:
-                        from app.services import dict_bindings
-                        from app.services.exam_basis_dict import ExamBasisDict
-
-                        exam_binding = dict_bindings.binding_for(self.db, label)
-                        in_pack = (
-                            not pack_categories
-                            or (exam_binding is not None and exam_binding.category in pack_categories)
-                        )
-                        if exam_binding is not None and in_pack:
-                            canonical = ExamBasisDict.lookup(self.db, name)
-                            if canonical and not dict_term_code:
-                                dict_term_code = canonical[0]
-                    except Exception as exc:
-                        logger.warning("exam basis dict lookup failed (pass-through): %s", exc)
+                    if prefetched_exam_binding is not None and prefetched_exam_in_pack:
+                        canonical = prefetched_exam_canonical.get(name)
+                        if canonical and not dict_term_code:
+                            dict_term_code = canonical[0]
+                relabeled_to = self._node_counter_evidence_label(
+                    {"label": label, "name": name, "dict_term_code": dict_term_code}
+                )
+                if relabeled_to and relabeled_to in (expected_map or {"Symptom": []}):
+                    label = relabeled_to
+                    n["label"] = relabeled_to
+                    relabeled_symptom_names.add(name)
 
                 merged_aliases = [str(a) for a in (info.get("merged_aliases") or []) if str(a).strip()]
                 prop_aliases = props.get("aliases") if isinstance(props.get("aliases"), list) else []
@@ -560,6 +761,7 @@ class GraphPersistMixin:
                     and not props_filled
                     and node_rel_count == 0
                 )
+                is_multi_item = self._multi_item_node_flag({"label": label, "name": name})
                 if self._looks_like_measurement(name) or self._looks_like_invalid_label_entity(
                     label, name, dict_term_code=dict_term_code, dict_matcher=matcher, props=props,
                 ):
@@ -568,6 +770,10 @@ class GraphPersistMixin:
                     status = "rejected"
                     if "invalid_entity_name" not in quality_flags:
                         quality_flags.append("invalid_entity_name")
+                elif is_multi_item:
+                    status = "rejected"
+                    if "multi_item_node" not in quality_flags:
+                        quality_flags.append("multi_item_node")
                 elif bool(expected_map) and label not in expected_map:
                     status = "rejected"
                     if "unknown_type" not in quality_flags:
@@ -587,24 +793,43 @@ class GraphPersistMixin:
                     if "orphan_alias" not in quality_flags:
                         quality_flags.append("orphan_alias")
                 elif label in ("LabBasis", "ExamBasis") and not dict_term_code:
-                    # 依据节点码域闸（2026-11 受控抽取）：LabBasis 必须锚上
-                    # K_LAB_SUBITEM_DICT，ExamBasis 必须在所见字典 canonical
-                    # 名单内。无码依据节点同步出去，recommendBasis 按
-                    # b.code = f.code 永远查不到——死数据。落 pending 等
-                    # 人工补字典/补 canonical，而不是 active 带病发布。
-                    # 例外：所见字典为空（未播种/载入失败）时不打标，避免
-                    # 闸门把整类依据标红——但仍落 pending 等字典。
-                    status = "pending"
-                    exam_gate_ready = True
-                    if label == "ExamBasis":
+                    # 缺证据的依据噪声直接拒掉，不留 pending 积压无人审核
+                    if not mention_quote or "no_evidence" in quality_flags:
+                        status = "rejected"
+                        if "weak_quality" not in quality_flags:
+                            quality_flags.append("weak_quality")
+                    elif label == "ExamBasis":
+                        # 经形态闸与证据校验的正经检查所见：自动补进本地所见字典并激活，
+                        # 避免无专员场景下滞留 pending。
+                        auto_registered = False
                         try:
-                            from app.services.exam_basis_dict import ExamBasisDict
+                            from app.services.exam_basis_dict import upsert_exam_basis_term
 
-                            exam_gate_ready = bool(ExamBasisDict.all_codes(self.db))
-                        except Exception:
-                            exam_gate_ready = False
-                    if exam_gate_ready and "basis_no_dict_code" not in quality_flags:
-                        quality_flags.append("basis_no_dict_code")
+                            if prefetched_exam_binding is not None and prefetched_exam_in_pack:
+                                created_term = upsert_exam_basis_term(
+                                    self.db,
+                                    mode="new",
+                                    canonical_name=name,
+                                    conn=conn,
+                                )
+                                dict_term_code = str(created_term.get("code") or "").strip()
+                                if dict_term_code:
+                                    auto_registered = True
+                                    exam_basis_dict_dirty = True
+                                    quality_flags = [
+                                        f for f in quality_flags
+                                        if f not in ("no_code", "basis_no_dict_code", "weak_quality")
+                                    ]
+                        except Exception as exc:
+                            logger.warning("exam basis auto-register skipped for %s: %s", name, exc)
+                        status = "pending"
+                        if not auto_registered:
+                            if prefetched_exam_gate_ready and "basis_no_dict_code" not in quality_flags:
+                                quality_flags.append("basis_no_dict_code")
+                    else:
+                        status = "pending"
+                        if "basis_no_dict_code" not in quality_flags:
+                            quality_flags.append("basis_no_dict_code")
                 else:
                     status = "pending"
 
@@ -807,6 +1032,29 @@ class GraphPersistMixin:
                               "score_detail": score_detail,
                               "evidence": mention_quote, "section": source_section})
 
+            if relabeled_symptom_names:
+                relabeled_names = relabeled_symptom_names
+                for item in rel_evaluated:
+                    if item["rel_type"] != "DISEASE_HAS_COMPLICATION":
+                        continue
+                    if item["end_name"] not in relabeled_names:
+                        continue
+                    item["rel"]["type"] = "HAS_SYMPTOM"
+                    item["rel_type"] = "HAS_SYMPTOM"
+                    name_label[item["end_name"]] = "Symptom"
+                    rel_q, rel_flags = self._graph_relation_quality(
+                        item["rel"], "", "", name_label, rel_codes, rel_pairs,
+                    )
+                    item["rel_q"], item["rel_flags"] = rel_q, rel_flags
+                    item["provisional_active"] = (
+                        "direction_mismatch" not in rel_flags
+                        and (not rel_codes or "HAS_SYMPTOM" in rel_codes)
+                    )
+                logger.info(
+                    "counter-evidence gate: %d symptom node(s) relabeled from Complication",
+                    len(relabeled_names),
+                )
+
             # Pass 2: relations with real quality scoring (previously these
             # rows silently kept the column default quality_score=1.0).
             for item in rel_evaluated:
@@ -840,6 +1088,10 @@ class GraphPersistMixin:
                     "priority", "overlap_points", "diff_points", "key_tests",
                     "evidence_text", "source_name",
                 }
+                clinical_decision_fields = {
+                    "recommendation_class", "evidence_level", "condition",
+                    "usage_note", "population", "evidence_text", "source_name",
+                }
                 if declared_edge_keys:
                     basis_fields = {basis_key, "evidence_text", "source_name", "reference_range", "role", "strength"}
                     rel_props = {
@@ -847,6 +1099,7 @@ class GraphPersistMixin:
                         if (code in fields and valid_relation_property(value, fields[code]))
                         or (basis_key and code in basis_fields and code not in fields)
                         or (str(rel_type) == "DISEASE_HAS_DIFFERENTIAL" and code in diff_fields and code not in fields)
+                        or (code in clinical_decision_fields and code not in fields)
                         or (not fields and code not in declared_edge_keys)
                     }
                 if basis_key:
@@ -880,6 +1133,18 @@ class GraphPersistMixin:
                     if "endpoint_missing" in rel_flags:
                         rel_flags.remove("endpoint_missing")
                     rel_status = "active" if item["provisional_active"] else "rejected"
+                    if rel_status == "active":
+                        counter_flags = self._relation_counter_evidence_flags(
+                            rel_type=rel_type,
+                            quote=rel_evidence,
+                            end_label=name_label.get(end_name, ""),
+                            end_name=end_name,
+                        )
+                        if counter_flags:
+                            rel_status = "pending"
+                            for flag in counter_flags:
+                                if flag not in rel_flags:
+                                    rel_flags.append(flag)
                     # 依据专项闸（2026-11）：业务侧按 direction/polarity 过滤依据边
                     # （recommendBasis 的 WHERE），没有方向的依据边同步出去只会被
                     # 当成"无方向依据"误用。医疗数据宁可少一条，不能错一条 ——
@@ -1008,8 +1273,23 @@ class GraphPersistMixin:
                                 and not str(rel_props.get("key_tests") or "").strip()
                             ):
                                 diff_gate_flags.append("diff_no_key_points")
+                            try:
+                                from app.services.differential_rule_drafter import (
+                                    _NON_DISEASE_STOPWORDS,
+                                    _is_parent_or_self_target,
+                                )
+
+                                if end_name in _NON_DISEASE_STOPWORDS or end_name.endswith("因素"):
+                                    diff_gate_flags.append("diff_non_disease_target")
+                                if _is_parent_or_self_target(
+                                    start_name, end_name, start_code or "", end_code or "",
+                                    str(rel_props.get("overlap_points") or "").strip(),
+                                ):
+                                    diff_gate_flags.append("diff_parent_or_self")
+                            except Exception:
+                                pass
                             if diff_gate_flags:
-                                rel_status = "pending"
+                                rel_status = "rejected"
                                 for flag in diff_gate_flags:
                                     if flag not in rel_flags:
                                         rel_flags.append(flag)
@@ -1162,22 +1442,24 @@ class GraphPersistMixin:
                 if n["status"] != "rejected":
                     n["status"] = "active" if n["id"] in attached else "pending"
 
-            pending_diff_node_ids = {
+            _COUNTER_EVIDENCE_KEEP_FLAGS = (
+                "quote_not_sentence", "drug_edge_negated_in_quote", "polarity_reversed_in_quote",
+            )
+            counter_evidence_node_ids = {
                 str(nid)
                 for r in relationships
-                if r.get("relation_type") == "DISEASE_HAS_DIFFERENTIAL"
-                and r.get("status") == "pending"
+                if r.get("status") == "pending"
+                and any(flag in (r.get("quality_flags") or []) for flag in _COUNTER_EVIDENCE_KEEP_FLAGS)
                 for nid in (r.get("start_node_id"), r.get("end_node_id"))
                 if nid
             }
+            # 未通过鉴别质量闸的空壳病种（differential_ref_node）不再豁免，
+            # 随未挂接清理一并剔除，避免堆积无人审核的待审病种。
             detached_nodes = [
                 n for n in nodes
                 if n["status"] == "pending"
                 and "basis_no_dict_code" not in (n.get("quality_flags") or [])
-                and not (
-                    "differential_ref_node" in (n.get("quality_flags") or [])
-                    and str(n["id"]) in pending_diff_node_ids
-                )
+                and str(n["id"]) not in counter_evidence_node_ids
             ]
             if detached_nodes:
                 # 未入图的节点不进实例列表，但名称要留给字典补充：
@@ -1285,6 +1567,153 @@ class GraphPersistMixin:
             except Exception as exc:  # 清理失败不影响本次结果，下轮重抽会再试
                 logger.warning("graph stale duplicate purge skipped (non-fatal): %s", exc)
 
+            # ── 收尾门禁：语义冗余 HAS_DRUG 去重 + 极性冲突硬闸 + 悬空边清理 ─────
+            try:
+                # 1) 同 (start_node_id, end_node_id) 已存在具体极性边（INDICATED/CONTRAINDICATED）时，
+                #    消去语义冗余的泛化 HAS_DRUG 边，避免双边重复。
+                specific_drug_pairs = {
+                    (str(r["start_node_id"]), str(r["end_node_id"]))
+                    for r in conn.execute(
+                        "SELECT start_node_id, end_node_id FROM kg_relationships "
+                        "WHERE status IN ('active', 'pending') "
+                        "  AND relation_type IN ('DISEASE_HAS_INDICATED_DRUG', 'DISEASE_HAS_CONTRAINDICATED_DRUG')"
+                    ).fetchall()
+                    if r["start_node_id"] and r["end_node_id"]
+                }
+                if specific_drug_pairs:
+                    dup_has_drug_rows = conn.execute(
+                        "SELECT id, start_node_id, end_node_id FROM kg_relationships "
+                        "WHERE relation_type = 'HAS_DRUG' AND status IN ('active', 'pending')"
+                    ).fetchall()
+                    deduped_has_drug = 0
+                    for row in dup_has_drug_rows:
+                        pair = (str(row["start_node_id"] or ""), str(row["end_node_id"] or ""))
+                        if pair not in specific_drug_pairs:
+                            continue
+                        rid = str(row["id"])
+                        if has_source_tables:
+                            # 同 (Disease, Drug) 已存在明确的推荐/禁忌边时，跨文档消去冗余 HAS_DRUG 边
+                            conn.execute(
+                                "DELETE FROM kg_rel_sources WHERE rel_id = ?",
+                                (rid,),
+                            )
+                            reduce_rel(conn, rid, doc_meta=doc_meta, now=now, allow_delete=True)
+                        else:
+                            conn.execute(
+                                "UPDATE kg_relationships SET status = 'rejected', updated_at = ? WHERE id = ?",
+                                (now, rid),
+                            )
+                        for mem_r in relationships:
+                            if str(mem_r.get("id")) == rid:
+                                mem_r["status"] = "rejected"
+                        deduped_has_drug += 1
+                    if deduped_has_drug:
+                        logger.info("graph relation dedup: dropped %d redundant HAS_DRUG edge(s)", deduped_has_drug)
+
+                # 2) 极性冲突硬闸：同 (Disease, Drug/Operation/Treatment/Check) 同时存在正向推荐与禁忌边时：
+                #    - 若双方均携带明确且互不相同的适用前提条件（condition，例如"非梗阻性HCM合并房颤" vs "梗阻性HCM禁用"），
+                #      属于指南明确的分亚型条件决策，保留 active 并打 conditional_polarity 提示标；
+                #    - 若缺条件或条件相同，属于未消解极性冲突，双方降为 pending 并打 polarity_conflict 交人工/AI 复核。
+                _POLARITY_CONFLICT_PAIRS = (
+                    ("DISEASE_HAS_INDICATED_DRUG", "DISEASE_HAS_CONTRAINDICATED_DRUG"),
+                    ("RECOMMEND_OPERATION", "DISEASE_HAS_CONTRAINDICATED_OPERATION"),
+                    ("RECOMMEND_TREATMENT", "DISEASE_HAS_CONTRAINDICATED_TREATMENT"),
+                    ("RECOMMEND_CHECK", "DISEASE_HAS_CONTRAINDICATED_CHECK"),
+                )
+                conflict_rel_ids: set[str] = set()
+                conditional_rel_ids: set[str] = set()
+                for pos_type, neg_type in _POLARITY_CONFLICT_PAIRS:
+                    pos_rows = conn.execute(
+                        "SELECT id, start_node_id, end_node_id, properties_json FROM kg_relationships "
+                        "WHERE relation_type = ? AND status IN ('active', 'pending')",
+                        (pos_type,),
+                    ).fetchall()
+                    neg_rows = conn.execute(
+                        "SELECT id, start_node_id, end_node_id, properties_json FROM kg_relationships "
+                        "WHERE relation_type = ? AND status IN ('active', 'pending')",
+                        (neg_type,),
+                    ).fetchall()
+                    pos_by_pair = {
+                        (str(r["start_node_id"]), str(r["end_node_id"])): r
+                        for r in pos_rows if r["start_node_id"] and r["end_node_id"]
+                    }
+                    for nr in neg_rows:
+                        pair = (str(nr["start_node_id"] or ""), str(nr["end_node_id"] or ""))
+                        if pair not in pos_by_pair:
+                            continue
+                        pr = pos_by_pair[pair]
+                        p_props = self.db.json_loads(pr["properties_json"], {}) or {}
+                        n_props = self.db.json_loads(nr["properties_json"], {}) or {}
+                        p_cond = str(p_props.get("condition") or p_props.get("usage_note") or "").strip()
+                        n_cond = str(n_props.get("condition") or n_props.get("usage_note") or "").strip()
+                        if p_cond and n_cond and p_cond != n_cond:
+                            conditional_rel_ids.add(str(pr["id"]))
+                            conditional_rel_ids.add(str(nr["id"]))
+                        else:
+                            conflict_rel_ids.add(str(pr["id"]))
+                            conflict_rel_ids.add(str(nr["id"]))
+                if conditional_rel_ids:
+                    for cid in conditional_rel_ids:
+                        row = conn.execute("SELECT quality_flags FROM kg_relationships WHERE id = ?", (cid,)).fetchone()
+                        if not row:
+                            continue
+                        cflags = self.db.json_loads(row["quality_flags"], [])
+                        if not isinstance(cflags, list):
+                            cflags = []
+                        if "conditional_polarity" not in cflags:
+                            cflags.append("conditional_polarity")
+                            conn.execute(
+                                "UPDATE kg_relationships SET quality_flags = ?, updated_at = ? WHERE id = ?",
+                                (self.db.json_dumps(cflags), now, cid),
+                            )
+                if conflict_rel_ids:
+                    for cid in conflict_rel_ids:
+                        row = conn.execute(
+                            "SELECT status, quality_flags, reviewed_by FROM kg_relationships WHERE id = ?",
+                            (cid,),
+                        ).fetchone()
+                        if not row or str(row["reviewed_by"] or "").strip().lower() == "human":
+                            continue
+                        cflags = self.db.json_loads(row["quality_flags"], [])
+                        if not isinstance(cflags, list):
+                            cflags = []
+                        if "polarity_conflict" not in cflags:
+                            cflags.append("polarity_conflict")
+                        conn.execute(
+                            "UPDATE kg_relationships SET status = 'pending', quality_flags = ?, updated_at = ? WHERE id = ?",
+                            (self.db.json_dumps(cflags), now, cid),
+                        )
+                        if has_source_tables:
+                            conn.execute(
+                                "UPDATE kg_rel_sources SET status = 'pending', quality_flags = ?, updated_at = ? "
+                                "WHERE rel_id = ? AND status = 'active'",
+                                (self.db.json_dumps(cflags), now, cid),
+                            )
+                        for mem_r in relationships:
+                            if str(mem_r.get("id")) == cid:
+                                mem_r["status"] = "pending"
+                                if "polarity_conflict" not in mem_r["quality_flags"]:
+                                    mem_r["quality_flags"].append("polarity_conflict")
+                    logger.info("graph polarity conflict gate: downgraded %d conflicting edge(s) to pending", len(conflict_rel_ids))
+
+                # 3) 悬空边清理：清理起点或终点已不在 active/pending 节点集合中的孤儿关系。
+                dangling_rows = conn.execute(
+                    "SELECT r.id FROM kg_relationships r "
+                    "WHERE r.status IN ('active', 'pending') AND ("
+                    "  NOT EXISTS (SELECT 1 FROM kg_nodes n WHERE n.id = r.start_node_id AND n.status IN ('active', 'pending')) "
+                    "  OR NOT EXISTS (SELECT 1 FROM kg_nodes n WHERE n.id = r.end_node_id AND n.status IN ('active', 'pending'))"
+                    ")"
+                ).fetchall()
+                if dangling_rows:
+                    d_ids = [str(r["id"]) for r in dangling_rows]
+                    ph = ",".join("?" * len(d_ids))
+                    if has_source_tables:
+                        conn.execute(f"DELETE FROM kg_rel_sources WHERE rel_id IN ({ph})", tuple(d_ids))
+                    conn.execute(f"DELETE FROM kg_relationships WHERE id IN ({ph})", tuple(d_ids))
+                    logger.info("graph dangling edge cleanup: removed %d orphaned edge(s)", len(d_ids))
+            except Exception as exc:
+                logger.warning("graph relation post-gates skipped (non-fatal): %s", exc)
+
             # Physical purge: drop only outright rejects with no surviving source backing.
             if bool(self._get_config("graph_purge_low_score", True)):
                 if has_source_tables:
@@ -1307,6 +1736,14 @@ class GraphPersistMixin:
                         "DELETE FROM kg_relationships WHERE doc_id = ? AND status = 'rejected'",
                         (doc_id,),
                     )
+
+        if exam_basis_dict_dirty:
+            try:
+                from app.services.exam_basis_dict import ExamBasisDict
+
+                ExamBasisDict.invalidate()
+            except Exception:
+                pass
 
         logger.info(
             "graph persist doc=%s nodes=%d (active=%d pending=%d rejected=%d) rels=%d (active=%d rejected=%d)",

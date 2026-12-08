@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+import sqlite3
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from sqlite3 import Connection
@@ -144,6 +145,14 @@ class TaskService:
         # 回归背景：与 utc_now() 同格式（ISO 秒级 + Z），可直接字符串比较。
         cutoff = (datetime.utcnow() - timedelta(seconds=90)).isoformat(timespec="seconds") + "Z"
         with self.db.connect() as conn:
+            # 读路径高频触发时先只读探测：无过期任务直接返回，绝不无谓抢 SQLite 写锁。
+            stale = conn.execute(
+                "SELECT 1 FROM knowledge_extraction_jobs "
+                "WHERE status IN ('running','parsing','extracting') AND updated_at < ? LIMIT 1",
+                (cutoff,),
+            ).fetchone()
+            if stale is None:
+                return
             conn.execute(
                 "UPDATE knowledge_extraction_jobs SET status = ?, message = ?, updated_at = ? "
                 "WHERE status IN ('running','parsing','extracting') AND updated_at < ?",
@@ -162,7 +171,14 @@ class TaskService:
         if now_mono - TaskService._last_sweep < 30:
             return
         TaskService._last_sweep = now_mono
-        self._rescue_stale_jobs()
+        try:
+            self._rescue_stale_jobs()
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower():
+                TaskService._last_sweep = 0.0
+                logger.warning("stale job sweep deferred (db busy): %s", exc)
+                return
+            raise
 
     async def submit_extraction(
         self,
@@ -502,15 +518,20 @@ class TaskService:
             self._tasks.pop(job_id, None)
 
     async def _heartbeat(self, job_id: str) -> None:
-        """Refresh the job's updated_at every 20s while the task is alive."""
+        """Refresh the job's (and active batch child jobs') updated_at every 20s while alive."""
         try:
             while True:
                 await asyncio.sleep(20)
-                with self.db.connect() as conn:
-                    conn.execute(
-                        "UPDATE knowledge_extraction_jobs SET updated_at = ? WHERE id = ?",
-                        (utc_now(), job_id),
-                    )
+                try:
+                    now = utc_now()
+                    with self.db.connect() as conn:
+                        conn.execute(
+                            "UPDATE knowledge_extraction_jobs SET updated_at = ? "
+                            "WHERE id = ? OR (id LIKE ? AND status IN ('running','parsing','extracting'))",
+                            (now, job_id, f"{job_id}:%"),
+                        )
+                except Exception as exc:
+                    logger.warning("job %s heartbeat skipped (will retry): %s", job_id, exc)
         except asyncio.CancelledError:
             pass
 

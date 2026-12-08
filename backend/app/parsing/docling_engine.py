@@ -274,21 +274,38 @@ class DoclingEngine(ParseEngine):
             raise self._fail("unsupported docling document model (iterate_items missing)") from None
         # Docling's iterate_items() walks descendants of TableItem as separate
         # TextItems (level > table_level), emitting every cell a second time as
-        # loose text blocks right after the TableItem. Skip the entire subtree
-        # underneath any TableItem.
+        # loose text blocks right after the TableItem. Skip cell descendants
+        # ONLY when the TableItem actually produced a table block: an empty
+        # TableItem (e.g. image-only table under ocr=False) must NOT suppress
+        # its caption child and leave the whole page empty. Even when a table
+        # block IS emitted, capture any child caption onto the table block so
+        # the table title ("表3 ...") is preserved instead of dropped.
         _, _, TableItem, _ = self._doc_types()
         skip_under_level: int | None = None
+        active_table_block: ParseBlock | None = None
         for item, level in items:
             item_level = int(level) if level is not None else 0
             if skip_under_level is not None:
                 if item_level > skip_under_level:
+                    label = str(getattr(item, "label", "") or "").lower()
+                    if (
+                        label.endswith("caption")
+                        and active_table_block is not None
+                        and not active_table_block.text
+                    ):
+                        cap_text = normalize_noise(getattr(item, "text", "") or "")
+                        if cap_text:
+                            active_table_block.text = cap_text
+                            active_table_block.metadata["table_caption"] = cap_text
                     continue
                 skip_under_level = None
-            if isinstance(item, TableItem):
-                skip_under_level = item_level
+                active_table_block = None
             block = self._item_block(item, item_level, current_section, order + 1, page_offset)
             if block is None:
                 continue
+            if isinstance(item, TableItem):
+                skip_under_level = item_level
+                active_table_block = block
             order += 1
             if block.type == BLOCK_HEADING and block.text:
                 current_section = block.text
@@ -493,7 +510,7 @@ class DoclingEngine(ParseEngine):
             pages[page_no] = {"page_no": page_no, "text": "", "tables": []}
         for block in blocks:
             page = pages.setdefault(block.page_no, {"page_no": block.page_no, "text": "", "tables": []})
-            if block.type in (BLOCK_TEXT, BLOCK_LIST):
+            if block.type in (BLOCK_TEXT, BLOCK_HEADING, BLOCK_LIST):
                 page["text"] += ("" if not page["text"] else "\n") + block.text
             elif block.type == BLOCK_TABLE and block.table:
                 page["tables"].append(block.table)

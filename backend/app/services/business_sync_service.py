@@ -232,6 +232,12 @@ def spell_code(name: str) -> str:
 class BusinessSyncService:
     """Sync local knowledge / graph data into the zycdss business Oracle DB."""
 
+    # 图谱同步是「先按业务键查重、再 INSERT」的长事务（全量约 3~4 分钟）。
+    # 并发的两次同步在对方提交前都查不到行，各自 INSERT 就会在业务库落下
+    # 同名同码的重复节点（LABEL+NAME 或 LABEL+code 双份）。串行化：同一进程
+    # 内只允许一个图谱同步在跑，第二个直接拒绝而不是排队（排队会撞 HTTP 超时）。
+    _graph_sync_lock = threading.Lock()
+
     def __init__(self, db: Database, settings: Settings):
         self.db = db
         self.settings = settings
@@ -995,7 +1001,29 @@ class BusinessSyncService:
           仍留在 failed 并维持原状态。
         - include_rules=True：图谱同步完成后，自动刷新并确认对应病种的依据标准与组合规则，
           一并写入 ZYCDSS.KG_STANDARDS / KG_RULES / KG_RULE_LEAVES。
+        - 串行执行：已有同步在跑时直接拒绝（见 ``_graph_sync_lock``），避免并发查重失效产生重复节点。
         """
+        if not BusinessSyncService._graph_sync_lock.acquire(blocking=False):
+            raise ValueError("图谱同步正在执行中，请等待当前批次完成后重试（勿并发/重复提交）")
+        try:
+            return self._sync_graph_locked(
+                node_ids=node_ids,
+                doc_id=doc_id,
+                dry_run=dry_run,
+                include_pending=include_pending,
+                include_rules=include_rules,
+            )
+        finally:
+            BusinessSyncService._graph_sync_lock.release()
+
+    def _sync_graph_locked(
+        self,
+        node_ids: list[str] | None = None,
+        doc_id: str | None = None,
+        dry_run: bool = False,
+        include_pending: bool = False,
+        include_rules: bool = False,
+    ) -> dict[str, Any]:
         nodes, rels = self._load_graph_data(node_ids, doc_id, include_pending=include_pending)
         if not nodes and not rels:
             return self._graph_result(0, 0, 0, 0, 0, 0, [], "本地无匹配的图谱数据")
@@ -1047,22 +1075,32 @@ class BusinessSyncService:
                 try:
                     known = node_log.get(node["id"])
                     if node.get("_shallow_ref"):
-                        # 鉴别诊断目标疾病仅作浅层端点引用：必须命中标准字典 DICT_ID；
-                        # 若业务库已存在该病节点则直接复用其 ID 且不覆写其属性（防止单病同步把目标病冲垮），
-                        # 仅当业务库尚无该病节点时才插入最小锚定节点。
+                        # 鉴别诊断目标疾病仅作浅层端点引用：优先按字典身份复用业务库已有病节点，
+                        # 且不覆写其属性（防止单病同步把目标病冲垮）。字典锚不上时（"限制型心肌病"
+                        # 只命中带后缀标准名、"高血压引起的心肌肥厚"本无标准码）按 LABEL+NAME 复用，
+                        # 仍无才插入最小锚定节点——下游鉴别规则对无码目标本就按名称兜底
+                        # （differential_rule_drafter: target_disease_code = code or name），
+                        # 这里硬拦截只会丢掉整条鉴别边。
                         identity = self._resolve_dict_identity(cur, node)
-                        if not identity or not identity[0]:
-                            raise ValueError(
-                                "鉴别目标疾病锚定失败：dict_term_code 缺失或字典查无此码，跳过该浅层端点"
-                            )
+                        if identity is not None and not identity[0]:
+                            identity = (None, None)
                         dict_term_code = str(node.get("dict_term_code") or "").strip()
-                        bid = int(known) if known else self._find_neo_node_by_dict(cur, node, dict_term_code)
+                        bid = int(known) if known else None
+                        if bid is None and dict_term_code:
+                            bid = self._find_neo_node_by_dict(cur, node, dict_term_code)
+                        if bid is None:
+                            bid = self._find_neo_node(cur, node)
                         if bid is not None:
                             updated_nodes += 1
                         else:
                             bid = _snowflake.next_id()
                             self._insert_neo_node(cur, node, bid, batch_id, operator, doc_titles, identity)
                             inserted_nodes += 1
+                        if not dict_term_code:
+                            logger.info(
+                                "shallow differential target synced by name without dict code: %s (%s)",
+                                node.get("name"), node.get("label"),
+                            )
                     elif known:
                         bid = int(known)
                         self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles)
@@ -1077,6 +1115,10 @@ class BusinessSyncService:
                                 "按图谱单源方案不同步（先补字典锚定再同步）"
                             )
                         bid = self._find_neo_node_by_dict(cur, node, str(node.get("dict_term_code")).strip())
+                        if bid is None:
+                            # 之前以无码浅层锚定入库的同名疾病（PROPERTIES 无 code）按名称复用，
+                            # 否则同一疾病会在业务库落成「无码 + 有码」两行。
+                            bid = self._find_uncoded_neo_node(cur, node)
                         if bid is not None:
                             self._update_neo_node(cur, node, bid, batch_id, operator, doc_titles, identity)
                             updated_nodes += 1
@@ -1654,6 +1696,25 @@ class BusinessSyncService:
         status_cond = "status IN ('active', 'pending')" if include_pending else "status = 'active'"
         n_status_cond = "n.status IN ('active', 'pending')" if include_pending else "n.status = 'active'"
         r_status_cond = "r.status IN ('active', 'pending')" if include_pending else "r.status = 'active'"
+        # 结构性反证闸拦下的边（引句是裸标题/勾选框、被"而不是"否定、禁忌人群
+        # 边引句是推荐语气）不参与"同步即确认"：否则一点按钮它们就会以
+        # reviewed_by='human' 的身份进业务库，闸等于没做。必须有人在审核界面
+        # 真正处理过（改对或删除）才会被同步。active 边不受此限——已确认过的照常。
+        def _rel_cond(prefix: str) -> str:
+            """边的可见条件：状态 + 排除带结构性反证标记的 pending 边。"""
+            col = f"{prefix}status"
+            base = f"{col} IN ('active', 'pending')" if include_pending else f"{col} = 'active'"
+            flags = f"{prefix}quality_flags"
+            return (
+                f"({base}) AND NOT ({col} = 'pending' AND ("
+                f"{flags} LIKE '%quote_not_sentence%' "
+                f"OR {flags} LIKE '%drug_edge_negated_in_quote%' "
+                f"OR {flags} LIKE '%polarity_reversed_in_quote%' "
+                f"OR {flags} LIKE '%drug_edge_non_drug_target%'))"
+            )
+
+        rel_cond = _rel_cond("")
+        r_status_cond = _rel_cond("r.")
         with self.db.connect() as conn:
             if node_ids:
                 placeholders = ",".join("?" * len(node_ids))
@@ -1679,7 +1740,7 @@ class BusinessSyncService:
 
                     ph_ids = ",".join("?" * len(curr_ids))
                     sql = (
-                        f"SELECT * FROM kg_relationships WHERE {status_cond} "
+                        f"SELECT * FROM kg_relationships WHERE {rel_cond} "
                         f"AND (start_node_id IN ({ph_ids})"
                     )
                     params = list(curr_ids)
@@ -1780,7 +1841,7 @@ class BusinessSyncService:
                         f"SELECT * FROM kg_nodes WHERE {status_cond} AND doc_id = ?", (doc_id,)
                     ).fetchall()
                     rel_rows = conn.execute(
-                        f"SELECT * FROM kg_relationships WHERE {status_cond} AND doc_id = ?", (doc_id,)
+                        f"SELECT * FROM kg_relationships WHERE {rel_cond} AND doc_id = ?", (doc_id,)
                     ).fetchall()
                 nodes = [dict(r) for r in node_rows]
                 node_by_id = {n["id"]: n for n in nodes}
@@ -1815,7 +1876,7 @@ class BusinessSyncService:
                 node_rows = conn.execute(f"SELECT * FROM kg_nodes WHERE {status_cond}").fetchall()
                 nodes = [dict(r) for r in node_rows]
                 node_by_id = {n["id"]: n for n in nodes}
-                rel_rows = conn.execute(f"SELECT * FROM kg_relationships WHERE {status_cond}").fetchall()
+                rel_rows = conn.execute(f"SELECT * FROM kg_relationships WHERE {rel_cond}").fetchall()
                 rels = []
                 for r in rel_rows:
                     rel = dict(r)
@@ -2066,6 +2127,24 @@ class BusinessSyncService:
         cur.execute(
             "SELECT ID FROM (SELECT ID FROM zycdss.neo4j_node "
             "WHERE LABEL = :1 AND NAME = :2 "
+            "ORDER BY VALID_FLAG DESC, CREATE_TIME DESC) WHERE ROWNUM = 1",
+            (node["label"], node["name"]),
+        )
+        found = cur.fetchone()
+        return int(found[0]) if found else None
+
+    def _find_uncoded_neo_node(self, cur: Any, node: dict[str, Any]) -> int | None:
+        """按 LABEL+NAME 找**没有标准码**的同名行（含已失效行）。
+
+        鉴别诊断浅层端点可能先以无码最小节点写入业务库（PROPERTIES 无
+        ``code``）；该病之后作为主病种带码同步时，``_find_neo_node_by_dict``
+        按码查不到它——不兜底就会落同名两行。只认无码行，避免覆盖业务侧
+        已有其他编码的手工节点（宁缺毋错）。
+        """
+        cur.execute(
+            "SELECT ID FROM (SELECT ID FROM zycdss.neo4j_node "
+            "WHERE LABEL = :1 AND NAME = :2 "
+            "AND NVL(JSON_VALUE(PROPERTIES, '$.code'), '') = '' "
             "ORDER BY VALID_FLAG DESC, CREATE_TIME DESC) WHERE ROWNUM = 1",
             (node["label"], node["name"]),
         )
@@ -2341,6 +2420,14 @@ class BusinessSyncService:
             LEAF_COUNT NUMBER(4),
             SOURCE_EDGE_IDS VARCHAR2(2000),
             LLM_REASON VARCHAR2(1000),
+            RULE_CATEGORY VARCHAR2(32) DEFAULT 'suspected',
+            LOGIC_MODE VARCHAR2(32) DEFAULT 'k_of_n',
+            TIER VARCHAR2(32) DEFAULT 'confirm',
+            BOOST_SCORE NUMBER(6,2) DEFAULT 25,
+            TARGET_DISEASE_CODE VARCHAR2(64),
+            TARGET_DISEASE_NAME VARCHAR2(200),
+            PRIORITY VARCHAR2(32),
+            DIFF_SUMMARY VARCHAR2(1000),
             VERSION NUMBER(10) DEFAULT 1,
             VALID_FLAG NUMBER(1) DEFAULT 1,
             SYNC_SOURCE VARCHAR2(16) DEFAULT 'PLATFORM',
@@ -2366,14 +2453,35 @@ class BusinessSyncService:
             THRESHOLD NUMBER(12,4),
             UNIT VARCHAR2(32),
             EDGE_ID VARCHAR2(64),
+            GROUP_NO NUMBER(4) DEFAULT 1,
+            LEAF_ROLE VARCHAR2(32) DEFAULT 'MATCH',
             VALID_FLAG NUMBER(1) DEFAULT 1,
             CREATE_TIME DATE
         )
         """,
     )
 
+    _RULE_TABLE_ALTER_DDL = (
+        "ALTER TABLE ZYCDSS.KG_RULES ADD (RULE_CATEGORY VARCHAR2(32) DEFAULT 'suspected')",
+        "ALTER TABLE ZYCDSS.KG_RULES ADD (LOGIC_MODE VARCHAR2(32) DEFAULT 'k_of_n')",
+        "ALTER TABLE ZYCDSS.KG_RULES ADD (TIER VARCHAR2(32) DEFAULT 'confirm')",
+        "ALTER TABLE ZYCDSS.KG_RULES ADD (BOOST_SCORE NUMBER(6,2) DEFAULT 25)",
+        "ALTER TABLE ZYCDSS.KG_RULES ADD (TARGET_DISEASE_CODE VARCHAR2(64))",
+        "ALTER TABLE ZYCDSS.KG_RULES ADD (TARGET_DISEASE_NAME VARCHAR2(200))",
+        "ALTER TABLE ZYCDSS.KG_RULES ADD (PRIORITY VARCHAR2(32))",
+        "ALTER TABLE ZYCDSS.KG_RULES ADD (DIFF_SUMMARY VARCHAR2(1000))",
+        "ALTER TABLE ZYCDSS.KG_RULE_LEAVES ADD (GROUP_NO NUMBER(4) DEFAULT 1)",
+        "ALTER TABLE ZYCDSS.KG_RULE_LEAVES ADD (LEAF_ROLE VARCHAR2(32) DEFAULT 'MATCH')",
+    )
+
     def _ensure_rule_tables(self, cur: Any) -> None:
-        """建表（幂等）：ORA-00955 = 已存在，忽略。"""
+        """建表并幂等补列：ORA-00955(表已存在) / ORA-01430(列已存在) 忽略。
+
+        ORA-14411（DDL 与其他 DDL 并发）为瞬时冲突：标准/规则同步在前端是
+        Promise.all 并行触发的（RuleWorkbench.handleSync），两个请求各开一条
+        Oracle 连接同时执行本方法里的 ALTER，必然互撞。此处按指数退避重试，
+        而不是把 14411 当作结构错误抛给调用方。
+        """
         for ddl in self._RULE_TABLE_DDL:
             try:
                 cur.execute(ddl)
@@ -2382,6 +2490,20 @@ class BusinessSyncService:
                 if "ORA-00955" in message or "already exists" in message.lower():
                     continue
                 raise
+        for alter in self._RULE_TABLE_ALTER_DDL:
+            for attempt in range(5):
+                try:
+                    cur.execute(alter)
+                    break
+                except Exception as exc:  # noqa: BLE001 - 列已存在忽略；14411 退避重试
+                    message = str(exc)
+                    lower = message.lower()
+                    if "ORA-01430" in message or "already exists" in lower or "duplicate column" in lower:
+                        break
+                    if "ORA-14411" in message and attempt < 4:
+                        time.sleep(0.2 * (attempt + 1))
+                        continue
+                    raise
 
     @staticmethod
     def _judgment_columns(judgment: dict[str, Any]) -> tuple[Any, ...]:
@@ -2419,6 +2541,7 @@ class BusinessSyncService:
         rule_ids: list[str] | None = None,
         doc_id: str | None = None,
         disease_code: str | None = None,
+        rule_category: str | None = None,
     ) -> list[dict[str, Any]]:
         from app.services.rule_generation_service import format_condition_text
 
@@ -2434,6 +2557,9 @@ class BusinessSyncService:
             if disease_code:
                 sql += " AND disease_code = ?"
                 params.append(disease_code)
+            if rule_category:
+                sql += " AND COALESCE(NULLIF(rule_category, ''), 'suspected') = ?"
+                params.append(str(rule_category).strip().lower())
             rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
             std_ids = set()
             for row in rows:
@@ -2460,7 +2586,8 @@ class BusinessSyncService:
                     break
             if blocked:
                 continue
-            row["condition_text"] = format_condition_text(row["condition"])
+            row["rule_category"] = str(row.get("rule_category") or "suspected").strip().lower()
+            row["condition_text"] = format_condition_text(row["condition"], row)
             for leaf in leaves:
                 std = std_rows.get(leaf.get("standard_id") or "", {})
                 leaf["item_kind"] = leaf.get("item_kind") or std.get("item_kind") or ("symptom" if not leaf.get("standard_id") else "lab")
@@ -2483,8 +2610,9 @@ class BusinessSyncService:
         table: str,
         active_ids: set[str],
         disease_code: str | None = None,
+        rule_category: str | None = None,
     ) -> int:
-        """Oracle 中平台同步过、但本地已不 active 的行置 VALID_FLAG=0（支持按病种限定范围）。
+        """Oracle 中平台同步过、但本地已不 active 的行置 VALID_FLAG=0（支持按病种与规则分类限定范围）。
 
         以业务库为主：
         - 仅处理 SYNC_SOURCE = 'PLATFORM' 的行，不触碰 BIZ_OVERRIDE / MANUAL；
@@ -2500,16 +2628,19 @@ class BusinessSyncService:
                 "AND l.VALID_FLAG = 1 AND r.VALID_FLAG = 1 "
                 "AND NVL(r.SYNC_SOURCE, 'PLATFORM') <> 'PLATFORM')"
             )
+        sql = f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM'"
+        params: list[Any] = []
         if disease_code:
-            cur.execute(
-                f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM' "
-                f"AND DISEASE_CODE = :1{extra_guard}",
-                (disease_code,),
-            )
+            sql += f" AND DISEASE_CODE = :{len(params) + 1}"
+            params.append(disease_code)
+        if table.upper() == "KG_RULES" and rule_category:
+            sql += f" AND NVL(RULE_CATEGORY, 'suspected') = :{len(params) + 1}"
+            params.append(str(rule_category).strip().lower())
+        sql += extra_guard
+        if params:
+            cur.execute(sql, tuple(params))
         else:
-            cur.execute(
-                f"SELECT ID FROM ZYCDSS.{table} WHERE VALID_FLAG = 1 AND SYNC_SOURCE = 'PLATFORM'{extra_guard}"
-            )
+            cur.execute(sql)
         rows = cur.fetchall() or []
         invalidated = 0
         for row in rows:
@@ -2639,10 +2770,13 @@ class BusinessSyncService:
         rule_ids: list[str] | None = None,
         doc_id: str | None = None,
         disease_code: str | None = None,
+        rule_category: str | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """组合规则 + 叶子（判定参数已展开）→ ZYCDSS.KG_RULES / KG_RULE_LEAVES（尊重业务库接管）。"""
-        rules = self._load_active_rules(rule_ids, doc_id, disease_code=disease_code)
+        rules = self._load_active_rules(
+            rule_ids, doc_id, disease_code=disease_code, rule_category=rule_category
+        )
         if dry_run:
             return {
                 "target": "zycdss.kg_rules / zycdss.kg_rule_leaves",
@@ -2651,11 +2785,13 @@ class BusinessSyncService:
                 "preview": [
                     {
                         "id": r["id"],
+                        "rule_category": r.get("rule_category") or "suspected",
                         "disease": r["disease_name"],
+                        "target_disease": r.get("target_disease_name") or "",
                         "condition_text": r.get("condition_text"),
                         "min_hit": r["min_hit"],
                         "leaves": [
-                            {"code": l["lab_code"], "judgment": l.get("judgment")}
+                            {"code": l["lab_code"], "leaf_role": l.get("leaf_role") or "MATCH", "judgment": l.get("judgment")}
                             for l in r["condition"].get("leaves", [])
                         ],
                     }
@@ -2703,11 +2839,22 @@ class BusinessSyncService:
                                 "reason": "已在业务库人工修改或停用，以业务库为准跳过覆盖",
                             })
                             continue
+                    cond = rule["condition"]
+                    rule_cat = str(rule.get("rule_category") or "suspected").strip().lower()
+                    logic_mode = str(cond.get("logic_mode") or ("differential" if rule_cat == "differential" else "k_of_n"))
+                    tier = str(cond.get("tier") or "confirm")
+                    boost_score = float(cond.get("boost_score") or (25 if tier == "early" else 35))
+                    target_code = str(rule.get("target_disease_code") or cond.get("target_disease_code") or "").strip() or None
+                    target_name = str(rule.get("target_disease_name") or cond.get("target_disease_name") or "").strip() or None
+                    priority = str(rule.get("priority") or cond.get("priority") or "").strip() or None
+                    diff_summary = str(rule.get("diff_summary") or "").strip()[:1000] or None
                     values = (
                         rule["disease_code"], rule["disease_name"], rule.get("condition_text"),
                         int(rule["min_hit"]), len(leaves),
                         str(rule.get("source_edge_ids") or "[]"),
                         rule.get("llm_reason"), batch_id,
+                        rule_cat, logic_mode, tier, boost_score,
+                        target_code, target_name, priority, diff_summary,
                     )
                     if exists:
                         cur.execute(
@@ -2715,7 +2862,9 @@ class BusinessSyncService:
                             "CONDITION_TEXT = :3, MIN_HIT = :4, LEAF_COUNT = :5, "
                             "SOURCE_EDGE_IDS = :6, LLM_REASON = :7, VALID_FLAG = 1, "
                             "VERSION = NVL(VERSION, 1) + 1, BATCH_ID = :8, "
-                            "MODIFY_TIME = SYSDATE WHERE ID = :9",
+                            "RULE_CATEGORY = :9, LOGIC_MODE = :10, TIER = :11, BOOST_SCORE = :12, "
+                            "TARGET_DISEASE_CODE = :13, TARGET_DISEASE_NAME = :14, PRIORITY = :15, "
+                            "DIFF_SUMMARY = :16, MODIFY_TIME = SYSDATE WHERE ID = :17",
                             (*values, rule["id"]),
                         )
                         updated += 1
@@ -2725,9 +2874,11 @@ class BusinessSyncService:
                             "INSERT INTO ZYCDSS.KG_RULES "
                             "(ID, DISEASE_CODE, DISEASE_NAME, CONDITION_TEXT, MIN_HIT, LEAF_COUNT, "
                             " SOURCE_EDGE_IDS, LLM_REASON, VERSION, VALID_FLAG, SYNC_SOURCE, "
-                            " BATCH_ID, CREATE_TIME) "
-                            "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, 1, 1, 'PLATFORM', :9, SYSDATE)",
-                            (rule["id"], *values[:7], batch_id),
+                            " BATCH_ID, RULE_CATEGORY, LOGIC_MODE, TIER, BOOST_SCORE, "
+                            " TARGET_DISEASE_CODE, TARGET_DISEASE_NAME, PRIORITY, DIFF_SUMMARY, CREATE_TIME) "
+                            "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, 1, 1, 'PLATFORM', :9, "
+                            " :10, :11, :12, :13, :14, :15, :16, :17, SYSDATE)",
+                            (rule["id"], *values),
                         )
                         inserted += 1
                     cur.execute("DELETE FROM ZYCDSS.KG_RULE_LEAVES WHERE RULE_ID = :1", (rule["id"],))
@@ -2736,19 +2887,21 @@ class BusinessSyncService:
                         kind, direction, multiplier, percentile, operator, threshold, unit = (
                             self._judgment_columns(judgment)
                         )
+                        group_no = int(leaf.get("group_no") or (seq + 1))
+                        leaf_role = str(leaf.get("leaf_role") or ("SUPPORT_TARGET" if rule_cat == "differential" else "MATCH")).upper()
                         cur.execute(
                             "INSERT INTO ZYCDSS.KG_RULE_LEAVES "
                             "(ID, RULE_ID, SEQ, ITEM_KIND, ITEM_CODE, ITEM_NAME, STANDARD_ID, "
                             " JUDGMENT_KIND, DIRECTION, MULTIPLIER, PERCENTILE, OPERATOR, "
-                            " THRESHOLD, UNIT, EDGE_ID, VALID_FLAG, CREATE_TIME) "
+                            " THRESHOLD, UNIT, EDGE_ID, GROUP_NO, LEAF_ROLE, VALID_FLAG, CREATE_TIME) "
                             "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13, "
-                            " :14, :15, 1, SYSDATE)",
+                            " :14, :15, :16, :17, 1, SYSDATE)",
                             (
                                 f"{rule['id']}_{seq}", rule["id"], seq,
                                 leaf.get("item_kind") or "lab", leaf["lab_code"],
                                 leaf.get("lab_name"), leaf.get("standard_id"), kind, direction,
                                 multiplier, percentile, operator, threshold, unit,
-                                leaf.get("edge_id"),
+                                leaf.get("edge_id"), group_no, leaf_role,
                             ),
                         )
                         leaf_count += 1
@@ -2792,7 +2945,11 @@ class BusinessSyncService:
             else:
                 if rule_ids is None and doc_id is None:
                     invalidated = self._invalidate_missing(
-                        cur, "KG_RULES", {r["id"] for r in rules}, disease_code=disease_code
+                        cur,
+                        "KG_RULES",
+                        {r["id"] for r in rules},
+                        disease_code=disease_code,
+                        rule_category=rule_category,
                     )
                 conn.commit()
         finally:

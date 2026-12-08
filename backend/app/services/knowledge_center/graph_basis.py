@@ -63,9 +63,10 @@ class GraphBasisMixin:
     _BASIS_TREATMENT_CONTEXT_RE = re.compile(
         r"(?:已经存在|既往存在|术前|术后|适应证|手术指征|移植指征|终末期|消融)"
     )
-    # DosageRegimen（用药方案）不得接收外科/介入手术及器械/复律操作（如"改良扩大Morrow手术""室间隔减容术""心脏复律""ICD植入"）。
+    # DosageRegimen（用药方案）不得接收外科/介入手术及器械/复律操作（如"改良扩大Morrow手术""室间隔减容术""心脏复律""ICD植入""植入双腔起搏器"）。
     _DOSAGE_SURGERY_NAME_RE = re.compile(
         r"(?:手术|术|植入|置入|电?复律|电除颤|导管消融|机械通气)$"
+        r"|^(?:植入|置入|安装).{0,12}(?:起搏器|除颤器|支架|瓣膜|装置|器械|ICD|CRT)"
         r"|^(?:PCI|PTCA|CABG|IABP|ICD|CRT|PTSMA|PIMSRA|PESA)$",
         re.IGNORECASE,
     )
@@ -77,12 +78,42 @@ class GraphBasisMixin:
         "evidenceLevel", "证据等级", "versionAuditStatus", "relatedDrug", "clinicalManifestation", "notes", "remark",
     })
     # EXAM_PLAN / TREATMENT_MANAGEMENT 不得接收纯外科/介入手术及急救操作（如"Morrow手术/PTSMA/导管消融/
-    # 直接PCI/直接PTCA/同步直流电复律/非同步直流电除颤/人工机械通气"）。
+    # 直接PCI/直接PTCA/肥厚心肌切除/经桡动脉入路/主动脉内球囊反搏/同步直流电复律/人工机械通气"）。
     _EXAM_PLAN_SURGERY_RE = re.compile(
         r"(?:手术|切除术|消融术|移植术|搭桥术|减容术|成形术|置换术|植入术?|置入术?|修补术|疏通术|"
+        r"(?:肥厚)?心肌切除|室间隔切除|经(?:桡|股|肱)动脉入路|主动脉内球囊反搏|"
         r"导管消融|电?复律|电除颤|机械通气|直接\s*PCI|直接\s*PTCA|"
         r"^(?:PCI|PTCA|CABG|IABP|ICD|CRT|PTSMA|PIMSRA|PESA)$)",
         re.IGNORECASE,
+    )
+    _MANAGEMENT_CONDITION_CLAUSE_RE = re.compile(
+        r"^经过.{0,16}治疗.{0,20}(?:仍出现|仍有|无效|症状)"
+    )
+    _ADVERSE_REACTION_CUE_RE = re.compile(
+        r"(?:出血|过敏|低血压|休克|损伤|中毒|毒性|反应|障碍|异常|升高|降低|下降|增高|"
+        r"减少|衰竭|心律失常|心动过缓|心动过速|传导阻滞|晕厥|头痛|头晕|恶心|呕吐|皮疹|水肿|血栓|栓塞|猝死|死亡|综合征)"
+    )
+    # ExamBasis 不得接收纯检查设备/项目名称（如"12导联心电图""12导联心电图和超声心动图""心脏磁共振成像"）
+    _EXAM_BASIS_DEVICE_ONLY_RE = re.compile(
+        r"(?:心电图|超声心动图|心脏超声|多普勒超声|超声|磁共振|MRI|CMR|CT|CTPA|CTA|X线|胸片|"
+        r"造影|检查|监测|活检|显像|扫描|测序|筛查|试验|导管)(?:检查|成像|监测)?$",
+        re.IGNORECASE,
+    )
+    _EXAM_BASIS_FINDING_CUE_RE = re.compile(
+        r"(?:征|改变|倒置|抬高|压低|延长|缩短|增厚|肥厚|反流|梗阻|狭窄|扩张|增大|扩大|缩小|"
+        r"积液|钙化|异常|紊乱|纤维化|高电压|低电压|阻滞|Q波|波|杂音|结构不良|强化|摄取|"
+        r"缺失|空泡|颗粒|自噬|病变|缺损|破裂|压迫|移位|肿大|萎缩|渗出|实变|结节|阴影|回声|"
+        r"钙化|斑块|血栓|夹层|积气|穿孔|水肿|变性|坏死|充盈|压差|阶差|延迟)",
+        re.IGNORECASE,
+    )
+    # LabBasis 不得接收影像/心电检查项目或监测短语（如"超声心动图LVEF及LVOTG监测"）
+    _LAB_BASIS_NON_LAB_RE = re.compile(
+        r"(?:超声心动图|心脏超声|心电图|心脏磁共振|CMR|CTPA|CTA|X线|胸片|"
+        r"(?:监测|检查|造影|扫描|显像)$)",
+        re.IGNORECASE,
+    )
+    _NON_IMAGEOLOGY_ARRHYTHMIA_RE = re.compile(
+        r"^(?:NSVT|VT|VF|AF|SVT|AVB|LBBB|RBBB|PVC|VPB)$", re.IGNORECASE
     )
     _MANAGEMENT_TIMING_CUE_RE = re.compile(
         r"(?:后\d|内|小时|分钟|个月|每年|每\d|时间|随访|咨询|监测|测定|检查|管理|策略|不使用|不宜|避免)"
@@ -119,11 +150,12 @@ class GraphBasisMixin:
         r"|(mmol/L|μmol/L|umol/L|mg/dl|mg/dL|ml·min|ml/min|g/L)\s*[>≥<≤]",
         re.IGNORECASE,
     )
-    # 依据边成立性：句子在讲"干扰/鉴别/禁忌/排除"时，不能当诊断依据。
-    # 实测：LBBB 与 RBBB 的原文都是"会让心梗诊断变困难"，却被抽成 DIAGNOSTIC 依据。
+    # 依据边成立性：句子在讲"干扰/鉴别/禁忌/排除/通常不合并"时，不能当正向诊断依据。
+    # 实测：LBBB 与 RBBB 的原文都是"会让心梗诊断变困难"，运动员心脏鉴别写"通常不合并左心房增大"，
+    # 却被抽成 polarity=POS 的 DIAGNOSTIC 依据。
     _BASIS_NEGATION_RE = re.compile(
         r"(困难|难以|影响.{0,16}(诊断|判断|识别|改变)|鉴别|排除|禁忌|不推荐|不宜|慎用|"
-        r"鉴别诊断|干扰|无法确定|不能确定)"
+        r"鉴别诊断|干扰|无法确定|不能确定|(?:通常|一般|多|常)?不合并|不伴有?)"
     )
 
     def _looks_like_measurement(self, name: str) -> bool:
@@ -183,6 +215,29 @@ class GraphBasisMixin:
         if lbl == "TREATMENT_MANAGEMENT":
             if self._EXAM_PLAN_SURGERY_RE.search(nm) and not self._MANAGEMENT_TIMING_CUE_RE.search(nm):
                 return True
+            if self._MANAGEMENT_CONDITION_CLAUSE_RE.search(nm):
+                return True
+        if lbl == "Complication":
+            from app.services.dict_matcher import is_icd10_r_symptom_code
+
+            if is_icd10_r_symptom_code(dict_term_code):
+                return True
+        if lbl == "AdverseReaction":
+            # 拦截把纯药名并列清单（如"多巴胺、多巴酚丁胺、去甲肾上腺素"）错抽成不良反应
+            if ("、" in nm or "，" in nm or "," in nm) and not self._ADVERSE_REACTION_CUE_RE.search(nm):
+                return True
+        if lbl == "ExamBasis" and not str(dict_term_code or "").strip():
+            # 拦截把纯检查设备/项目名称（如"12导联心电图""12导联心电图和超声心动图"）错抽成检查依据，
+            # 以及过长叙述句（非标准所见术语）。
+            if len(nm) < 2 or len(nm) > 20:
+                return True
+            if self._EXAM_BASIS_DEVICE_ONLY_RE.search(nm) and not self._EXAM_BASIS_FINDING_CUE_RE.search(nm):
+                return True
+        if lbl == "LabBasis" and not str(dict_term_code or "").strip():
+            if len(nm) < 2 or len(nm) > 24:
+                return True
+            if self._LAB_BASIS_NON_LAB_RE.search(nm):
+                return True
         if (
             lbl in {"Disease", "Imageology", "EXAM_PLAN", "TREATMENT_MANAGEMENT"}
             and not str(dict_term_code or "").strip()
@@ -190,7 +245,7 @@ class GraphBasisMixin:
         ):
             return True
         if lbl == "Imageology" and not self._IMAGEOLOGY_CUE_RE.search(nm):
-            if self._NON_IMAGEOLOGY_HISTORY_RE.search(nm):
+            if self._NON_IMAGEOLOGY_HISTORY_RE.search(nm) or self._NON_IMAGEOLOGY_ARRHYTHMIA_RE.match(nm):
                 return True
             if dict_matcher is not None:
                 core = self._TRAILING_ASCII_PAREN_RE.sub("", nm).strip()
@@ -920,6 +975,11 @@ class GraphBasisMixin:
         }
 
         # 章节窗口：切片 i 的病名集合 = 自己出现的病名 ∪ 同章节前两片出现的病名。
+        # 鉴别诊断子树切片（如 4.4.7 淀粉样变、4.4.8 法布雷病、4.4.10 线粒体疾病）排除，
+        # 防止把鉴别病种的检查/检验依据误挂到主病种。
+        from app.services.knowledge_center.graph_extract import classify_chunk_roles
+
+        diff_chunks = classify_chunk_roles(chunks or [])["differential"]
         norm_disease = {d: re.sub(r"\s+", "", d) for d in diseases}
         chunk_texts: list[str] = []
         chunk_sections: list[str] = []
@@ -933,9 +993,12 @@ class GraphBasisMixin:
             )
         window: list[set[str]] = []
         for index, text in enumerate(chunk_texts):
+            if index in diff_chunks:
+                window.append(set())
+                continue
             hits = {d for d, nd in norm_disease.items() if nd and nd in text}
             for back in range(max(0, index - 2), index):
-                if chunk_sections[back] == chunk_sections[index]:
+                if back not in diff_chunks and chunk_sections[back] == chunk_sections[index]:
                     hits |= {d for d in window[back] if d not in hits}
             window.append(hits)
 
@@ -970,6 +1033,19 @@ class GraphBasisMixin:
             if not quote:
                 info = self._graph_entity_info.get((label, name)) or {}
                 quote = str(info.get("evidence") or "").strip()
+
+            # 章节门禁：若依据节点的所有正文出现位置（或引句）均落在鉴别诊断子树内，
+            # 属于他病鉴别依据（如淀粉样变尿蛋白、法布雷病 ST 压低），不归属主病种。
+            key_check = re.sub(r"\s+", "", name)
+            if diff_chunks and chunk_texts and key_check:
+                name_locs = {idx for idx, txt in enumerate(chunk_texts) if key_check in txt}
+                if name_locs and name_locs <= diff_chunks:
+                    continue
+            if diff_chunks and quote and chunk_texts:
+                q_norm = re.sub(r"\s+", "", quote)
+                q_locs = {idx for idx, txt in enumerate(chunk_texts) if q_norm and q_norm in txt}
+                if q_locs and q_locs <= diff_chunks:
+                    continue
 
             # 判据 1：引句归属
             if quote:

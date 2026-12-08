@@ -46,7 +46,7 @@ from app.parsing.table_rec import (
 )
 from app.parsing.table_rec import TABLE_CAPTION_RE as TABLE_CAPTION_PROBE_RE
 from app.parsing.text_engine import TextEngine
-from app.parsing.quality import assess_quality, is_low_quality
+from app.parsing.quality import assess_quality, explain_low_quality, is_garbled, is_low_quality
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -167,7 +167,10 @@ class ParseRouter:
                 # v10: 单元格罗马数字归一（I类 → Ⅰ类），与正文写法一致。
                 # v11: 修复回补页 replace=False 整页重复、段落合并 bbox 回写与表区
                 #      前移剔除、Docling 路径 1×1 表本地恢复、跳过 TableItem 子树重复块。
-                "parse-router-v11",
+                # v12: 修复 Docling 空表误杀表题、replace=True 盲删 0 块页、fitz 路径
+                #      按页 OCR 闭环（含 image_heavy_pages）、fitz 段落合并防倒粘页眉、
+                #      窄边距表区裁剪、OCR 后残余少量纯图/空白页降级放行。
+                "parse-router-v12",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",
@@ -221,8 +224,6 @@ class ParseRouter:
         timings["engine_parse"] = round(time.perf_counter() - stage, 2)
 
         probe_info: dict[str, Any] = getattr(engine, "probe_result", None) or {}
-        if not probe_info and file_path.suffix.lower() == ".pdf":
-            probe_info = getattr(self, "_last_probe", None) or {}
         image_heavy_pages = [int(p) for p in probe_info.get("image_heavy_pages") or []]
         if image_heavy_pages:
             result.metadata = dict(result.metadata or {})
@@ -364,35 +365,62 @@ class ParseRouter:
                 timings["docling_table_rec"] = round(time.perf_counter() - stage, 2)
                 quality = result.quality
 
-        # OCR retry only applies to docling output: fitz failed pages are
-        # two-column layout pages (not scans) and are dropped by design —
-        # the chunker's noise filters (references/committees) cover them.
+        # OCR retry applies to BOTH Docling and fitz-text PDFs: electronic
+        # guidelines frequently embed full-page scanned tables/figures (detected
+        # as image_heavy_pages or turning into failed_pages after no-OCR layout
+        # retry). Run targeted per-page OCR first before considering a full pass.
+        docling_ready_for_ocr = (
+            file_path.suffix.lower() == ".pdf"
+            and self._dependency_version("docling") != "missing"
+        )
         if (
-            isinstance(engine, DoclingEngine)
-            and not engine.ocr
+            docling_ready_for_ocr
+            and not getattr(engine, "ocr", False)
             and self.settings.parser_ocr_enabled
         ):
             failed_pages = [int(p) for p in quality.get("failed_pages") or []]
             source_page_count = int(quality.get("source_page_count") or 0)
-            score_low = float(quality.get("score") or 0) < self.settings.parser_quality_threshold
+            recovered_table_pages = set((result.metadata or {}).get("table_rec_pages") or [])
+            unrecovered_image_pages = [
+                p
+                for p in image_heavy_pages
+                if p not in recovered_table_pages
+                and self._page_extracted_chars(result.blocks, p) < 260
+            ]
+            ocr_target_pages = sorted(set(failed_pages) | set(unrecovered_image_pages))
 
             stage = time.perf_counter()
-            # A handful of failed pages should not force a full-document OCR
-            # pass (CPU OCR is an order of magnitude slower than layout
-            # parsing): retry only those pages and merge the blocks back.
-            if failed_pages and source_page_count and len(failed_pages) / source_page_count < 0.2:
+            # A handful of failed / image-heavy pages should not force a
+            # full-document OCR pass (CPU OCR is much slower than text/layout
+            # parsing): retry only those pages and safely replace/merge back.
+            if (
+                ocr_target_pages
+                and source_page_count
+                and len(ocr_target_pages) / source_page_count <= 0.25
+            ):
                 logger.info(
-                    "pdf failed pages %s/%s, retrying only those with OCR",
-                    failed_pages, source_page_count,
+                    "pdf failed/image-heavy pages %s/%s (failed=%s image_heavy=%s), retrying only those with OCR",
+                    ocr_target_pages, source_page_count, failed_pages, unrecovered_image_pages,
                 )
-                retried = self._ocr_failed_pages(file_path, mime_type, result, failed_pages)
+                retried = self._retry_pages_with_docling(
+                    file_path,
+                    mime_type,
+                    result,
+                    ocr_target_pages,
+                    ocr=True,
+                    replace=True,
+                    keep_pages=recovered_table_pages or None,
+                )
                 timings["ocr_retry"] = round(time.perf_counter() - stage, 2)
                 if retried is not None:
                     result, quality = retried
                     result.quality = quality
-            # Scanned PDFs: the text-layer pass produces near-empty output.
-            # Retry the whole document once with OCR (the correct engine for
-            # scans) when the readability score is low.
+
+            # Scanned PDFs: the text-layer pass produces near-empty or garbled
+            # output. Retry the whole document once with OCR when readability
+            # score is still below threshold.
+            failed_pages = [int(p) for p in quality.get("failed_pages") or []]
+            score_low = float(quality.get("score") or 0) < self.settings.parser_quality_threshold
             if is_low_quality(quality, self.settings.parser_quality_threshold) and (
                 score_low or not failed_pages
             ):
@@ -408,24 +436,67 @@ class ParseRouter:
                 )
                 with self._engine_gate(ocr_engine):
                     result = ocr_engine.parse()
+                if image_heavy_pages:
+                    result.metadata = dict(result.metadata or {})
+                    result.metadata["image_heavy_pages"] = image_heavy_pages
                 timings["ocr_full"] = round(time.perf_counter() - stage, 2)
                 quality = assess_quality(
                     result.blocks,
                     source_page_count=(result.metadata or {}).get("source_page_count"),
                     processed_page_count=(result.metadata or {}).get("processed_page_count"),
                     failed_pages=(result.metadata or {}).get("failed_pages"),
+                    image_heavy_pages=image_heavy_pages,
                 )
                 result.quality = quality
 
-        if is_low_quality(quality, self.settings.parser_quality_threshold):
+        # Graceful degradation for tiny unrecoverable residual pages (e.g. pure
+        # ultrasound illustration / blank divider page where even OCR yields 0
+        # text): if total missing pages <= 20% and overall readability/garbled
+        # checks pass, record them in dropped_pages so the document succeeds
+        # with an explicit yellow warning in the UI instead of hard-failing.
+        if (
+            file_path.suffix.lower() == ".pdf"
+            and is_low_quality(quality, self.settings.parser_quality_threshold)
+        ):
+            residual_failed = [int(p) for p in quality.get("failed_pages") or []]
+            source_page_count = int(quality.get("source_page_count") or 0)
+            metadata = dict(result.metadata or {})
+            all_dropped = sorted(set(metadata.get("dropped_pages") or []) | set(residual_failed))
+            if (
+                residual_failed
+                and source_page_count
+                and len(all_dropped) / source_page_count <= 0.2
+                and float(quality.get("score") or 0) >= self.settings.parser_quality_threshold
+                and not is_garbled(quality)
+            ):
+                logger.warning(
+                    "unrecoverable empty/image pages %s/%s remain after retry; "
+                    "marking as dropped_pages with warning, file=%s",
+                    all_dropped, source_page_count, file_path.name,
+                )
+                metadata["dropped_pages"] = all_dropped
+                result.metadata = metadata
+                quality = assess_quality(
+                    result.blocks,
+                    source_page_count=metadata.get("source_page_count"),
+                    processed_page_count=metadata.get("processed_page_count"),
+                    failed_pages=metadata.get("failed_pages"),
+                    dropped_pages=all_dropped,
+                    image_heavy_pages=image_heavy_pages,
+                )
+                result.quality = quality
+
+        low_reasons = explain_low_quality(quality, self.settings.parser_quality_threshold)
+        if low_reasons:
+            reason_text = "；".join(low_reasons)
             raise RuntimeError(
-                f"文档解析质量不达标（score={quality.get('score')}，阈值="
-                f"{self.settings.parser_quality_threshold}）。"
-                f"引擎 {engine.name} 输出异常：乱码率 {quality.get('garbled_ratio')}，"
-                f"有效字符 {quality.get('char_count')}，页覆盖率 "
-                f"{quality.get('coverage_ratio')}，失败页 {quality.get('failed_pages')}。"
-                "请检查文件是否损坏；"
-                f"若为扫描件请确认已安装 OCR 环境（docling OCR / torch）。"
+                f"文档解析质量不达标：{reason_text}。"
+                f"主引擎 {engine.name}，评分 {quality.get('score')}（阈值 "
+                f"{self.settings.parser_quality_threshold}），乱码率 "
+                f"{quality.get('garbled_ratio')}，有效字符 {quality.get('char_count')}，"
+                f"页覆盖率 {quality.get('coverage_ratio')}，失败页 "
+                f"{quality.get('failed_pages')}。"
+                "请检查文件是否损坏；若为扫描件请确认已开启并安装 OCR 环境（docling OCR / rapidocr）。"
             )
 
         stage = time.perf_counter()
@@ -478,6 +549,18 @@ class ParseRouter:
     def _matrix_chars(matrix: list[list[str]]) -> int:
         return sum(len(str(c).strip()) for row in matrix for c in row)
 
+    @classmethod
+    def _page_extracted_chars(cls, blocks: list[ParseBlock], page_no: int) -> int:
+        total = 0
+        for block in blocks:
+            if block.page_no != page_no:
+                continue
+            if block.type == BLOCK_TABLE and block.table:
+                total += cls._matrix_chars(block.table)
+            if block.text and block.text != "表格":
+                total += len(block.text.strip())
+        return total
+
     def _recover_tables_locally(
         self,
         file_path: Path,
@@ -500,8 +583,8 @@ class ParseRouter:
         except ImportError:
             return table_pages
         recognizer = _lineless_recognizer()
-        if recognizer is None:
-            return table_pages
+        # Even when the optional LORE ONNX recognizer is missing, pdfplumber
+        # ruled-table recovery still works without it.
 
         remaining: list[int] = []
         recovered_pages: list[int] = []
@@ -586,7 +669,7 @@ class ParseRouter:
         file_path: Path,
         page_no: int,
         page: Any,
-        recognizer: LinelessRecognizer,
+        recognizer: LinelessRecognizer | None,
         hint_regions: list[tuple[float, float, float, float]] | None = None,
     ) -> list[dict[str, Any]]:
         """Detect + recognise every table on one page (bbox, caption, matrix)."""
@@ -595,13 +678,16 @@ class ParseRouter:
         ruled = extract_ruled_tables(file_path, page_no)
         for bbox, matrix in ruled:
             found.append({"rect": bbox, "matrix": matrix, "method": "ruled"})
-        # 回归：同页框表+无框表并存时 `if not ruled` 短路，无框表永远漏
-        # 恢复。改为：ruled 存在时仍探测无框表信号（hline 分带 + caption
-        # 区域 + Docling 提供的 TableItem 框），增量补齐或修复残缺框表。
-        regions = find_hline_regions(page, captions)
-        for band in find_caption_regions(page):
-            if not any(_rect_overlap(band, region) > 0 for region in regions):
-                regions.append(band)
+        if recognizer is None:
+            regions = []
+        else:
+            # 回归：同页框表+无框表并存时 `if not ruled` 短路，无框表永远漏
+            # 恢复。改为：ruled 存在时仍探测无框表信号（hline 分带 + caption
+            # 区域 + Docling 提供的 TableItem 框），增量补齐或修复残缺框表。
+            regions = find_hline_regions(page, captions)
+            for band in find_caption_regions(page):
+                if not any(_rect_overlap(band, region) > 0 for region in regions):
+                    regions.append(band)
 
         for clip in regions:
             overlapping = [
@@ -652,13 +738,14 @@ class ParseRouter:
 
         # 若前面常规区域未能覆盖 Docling 检出的 TableItem 框（如 PPT 无框线表），
         # 直接拿精确的 TableItem bbox 作为裁剪区补跑一次 LORE。
-        for hint in hint_regions or []:
-            if any(_rect_overlap(hint, entry["rect"]) > 0 for entry in found):
-                continue
-            for matrix in extract_lineless_tables(
-                file_path, page_no, recognizer, hint
-            ):
-                found.append({"rect": hint, "matrix": matrix, "method": "local-model"})
+        if recognizer is not None:
+            for hint in hint_regions or []:
+                if any(_rect_overlap(hint, entry["rect"]) > 0 for entry in found):
+                    continue
+                for matrix in extract_lineless_tables(
+                    file_path, page_no, recognizer, hint
+                ):
+                    found.append({"rect": hint, "matrix": matrix, "method": "local-model"})
 
         if not found:
             return []
@@ -832,7 +919,12 @@ class ParseRouter:
                         continue
                 retry_blocks.append(block)
 
-            replaced = set(failed_pages)
+            # Only replace pages where the Docling retry actually produced
+            # blocks: wiping a base page when Docling returned 0 blocks (e.g.
+            # ocr=False on an image-only table page) turns a readable page into
+            # a manufactured failed page.
+            retry_pages_with_blocks = {b.page_no for b in retry_blocks}
+            replaced = set(failed_pages) & retry_pages_with_blocks
             if keep_pages:
                 replaced -= set(keep_pages)
             base_blocks = (
@@ -846,7 +938,7 @@ class ParseRouter:
                 block.order = order
 
             metadata = dict(base.metadata or {})
-            recovered = sorted(p for p in failed_pages if p in original_of.values())
+            recovered = sorted(p for p in failed_pages if p in retry_pages_with_blocks)
             source_page_count = int(metadata.get("source_page_count") or 0)
             covered = {b.page_no for b in merged}
             if source_page_count:
@@ -857,7 +949,12 @@ class ParseRouter:
                     p for p in range(1, source_page_count + 1) if p not in covered
                 ]
                 metadata["processed_page_count"] = len(covered)
-            metadata["docling_recovered_pages"] = recovered
+            if ocr:
+                prev_ocr = set(metadata.get("ocr_recovered_pages") or [])
+                metadata["ocr_recovered_pages"] = sorted(prev_ocr | set(recovered))
+            else:
+                prev_docling = set(metadata.get("docling_recovered_pages") or [])
+                metadata["docling_recovered_pages"] = sorted(prev_docling | set(recovered))
             merged_result = ParseResult(
                 title=base.title,
                 blocks=merged,
@@ -873,6 +970,7 @@ class ParseRouter:
                 source_page_count=metadata.get("source_page_count"),
                 processed_page_count=metadata.get("processed_page_count"),
                 failed_pages=metadata.get("failed_pages"),
+                dropped_pages=metadata.get("dropped_pages"),
                 image_heavy_pages=metadata.get("image_heavy_pages"),
             )
             logger.info(
@@ -895,7 +993,6 @@ class ParseRouter:
             return DocxEngine(file_path, mime_type)
         if suffix == ".pdf":
             probe = self._probe_text_layer(file_path)
-            self._last_probe = probe
             # Text-layer PDFs take the PyMuPDF fast path (seconds, no layout
             # model); the quality gate still guards its output.
             if probe["is_text_layer"] and self.settings.parser_pdf_text_first:
@@ -927,22 +1024,26 @@ class ParseRouter:
                     "pdf looks scanned (chars/page=%.0f), starting with OCR",
                     probe["chars_per_page"],
                 )
-                return DoclingEngine(
+                docling_ocr = DoclingEngine(
                     file_path,
                     mime_type,
                     ocr=True,
                     timeout_seconds=self.settings.parser_docling_document_timeout,
                     batch_pages=self.settings.parser_pdf_batch_pages,
                 )
-            return DoclingEngine(
+                docling_ocr.probe_result = probe
+                return docling_ocr
+            docling_eng = DoclingEngine(
                 file_path,
                 mime_type,
                 ocr=False,
                 timeout_seconds=self.settings.parser_docling_document_timeout,
                 batch_pages=self.settings.parser_pdf_batch_pages,
             )
+            docling_eng.probe_result = probe
+            return docling_eng
         raise RuntimeError(
-            f"不支持的文件格式: {suffix or '(无扩展名)'}。支持 txt/md/docx/pdf。"
+            f"不支持的文件格式: {suffix or '(无扩展名)'}。支持 txt/md/csv/json/docx/pdf。"
         )
 
     def _probe_text_layer(self, file_path: Path) -> dict[str, Any]:
@@ -984,8 +1085,23 @@ class ParseRouter:
                     total_chars += char_count
                     if char_count < 20:
                         low_text_pages.append(index + 1)
-                    if char_count < 260 and len(page.get_images(full=True)) >= 2:
-                        image_heavy_pages.append(index + 1)
+                    if char_count < 260:
+                        page_area = max(1.0, float(page.rect.width * page.rect.height))
+                        has_large_image = False
+                        try:
+                            for img_info in page.get_image_info(xrefs=False):
+                                bbox = img_info.get("bbox")
+                                if bbox and len(bbox) >= 4:
+                                    area = max(0.0, float(bbox[2]) - float(bbox[0])) * max(
+                                        0.0, float(bbox[3]) - float(bbox[1])
+                                    )
+                                    if area / page_area >= 0.30:
+                                        has_large_image = True
+                                        break
+                        except Exception:
+                            pass
+                        if has_large_image or len(page.get_images(full=True)) >= 2:
+                            image_heavy_pages.append(index + 1)
                     if detect_tables:
                         table_like = len(page.get_drawings()) >= min_drawings
                         if not table_like:

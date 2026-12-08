@@ -122,6 +122,19 @@ def _seed_basis_edge(
         )
 
 
+def _seed_symptom_relation_template(db: Database) -> None:
+    """症状作为证据来源，需要 Disease 图谱模板声明 HAS_SYMPTOM（可用性跟着模板走）。"""
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO kg_relation_templates("
+            "id, template_id, source_class_code, target_class_code, relation_code, "
+            "relation_name, payload_json, created_at) "
+            "VALUES ('rt_test_has_symptom', 'tpl_v3_symptom', 'Disease', 'Symptom', "
+            "'HAS_SYMPTOM', '症状', '{}', ?)",
+            (utc_now(),),
+        )
+
+
 class RuleGenerationServiceTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

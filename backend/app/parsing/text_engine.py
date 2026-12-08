@@ -10,7 +10,7 @@ from app.parsing.base import BLOCK_TEXT, ParseBlock, ParseEngine, ParseResult
 class TextEngine(ParseEngine):
     name = "raw-text"
 
-    SUPPORTED_SUFFIXES = {".txt", ".md", ".markdown", ".log"}
+    SUPPORTED_SUFFIXES = {".txt", ".md", ".markdown", ".log", ".csv", ".json"}
 
     def parse(self) -> ParseResult:
         # 回归：原实现 errors='replace' 使 GBK 回退分支成为死代码（utf-8 永不抛

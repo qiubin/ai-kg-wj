@@ -1,0 +1,1816 @@
+"""Semantic Clinical Fact Extraction Pipeline (v2 — High-Precision Knowledge Graph).
+
+架构核心思想：
+  传统「先字典全量扫词 → 轻模型打勾 → chunk 共现凑 80 候选对」的范式存在四大结构性瓶颈：
+  1. 词典噪声直接灌入（如症状词典混入房颤/室速/SCD/卒中、生僻字断词）；
+  2. 22 个重叠模板类同时暴露给 LLM，导致 Check/EXAM_PLAN/Imageology/ExamBasis 互相抄作业；
+  3. 临床推荐等级（Ⅰ~Ⅲ）、证据级别（A~C）、适用亚型条件（梗阻性 vs 非梗阻性）与剂量被拆散，
+     造成 46% 节点空属性、86% 关系无属性、禁忌药召回不稳定。
+
+本模块实现「语义临床事实先行 → 确定性临床归一与字典挂码 → 单一归口模板投影」三段闭环：
+  1. 章节感知打包（build_clinical_bundles）：按章节树附带父级面包屑打包，严格隔离鉴别诊断子树；
+  2. 强模型一次性结构化抽取完整临床事实 IR（含推荐等级/证据级别/适用条件/剂量/术后并发症/原文）；
+  3. 确定性临床清洗、单一归口投影（消除 Check vs EXAM_PLAN 等跨类重复）、精确字典码对齐合并，
+     输出完全兼容既有 `_persist_graph`、`basis_standards`、`disease_panorama` 与业务同步契约的图谱。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from app.clients.llm_client import LLMTransientError
+from app.services.knowledge_center.graph_extract import (
+    _clean_guideline_title,
+    classify_chunk_roles,
+)
+from app.templating import SchemaValidator
+
+logger = logging.getLogger("zoe-cdss")
+
+# ── 章节角色识别 ──────────────────────────────────────────────────────────────
+_DECIMAL_NUM_RE = re.compile(r"^(\d+(?:\.\d+)*)(?![\d.])")
+_DIAGNOSIS_SEC_RE = re.compile(
+    r"(?:摘要|更新要点|定义|分型|分类|流行病学|病因|发病机制|临床表现|症状|体征|病程|"
+    r"诊断|辅助检查|检查|检验|实验室|心电|超声|磁共振|影像|核素|造影|病理|基因|筛查|家系)"
+)
+_TREATMENT_SEC_RE = re.compile(
+    r"(?:治疗|药物|介入|手术|切除|消融|起搏|器械|心衰|心律失常|房颤|猝死|SCD|危险分层|"
+    r"风险评估|风险预测|终末期|移植|康复|随访|生活|饮食|运动|心理|妊娠|遗传阻断|多学科|预防|护理|管理)"
+)
+
+# ── 确定性临床名称归一与硬净闸 ────────────────────────────────────────────────
+_SPACE_IN_CJK_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff\d])\s+(?=[\u4e00-\u9fff])|(?<=[\u4e00-\u9fff])\s+(?=[\dA-Za-z])"
+)
+_LEADING_BULLET_RE = re.compile(r"^(?:[（(]\d+[）)]|\d+[\.、]|[-·•*])\s*")
+_TRAILING_PAREN_RE = re.compile(r"[（(][^（）()]{1,80}[）)]$")
+_SANGER_RE = re.compile(r".*Sanger.*测序.*", re.I)
+_DRUG_DOSE_PREFIX_RE = re.compile(r"^(?:小剂量|低剂量|大剂量|高剂量|常规剂量?|口服|静脉(?:注射|滴注)?|长期)\s*")
+_HCM_PREFIX_RE = re.compile(r"^(?:成人|儿童)?\s*(?:HCM|肥厚型心肌病)\s*(?:患者)?")
+_GENE_TEST_UNIFY_RE = re.compile(r"^(?:HCM|肥厚型心肌病)?(?:致病)?(?:基因检测|基因筛查|遗传学检测|基因panel检测)$", re.I)
+_ECG_LEAD_PREFIX_RE = re.compile(r"^[VvⅠⅡⅢaAvVrRlLfF\d~～\-－、,，]+\s*导联")
+_IMAGEOLOGY_STAT_NOISE_RE = re.compile(r"(?:^(?:\d+/\d+|比例约?|发生率|约?\d+%)|的HCM患者$)")
+_VARIANT_FIXES: tuple[tuple[re.Pattern[str], Any], ...] = (
+    (re.compile(r"地尔硫(?:草卓|䓬|\ue108)?(?![卓片缓控胶囊])"), "地尔硫卓"),
+    (re.compile(r"经食道"), "经食管"),
+    (re.compile(r"[βΒ]\s*受体阻滞剂"), "β受体阻滞剂"),
+    (re.compile(r"血管紧张素\s*II\s*受体", re.I), "血管紧张素Ⅱ受体"),
+    (re.compile(r"Sanger\s*法", re.I), "Sanger法"),
+    (re.compile(r"评分系统$|评分表$"), "评分"),
+    (re.compile(r"预测模型$"), ""),
+    (re.compile(r"(?:超声心动图|心脏磁共振成像|心脏磁共振|冠状动脉造影|心电图)检查$"), lambda m: m.group(0)[:-2]),
+)
+
+# 临床同义短名归一（保持医学等价，不同标准编码上下位绝不乱合）
+_CANONICAL_SYNONYMS: dict[str, dict[str, str]] = {
+    "Symptom": {
+        "胸闷痛": "胸痛",
+        "心绞痛样胸痛": "胸痛",
+        "胸部不适": "胸痛",
+        "劳力性呼吸困难样症状": "劳力性呼吸困难",
+        "喷射性收缩期杂音": "收缩期喷射性杂音",
+        "一过性意识丧失": "晕厥",
+        "意识丧失": "晕厥",
+        "四肢肌力下降": "肌力下降",
+        "口周发绀": "发绀",
+    },
+    "Complication": {
+        "心衰": "心力衰竭",
+        "充血性心力衰竭": "心力衰竭",
+        "HCM终末期心力衰竭": "心力衰竭",
+        "终末期心力衰竭": "心力衰竭",
+        "心力衰竭死亡": "心力衰竭",
+        "室速": "室性心动过速",
+        "多形性室速": "室性心动过速",
+        "室颤": "心室颤动",
+        "房颤": "心房颤动",
+        "心房颤动相关血栓栓塞": "血栓栓塞",
+        "心房颤动相关卒中": "脑卒中",
+        "心脏性猝死": "猝死",
+        "SCD": "猝死",
+        "二尖瓣关闭不全": "二尖瓣反流",
+        "二尖瓣关闭不全风险": "二尖瓣反流",
+        "左心室心尖部室壁瘤": "左心室心尖室壁瘤",
+        "心尖部室壁瘤": "左心室心尖室壁瘤",
+    },
+    "Check": {
+        "常规心电图": "12导联心电图",
+        "常规12导联心电图": "12导联心电图",
+        "动态心电图监测": "24~48小时动态心电图",
+        "动态心电图": "24~48小时动态心电图",
+        "48h动态心电图": "24~48小时动态心电图",
+        "CMR": "心脏磁共振成像",
+        "心脏磁共振": "心脏磁共振成像",
+        "TTE": "经胸超声心动图",
+        "经胸超声心动图和多普勒检查": "经胸超声心动图",
+        "TEE": "经食管超声心动图",
+        "围术期经食管超声心动图": "经食管超声心动图",
+        "超声心动图动态监测": "超声心动图",
+        "运动负荷检查": "运动负荷试验",
+        "心肌活检": "心内膜心肌活检",
+        "心肌或肌肉活检": "心内膜心肌活检",
+        "胸部X线": "胸部X线检查",
+        "X线胸片": "胸部X线检查",
+        "冠状动脉计算机断层成像": "冠状动脉CTA",
+        "冠状动脉计算机断层血管成像": "冠状动脉CTA",
+    },
+    "LabCheck": {
+        "遗传学检测": "基因检测",
+        "致病基因检测": "基因检测",
+        "基因筛查": "基因检测",
+        "全外显子或全基因组测序": "全外显子组测序",
+        "铁代谢指标": "铁代谢",
+        "血生化指标": "血生化检查",
+        "血生化": "血生化检查",
+    },
+    "ExamBasis": {
+        "室间隔非对称性肥厚": "室间隔肥厚",
+        "非对称性室间隔肥厚": "室间隔肥厚",
+        "非对称性左心室肥厚": "左心室壁增厚",
+        "左心室壁弥漫性肥厚": "左心室壁增厚",
+        "左心室壁肥厚": "左心室壁增厚",
+        "心肌异常肥厚": "左心室壁增厚",
+        "心肌肥厚": "左心室壁增厚",
+        "心尖肥厚": "左心室壁增厚",
+        "心尖部肥厚": "左心室壁增厚",
+        "左心室壁厚度增加": "左心室壁增厚",
+        "LGE": "钆对比剂延迟强化",
+        "心肌延迟强化": "钆对比剂延迟强化",
+        "巨大倒置T波": "T波深倒置",
+        "二尖瓣前叶收缩期前向运动": "SAM征",
+        "LVOTG升高": "左心室流出道梗阻",
+        "左心室流出道压力阶差升高": "左心室流出道梗阻",
+        "左心室心尖室壁瘤": "心室壁瘤",
+        "心尖室壁瘤": "心室壁瘤",
+    },
+    "LabBasis": {
+        "B型利钠肽或NT-proBNP": "N端-B型钠尿肽前体",
+        "B型利钠肽或NTproBNP": "N端-B型钠尿肽前体",
+        "NT-proBNP": "N端-B型钠尿肽前体",
+        "NTproBNP": "N端-B型钠尿肽前体",
+        "N末端B型利钠肽原": "N端-B型钠尿肽前体",
+        "血清心肌肌钙蛋白": "肌钙蛋白",
+        "心肌肌钙蛋白": "肌钙蛋白",
+        "高敏肌钙蛋白": "肌钙蛋白",
+        "估算肾小球滤过率": "肾小球滤过率",
+        "eGFR": "肾小球滤过率",
+        "血尿酸": "尿酸",
+    },
+    "Operation": {
+        "经典Morrow手术": "室间隔心肌切除术",
+        "Morrow手术": "室间隔心肌切除术",
+        "改良扩大Morrow手术": "室间隔心肌切除术",
+        "肥厚心肌切除": "室间隔心肌切除术",
+        "肥厚心肌切除术": "室间隔心肌切除术",
+        "外科室间隔心肌切除术": "室间隔心肌切除术",
+        "PTSMA": "经皮室间隔心肌消融术",
+        "室间隔心肌消融术": "经皮室间隔心肌消融术",
+        "经皮腔内室间隔心肌消融术": "经皮室间隔心肌消融术",
+        "PIMSRA": "经皮心肌内室间隔射频消融术",
+        "导管消融治疗": "导管消融术",
+        "导管消融": "导管消融术",
+        "经导管消融": "导管消融术",
+        "心脏移植": "心脏移植术",
+    },
+    "Treatment": {
+        "ICD": "植入型心律转复除颤器",
+        "植入ICD": "植入型心律转复除颤器",
+        "植入型心律转复除颤器（ICD）": "植入型心律转复除颤器",
+        "植入型心律转复除颤器(ICD)": "植入型心律转复除颤器",
+        "LVAD": "左心室辅助装置",
+        "电复律": "心脏电复律术",
+        "体外直流电复律": "心脏电复律术",
+        "双腔起搏": "双腔起搏器",
+        "双腔起搏器植入": "双腔起搏器",
+        "DDD起搏器植入": "双腔起搏器",
+        "植入双腔起搏器": "双腔起搏器",
+    },
+    "Drug": {
+        "ACEI": "血管紧张素转化酶抑制剂",
+        "血管紧张素转换酶抑制剂": "血管紧张素转化酶抑制剂",
+        "血管紧张素转化酶抑制剂（ACEI）": "血管紧张素转化酶抑制剂",
+        "ARB": "血管紧张素Ⅱ受体拮抗剂",
+        "血管紧张素II受体拮抗剂": "血管紧张素Ⅱ受体拮抗剂",
+        "血管紧张素Ⅱ受体拮抗剂（ARB）": "血管紧张素Ⅱ受体拮抗剂",
+        "DOAC": "直接口服抗凝剂",
+        "NOAC": "直接口服抗凝剂",
+        "新型口服抗凝药": "直接口服抗凝剂",
+        "VKA": "维生素K拮抗剂",
+        "心律平": "盐酸普罗帕酮",
+        "Mavacamten": "玛伐凯泰",
+        "mavacamten": "玛伐凯泰",
+        "Aficamten": "阿伐凯泰",
+        "aficamten": "阿伐凯泰",
+    },
+    "AssessmentScale": {
+        "HCM-Risk SCD": "HCM Risk-SCD",
+        "HCM-Risk SCD评分": "HCM Risk-SCD",
+        "肥厚型心肌病心脏性猝死风险预测": "HCM Risk-SCD",
+        "肥厚型心肌病心脏性猝死风险": "HCM Risk-SCD",
+        "HCM Risk-Kids 模型": "HCM Risk-Kids",
+        "儿童HCM风险": "HCM Risk-Kids",
+        "CHA2DS2-VASc 评分": "CHA2DS2-VASc评分",
+        "HAS-BLED 评分": "HAS-BLED评分",
+    },
+    "Disease": {
+        "Fabry病": "法布雷病",
+        "庞贝氏病": "庞贝病",
+        "淀粉样变心肌病": "心脏淀粉样变",
+        "心肌淀粉样变": "心脏淀粉样变",
+        "系统性淀粉样变": "心脏淀粉样变",
+        "线粒体心肌病": "线粒体疾病",
+        "强化运动引起的心肌肥厚": "运动员心脏",
+        "生理性心肌肥厚": "运动员心脏",
+        "运动员心脏改变": "运动员心脏",
+        "运动诱导的生理性心肌肥厚": "运动员心脏",
+        "药物因素所致左心室壁肥厚": "药物所致心肌肥厚",
+        "药物导致的心肌肥厚": "药物所致心肌肥厚",
+        "药物性/继发性心肌肥厚": "药物所致心肌肥厚",
+        "高血压引起的心肌肥厚": "高血压性心肌肥厚",
+    },
+}
+
+_EXAM_DEVICE_NOT_BASIS_RE = re.compile(
+    r"^(?:12导联心电图|常规心电图|心电图|超声心动图|经胸超声心动图|经食管超声心动图|"
+    r"心脏磁共振(?:成像)?|动态心电图|冠状动脉造影)(?:[和与及/].*)?$"
+)
+_GENERIC_DIFF_UMBRELLA_RE = re.compile(r"(?:其他.{0,8}疾病|拟表型疾病|代谢性疾病|全身性疾病|等疾病)$")
+
+# 症状硬净闸：疾病/心律失常/死亡事件/检查结论/空泛修饰词绝不落入 Symptom
+_INVALID_SYMPTOM_EXACT = frozenset({
+    "scd", "猝死", "心脏性猝死", "心跳骤停", "心脏停搏",
+    "房颤", "心房颤动", "心房扑动", "室速", "室性心动过速", "持续性室性心动过速",
+    "非持续性室性心动过速", "nsvt", "室颤", "心室颤动", "室上性心动过速", "心律失常",
+    "卒中", "脑卒中", "心力衰竭", "心衰", "阻塞性睡眠呼吸暂停", "微循环障碍",
+    "心电图异常", "超声心动图异常", "血压升高", "血压降低", "低血压", "高血压",
+    "不适", "异常", "功能障碍", "劳累", "反流", "肥胖", "超重", "高龄", "低体重",
+})
+# 并发症硬净闸：纯症状或独立生活/代谢合并症不作为继发并发症
+_INVALID_COMPLICATION_EXACT = frozenset({
+    "呼吸困难", "劳力性呼吸困难", "胸痛", "胸闷", "疼痛", "心悸", "头晕", "乏力",
+    "肥胖", "超重", "糖尿病", "高血压", "高脂血症", "心肌桥", "冠状动脉病变",
+})
+# 非治疗药拦截：溶剂/消融化学剂/检查激发剂/常规生化物质
+_INVALID_DRUG_EXACT = frozenset({
+    "酒精", "无水酒精", "乙醇", "无水乙醇", "注射用水", "灭菌注射用水", "纯化水",
+    "亚硝酸异戊酯", "胆固醇", "凝血酶", "甘油三酯", "脱氧核糖核酸",
+})
+# 检验依据硬净闸：明显属于超声/心电/影像而非血液检验的指标自动纠偏到 ExamBasis
+_NOT_LAB_BASIS_RE = re.compile(r"^(?:LVEF|左心室?射血分数|LVOTG|SAM征?|ST段|T波|Q波|室壁厚度)", re.I)
+# 非检验项目：样本物质或超声激发试验
+_INVALID_LAB_CHECK_RE = re.compile(r"(?:脱氧核糖核酸|核糖核酸|激发试验|新鲜冰冻血浆|^维生素K$)", re.I)
+# 边缘非核心产科/麻醉词：不作为心血管主病种常规推荐治疗/检查
+_PERIPHERAL_TREATMENT_EXACT = frozenset({"麻醉", "产前检查", "羊水穿刺", "羊膜穿刺术", "体重指数"})
+
+
+def _norm_key(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or "")).strip()).casefold()
+
+
+def _clean_entity_name(label: str, raw: str) -> str:
+    s = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    s = _LEADING_BULLET_RE.sub("", s)
+    s = _SPACE_IN_CJK_RE.sub("", s)
+    s = s.strip(" 《》\"'“”‘’。；;，,：:")
+    if label in {"Check", "LabCheck", "ExamBasis", "LabBasis", "Drug", "Operation", "Treatment", "Disease"}:
+        # 剥离尾部的括号限定词或英文缩写（如 "心脏磁共振成像(CMR)"、"左心室壁增厚(基因阳性者)"、"生理性心肌肥厚(运动员心脏)"）
+        stripped = _TRAILING_PAREN_RE.sub("", s).strip()
+        if len(stripped) >= 2:
+            s = stripped
+    if label == "Drug":
+        # 剥离剂量/途径修饰前缀（如 "小剂量地高辛"→"地高辛"、"低剂量利尿剂"→"利尿剂"）
+        stripped_d = _DRUG_DOSE_PREFIX_RE.sub("", s).strip()
+        if len(stripped_d) >= 2:
+            s = stripped_d
+    if label == "ExamBasis":
+        # 剥离导联前缀（如 "V2~V4导联T波深倒置"→"T波深倒置"），精准命中标准检查依据字典
+        stripped_eb = _ECG_LEAD_PREFIX_RE.sub("", s).strip()
+        if len(stripped_eb) >= 2:
+            s = stripped_eb
+    if label == "LabCheck":
+        if _SANGER_RE.match(s):
+            s = "Sanger法一代测序"
+        elif _GENE_TEST_UNIFY_RE.match(s):
+            s = "基因检测"
+    for pat, repl in _VARIANT_FIXES:
+        s = pat.sub(repl, s).strip()
+    syn_map = _CANONICAL_SYNONYMS.get(label)
+    if syn_map:
+        if s in syn_map:
+            s = syn_map[s]
+        else:
+            nk = _norm_key(s)
+            for k, v in syn_map.items():
+                if _norm_key(k) == nk:
+                    s = v
+                    break
+    return s.strip()
+
+
+def _salvage_truncated_fact_json(raw: str) -> dict[str, Any]:
+    """多键 JSON 截断抢救器：即使极长临床片段发生尾部截断，也能完整抢救每个顶层数组里已闭合的对象。"""
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    # 剥离可能的 markdown 代码围栏
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    decoder = json.JSONDecoder()
+    # 先尝试直接解析
+    start = text.find("{")
+    if start < 0:
+        return {}
+    try:
+        obj, _ = decoder.raw_decode(text, start)
+        if isinstance(obj, dict):
+            return obj
+    except ValueError:
+        pass
+
+    salvaged: dict[str, Any] = {}
+    array_key_re = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*\[')
+    for m in array_key_re.finditer(text):
+        key = m.group(1)
+        pos = m.end()
+        items: list[Any] = []
+        n = len(text)
+        while pos < n:
+            while pos < n and text[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= n or text[pos] == "]":
+                break
+            try:
+                val, end_pos = decoder.raw_decode(text, pos)
+                items.append(val)
+                pos = end_pos
+            except ValueError:
+                break
+        if items:
+            salvaged[key] = items
+    return salvaged
+
+
+@dataclass
+class ClinicalBundle:
+    bundle_id: int
+    role: str  # "diagnosis" | "differential" | "treatment" | "general"
+    section_path: str
+    chunk_indexes: list[int] = field(default_factory=list)
+    text: str = ""
+
+
+def build_clinical_bundles(
+    chunks: list[dict[str, Any]],
+    *,
+    max_chars: int = 3800,
+) -> list[ClinicalBundle]:
+    """按章节树与临床语义角色聚合正文切片，保留完整父子章节面包屑与表格上下文。"""
+    if not chunks:
+        return []
+    roles_info = classify_chunk_roles(chunks)
+    diff_set = roles_info["differential"]
+
+    # 维护十进制章节父标题栈（如 6 -> 6 治疗, 6.2 -> 6.2 梗阻性HCM治疗）
+    heading_by_num: dict[str, str] = {}
+    tagged: list[tuple[int, str, str, str]] = []  # (chunk_idx, role, breadcrumb, block_text)
+
+    for idx, ch in enumerate(chunks):
+        sec = unicodedata.normalize("NFKC", str(ch.get("section_title") or "")).strip()
+        content = unicodedata.normalize("NFKC", str(ch.get("content") or "")).strip()
+        if not content:
+            continue
+
+        breadcrumb = sec or "正文"
+        if sec:
+            m = _DECIMAL_NUM_RE.match(sec)
+            if m:
+                num = m.group(1)
+                heading_by_num[num] = sec
+                parts = num.split(".")
+                ancestors: list[str] = []
+                for depth in range(1, len(parts)):
+                    prefix = ".".join(parts[:depth])
+                    if prefix in heading_by_num:
+                        ancestors.append(heading_by_num[prefix])
+                if ancestors:
+                    breadcrumb = " > ".join([*ancestors, sec])
+
+        if idx in diff_set:
+            role = "differential"
+        elif sec and _TREATMENT_SEC_RE.search(breadcrumb) and not _DIAGNOSIS_SEC_RE.search(sec):
+            role = "treatment"
+        elif sec and _DIAGNOSIS_SEC_RE.search(sec):
+            role = "diagnosis"
+        elif sec and _TREATMENT_SEC_RE.search(breadcrumb):
+            role = "treatment"
+        else:
+            role = "general"
+
+        block = f"【章节：{breadcrumb}】\n{content}"
+        tagged.append((idx, role, breadcrumb, block))
+
+    bundles: list[ClinicalBundle] = []
+    cur_role = ""
+    cur_idxs: list[int] = []
+    cur_sections: list[str] = []
+    cur_parts: list[str] = []
+    cur_len = 0
+
+    def flush() -> None:
+        nonlocal cur_role, cur_idxs, cur_sections, cur_parts, cur_len
+        if not cur_parts:
+            return
+        bundles.append(
+            ClinicalBundle(
+                bundle_id=len(bundles) + 1,
+                role=cur_role,
+                section_path=" / ".join(dict.fromkeys(cur_sections))[:160],
+                chunk_indexes=list(cur_idxs),
+                text="\n\n".join(cur_parts),
+            )
+        )
+        cur_role = ""
+        cur_idxs = []
+        cur_sections = []
+        cur_parts = []
+        cur_len = 0
+
+    for idx, role, breadcrumb, block in tagged:
+        if cur_parts and (role != cur_role or cur_len + len(block) > max_chars):
+            flush()
+        cur_role = role
+        cur_idxs.append(idx)
+        cur_sections.append(breadcrumb)
+        cur_parts.append(block)
+        cur_len += len(block) + 2
+    flush()
+    # 合并极短的非鉴别诊断碎片（<800 字过场/小节），减少冗余 LLM 调用；
+    # 鉴别诊断（differential）始终严格隔离，绝不与主病种段落混拼。
+    if len(bundles) > 1:
+        coalesced: list[ClinicalBundle] = []
+        for b in bundles:
+            if (
+                coalesced
+                and b.role != "differential"
+                and coalesced[-1].role != "differential"
+                and (len(b.text) < 800 or len(coalesced[-1].text) < 800)
+                and (b.role == coalesced[-1].role or "general" in (b.role, coalesced[-1].role))
+                and len(coalesced[-1].text) + len(b.text) + 2 <= max_chars
+            ):
+                prev = coalesced[-1]
+                merged_role = prev.role if prev.role == b.role else "general"
+                merged_sections = " / ".join(
+                    dict.fromkeys(
+                        s.strip()
+                        for s in (prev.section_path.split(" / ") + b.section_path.split(" / "))
+                        if s.strip()
+                    )
+                )[:160]
+                coalesced[-1] = ClinicalBundle(
+                    bundle_id=prev.bundle_id,
+                    role=merged_role,
+                    section_path=merged_sections,
+                    chunk_indexes=[*prev.chunk_indexes, *b.chunk_indexes],
+                    text=f"{prev.text}\n\n{b.text}",
+                )
+            else:
+                coalesced.append(b)
+        for idx_b, item in enumerate(coalesced, start=1):
+            item.bundle_id = idx_b
+        bundles = coalesced
+    return bundles
+
+
+# ── Prompt 构建器（按角色极简高密、强临床约束）────────────────────────────────
+_SYS_BASE = (
+    "你是资深三甲医院临床医学知识图谱架构师，正在为临床决策支持系统（CDSS）从权威医学指南中抽取"
+    "高精度、零噪音的结构化临床知识事实。\n"
+    "通用铁律：\n"
+    "1. 严格忠实于给定指南原文，绝不编造原文没有的数值、阈值、推荐等级或药物；\n"
+    "2. 每条抽取事实的 evidence_text 必须直接逐字摘录原文核心支撑句（15~80字，简明精准），严禁改写拼接；\n"
+    "3. 宁缺毋滥：背景闲聊、流行病学顺带提及、参考文献引述一律不抽；\n"
+    "4. 仅输出合法 JSON 对象，不要 markdown 代码块，不要任何额外解释文字。"
+)
+
+
+def _build_bundle_prompt(
+    title: str,
+    focus_disease: str,
+    bundle: ClinicalBundle,
+) -> tuple[str, str]:
+    header = (
+        f"文档标题：{title}\n"
+        f"目标聚焦病种：{focus_disease}（含其亚型与英文缩写，只抽归属于该病种的临床知识）\n"
+        f"当前章节范围：{bundle.section_path}\n\n"
+        f"指南原文片段：\n{bundle.text}\n\n"
+    )
+    if bundle.role == "differential":
+        schema_doc = (
+            "本片段为【鉴别诊断章节】，只抽取目标病种与鉴别病种的对比事实，绝不抽取他病药物/他病检验作为主病种知识。\n"
+            "返回 JSON：\n"
+            '{\n'
+            '  "differentials": [\n'
+            '    {\n'
+            '      "target_disease": "鉴别疾病标准名称（不要含长句修饰）",\n'
+            '      "priority": "MUST_RULE_OUT 或 COMMON",\n'
+            '      "overlap_points": "相似/重叠表现",\n'
+            '      "diff_points": "关键鉴别要点（临床/心电图/影像差异）",\n'
+            '      "key_tests": "关键鉴别检查或检验",\n'
+            '      "evidence_text": "原文逐字支撑句"\n'
+            '    }\n'
+            '  ]\n'
+            '}'
+        )
+        return _SYS_BASE, header + schema_doc
+
+    diag_fields = (
+        '  "disease_profile": {"aliases": ["缩写或常见亚型名如HCM/梗阻性HCM"], "diagnostic_criteria": "核心诊断标准摘要(原文有才填)", "specialty": "所属专科"},\n'
+        '  "symptoms": [\n'
+        '    {"name": "纯临床症状或体征名(严禁放房颤/室速/室颤/猝死/SCD/卒中/睡眠呼吸暂停/心电图异常/不适)", '
+        '"body_system": "所属系统", "is_danger_signal": false, "applicable_population": "成人/儿童/通用", '
+        '"clinical_note": "特点说明", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "complications": [\n'
+        '    {"name": "本病继发并发症标准名(严禁放纯症状/肥胖/高血压/冠心病/心肌桥/手术操作并发症)", '
+        '"typical_manifestation": "典型表现", "high_risk_factor": "高危因素", "warning_window": "预警时间窗", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "exams": [\n'
+        '    {"name": "具体检查项目标准名(合并等价写法，如超声心动图/12导联心电图/24~48小时动态心电图/心脏磁共振成像/运动负荷试验/冠状动脉造影)", '
+        '"exam_class": "超声/心电图/影像学/核医学/有创检查/功能检查/病理", "exam_site": "部位", '
+        '"indication": "具体临床适用指征", "contraindication": "禁忌(有才填)", '
+        '"recommendation_class": "Ⅰ/Ⅱa/Ⅱb/Ⅲ(原文有才填)", "evidence_level": "A/B/C(原文有才填)", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "labs": [\n'
+        '    {"name": "具体血液/生化/基因检验项目名(严禁放超声/心电图/激发试验/DNA样本)", '
+        '"lab_class": "血液检查/生化检查/遗传学检测/标志物", "clinical_meaning": "临床意义", '
+        '"indication": "适用指征", "recommendation_class": "", "evidence_level": "", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "exam_bases": [\n'
+        '    {"name": "检查异常发现标准短名，严禁加括号限定或写检查设备名（优先用标准词：室间隔肥厚/左心室壁增厚/SAM征/左心室流出道梗阻/钆对比剂延迟强化/T波倒置/T波深倒置/病理性Q波/ST-T改变/QT间期延长/左心室高电压/左心房增大/左心室增大/心室壁瘤/电轴左偏/异常P波/冠状动脉狭窄；严禁抽否定句）", '
+        '"polarity": "POS", "role": "DIAGNOSTIC/SUPPORT/MONITOR", "strength": 0.9, '
+        '"quant_imageology": "仅原文有明确数值阈值或典型形态时填简短影像特征如左心室壁厚度≥15mm，无数值留空", '
+        '"description": "人群限定/形态与阈值说明", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "lab_bases": [\n'
+        '    {"name": "血液/体液检验指标标准短名（如肌钙蛋白/N端-B型钠尿肽前体/B型利钠肽/肾小球滤过率/尿酸；严禁放LVEF等超声指标，严禁放基因检测名单）", '
+        '"direction": "HIGH或LOW", "role": "DIAGNOSTIC/SUPPORT/MONITOR", "reference_range": "参考区间(有才填)", '
+        '"strength": 0.7, "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "differentials": [{"target_disease": "若正文显式提到需鉴别疾病才填", "priority": "COMMON", "overlap_points": "", "diff_points": "", "key_tests": "", "evidence_text": ""}],\n'
+    )
+
+    treat_fields = (
+        '  "treatment_plans": [\n'
+        '    {"name": "清晰的临床分场景方案短名(4~14字，如梗阻性HCM药物治疗/合并心衰的治疗/合并房颤的抗凝与室率控制/室间隔减容治疗/心脏性猝死预防/终末期治疗/妊娠期管理)", '
+        '"applicable_subtype": "适用亚型/分期", "treatment_principle": "治疗原则摘要", "stage": "阶段", "evidence_level": "", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "drug_decisions": [\n'
+        '    {"drug_name": "优先具体药品通用名(如美托洛尔/比索洛尔/普萘洛尔/维拉帕米/地尔硫卓/丙吡胺/胺碘酮/索他洛尔/美西律/华法林/地高辛/硝苯地平/硝酸甘油/多巴胺/多巴酚丁胺/螺内酯/达格列净/恩格列净/玛伐凯泰)；无具体药名才填药类(如β受体阻滞剂/直接口服抗凝剂/襻利尿剂/ACEI/ARB)；严禁抽无水酒精和亚硝酸异戊酯", '
+        '"pharm_class": "药理分类", '
+        '"polarity": "INDICATED(推荐/可用) 或 CONTRAINDICATED(禁用/禁忌/慎用/避免/Ⅲ类有害；务必抽全梗阻性HCM禁忌药如硝苯地平/硝酸甘油/地高辛/多巴胺/多巴酚丁胺/ACEI/ARB)", '
+        '"recommendation_class": "Ⅰ/Ⅱa/Ⅱb/Ⅲ(原文有才填)", "evidence_level": "A/B/C(原文有才填)", '
+        '"applicable_condition": "必填！写清临床适用或禁忌前提条件(如：有症状梗阻性HCM一线；无梗阻合并房颤控制室率；梗阻性HCM可能有害禁用)", '
+        '"population_stratum": "简短人群/亚型标签(如梗阻性HCM/非梗阻性HCM/合并房颤/LVEF<50%心衰/妊娠女性/儿童，通用留空)", '
+        '"dosage": {"summary": "仅原文明确给出具体剂量用法时填如普萘洛尔起始10mg/次3~4次/d最大200mg/d，无具体剂量整项填null", "single_dose_min": "", "single_dose_default": "", "single_dose_max": "", "dose_unit": "", "freq_code": "", "route": ""}, '
+        '"adverse_reaction": "仅原文提到明确不良反应症状时填(如低血压/心动过缓/房室传导阻滞)，严禁填药名列表", '
+        '"plan_name": "对应treatment_plans中的方案名", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "procedures_and_treatments": [\n'
+        '    {"name": "标准术式或器械治疗名(严禁抽麻醉/产前检查/羊水穿刺)", '
+        '"kind": "Operation(外科/介入手术，如室间隔心肌切除术/经皮室间隔心肌消融术/导管消融术/心脏移植术) 或 Treatment(器械/电治疗，如植入型心律转复除颤器/双腔起搏器/左心室辅助装置/心脏电复律术)", '
+        '"polarity": "INDICATED或CONTRAINDICATED", "recommendation_class": "", "evidence_level": "", '
+        '"indication": "具体适应证", "contraindication": "禁忌证(有才填)", '
+        '"post_complications": ["仅填该手术/介入操作自身并发症如心肌梗死/Ⅲ度房室传导阻滞"], '
+        '"plan_name": "对应方案名", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "scales": [\n'
+        '    {"name": "标准风险评分/预测模型名(如HCM Risk-SCD/HCM Risk-Kids/PRIMACY/CHA2DS2-VASc评分/HAS-BLED评分)", '
+        '"abbr": "", "applicable_population": "适用人群", "item_composition": "评估指标构成", "score_stratification": "风险分层阈值与决策", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "management_and_followup": [\n'
+        '    {"name": "简洁短语≤18字(如每1~2年SCD风险评估/每12~24个月心电图超声随访/遗传咨询，严禁抄长句或适应证条件)", '
+        '"interval": "随访周期如每6~12个月", "applicable_population": "适用人群", "description": "具体随访管理要求", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+        '  "rehab_prescriptions": [\n'
+        '    {"name": "简洁短语≤16字(如个体化低中强度运动/避免高强度竞技运动/限制饮酒/均衡饮食/少食多餐/心理筛查支持)", '
+        '"category": "运动/饮食/生活方式/心理", "applicable_population": "适用人群", "recommendation_class": "", '
+        '"prescription_content": "具体建议内容", "evidence_text": "原文逐字句"}\n'
+        '  ],\n'
+    )
+
+    if bundle.role == "diagnosis":
+        schema_doc = (
+            "本片段为【定义、临床表现与诊断检查章节】，请抽取目标病种的高质量诊断与临床表现事实（没有的数组返回 []）：\n"
+            "{\n"
+            + diag_fields
+            + '  "scales": [{"name": "标准评分名", "abbr": "", "applicable_population": "", "item_composition": "", "score_stratification": "", "evidence_text": ""}]\n'
+            "}"
+        )
+        return _SYS_BASE, header + schema_doc
+
+    if bundle.role == "treatment":
+        schema_doc = (
+            "本片段为【风险分层、治疗决策、随访与康复管理章节】，请重点抽全推荐与禁忌用药、适用亚型前提条件、推荐等级、剂量、手术器械、量表、随访和康复建议（没有的数组返回 []）：\n"
+            "{\n"
+            + treat_fields
+            + '  "complications": [{"name": "仅在文中明确提到本病并发症且非手术并发症时填", "typical_manifestation": "", "high_risk_factor": "", "warning_window": "", "evidence_text": ""}],\n'
+            '  "exams": [{"name": "仅在治疗/随访章节明确推荐的监测检查时填", "exam_class": "", "exam_site": "", "indication": "", "contraindication": "", "recommendation_class": "", "evidence_level": "", "evidence_text": ""}]\n'
+            "}"
+        )
+        return _SYS_BASE, header + schema_doc
+
+    # general: full compact clinical fact IR
+    schema_doc = (
+        "请从本片段中抽取目标病种的高精度结构化临床事实（没有的数组返回 []）：\n"
+        "{\n"
+        + diag_fields
+        + treat_fields.rstrip(",\n") + "\n"
+        "}"
+    )
+    return _SYS_BASE, header + schema_doc
+
+
+# ── 确定性临床事实 IR → 图谱投影器 ───────────────────────────────────────────
+def _non_empty_dict(d: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in d.items() if v not in (None, "", [], {})}
+
+
+def _merge_str(old: str, new: str) -> str:
+    o = str(old or "").strip()
+    n = str(new or "").strip()
+    if not n:
+        return o
+    if not o:
+        return n
+    if n in o:
+        return o
+    if o in n:
+        return n
+    return f"{o}；{n}"
+
+
+def _format_rec_grade(rec_cls: str, ev_lvl: str) -> str:
+    r = str(rec_cls or "").strip()
+    e = str(ev_lvl or "").strip()
+    if r and e:
+        return f"{r}，{e}"
+    return r or e
+
+
+def project_clinical_facts_to_graph(
+    bundle_outputs: list[tuple[ClinicalBundle, dict[str, Any]]],
+    *,
+    doc_title: str,
+    focus_disease_name: str,
+    focus_disease_code: str = "",
+    chunks: list[dict[str, Any]],
+    relation_templates: list[dict[str, Any]],
+    node_classes: list[dict[str, Any]],
+    dict_matcher: Any | None = None,
+    pack_categories: list[str] | None = None,
+) -> dict[str, Any]:
+    """将多章节抽取出的 Clinical Fact IR 确定性清洗、字典对齐去重并单一归口投影到模板图谱。"""
+    allowed_labels = {
+        str(nc.get("classCode") or nc.get("code") or nc.get("label") or "").strip()
+        for nc in (node_classes or ())
+    }
+    allowed_rels = {
+        str(rt.get("relationCode") or rt.get("code") or "").strip()
+        for rt in (relation_templates or ())
+    }
+
+    # (label, norm_key) -> node dict
+    nodes_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    entity_info_cache: dict[str, dict[str, Any]] = {}
+    # (start_label, start_key, rel_type, end_label, end_key) -> rel dict
+    rels_by_key: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+
+    def ensure_node(
+        label: str,
+        raw_name: str,
+        props: dict[str, Any] | None = None,
+        *,
+        evidence: str = "",
+        section: str = "",
+        extra_attrs: dict[str, Any] | None = None,
+    ) -> tuple[str, str] | None:
+        if allowed_labels and label not in allowed_labels:
+            return None
+        name = _clean_entity_name(label, raw_name)
+        if not name or len(name) < 2 and not (label == "Alias" and name):
+            return None
+        nk = _norm_key(name)
+        if not nk:
+            return None
+        key = (label, nk)
+        clean_p = _non_empty_dict(props or {})
+        if key not in nodes_by_key:
+            node_obj: dict[str, Any] = {
+                "label": label,
+                "name": name,
+                "properties": dict(clean_p),
+            }
+            if extra_attrs:
+                node_obj.update(extra_attrs)
+            nodes_by_key[key] = node_obj
+        else:
+            existing_p = nodes_by_key[key]["properties"]
+            for pk, pv in clean_p.items():
+                if isinstance(pv, list):
+                    prev = existing_p.get(pk)
+                    merged_l = list(prev) if isinstance(prev, list) else ([prev] if prev else [])
+                    for x in pv:
+                        if x and x not in merged_l:
+                            merged_l.append(x)
+                    if merged_l:
+                        existing_p[pk] = merged_l
+                elif pk not in existing_p or not str(existing_p[pk]).strip():
+                    existing_p[pk] = pv
+                elif pk in {"indication", "indication2", "contraindication", "highRiskFactor", "typicalManifestation", "diagnosticCriteria"}:
+                    existing_p[pk] = _merge_str(existing_p[pk], str(pv))
+            if extra_attrs:
+                for ak, av in extra_attrs.items():
+                    if av and ak not in nodes_by_key[key]:
+                        nodes_by_key[key][ak] = av
+
+        cache_k = f"{label}\u0000{name}"
+        if cache_k not in entity_info_cache and (evidence or section):
+            entity_info_cache[cache_k] = {
+                "label": label,
+                "name": name,
+                "evidence": str(evidence or "")[:200],
+                "section": str(section or "")[:100],
+                "mentions": 1,
+                "candidate_score": 0.9,
+            }
+        elif cache_k in entity_info_cache:
+            entity_info_cache[cache_k]["mentions"] = int(entity_info_cache[cache_k].get("mentions") or 1) + 1
+            if not entity_info_cache[cache_k].get("evidence") and evidence:
+                entity_info_cache[cache_k]["evidence"] = str(evidence)[:200]
+        return key
+
+    def ensure_rel(
+        start_ref: tuple[str, str] | None,
+        rel_type: str,
+        end_ref: tuple[str, str] | None,
+        *,
+        evidence: str = "",
+        props: dict[str, Any] | None = None,
+        confidence: float = 0.9,
+    ) -> None:
+        if not start_ref or not end_ref or start_ref == end_ref:
+            return
+        if allowed_rels and rel_type not in allowed_rels:
+            return
+        rkey = (start_ref[0], start_ref[1], rel_type, end_ref[0], end_ref[1])
+        clean_p = _non_empty_dict(props or {})
+        if rkey not in rels_by_key:
+            rels_by_key[rkey] = {
+                "start_ref": start_ref,
+                "end_ref": end_ref,
+                "type": rel_type,
+                "evidence": str(evidence or "")[:220],
+                "properties": dict(clean_p),
+                "confidence": confidence,
+            }
+        else:
+            existing = rels_by_key[rkey]
+            if not existing["evidence"] and evidence:
+                existing["evidence"] = str(evidence)[:220]
+            ep = existing["properties"]
+            for pk, pv in clean_p.items():
+                if pk not in ep or not str(ep[pk]).strip():
+                    ep[pk] = pv
+                elif pk in {"condition", "usage_note", "overlap_points", "diff_points", "key_tests"}:
+                    ep[pk] = _merge_str(ep[pk], str(pv))
+
+    # 1) 创建目标主疾病根节点与本篇入库指南节点（1 篇文档最多 1 个 CLINICAL_GUIDELINES）
+    head_ev = str(chunks[0].get("content") or "").strip()[:180] if chunks else doc_title
+    head_sec = str(chunks[0].get("section_title") or "").strip()[:100] if chunks else ""
+    root_props: dict[str, Any] = {}
+    if focus_disease_code:
+        root_props["icd10"] = focus_disease_code
+    root_ref = ensure_node(
+        "Disease",
+        focus_disease_name,
+        root_props,
+        evidence=head_ev,
+        section=head_sec,
+        extra_attrs={"dict_term_code": focus_disease_code} if focus_disease_code else None,
+    )
+
+    clean_guide = _clean_guideline_title(doc_title)
+    guide_ref: tuple[str, str] | None = None
+    if clean_guide and "CLINICAL_GUIDELINES" in allowed_labels:
+        year_m = re.search(r"(199\d|20[0-3]\d)", doc_title or "")
+        guide_props = _non_empty_dict({
+            "applicableDisease": focus_disease_name,
+            "publishYear": year_m.group(1) if year_m else "",
+            "reference": doc_title,
+        })
+        guide_ref = ensure_node(
+            "CLINICAL_GUIDELINES", clean_guide, guide_props,
+            evidence=head_ev, section=head_sec,
+        )
+        ensure_rel(root_ref, "DISEASE_HAS_CLINICAL_GUIDELINES", guide_ref, evidence=head_ev, confidence=0.95)
+
+    # 2) 遍历所有 Bundle 抽取出的临床事实 IR，按单一归口投影
+    plan_refs_by_norm: dict[str, tuple[str, str]] = {}
+
+    for bundle, data in bundle_outputs:
+        if not isinstance(data, dict):
+            continue
+        sec = bundle.section_path.split(" / ")[0] if bundle.section_path else ""
+
+        # 2.1 疾病档案与别名
+        profile = data.get("disease_profile")
+        if isinstance(profile, dict) and root_ref:
+            prof_props = _non_empty_dict({
+                "diagnosticCriteria": str(profile.get("diagnostic_criteria") or "").strip(),
+                "specialty": str(profile.get("specialty") or "").strip(),
+            })
+            if prof_props:
+                ensure_node("Disease", focus_disease_name, prof_props, section=sec)
+            for al in profile.get("aliases") or []:
+                al_name = str(al or "").strip()
+                if al_name and _norm_key(al_name) != _norm_key(focus_disease_name) and len(al_name) <= 24:
+                    al_ref = ensure_node("Alias", al_name, {"name": al_name}, evidence=head_ev, section=sec)
+                    ensure_rel(root_ref, "ALIAS_IS", al_ref, evidence=head_ev, confidence=0.9)
+
+        # 2.2 症状（严格净闸，排除疾病/心律失常/猝死/泛词）
+        for item in data.get("symptoms") or []:
+            if not isinstance(item, dict):
+                continue
+            raw_nm = str(item.get("name") or "").strip()
+            nm = _clean_entity_name("Symptom", raw_nm)
+            if not nm or _norm_key(nm) in _INVALID_SYMPTOM_EXACT:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            is_danger = bool(item.get("is_danger_signal"))
+            pop = str(item.get("applicable_population") or "").strip()
+            note = str(item.get("clinical_note") or "").strip()
+            s_props = _non_empty_dict({
+                "bodySystem": str(item.get("body_system") or "").strip() or "心血管系统",
+                "dangerSignalFlag": "是" if is_danger else "",
+                "clinicalManifestation": note,
+            })
+            s_ref = ensure_node("Symptom", nm, s_props, evidence=ev, section=sec)
+            rel_t = "DISEASE_HAS_DANGER_SYMPTOM" if (is_danger and "DISEASE_HAS_DANGER_SYMPTOM" in allowed_rels) else "HAS_SYMPTOM"
+            ensure_rel(
+                root_ref, rel_t, s_ref,
+                evidence=ev,
+                props=_non_empty_dict({"condition": pop, "usage_note": note, "evidence_text": ev}),
+            )
+
+        # 2.3 并发症（严格净闸，排除纯症状/独立合并症）
+        for item in data.get("complications") or []:
+            if not isinstance(item, dict):
+                continue
+            raw_nm = str(item.get("name") or "").strip()
+            nm = _clean_entity_name("Complication", raw_nm)
+            if not nm or _norm_key(nm) in _INVALID_COMPLICATION_EXACT:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            c_props = _non_empty_dict({
+                "relatedOpDisease": focus_disease_name,
+                "typicalManifestation": str(item.get("typical_manifestation") or "").strip(),
+                "highRiskFactor": str(item.get("high_risk_factor") or "").strip(),
+                "warningWindow": str(item.get("warning_window") or "").strip(),
+            })
+            c_ref = ensure_node("Complication", nm, c_props, evidence=ev, section=sec)
+            ensure_rel(
+                root_ref, "DISEASE_HAS_COMPLICATION", c_ref,
+                evidence=ev,
+                props=_non_empty_dict({
+                    "usage_note": c_props.get("typicalManifestation") or c_props.get("highRiskFactor") or "",
+                    "evidence_text": ev,
+                }),
+            )
+
+        # 2.4 推荐检查项目（单一归口 Check，绝不复制进 EXAM_PLAN！）
+        for item in data.get("exams") or []:
+            if not isinstance(item, dict):
+                continue
+            nm = _clean_entity_name("Check", str(item.get("name") or ""))
+            if not nm or _norm_key(nm) in _PERIPHERAL_TREATMENT_EXACT:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            rec_cls = str(item.get("recommendation_class") or "").strip()
+            ev_lvl = str(item.get("evidence_level") or "").strip()
+            ind = str(item.get("indication") or "").strip()
+            contra = str(item.get("contraindication") or "").strip()
+            e_props = _non_empty_dict({
+                "examClass": str(item.get("exam_class") or "").strip(),
+                "examSite": str(item.get("exam_site") or "").strip(),
+                "indication": ind,
+                "contraindicatedPhysiology": contra,
+            })
+            e_ref = ensure_node("Check", nm, e_props, evidence=ev, section=sec)
+            ensure_rel(
+                root_ref, "RECOMMEND_CHECK", e_ref,
+                evidence=ev,
+                props=_non_empty_dict({
+                    "recommendation_class": rec_cls,
+                    "evidence_level": ev_lvl,
+                    "condition": ind,
+                    "evidence_text": ev,
+                }),
+            )
+
+        # 2.5 推荐检验项目（单一归口 LabCheck）
+        for item in data.get("labs") or []:
+            if not isinstance(item, dict):
+                continue
+            nm = _clean_entity_name("LabCheck", str(item.get("name") or ""))
+            if not nm or _INVALID_LAB_CHECK_RE.search(nm):
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            rec_cls = str(item.get("recommendation_class") or "").strip()
+            ev_lvl = str(item.get("evidence_level") or "").strip()
+            l_props = _non_empty_dict({
+                "labClass": str(item.get("lab_class") or "").strip(),
+                "clinicalMeaning": str(item.get("clinical_meaning") or "").strip(),
+                "indication": str(item.get("indication") or "").strip(),
+            })
+            l_ref = ensure_node("LabCheck", nm, l_props, evidence=ev, section=sec)
+            ensure_rel(
+                root_ref, "RECOMMEND_LAB_CHECK", l_ref,
+                evidence=ev,
+                props=_non_empty_dict({
+                    "recommendation_class": rec_cls,
+                    "evidence_level": ev_lvl,
+                    "condition": l_props.get("indication") or l_props.get("clinicalMeaning") or "",
+                    "evidence_text": ev,
+                }),
+            )
+
+        # 2.6 检查诊断依据（ExamBasis）+ 仅量化特征投影精炼 Imageology
+        for item in data.get("exam_bases") or []:
+            if not isinstance(item, dict):
+                continue
+            nm = _clean_entity_name("ExamBasis", str(item.get("name") or ""))
+            if not nm or _EXAM_DEVICE_NOT_BASIS_RE.match(nm):
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            pol = str(item.get("polarity") or "POS").strip().upper()
+            if pol not in {"POS", "NEG"}:
+                pol = "POS"
+            role = str(item.get("role") or "SUPPORT").strip().upper()
+            if role not in {"DIAGNOSTIC", "SUPPORT", "MONITOR"}:
+                role = "SUPPORT"
+            try:
+                strength = max(0.3, min(1.0, float(item.get("strength") or 0.8)))
+            except (TypeError, ValueError):
+                strength = 0.8
+            eb_props = _non_empty_dict({
+                "polarity": pol,
+                "evidence_text": ev,
+                "source_name": sec,
+            })
+            eb_ref = ensure_node("ExamBasis", nm, eb_props, evidence=ev, section=sec)
+            ensure_rel(
+                root_ref, "DISEASE_HAS_EXAM_BASIS", eb_ref,
+                evidence=ev,
+                props=_non_empty_dict({
+                    "polarity": pol,
+                    "role": role,
+                    "strength": strength,
+                    "evidence_text": ev,
+                    "source_name": sec,
+                }),
+            )
+            quant = str(item.get("quant_imageology") or "").strip()
+            if (
+                quant
+                and len(quant) <= 28
+                and not _IMAGEOLOGY_STAT_NOISE_RE.search(quant)
+                and re.search(r"(?:厚度|内径|比值|室壁|LGE|SAM|室壁瘤|排列紊乱|纤维化|mm|cm|SD|Z值)", quant, re.I)
+            ):
+                img_desc = str(item.get("description") or ev).strip()
+                img_ref = ensure_node(
+                    "Imageology", quant, _non_empty_dict({"description": img_desc}),
+                    evidence=ev, section=sec,
+                )
+                ensure_rel(
+                    root_ref, "DISEASE_HAS_IMAGEOLOGY", img_ref,
+                    evidence=ev,
+                    props=_non_empty_dict({"evidence_text": ev}),
+                )
+
+        # 2.7 检验诊断依据（LabBasis；若混入 LVEF 等超声指标自动纠偏到 ExamBasis，基因检测转 LabCheck）
+        for item in data.get("lab_bases") or []:
+            if not isinstance(item, dict):
+                continue
+            raw_nm = str(item.get("name") or "").strip()
+            if not raw_nm:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            if "基因检测" in raw_nm or "测序" in raw_nm:
+                l_ref = ensure_node("LabCheck", "基因检测", {"labClass": "遗传学检测", "clinicalMeaning": ev[:100]}, evidence=ev, section=sec)
+                ensure_rel(root_ref, "RECOMMEND_LAB_CHECK", l_ref, evidence=ev, props=_non_empty_dict({"evidence_text": ev}))
+                continue
+            nm_clean = _clean_entity_name("LabBasis", raw_nm)
+            if not nm_clean:
+                continue
+            if _NOT_LAB_BASIS_RE.match(nm_clean):
+                # 自动纠偏到 ExamBasis 而非污染 LabBasis
+                eb_ref = ensure_node(
+                    "ExamBasis", nm_clean, _non_empty_dict({"polarity": "POS", "evidence_text": ev, "source_name": sec}),
+                    evidence=ev, section=sec,
+                )
+                ensure_rel(
+                    root_ref, "DISEASE_HAS_EXAM_BASIS", eb_ref,
+                    evidence=ev,
+                    props=_non_empty_dict({"polarity": "POS", "role": "MONITOR", "strength": 0.75, "evidence_text": ev, "source_name": sec}),
+                )
+                continue
+            raw_nm = nm_clean
+            direction = str(item.get("direction") or "").strip().upper()
+            if direction not in {"HIGH", "LOW"}:
+                if re.search(r"升高|增高|高于|上升", ev):
+                    direction = "HIGH"
+                elif re.search(r"降低|减低|低于|下降", ev):
+                    direction = "LOW"
+            role = str(item.get("role") or "SUPPORT").strip().upper()
+            if role not in {"DIAGNOSTIC", "SUPPORT", "MONITOR"}:
+                role = "SUPPORT"
+            try:
+                strength = max(0.3, min(1.0, float(item.get("strength") or 0.75)))
+            except (TypeError, ValueError):
+                strength = 0.75
+            ref_range = str(item.get("reference_range") or "").strip()
+            lb_props = _non_empty_dict({
+                "direction": direction,
+                "evidence_text": ev,
+                "source_name": sec,
+            })
+            lb_ref = ensure_node("LabBasis", raw_nm, lb_props, evidence=ev, section=sec)
+            ensure_rel(
+                root_ref, "DISEASE_HAS_LAB_BASIS", lb_ref,
+                evidence=ev,
+                props=_non_empty_dict({
+                    "direction": direction,
+                    "role": role,
+                    "strength": strength,
+                    "reference_range": ref_range,
+                    "evidence_text": ev,
+                    "source_name": sec,
+                }),
+            )
+
+        # 2.8 鉴别诊断（单向：聚焦主病种 -> 鉴别病种）
+        for item in data.get("differentials") or []:
+            if not isinstance(item, dict):
+                continue
+            tgt = _clean_entity_name("Disease", str(item.get("target_disease") or ""))
+            if not tgt or _norm_key(tgt) == _norm_key(focus_disease_name) or len(tgt) > 26:
+                continue
+            if _GENERIC_DIFF_UMBRELLA_RE.search(tgt):
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            if not ev:
+                continue
+            prio = str(item.get("priority") or "COMMON").strip().upper()
+            if prio not in {"MUST_RULE_OUT", "COMMON"}:
+                prio = "COMMON"
+            tgt_ref = ensure_node(
+                "Disease", tgt, {},
+                evidence=ev, section=sec,
+                extra_attrs={"_differential_ref": True},
+            )
+            ensure_rel(
+                root_ref, "DISEASE_HAS_DIFFERENTIAL", tgt_ref,
+                evidence=ev,
+                props=_non_empty_dict({
+                    "priority": prio,
+                    "overlap_points": str(item.get("overlap_points") or "").strip(),
+                    "diff_points": str(item.get("diff_points") or "").strip(),
+                    "key_tests": str(item.get("key_tests") or "").strip(),
+                    "evidence_text": ev,
+                    "source_name": sec,
+                }),
+            )
+
+        # 2.9 治疗方案容器（TREATMENT_PALN）
+        for item in data.get("treatment_plans") or []:
+            if not isinstance(item, dict):
+                continue
+            pname = _clean_entity_name("TREATMENT_PALN", str(item.get("name") or ""))
+            if not pname or len(pname) > 22:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            subtype = str(item.get("applicable_subtype") or "").strip()
+            p_props = _non_empty_dict({
+                "applicableDisease": focus_disease_name,
+                "applicableDiseaseSubtype": subtype,
+                "treatmentPrinciple": str(item.get("treatment_principle") or "").strip(),
+                "stage": str(item.get("stage") or "").strip(),
+                "evidenceLevel": str(item.get("evidence_level") or "").strip(),
+                "sourceGuideline": clean_guide,
+            })
+            p_ref = ensure_node("TREATMENT_PALN", pname, p_props, evidence=ev, section=sec)
+            if p_ref:
+                plan_refs_by_norm[_norm_key(pname)] = p_ref
+                ensure_rel(
+                    root_ref, "DISEASE_HAS_TREATMENT_PALN", p_ref,
+                    evidence=ev,
+                    props=_non_empty_dict({"condition": subtype, "evidence_text": ev}),
+                )
+                if guide_ref:
+                    ensure_rel(p_ref, "TREATMENT_PALN_BASED_ON_GUIDELINE", guide_ref, evidence=ev, confidence=0.85)
+                if subtype and len(subtype) <= 20:
+                    ps_ref = ensure_node("PopulationStratum", subtype, {}, evidence=ev, section=sec)
+                    ensure_rel(p_ref, "TREATMENT_PALN_APPLIES_POPULATION_STRATUM", ps_ref, evidence=ev, confidence=0.85)
+
+        # 2.10 用药决策（完整承载推荐/禁忌、推荐等级、适用亚型前提条件、具体剂量方案与不良反应）
+        for item in data.get("drug_decisions") or []:
+            if not isinstance(item, dict):
+                continue
+            dname = _clean_entity_name("Drug", str(item.get("drug_name") or ""))
+            if not dname or _norm_key(dname) in _INVALID_DRUG_EXACT:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            pol = str(item.get("polarity") or "INDICATED").strip().upper()
+            if pol not in {"INDICATED", "CONTRAINDICATED"}:
+                pol = "INDICATED"
+            rec_cls = str(item.get("recommendation_class") or "").strip()
+            ev_lvl = str(item.get("evidence_level") or "").strip()
+            cond = str(item.get("applicable_condition") or "").strip()
+            pop = str(item.get("population_stratum") or "").strip()
+            dosage = item.get("dosage") if isinstance(item.get("dosage"), dict) else None
+            d_props = _non_empty_dict({
+                "pharmClass": str(item.get("pharm_class") or "").strip(),
+                "route": str((dosage or {}).get("route") or "").strip(),
+                "doseUnit": str((dosage or {}).get("dose_unit") or "").strip(),
+                "indication": cond if pol == "INDICATED" else "",
+                "clinicalManifestation": cond if pol == "CONTRAINDICATED" else "",
+            })
+            d_ref = ensure_node("Drug", dname, d_props, evidence=ev, section=sec)
+            if not d_ref:
+                continue
+
+            edge_props = _non_empty_dict({
+                "recommendation_class": rec_cls,
+                "evidence_level": ev_lvl,
+                "condition": cond,
+                "usage_note": cond,
+                "population": pop,
+                "evidence_text": ev,
+            })
+            rel_t = "DISEASE_HAS_CONTRAINDICATED_DRUG" if pol == "CONTRAINDICATED" else "DISEASE_HAS_INDICATED_DRUG"
+            ensure_rel(root_ref, rel_t, d_ref, evidence=ev, props=edge_props)
+
+            # 仅正向推荐且存在对应方案时挂入 TREATMENT_PALN_HAS_DRUG（禁忌药绝不挂入正向方案！）
+            pname = _clean_entity_name("TREATMENT_PALN", str(item.get("plan_name") or ""))
+            p_ref = plan_refs_by_norm.get(_norm_key(pname)) if pname else None
+            if pol == "INDICATED" and p_ref:
+                ensure_rel(p_ref, "TREATMENT_PALN_HAS_DRUG", d_ref, evidence=ev, props=edge_props)
+
+            # 禁忌人群关系
+            pop_ref: tuple[str, str] | None = None
+            if pop and len(pop) <= 20:
+                pop_ref = ensure_node("PopulationStratum", pop, {}, evidence=ev, section=sec)
+                if pol == "CONTRAINDICATED":
+                    ensure_rel(d_ref, "DRUG_CONTRAINDICATED_FOR_POPULATION_STRATUM", pop_ref, evidence=ev, props=edge_props)
+
+            # 结构化剂量方案：只有明确含剂量数值/频次/用法的才建 DosageRegimen，彻底杜绝空壳裸药名！
+            if dosage:
+                dose_min = str(dosage.get("single_dose_min") or "").strip()
+                dose_def = str(dosage.get("single_dose_default") or "").strip()
+                dose_max = str(dosage.get("single_dose_max") or "").strip()
+                dose_unit = str(dosage.get("dose_unit") or "").strip()
+                freq = str(dosage.get("freq_code") or "").strip()
+                route = str(dosage.get("route") or "").strip()
+                summary = str(dosage.get("summary") or "").strip()
+                has_real_dose = any((dose_min, dose_def, dose_max, freq)) or bool(
+                    re.search(r"\d+\s*(?:mg|g|μg|ug|ml|次|d|天|小时)", summary, re.I)
+                )
+                if has_real_dose:
+                    tag = pop or (pname if pname and len(pname) <= 10 else "")
+                    reg_name = f"{dname}（{tag}）" if tag else f"{dname}给药方案"
+                    if len(reg_name) > 26:
+                        reg_name = f"{dname}给药方案"
+                    reg_props = _non_empty_dict({
+                        "singleDoseMin": dose_min,
+                        "singleDoseDefault": dose_def or summary,
+                        "singleDoseMax": dose_max,
+                        "doseUnit": dose_unit,
+                        "freqCode": freq,
+                        "route": route,
+                        "evidenceLevel": _format_rec_grade(rec_cls, ev_lvl),
+                        "source": clean_guide,
+                    })
+                    reg_ref = ensure_node("DosageRegimen", reg_name, reg_props, evidence=ev, section=sec)
+                    ensure_rel(d_ref, "DRUG_HAS_DOSAGE_REGIMEN", reg_ref, evidence=ev, props=edge_props)
+                    ensure_rel(root_ref, "DISEASE_HAS_DOSAGE_REGIMEN", reg_ref, evidence=ev, props=edge_props)
+                    if p_ref and pol == "INDICATED":
+                        ensure_rel(p_ref, "TREATMENT_PALN_HAS_REGIMEN", reg_ref, evidence=ev, props=edge_props)
+                    if pop_ref:
+                        ensure_rel(reg_ref, "DOSAGE_REGIMEN_APPLIES_POPULATION_STRATUM", pop_ref, evidence=ev, props=edge_props)
+
+            # 药品不良反应（仅接受具体症状/临床事件，拦截纯药名清单）
+            adr = str(item.get("adverse_reaction") or "").strip()
+            if adr and len(adr) <= 24 and _norm_key(adr) != _norm_key(dname) and "、" not in adr:
+                adr_ref = ensure_node(
+                    "AdverseReaction", adr,
+                    _non_empty_dict({"relatedDrug": dname, "clinicalManifestation": cond or ev[:80]}),
+                    evidence=ev, section=sec,
+                )
+                ensure_rel(d_ref, "DRUG_HAS_ADVERSE_REACTION", adr_ref, evidence=ev, props=_non_empty_dict({"evidence_text": ev}))
+
+        # 2.11 手术（Operation）与器械/物理治疗（Treatment）+ 术后并发症独立挂接
+        for item in data.get("procedures_and_treatments") or []:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "Treatment").strip()
+            if kind not in {"Operation", "Treatment"}:
+                kind = "Operation" if re.search(r"手术|切除术|消融术|移植术|搭桥术", str(item.get("name") or "")) else "Treatment"
+            nm = _clean_entity_name(kind, str(item.get("name") or ""))
+            if not nm or _norm_key(nm) in _PERIPHERAL_TREATMENT_EXACT:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            pol = str(item.get("polarity") or "INDICATED").strip().upper()
+            rec_cls = str(item.get("recommendation_class") or "").strip()
+            ev_lvl = str(item.get("evidence_level") or "").strip()
+            ind = str(item.get("indication") or "").strip()
+            contra = str(item.get("contraindication") or "").strip()
+            post_comps = [
+                _clean_entity_name("Complication", str(c or ""))
+                for c in (item.get("post_complications") or [])
+                if str(c or "").strip()
+            ]
+            if kind == "Operation":
+                pt_props = _non_empty_dict({
+                    "indication": ind,
+                    "commonComplication": "、".join(dict.fromkeys(post_comps)) if post_comps else "",
+                    "opClass": "心血管外科/介入手术",
+                })
+                rel_t = "DISEASE_HAS_CONTRAINDICATED_OPERATION" if pol == "CONTRAINDICATED" else "RECOMMEND_OPERATION"
+                plan_rel_t = "TREATMENT_PALN_HAS_OPERATION"
+            else:
+                pt_props = _non_empty_dict({
+                    "indication": ind,
+                    "contraindication": contra,
+                    "treatmentClass": "器械与非药物治疗",
+                })
+                rel_t = "DISEASE_HAS_CONTRAINDICATED_TREATMENT" if pol == "CONTRAINDICATED" else "RECOMMEND_TREATMENT"
+                plan_rel_t = "TREATMENT_PALN_HAS_TREATMENT"
+            pt_ref = ensure_node(kind, nm, pt_props, evidence=ev, section=sec)
+            edge_props = _non_empty_dict({
+                "recommendation_class": rec_cls,
+                "evidence_level": ev_lvl,
+                "condition": ind if pol != "CONTRAINDICATED" else (contra or ind),
+                "evidence_text": ev,
+            })
+            ensure_rel(root_ref, rel_t, pt_ref, evidence=ev, props=edge_props)
+            pname = _clean_entity_name("TREATMENT_PALN", str(item.get("plan_name") or ""))
+            p_ref = plan_refs_by_norm.get(_norm_key(pname)) if pname else None
+            if pol != "CONTRAINDICATED" and p_ref:
+                ensure_rel(p_ref, plan_rel_t, pt_ref, evidence=ev, props=edge_props)
+            # 手术自身并发症挂到 Operation -[OPERATION_POST_COMPLICATION]-> Complication，绝不误挂主病种！
+            if kind == "Operation" and pt_ref:
+                for pc in post_comps:
+                    if not pc or _norm_key(pc) in _INVALID_COMPLICATION_EXACT:
+                        continue
+                    pc_ref = ensure_node(
+                        "Complication", pc,
+                        _non_empty_dict({"relatedOpDisease": nm, "typicalManifestation": f"{nm}术后并发症"}),
+                        evidence=ev, section=sec,
+                    )
+                    ensure_rel(pt_ref, "OPERATION_POST_COMPLICATION", pc_ref, evidence=ev, props=_non_empty_dict({"evidence_text": ev}))
+
+        # 2.12 风险评估量表
+        for item in data.get("scales") or []:
+            if not isinstance(item, dict):
+                continue
+            nm = _clean_entity_name("AssessmentScale", str(item.get("name") or ""))
+            if not nm or len(nm) > 28:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            sc_props = _non_empty_dict({
+                "abbrAlias": str(item.get("abbr") or "").strip(),
+                "applicableDiseaseDept": str(item.get("applicable_population") or focus_disease_name).strip(),
+                "itemComposition": str(item.get("item_composition") or "").strip(),
+                "scoreStratification": str(item.get("score_stratification") or "").strip(),
+                "source": clean_guide,
+            })
+            sc_ref = ensure_node("AssessmentScale", nm, sc_props, evidence=ev, section=sec)
+            ensure_rel(root_ref, "DISEASE_HAS_EVALUATION_FORM", sc_ref, evidence=ev, props=_non_empty_dict({"evidence_text": ev}))
+
+        # 2.13 随访与疗程管理（短语命名 ≤20 字）
+        for item in data.get("management_and_followup") or []:
+            if not isinstance(item, dict):
+                continue
+            nm = _clean_entity_name("TREATMENT_MANAGEMENT", str(item.get("name") or ""))
+            if not nm or len(nm) > 22:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            m_props = _non_empty_dict({
+                "treatmentDescribe": str(item.get("description") or ev).strip(),
+                "treatmentDays": str(item.get("interval") or "").strip(),
+            })
+            m_ref = ensure_node("TREATMENT_MANAGEMENT", nm, m_props, evidence=ev, section=sec)
+            ensure_rel(
+                root_ref, "DISEASE_HAS_TREATMENT_MANAGEMENT", m_ref,
+                evidence=ev,
+                props=_non_empty_dict({
+                    "condition": str(item.get("applicable_population") or "").strip(),
+                    "evidence_text": ev,
+                }),
+            )
+
+        # 2.14 康复与生活方式处方
+        for item in data.get("rehab_prescriptions") or []:
+            if not isinstance(item, dict):
+                continue
+            nm = _clean_entity_name("RehabPrescription", str(item.get("name") or ""))
+            if not nm or len(nm) > 20:
+                continue
+            ev = str(item.get("evidence_text") or "").strip()
+            r_props = _non_empty_dict({
+                "category": str(item.get("category") or "生活方式").strip(),
+                "applicableDisease": focus_disease_name,
+                "applicablePopulation": str(item.get("applicable_population") or "").strip(),
+                "prescriptionContent": str(item.get("prescription_content") or ev).strip(),
+            })
+            r_ref = ensure_node("RehabPrescription", nm, r_props, evidence=ev, section=sec)
+            ensure_rel(
+                root_ref, "DISEASE_HAS_REHAB_PRESCRIPTION", r_ref,
+                evidence=ev,
+                props=_non_empty_dict({
+                    "recommendation_class": str(item.get("recommendation_class") or "").strip(),
+                    "evidence_text": ev,
+                }),
+            )
+
+    # 3) 确定性字典对齐与同标准码去重合并（Dict-Align AFTER Semantic Extraction）
+    ref_redirect: dict[tuple[str, str], tuple[str, str]] = {}
+    if dict_matcher is not None and nodes_by_key:
+        codable_labels = {"Disease", "Complication", "Symptom", "Drug", "Check", "LabCheck", "Operation", "Treatment", "ExamBasis", "LabBasis"}
+        probe_nodes = [
+            {"id": f"{lbl}\u0000{nk}", "label": lbl, "name": node["name"]}
+            for (lbl, nk), node in nodes_by_key.items()
+            if lbl in codable_labels
+        ]
+        try:
+            matches = dict_matcher.match_nodes(probe_nodes, "", category_whitelist=set(pack_categories) if pack_categories else None)
+        except Exception as exc:
+            logger.warning("semantic pipeline dict align skipped: %s", exc)
+            matches = {}
+
+        code_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        for (lbl, nk), node in list(nodes_by_key.items()):
+            if lbl not in codable_labels:
+                continue
+            m = matches.get(f"{lbl}\u0000{nk}")
+            if not (m and getattr(m, "matched", False) and getattr(m, "term_code", "")):
+                continue
+            std_code = str(m.term_code).strip()
+            std_name = str(getattr(m, "standard_term", "") or "").strip()
+            # 保护目标主病种与显式通用名不被字典改成怪异剂型名（仅精确匹配时收编同码重复）
+            if lbl == "Disease" and root_ref and (lbl, nk) == root_ref:
+                node["dict_term_code"] = std_code
+                code_owner[(lbl, std_code)] = (lbl, nk)
+                continue
+            node["dict_term_code"] = std_code
+            # 若已有同 (label, std_code) 的规范节点，将当前同义节点合并进去并重定向边！
+            owner_ref = code_owner.get((lbl, std_code))
+            if owner_ref is not None and owner_ref != (lbl, nk):
+                owner_node = nodes_by_key[owner_ref]
+                old_name = node["name"]
+                if old_name != owner_node["name"]:
+                    aliases = list(owner_node["properties"].get("aliases") or [])
+                    if old_name not in aliases:
+                        aliases.append(old_name)
+                    owner_node["properties"]["aliases"] = aliases
+                for pk, pv in (node.get("properties") or {}).items():
+                    if pk not in owner_node["properties"] or not str(owner_node["properties"][pk]).strip():
+                        owner_node["properties"][pk] = pv
+                ref_redirect[(lbl, nk)] = owner_ref
+                del nodes_by_key[(lbl, nk)]
+            else:
+                code_owner[(lbl, std_code)] = (lbl, nk)
+                # 仅在精确命中且标准名更规范（非带多余剂型前缀破坏临床可读性）时对齐标准名
+                if std_name and getattr(m, "exact", False) and std_name != node["name"]:
+                    old_name = node["name"]
+                    aliases = list(node["properties"].get("aliases") or [])
+                    if old_name not in aliases:
+                        aliases.append(old_name)
+                    node["properties"]["aliases"] = aliases
+                    node["name"] = std_name
+                    # 同步更新 entity_info_cache 键
+                    old_ck = f"{lbl}\u0000{old_name}"
+                    new_ck = f"{lbl}\u0000{std_name}"
+                    if old_ck in entity_info_cache and new_ck not in entity_info_cache:
+                        entity_info_cache[new_ck] = {**entity_info_cache[old_ck], "name": std_name}
+
+    # 4) 组装最终 {"nodes": [...], "relationships": [...]}
+    final_nodes: list[dict[str, Any]] = list(nodes_by_key.values())
+    final_rels: list[dict[str, Any]] = []
+    seen_triples: set[tuple[str, str, str]] = set()
+
+    for rel in rels_by_key.values():
+        s_ref = ref_redirect.get(rel["start_ref"], rel["start_ref"])
+        e_ref = ref_redirect.get(rel["end_ref"], rel["end_ref"])
+        if s_ref not in nodes_by_key or e_ref not in nodes_by_key or s_ref == e_ref:
+            continue
+        s_name = nodes_by_key[s_ref]["name"]
+        e_name = nodes_by_key[e_ref]["name"]
+        triple = (s_name, rel["type"], e_name)
+        if triple in seen_triples:
+            continue
+        seen_triples.add(triple)
+        final_rels.append({
+            "start": s_name,
+            "type": rel["type"],
+            "end": e_name,
+            "evidence": rel["evidence"],
+            "properties": rel["properties"] or None,
+            "confidence": rel["confidence"],
+        })
+
+    return {
+        "nodes": final_nodes,
+        "relationships": final_rels,
+        "_dictionary_entities": [],
+        "_entity_info_cache": entity_info_cache,
+    }
+
+
+async def extract_graph_semantic_facts(
+    service: Any,
+    doc_id: str,
+    title: str,
+    chunks: list[dict[str, Any]],
+    payload: dict[str, Any],
+    model: str,
+    *,
+    focus_diseases: list[str] | None = None,
+    pack_categories: list[str] | None = None,
+    progress: Callable[..., None] | None = None,
+) -> dict[str, Any]:
+    """端到端语义临床事实抽取入口：章节打包 → 并发强模型结构化抽取 → 确定性归一与字典对齐投影。"""
+    from app.services.dict_matcher import get_dict_matcher
+
+    node_classes = payload.get("node_classes") or payload.get("nodeClasses") or []
+    relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
+
+    # 确定目标聚焦病种名与标准编码
+    focus_name = ""
+    focus_code = ""
+    if focus_diseases:
+        raw_first = str(focus_diseases[0] or "").strip()
+        m = re.match(r"^(.+?)\s*[（(]([A-Za-z0-9._-]+)[)）]\s*$", raw_first)
+        if m:
+            focus_name = m.group(1).strip()
+            focus_code = m.group(2).strip()
+        else:
+            focus_name = raw_first
+    if not focus_name:
+        focus_name = _clean_guideline_title(title) or "未知疾病"
+
+    bundle_chars = int(service._get_config("graph_semantic_bundle_chars", 4200) or 4200)
+    bundles = build_clinical_bundles(chunks, max_chars=max(1400, bundle_chars))
+    if not bundles:
+        return {"nodes": [], "relationships": [], "_dictionary_entities": [], "_entity_info_cache": {}}
+
+    if progress:
+        progress(f"semantic clinical extraction ({len(bundles)} section bundles)", 20)
+
+    # 优先使用配置的主力模型（支持专门配置 graph_semantic_model，否则沿用传入的 model）
+    semantic_model = str(service._get_config("graph_semantic_model", "") or "").strip() or model
+    max_tokens = int(service._get_config("graph_semantic_max_tokens", 8192) or 8192)
+    global_conc = max(1, int(service._get_config("llm_extract_max_concurrency", 8) or 8))
+    if hasattr(service, "_llm_gate") and hasattr(service._llm_gate, "set_max"):
+        service._llm_gate.set_max(global_conc)
+    raw_sem_conc = str(service._get_config("graph_semantic_max_concurrency", "") or "").strip()
+    if raw_sem_conc:
+        max_conc = max(1, int(raw_sem_conc))
+    else:
+        # glm 系列在代理网关侧并发配额偏低，默认保守限 3；deepseek-flash 等快模型可跑高并发
+        max_conc = min(global_conc, 3) if "glm" in semantic_model.lower() else min(global_conc, 6)
+
+    completed_bundles = 0
+    total_bundles = len(bundles)
+
+    def _report_bundle_done() -> None:
+        nonlocal completed_bundles
+        completed_bundles += 1
+        if progress:
+            pct = 20 + int(58 * completed_bundles / max(1, total_bundles))
+            progress(f"semantic clinical extraction ({completed_bundles}/{total_bundles})", pct)
+
+    async def extract_bundle(bundle: ClinicalBundle) -> tuple[ClinicalBundle, dict[str, Any]]:
+        import asyncio as _asyncio
+
+        system, prompt = _build_bundle_prompt(title, focus_name, bundle)
+        try:
+            for attempt in range(3):
+                try:
+                    async with service._llm_gate:
+                        try:
+                            raw = await service.llm._chat(
+                                prompt,
+                                system=system,
+                                model=semantic_model,
+                                temperature=0.0,
+                                max_tokens=max_tokens,
+                                json_mode=True,
+                                allow_partial=True,
+                            )
+                        except LLMTransientError:
+                            service._llm_gate.on_failure()
+                            raise
+                    service._llm_gate.on_success()
+                    try:
+                        parsed = SchemaValidator.parse_llm_json(raw)
+                    except ValueError:
+                        parsed = _salvage_truncated_fact_json(raw)
+                        if parsed:
+                            logger.info(
+                                "semantic bundle #%d (%s) salvaged truncated JSON keys=%s",
+                                bundle.bundle_id, bundle.role, sorted(parsed.keys()),
+                            )
+                    return bundle, (parsed if isinstance(parsed, dict) else {})
+                except LLMTransientError as exc:
+                    if attempt < 2:
+                        wait_s = 4 * (attempt + 1)
+                        logger.warning(
+                            "semantic bundle #%d (%s) transient error doc=%s (retry %d/2 in %ds): %s",
+                            bundle.bundle_id, bundle.role, doc_id, attempt + 1, wait_s, exc,
+                        )
+                        await _asyncio.sleep(wait_s)
+                        continue
+                    logger.warning(
+                        "semantic bundle #%d (%s) failed after retries doc=%s: %s",
+                        bundle.bundle_id, bundle.role, doc_id, exc,
+                    )
+                    return bundle, {}
+                except Exception as exc:
+                    logger.warning(
+                        "semantic bundle #%d (%s) failed doc=%s: %s",
+                        bundle.bundle_id, bundle.role, doc_id, exc,
+                    )
+                    return bundle, {}
+            return bundle, {}
+        finally:
+            _report_bundle_done()
+
+    results = await service._gather_bounded(
+        [extract_bundle(b) for b in bundles],
+        max_conc,
+    )
+    valid_outputs = [r for r in results if isinstance(r, tuple) and isinstance(r[1], dict)]
+    if progress:
+        progress("aligning clinical facts to standard dictionaries", 80)
+
+    import asyncio as _asyncio
+
+    try:
+        matcher = await _asyncio.to_thread(get_dict_matcher, service.db)
+    except Exception:
+        matcher = None
+
+    projected = await _asyncio.to_thread(
+        project_clinical_facts_to_graph,
+        valid_outputs,
+        doc_title=title,
+        focus_disease_name=focus_name,
+        focus_disease_code=focus_code,
+        chunks=chunks,
+        relation_templates=relation_templates,
+        node_classes=node_classes,
+        dict_matcher=matcher,
+        pack_categories=pack_categories,
+    )
+    # Stage 3.5: 1-call LLM 文档级受控同义聚类合并（压缩跨 Bundle 同义自由表达如 TREATMENT_PALN /
+    # PopulationStratum / TREATMENT_MANAGEMENT / Disease(diff) / Check / Complication，严守临床红线）
+    projected = await consolidate_semantic_graph_llm(
+        service,
+        projected,
+        focus_disease_name=focus_name,
+        model=semantic_model,
+        dict_matcher=matcher,
+        pack_categories=pack_categories,
+    )
+    logger.info(
+        "semantic fact extraction doc=%s model=%s bundles=%d nodes=%d rels=%d",
+        doc_id, semantic_model, len(bundles),
+        len(projected.get("nodes") or []),
+        len(projected.get("relationships") or []),
+    )
+    return projected
+
+
+_CONSOLIDATE_LABELS = (
+    "TREATMENT_PALN",
+    "PopulationStratum",
+    "TREATMENT_MANAGEMENT",
+    "RehabPrescription",
+    "Check",
+    "LabCheck",
+    "Complication",
+    "Symptom",
+    "Operation",
+    "Treatment",
+    "Disease",
+    "AdverseReaction",
+)
+
+
+async def consolidate_semantic_graph_llm(
+    service: Any,
+    graph: dict[str, Any],
+    *,
+    focus_disease_name: str,
+    model: str,
+    dict_matcher: Any | None = None,
+    pack_categories: list[str] | None = None,
+) -> dict[str, Any]:
+    """单次受控 LLM 同义聚类合并：消除跨章节 Bundle 产生的同类写法变体，严守临床红线。
+
+    红线：
+    - 标准编码不同的上下位绝不合并；
+    - 适用人群/年龄/亚型/剂量梯度实质不同的方案绝不合并；
+    - 仅合并真正同义或同一概念的细碎写法（如「合并房颤的室率控制」与「合并房颤的心室率控制」、
+      「强化运动引起的心肌肥厚」与「运动员心脏」），原名自动写入 aliases。
+    """
+    nodes = list(graph.get("nodes") or [])
+    rels = list(graph.get("relationships") or [])
+    if len(nodes) < 12:
+        return graph
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for n in nodes:
+        lbl = str(n.get("label") or "")
+        if lbl in _CONSOLIDATE_LABELS:
+            grouped.setdefault(lbl, []).append(n)
+
+    prompt_groups: list[str] = []
+    for lbl in _CONSOLIDATE_LABELS:
+        items = grouped.get(lbl) or []
+        names = [str(n.get("name") or "") for n in items if str(n.get("name") or "") != focus_disease_name]
+        if len(names) >= 2:
+            prompt_groups.append(f"- {lbl} ({len(names)}): " + " | ".join(names))
+    if not prompt_groups:
+        return graph
+
+    system = (
+        "你是资深临床医学知识图谱归一专家。对同一病种不同章节抽出的同类节点，找出【医学语义等价的重复写法】进行受控合并。\n"
+        "临床红线（绝不可违背）：\n"
+        "1. 不同疾病、不同药物、不同手术、不同检查方式绝不合并；\n"
+        "2. 适用人群/亚型/随访频率/风险分层实质不同的方案或人群绝不合并（如 梗阻性HCM ≠ 非梗阻性HCM，每6个月随访 ≠ 每年随访，HFrEF ≠ HFpEF）；\n"
+        "3. 同一概念的不同措辞必须合并（如 合并房颤的室率控制/合并房颤的心室率控制、终末期心脏移植/终末期心脏移植治疗、运动员心脏/生理性心肌肥厚/强化运动引起的心肌肥厚、HCM基因检测/HCM致病基因筛查/基因检测、心脏淀粉样变/心肌淀粉样变、房颤发作时心室率增快/房颤患者心室率增加）；\n"
+        "4. 规范名 canonical 尽量选用标准医学短名（便于匹配医院字典）；\n"
+        "5. 只返回 JSON 对象，不要 markdown 代码块。"
+    )
+    prompt = (
+        f"目标病种：{focus_disease_name}\n"
+        "以下按节点类别列出候选名称，请仅输出需要合并的组（没有重复的不要输出）：\n"
+        + "\n".join(prompt_groups)
+        + '\n\n返回 JSON 格式：{"merges": [{"label": "类别名", "canonical": "规范标准短名", "aliases": ["被合并旧名1", "被合并旧名2"]}]}'
+    )
+
+    try:
+        async with service._llm_gate:
+            try:
+                raw = await service.llm._chat(
+                    prompt, system=system, model=model, temperature=0.0,
+                    max_tokens=4096, json_mode=True, allow_partial=True,
+                )
+            except LLMTransientError:
+                service._llm_gate.on_failure()
+                raise
+        service._llm_gate.on_success()
+        data = SchemaValidator.parse_llm_json(raw)
+    except Exception as exc:
+        logger.warning("semantic consolidation LLM pass skipped (non-fatal): %s", exc)
+        return graph
+
+    merges = data.get("merges") if isinstance(data, dict) else None
+    if not isinstance(merges, list) or not merges:
+        return graph
+
+    # 构建 (label, old_name) -> canonical_name 映射（拒绝合并拥有不同非空标准码的两个节点）
+    code_by_ln = {
+        (str(n.get("label") or ""), str(n.get("name") or "")): str(n.get("dict_term_code") or "").strip()
+        for n in nodes
+    }
+    rename_map: dict[tuple[str, str], str] = {}
+    for entry in merges:
+        if not isinstance(entry, dict):
+            continue
+        lbl = str(entry.get("label") or "").strip()
+        canon = _clean_entity_name(lbl, str(entry.get("canonical") or ""))
+        if not lbl or not canon or lbl not in _CONSOLIDATE_LABELS:
+            continue
+        canon_code = code_by_ln.get((lbl, canon), "")
+        for al in entry.get("aliases") or []:
+            old = str(al or "").strip()
+            if not old or old == canon or old == focus_disease_name:
+                continue
+            if (lbl, old) not in code_by_ln:
+                continue
+            old_code = code_by_ln.get((lbl, old), "")
+            # 红线：不同非空标准码绝不合并
+            if canon_code and old_code and canon_code != old_code:
+                continue
+            rename_map[(lbl, old)] = canon
+
+    if not rename_map:
+        return graph
+
+    # 合并节点并重定向关系端点
+    merged_nodes: dict[tuple[str, str], dict[str, Any]] = {}
+    name_redirect: dict[str, str] = {}
+    for n in nodes:
+        lbl = str(n.get("label") or "")
+        old_name = str(n.get("name") or "")
+        new_name = rename_map.get((lbl, old_name), old_name)
+        if new_name != old_name:
+            name_redirect[old_name] = new_name
+        key = (lbl, _norm_key(new_name))
+        if key not in merged_nodes:
+            copy_n = {**n, "name": new_name, "properties": dict(n.get("properties") or {})}
+            if new_name != old_name:
+                als = list(copy_n["properties"].get("aliases") or [])
+                if old_name not in als:
+                    als.append(old_name)
+                copy_n["properties"]["aliases"] = als
+            merged_nodes[key] = copy_n
+        else:
+            target = merged_nodes[key]
+            als = list(target["properties"].get("aliases") or [])
+            if old_name != target["name"] and old_name not in als:
+                als.append(old_name)
+            for a in (n.get("properties") or {}).get("aliases") or []:
+                if a and a != target["name"] and a not in als:
+                    als.append(a)
+            if als:
+                target["properties"]["aliases"] = als
+            if not target.get("dict_term_code") and n.get("dict_term_code"):
+                target["dict_term_code"] = n["dict_term_code"]
+            for pk, pv in (n.get("properties") or {}).items():
+                if pk == "aliases":
+                    continue
+                if pk not in target["properties"] or not str(target["properties"][pk]).strip():
+                    target["properties"][pk] = pv
+
+    # 对合并后新规范名再跑一次字典对齐，提升挂码率
+    if dict_matcher is not None:
+        codable = {"Disease", "Complication", "Symptom", "Drug", "Check", "LabCheck", "Operation", "Treatment", "ExamBasis", "LabBasis"}
+        probe = [
+            {"id": f"{k[0]}\u0000{k[1]}", "label": k[0], "name": nd["name"]}
+            for k, nd in merged_nodes.items()
+            if k[0] in codable and not nd.get("dict_term_code")
+        ]
+        if probe:
+            try:
+                m_res = dict_matcher.match_nodes(probe, "", category_whitelist=set(pack_categories) if pack_categories else None)
+                for k, nd in merged_nodes.items():
+                    if k[0] not in codable or nd.get("dict_term_code"):
+                        continue
+                    mm = m_res.get(f"{k[0]}\u0000{k[1]}")
+                    if mm and getattr(mm, "matched", False) and getattr(mm, "term_code", ""):
+                        nd["dict_term_code"] = str(mm.term_code).strip()
+            except Exception:
+                pass
+
+    valid_names = {nd["name"] for nd in merged_nodes.values()}
+    merged_rels: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for r in rels:
+        s = name_redirect.get(str(r.get("start") or ""), str(r.get("start") or ""))
+        e = name_redirect.get(str(r.get("end") or ""), str(r.get("end") or ""))
+        rt = str(r.get("type") or "")
+        if not s or not e or s == e or s not in valid_names or e not in valid_names:
+            continue
+        tkey = (s, rt, e)
+        if tkey not in merged_rels:
+            merged_rels[tkey] = {**r, "start": s, "end": e, "properties": dict(r.get("properties") or {}) or None}
+        else:
+            existing = merged_rels[tkey]
+            ep = dict(existing.get("properties") or {})
+            for pk, pv in (r.get("properties") or {}).items():
+                if not pv:
+                    continue
+                if pk not in ep or not str(ep[pk]).strip():
+                    ep[pk] = pv
+                elif pk in {"condition", "usage_note", "overlap_points", "diff_points", "key_tests"}:
+                    ep[pk] = _merge_str(ep[pk], str(pv))
+            existing["properties"] = ep or None
+
+    logger.info(
+        "semantic LLM consolidation: nodes %d -> %d, rels %d -> %d",
+        len(nodes), len(merged_nodes), len(rels), len(merged_rels),
+    )
+    return {
+        **graph,
+        "nodes": list(merged_nodes.values()),
+        "relationships": list(merged_rels.values()),
+    }

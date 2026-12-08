@@ -908,7 +908,99 @@ export async function syncGraphToBusiness(payload: {
   return data as GraphSyncResult;
 }
 
-// ── 组合规则（generated_rules）─────────────────────────────────
+// ── 规则分类配置 & 组合/鉴别规则（generated_rules）────────────────
+
+export type RuleCategory = string;
+export type LeafRole = 'MATCH' | 'SUPPORT_TARGET' | 'RULE_OUT_TARGET' | 'SUGGEST_TEST';
+export type DiffStatus = 'HIGH_SUSPICION' | 'MUST_RULE_OUT' | 'LOW_LIKELIHOOD' | 'PENDING_CHECK';
+export interface EvidenceSourceStats {
+  /** 图谱里这条关系一共多少条边 */
+  edges_total: number;
+  /** 其中已审核入图（active）的 */
+  edges_active: number;
+  /** 按本分类的入选规则，实际能进候选池的 */
+  eligible: number;
+  /** 已被非拒绝规则的叶子引用的次数 */
+  used_in_rules: number;
+}
+
+/** 证据来源 = 疾病图谱模板里的一条关系。未接入引擎的仅登记配置，默认不选。 */
+export interface EvidenceSource {
+  kind: string;
+  label: string;
+  relation_type: string;
+  target_class?: string | null;
+  /** 落到规则叶子上的 item_kind；引擎不支持时为 null */
+  leaf_kind?: string | null;
+  engine_supported: boolean;
+  standard_required?: boolean | null;
+  /** 判定方式的说明文字 */
+  judgment?: string | null;
+  unsupported_reason?: string;
+  in_template: boolean;
+  available: boolean;
+  stats?: EvidenceSourceStats;
+}
+
+export interface RuleCategoryConfig {
+  category: RuleCategory;
+  display_name: string;
+  description: string;
+  is_builtin?: boolean;
+  rule_template?: 'combination' | 'differential';
+  enabled_item_kinds: string[];
+  available_item_kinds: string[];
+  unavailable_item_kinds?: string[];
+  /** 来源 key → 中文名 / 元信息 */
+  item_kind_labels?: Record<string, string>;
+  item_kind_meta?: Record<string, EvidenceSource>;
+  /** 各来源的实时统计（按内置入选规则现算） */
+  stats?: Record<string, EvidenceSourceStats>;
+  /** 鉴别诊断图谱边（DISEASE_HAS_DIFFERENTIAL）实时统计 */
+  differential_stats?: {
+    edges_total: number;
+    edges_active: number;
+    eligible: number;
+    rules_count: number;
+  };
+  role_config: Record<string, unknown>;
+  constraints: {
+    min_leaves?: number;
+    max_leaves?: number;
+    manual_max_leaves?: number;
+    max_rules_per_disease?: number;
+    allowed_logic_modes?: ('k_of_n' | 'all_groups')[];
+    require_objective_leaf?: boolean;
+    default_tiers?: { confirm?: number; early?: number };
+    require_human_review_for_must_rule_out?: boolean;
+    filter_empty_or_self_edges?: boolean;
+    include_suggest_tests?: boolean;
+  };
+  updated_at?: string;
+}
+
+export async function listRuleCategoryConfigs() {
+  const { data } = await api.get('/knowledge/rule-category-configs');
+  return (data?.items || []) as RuleCategoryConfig[];
+}
+
+export async function listRuleLeafKinds() {
+  const { data } = await api.get('/knowledge/rule-leaf-kinds');
+  return (data?.items || []) as EvidenceSource[];
+}
+
+export async function updateRuleCategoryConfig(
+  category: RuleCategory,
+  payload: { enabled_item_kinds: string[] },
+) {
+  const { data } = await api.put(`/knowledge/rule-category-configs/${category}`, payload);
+  return data as RuleCategoryConfig;
+}
+
+export async function resetRuleCategoryConfig(category: RuleCategory) {
+  const { data } = await api.post(`/knowledge/rule-category-configs/${category}/reset`);
+  return data as RuleCategoryConfig;
+}
 
 export interface GeneratedRuleLeaf {
   item_kind?: 'lab' | 'exam' | 'symptom';
@@ -918,6 +1010,7 @@ export interface GeneratedRuleLeaf {
   standard_id?: string | null;
   standard_status?: 'pending' | 'active' | 'rejected' | 'stale';
   group_no?: number;
+  leaf_role?: LeafRole;
   judgment?: StandardJudgment;
   judgment_text?: string;
   reference_range?: string;
@@ -931,11 +1024,19 @@ export interface GeneratedRule {
   disease_code: string;
   disease_name: string;
   rule_type: string;
+  rule_category?: RuleCategory;
+  target_disease_code?: string;
+  target_disease_name?: string;
+  priority?: 'MUST_RULE_OUT' | 'COMMON' | '';
+  diff_summary?: string;
   condition: {
     type: string;
-    logic_mode?: 'k_of_n' | 'all_groups';
+    logic_mode?: 'k_of_n' | 'all_groups' | 'single' | 'differential';
     tier?: 'confirm' | 'early';
     boost_score?: number;
+    target_disease_code?: string;
+    target_disease_name?: string;
+    priority?: string;
     leaves: GeneratedRuleLeaf[];
     min_hit: number;
   };
@@ -971,11 +1072,29 @@ export interface DiseaseRuleCandidate {
   source_name: string;
 }
 
+export interface RuleLeafSaveInput {
+  edge_id?: string;
+  group_no?: number;
+  leaf_role?: LeafRole;
+  item_kind?: 'lab' | 'exam' | 'symptom';
+  item_code?: string;
+  item_name?: string;
+  standard_id?: string | null;
+  judgment?: StandardJudgment;
+  evidence_text?: string;
+  source_name?: string;
+}
+
 export interface RuleSavePayload {
   disease_code: string;
   disease_name?: string;
-  leaves: { edge_id: string; group_no?: number }[];
-  logic_mode?: 'k_of_n' | 'all_groups';
+  rule_category?: RuleCategory;
+  target_disease_code?: string;
+  target_disease_name?: string;
+  priority?: 'MUST_RULE_OUT' | 'COMMON';
+  diff_summary?: string;
+  leaves: RuleLeafSaveInput[];
+  logic_mode?: 'k_of_n' | 'all_groups' | 'single' | 'differential';
   min_hit?: number;
   tier?: 'confirm' | 'early';
   boost_score?: number;
@@ -990,15 +1109,15 @@ export interface GeneratedRulePage {
   items: GeneratedRule[];
 }
 
-export async function generateRuleDrafts(opts?: string | { doc_id?: string; disease_code?: string }) {
+export async function generateRuleDrafts(opts?: string | { doc_id?: string; disease_code?: string; rule_category?: RuleCategory }) {
   const body = typeof opts === 'string' ? { doc_id: opts } : (opts || {});
   const { data } = await api.post('/knowledge/generated-rules/generate', body);
   return data as Record<string, number>;
 }
 
-export async function listDiseaseRuleCandidates(diseaseCode: string) {
+export async function listDiseaseRuleCandidates(diseaseCode: string, ruleCategory: RuleCategory = 'suspected') {
   const { data } = await api.get('/knowledge/generated-rules/candidates', {
-    params: { disease_code: diseaseCode },
+    params: { disease_code: diseaseCode, rule_category: ruleCategory },
   });
   return (data?.items || []) as DiseaseRuleCandidate[];
 }
@@ -1007,6 +1126,7 @@ export async function listGeneratedRules(params: {
   doc_id?: string;
   status?: string;
   disease_code?: string;
+  rule_category?: RuleCategory;
   page?: number;
   page_size?: number;
   exclude_rejected?: boolean;
@@ -1037,6 +1157,9 @@ export async function rejectGeneratedRule(ruleId: string, reason: string) {
 
 export interface RuleSimulateFinding {
   code: string;
+  name?: string;
+  leaf_index?: number;
+  leaf_role?: LeafRole;
   available: boolean;
   dir: string;
   value: number | null;
@@ -1049,12 +1172,17 @@ export interface RuleSimulateLeafResult {
   code: string;
   lab_name: string;
   group_no: number;
+  leaf_role?: LeafRole;
   matched: boolean | null;
   detail: string;
 }
 
 export interface RuleSimulateResult {
   triggered: boolean;
+  diff_status?: DiffStatus;
+  supports?: string[];
+  againsts?: string[];
+  missing_tests?: string[];
   hit_leaves: number;
   group_hits: number;
   leaf_results: RuleSimulateLeafResult[];
@@ -1196,6 +1324,7 @@ export async function syncRulesToBusiness(payload: {
   rule_ids?: string[];
   doc_id?: string;
   disease_code?: string;
+  rule_category?: RuleCategory;
   dry_run?: boolean;
 }) {
   const { data } = await api.post('/knowledge/sync-business/rules', payload);

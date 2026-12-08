@@ -32,7 +32,22 @@ _VARIANT_CHAR_FOLDS: dict[str, str] = {"䓬": "卓", "\ue108": "卓"}
 _VARIANT_CHAR_TRANS = str.maketrans(_VARIANT_CHAR_FOLDS)
 _VARIANT_CHAR_CLASSES: dict[str, str] = {"卓": "(?:草卓|[卓䓬\ue108])"}
 # 匹配器逻辑版本：变更词干派生/过滤/消歧策略时递增，使抽取缓存自动失效。
-_MATCHER_LOGIC_VERSION = 4
+_MATCHER_LOGIC_VERSION = 5
+
+# ICD-10 第 18 章（R00-R99）绝大多数为症状、体征与临床异常所见，
+# 仅急危重症并发症白名单（R57 休克、R58 出血、R96 猝死）保留为疾病/并发症；
+# 其余 R 码词条若与 symptom 字典同位置命中，则让位给 symptom，避免纯症状落入 Complication。
+_ICD10_R_CODE_RE = re.compile(r"^R\d{2}", re.IGNORECASE)
+_ICD10_R_CRITICAL_COMPLICATION_PREFIXES: tuple[str, ...] = ("R57", "R58", "R96")
+
+
+def is_icd10_r_symptom_code(code: str) -> bool:
+    """判断编码是否属于应归症状的 ICD-10 R 码（排除休克/出血/猝死等急危重症白名单）。"""
+    c = str(code or "").strip().upper()
+    if not _ICD10_R_CODE_RE.match(c):
+        return False
+    return not any(c.startswith(p) for p in _ICD10_R_CRITICAL_COMPLICATION_PREFIXES)
+
 
 # 西药中文名化学取代基/衍生前缀：紧贴在短药名前出现时代表完全不同的另一种药
 # （如"苯肾上腺素/去甲肾上腺素/异丙肾上腺素"≠"肾上腺素"、"去甲万古霉素"≠"万古霉素"、"羟氯喹"≠"氯喹"），
@@ -41,6 +56,51 @@ _DRUG_CHEM_PREFIX_2: tuple[str, ...] = (
     "去甲", "去氧", "异丙", "左旋", "右旋", "二氢", "环丙", "氯苯", "甲泼", "氨氯", "羟乙", "消旋",
 )
 _DRUG_CHEM_PREFIX_1: frozenset[str] = frozenset("苯羟氯氟溴碘氨硝亚")
+
+# 短中文药名紧贴特定前后字时构成完全不同的固定医学词（如"洋地黄"≠"地黄"、
+# "尿激酶原"≠"尿激酶"、"总胆固醇/高胆固醇"≠"胆固醇"、"抗凝血酶"≠"凝血酶"），
+# 全文扫描必须做前后缀边界守卫。
+_DRUG_BOUNDARY_PREFIX_DENY: dict[str, tuple[str, ...]] = {
+    "地黄": ("洋", "生", "熟", "干", "鲜"),
+    "胆固醇": ("总", "高", "低", "血", "血清", "游离", "脂蛋白"),
+    "凝血酶": ("抗", "促", "类"),
+    "肝素": ("类",),
+    "肌酸": ("磷", "磷酸"),
+}
+_DRUG_BOUNDARY_SUFFIX_DENY: dict[str, tuple[str, ...]] = {
+    "尿激酶": ("原",),
+    "凝血酶": ("原", "时间", "受体"),
+    "纤溶酶": ("原",),
+    "胆固醇": ("酯", "血症", "水平", "升高", "降低"),
+    "肾上腺素": ("能", "受体"),
+    "乙酰胆碱": ("酯", "受体"),
+    "地黄": ("类", "毒", "中"),
+    "酒精": ("性", "肝", "中毒", "依赖", "戒断", "消融", "注射"),
+    "乙醇": ("消融", "注射", "中毒", "依赖"),
+}
+
+# 按字典类别拦截明显非推荐药物辅料/溶剂/常规生化物质与明显错类词（值均为 _norm 后形式）
+_SCAN_CATEGORY_STOPWORDS: dict[str, frozenset[str]] = {
+    "drug": frozenset({
+        "注射用水", "灭菌注射用水", "纯化水",
+        "无水酒精", "无水乙醇", "酒精", "乙醇", "医用酒精",
+        "胆固醇", "凝血酶", "甘油三酯", "低密度脂蛋白", "高密度脂蛋白",
+        "脱氧核糖核酸", "核糖核酸", "硬脂酸镁", "羧甲基纤维素钠",
+    }),
+    "symptom": frozenset({
+        "高龄", "老龄", "低体重", "超重",
+        "机械通气", "有创机械通气", "无创机械通气", "无创通气", "气管插管",
+        "血液透析", "腹膜透析", "心肺复苏", "电除颤",
+    }),
+    "lab": frozenset({
+        "新鲜冰冻血浆", "冰冻血浆", "冷沉淀", "浓缩红细胞", "悬浮红细胞", "血小板悬液",
+        "维生素k", "维生素k1", "脱氧核糖核酸", "核糖核酸",
+    }),
+    "lab_subitem": frozenset({
+        "新鲜冰冻血浆", "冰冻血浆", "冷沉淀", "浓缩红细胞", "悬浮红细胞", "血小板悬液",
+        "脱氧核糖核酸", "核糖核酸",
+    }),
+}
 
 # ICD-9-CM-3 第 16 章中非手术评估/检查/核素显像/康复理疗/量表测验编码段：
 # 87/88 诊断性放射学与超声/MRI/造影，89 心电图/检查评估，90/91 显微镜检验，
@@ -295,6 +355,20 @@ def _scan_category_rank(category: str) -> int:
         return len(_SCAN_CATEGORY_PRIORITY)
 
 
+def _scan_hit_rank(term: "DictTerm", *, has_symptom: bool) -> int:
+    """跨类优先级：当同位置同时命中 symptom 时，非急危重症的 ICD-10 R 码疾病让位给 symptom。"""
+    if has_symptom and term.category == "disease" and is_icd10_r_symptom_code(term.code):
+        return len(_SCAN_CATEGORY_PRIORITY) + 1
+    return _scan_category_rank(term.category)
+
+
+def _scan_stopword_blocked(category: str, key: str, term_norm: str) -> bool:
+    stops = _SCAN_CATEGORY_STOPWORDS.get(category)
+    if not stops:
+        return False
+    return key in stops or term_norm in stops
+
+
 def _scan_alias_allowed(key: str, start: int, end: int, text: str) -> bool:
     """写法是否可以参与全文扫描：纯英文/数字的写法受长度与整词约束，含汉字的写法一律可以。"""
     if not re.search(r"[\u3400-\u9fff]", key):
@@ -311,15 +385,32 @@ def _scan_alias_allowed(key: str, start: int, end: int, text: str) -> bool:
     return True
 
 
-def _scan_drug_boundary_allowed(key: str, start: int, text: str) -> bool:
-    """西药中文词条的化学前缀边界检查：阻止从更长衍生物药名中截断出错误短药名。"""
-    if not key or start <= 0 or not ("\u3400" <= key[0] <= "\u9fff"):
+def _scan_drug_boundary_allowed(key: str, start: int, text: str, end: int | None = None) -> bool:
+    """西药中文词条的前后缀边界检查：阻止从更长衍生物或固定医学词中截断出错误短药名。"""
+    if not key or not ("\u3400" <= key[0] <= "\u9fff"):
         return True
-    prev1 = text[start - 1]
-    if prev1 in _DRUG_CHEM_PREFIX_1:
-        return False
-    if start >= 2 and text[start - 2 : start] in _DRUG_CHEM_PREFIX_2:
-        return False
+    actual_end = (start + len(key) - 1) if end is None else end
+    if start > 0:
+        prev1 = text[start - 1]
+        if prev1 in _DRUG_CHEM_PREFIX_1:
+            return False
+        if start >= 2 and text[start - 2 : start] in _DRUG_CHEM_PREFIX_2:
+            return False
+        if prev1 == "抗" and key.endswith("酶"):
+            return False
+        for prefix in _DRUG_BOUNDARY_PREFIX_DENY.get(key, ()):
+            plen = len(prefix)
+            if start >= plen and text[start - plen : start] == prefix:
+                return False
+    after_pos = actual_end + 1
+    if after_pos < len(text):
+        after1 = text[after_pos]
+        if key.endswith("酶") and after1 == "原":
+            return False
+        for suffix in _DRUG_BOUNDARY_SUFFIX_DENY.get(key, ()):
+            slen = len(suffix)
+            if text[after_pos : after_pos + slen] == suffix:
+                return False
     return True
 
 
@@ -794,7 +885,9 @@ class DictMatcher:
                 cat = self._terms[idx].category
                 if category_whitelist is not None and cat not in category_whitelist:
                     continue
-                if cat == "drug" and not _scan_drug_boundary_allowed(key, start, joined):
+                if _scan_stopword_blocked(cat, key, self._term_norms[idx]):
+                    continue
+                if cat == "drug" and not _scan_drug_boundary_allowed(key, start, joined, end):
                     continue
                 hits.append((start, end, idx, key))
         if not hits:
@@ -815,8 +908,12 @@ class DictMatcher:
             position = group_end
             if end <= cover_end:
                 continue
-            best = min(_scan_category_rank(self._terms[hit[2]].category) for hit in group)
-            spans.extend(hit for hit in group if _scan_category_rank(self._terms[hit[2]].category) == best)
+            has_symptom = any(self._terms[hit[2]].category == "symptom" for hit in group)
+            best = min(_scan_hit_rank(self._terms[hit[2]], has_symptom=has_symptom) for hit in group)
+            spans.extend(
+                hit for hit in group
+                if _scan_hit_rank(self._terms[hit[2]], has_symptom=has_symptom) == best
+            )
             cover_end = end
 
         # 每个词条：命中的写法 → 次数、出现的切片

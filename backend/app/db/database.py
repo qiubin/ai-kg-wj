@@ -23,20 +23,24 @@ class Database:
         conn = sqlite3.connect(self.path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
-            # SQLite defaults serialize writers with a 5s busy wait; WAL lets
-            # the background extraction heartbeat/progress writes and reads
-            # coexist instead of raising `database is locked`.
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA journal_mode = WAL")
+            # Match connect(timeout=30): wait up to 30s for concurrent writers
+            # instead of clamping back down to 5s.
+            conn.execute("PRAGMA busy_timeout = 30000")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("PRAGMA foreign_keys = ON")
             yield conn
             conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
     def init_db(self) -> None:
         with self.connect() as conn:
+            # WAL is persistent in the database header; setting it once here
+            # avoids a schema/journal check on every single connection.
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS documents (

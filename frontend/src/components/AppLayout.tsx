@@ -48,8 +48,6 @@ function KnowledgeProductionIcon({ style, className }: { style?: React.CSSProper
 export function AppLayout() {
   const location = useLocation();
   const pathParts = location.pathname.split('/').filter(Boolean);
-  
-  const baseKey = pathParts[0] || 'dashboard';
   const selectedKey = pathParts.join('/');
 
   // 默认展开全部分组；只想展开当前路由时改成 [baseKey]。
@@ -65,7 +63,7 @@ export function AppLayout() {
         <Menu
           theme="light"
           mode="inline"
-          selectedKeys={[selectedKey, baseKey]}
+          selectedKeys={[selectedKey]}
           defaultOpenKeys={defaultOpenKeys}
           style={{ borderRight: 0, padding: '0 8px' }}
           items={[
@@ -98,6 +96,7 @@ export function AppLayout() {
               children: [
                 { key: 'knowledge-data/graph', icon: <NodeIndexOutlined />, label: <Link to="/knowledge-data/graph">图谱节点实例</Link> },
                 { key: 'rules', icon: <ThunderboltOutlined />, label: <Link to="/rules">规则中心</Link> },
+                { key: 'rules/categories', icon: <SettingOutlined />, label: <Link to="/rules/categories">规则分类与证据来源</Link> },
               ]
             },
             { key: 'extraction-history', icon: <HistoryOutlined />, label: <Link to="/extraction-history">抽取记录</Link> },

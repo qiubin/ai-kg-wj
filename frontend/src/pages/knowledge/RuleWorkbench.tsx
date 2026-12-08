@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
-import { ApartmentOutlined, CloudUploadOutlined, ExperimentOutlined, ReloadOutlined } from '@ant-design/icons';
-import { Button, Empty, Modal, Popconfirm, Segmented, Space, Typography, message } from 'antd';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { ApartmentOutlined, BranchesOutlined, CloudUploadOutlined, ExperimentOutlined, ReloadOutlined, TagsOutlined } from '@ant-design/icons';
+import { Button, Empty, Modal, Popconfirm, Segmented, Space, Tooltip, Typography, message } from 'antd';
 import type { TableColumnType } from 'antd';
 import {
   BasisStandard,
   GeneratedRule,
+  RuleCategory,
+  RuleCategoryConfig,
   approveGeneratedRule,
   generateRuleDrafts,
   listBasisStandards,
   listGeneratedRules,
+  listRuleCategoryConfigs,
   rejectGeneratedRule,
   syncRulesToBusiness,
   syncStandardsToBusiness,
@@ -18,12 +21,20 @@ import { DiseaseSidebar } from './ruleWorkbench/DiseaseSidebar';
 import { RuleDetailDrawer } from './ruleWorkbench/RuleDetailDrawer';
 import { RulesTab } from './ruleWorkbench/RulesTab';
 import { StandardsTab } from './ruleWorkbench/StandardsTab';
-import { buildRuleColumns } from './ruleWorkbench/ruleColumns';
+import { buildDifferentialRuleColumns, buildRuleColumns } from './ruleWorkbench/ruleColumns';
 import { buildStdColumns } from './ruleWorkbench/stdColumns';
 import { useRuleReviewEditors } from './ruleWorkbench/useRuleReviewEditors';
 import { DiseaseBucket, errDetail } from './ruleWorkbench/shared';
 
+type WorkbenchTab = string;
+
+const FALLBACK_CATEGORY_TABS: Array<{ category: string; display_name: string; rule_template: 'combination' | 'differential' }> = [
+  { category: 'suspected', display_name: '疑似疾病规则', rule_template: 'combination' },
+  { category: 'differential', display_name: '鉴别诊断规则', rule_template: 'differential' },
+];
+
 export default function RuleWorkbench() {
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const linkedCode = searchParams.get('disease_code');
   const linkedDisease = searchParams.get('disease');
@@ -34,29 +45,32 @@ export default function RuleWorkbench() {
 
   const [rules, setRules] = useState<GeneratedRule[]>([]);
   const [standards, setStandards] = useState<BasisStandard[]>([]);
+  const [categoryConfigs, setCategoryConfigs] = useState<RuleCategoryConfig[]>([]);
 
   // 左侧疾病导航
   const [searchText, setSearchText] = useState('');
   const [onlyPending, setOnlyPending] = useState<'all' | 'pending'>('all');
   const [selectedDiseaseCode, setSelectedDiseaseCode] = useState<string>('');
 
-  // 右侧主列表页签：组合规则列表 | 单项指标标准列表
-  const [activeTab, setActiveTab] = useState<'rules' | 'standards'>('rules');
+  // 右侧主列表页签：疑似疾病规则 | 鉴别诊断规则 | 单项指标标准
+  const [activeTab, setActiveTab] = useState<WorkbenchTab>('suspected');
 
-  // 详情抽屉（点击列表「详情/图形」打开，内含流程图 + 原文依据 + 交互模拟）
+  // 详情抽屉（点击列表「详情」打开，内含流程图 + 原文依据 + 交互模拟）
   const [detailRuleId, setDetailRuleId] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [rulePage, stdPage, linkedRules, linkedStandards] = await Promise.all([
+      const [rulePage, stdPage, configs, linkedRules, linkedStandards] = await Promise.all([
         listGeneratedRules({ page: 1, page_size: 500 }),
         listBasisStandards({ page: 1, page_size: 1000 }),
+        listRuleCategoryConfigs().catch(() => [] as RuleCategoryConfig[]),
         linkedCode ? listGeneratedRules({ disease_code: linkedCode, page_size: 500 }) : null,
         linkedCode ? listBasisStandards({ disease_code: linkedCode, page_size: 1000 }) : null,
       ]);
-      setRules([...new Map([...rulePage.items, ...(linkedRules?.items || [])].map(item => [item.id, item])).values()]);
-      setStandards([...new Map([...stdPage.items, ...(linkedStandards?.items || [])].map(item => [item.id, item])).values()]);
+      setRules([...new Map([...rulePage.items, ...(linkedRules?.items || [])].map((item) => [item.id, item])).values()]);
+      setStandards([...new Map([...stdPage.items, ...(linkedStandards?.items || [])].map((item) => [item.id, item])).values()]);
+      setCategoryConfigs(configs);
     } catch (e) {
       message.error('加载数据失败：' + errDetail(e));
     } finally {
@@ -68,13 +82,22 @@ export default function RuleWorkbench() {
     void loadAll();
   }, [loadAll]);
 
-  // 汇总全部疾病（包含只有单项指标、没有组合规则的疾病）
+  // 汇总全部疾病（区分疑似疾病规则与鉴别诊断规则）
   const diseaseBuckets = useMemo<DiseaseBucket[]>(() => {
     const map = new Map<string, DiseaseBucket>();
     const ensure = (code: string, name: string) => {
       let b = map.get(code);
       if (!b) {
-        b = { diseaseCode: code, diseaseName: name || code, rules: [], standards: [], pendingCount: 0 };
+        b = {
+          diseaseCode: code,
+          diseaseName: name || code,
+          rules: [],
+          suspectedRules: [],
+          differentialRules: [],
+          rulesByCategory: {},
+          standards: [],
+          pendingCount: 0,
+        };
         map.set(code, b);
       }
       return b;
@@ -90,6 +113,14 @@ export default function RuleWorkbench() {
       if (r.status === 'rejected') continue;
       const b = ensure(r.disease_code, r.disease_name);
       b.rules.push(r);
+      const cat = String(r.rule_category || (r.condition?.logic_mode === 'differential' ? 'differential' : 'suspected')).toLowerCase();
+      if (!b.rulesByCategory[cat]) b.rulesByCategory[cat] = [];
+      b.rulesByCategory[cat].push(r);
+      if (cat === 'differential') {
+        b.differentialRules.push(r);
+      } else if (cat === 'suspected') {
+        b.suspectedRules.push(r);
+      }
       if (r.status === 'pending' || r.status === 'stale') b.pendingCount += 1;
     }
 
@@ -113,34 +144,43 @@ export default function RuleWorkbench() {
   const selectDisease = useCallback((bucket: DiseaseBucket | undefined) => {
     if (!bucket) return;
     setSelectedDiseaseCode(bucket.diseaseCode);
-    // 有组合规则默认看「组合规则列表」，没有组合规则自动看「单项指标标准列表」
-    setActiveTab(bucket.rules.length > 0 ? 'rules' : 'standards');
+    if (bucket.suspectedRules.length > 0) setActiveTab('suspected');
+    else if (bucket.differentialRules.length > 0) setActiveTab('differential');
+    else setActiveTab('standards');
   }, []);
 
   const linkedBucket = linkedCode || linkedDisease
-    ? diseaseBuckets.find(b => linkedCode
-      ? b.diseaseCode === linkedCode
-      : b.diseaseCode === linkedDisease || b.diseaseName === linkedDisease)
+    ? diseaseBuckets.find((b) =>
+        linkedCode
+          ? b.diseaseCode === linkedCode
+          : b.diseaseCode === linkedDisease || b.diseaseName === linkedDisease,
+      )
     : undefined;
+
   useEffect(() => {
     if (linkedCode || linkedDisease) {
       setSelectedDiseaseCode(linkedBucket?.diseaseCode || '');
-      setActiveTab(linkedTab === 'standards' || linkedTab === 'rules'
-        ? linkedTab
-        : linkedBucket?.rules.length ? 'rules' : 'standards');
+      if (linkedTab === 'standards' || linkedTab === 'suspected' || linkedTab === 'differential') {
+        setActiveTab(linkedTab);
+      } else if (linkedTab && categoryConfigs.some((c) => c.category === linkedTab)) {
+        setActiveTab(linkedTab);
+      } else if (linkedTab === 'rules') {
+        setActiveTab(linkedBucket?.suspectedRules.length ? 'suspected' : linkedBucket?.differentialRules.length ? 'differential' : 'standards');
+      } else {
+        setActiveTab(linkedBucket?.suspectedRules.length ? 'suspected' : linkedBucket?.differentialRules.length ? 'differential' : 'standards');
+      }
     } else if (diseaseBuckets.length === 0) {
       setSelectedDiseaseCode('');
-    } else if (!diseaseBuckets.some(b => b.diseaseCode === selectedDiseaseCode)) {
+    } else if (!diseaseBuckets.some((b) => b.diseaseCode === selectedDiseaseCode)) {
       selectDisease(diseaseBuckets[0]);
     }
-  }, [diseaseBuckets, linkedBucket, linkedCode, linkedDisease, linkedTab, selectedDiseaseCode, selectDisease]);
+  }, [diseaseBuckets, linkedBucket, linkedCode, linkedDisease, linkedTab, categoryConfigs, selectedDiseaseCode, selectDisease]);
 
   const currentDisease = useMemo(
     () => diseaseBuckets.find((b) => b.diseaseCode === selectedDiseaseCode) || null,
     [diseaseBuckets, selectedDiseaseCode],
   );
 
-  // 当前在详情抽屉中打开的规则（实时关联最新数据）
   const detailRule = useMemo(
     () => (detailRuleId ? rules.find((r) => r.id === detailRuleId) || null : null),
     [detailRuleId, rules],
@@ -151,9 +191,12 @@ export default function RuleWorkbench() {
   const handleRegenerate = async (diseaseCode?: string) => {
     setGenerating(true);
     try {
-      const stats = await generateRuleDrafts(diseaseCode ? { disease_code: diseaseCode } : undefined);
+      const cat: RuleCategory | undefined = activeTab === 'differential' ? 'differential' : activeTab === 'suspected' ? 'suspected' : undefined;
+      const stats = await generateRuleDrafts(
+        diseaseCode || cat ? { disease_code: diseaseCode, rule_category: cat } : undefined,
+      );
       message.success(
-        `生成完成：新增单项标准 ${stats.standards_created ?? 0} 条，新增组合规则 ${stats.created ?? 0} 条`,
+        `生成完成：新增单项标准 ${stats.standards_created ?? 0} 条，新增规则 ${stats.created ?? 0} 条`,
       );
       await loadAll();
     } catch (e) {
@@ -184,7 +227,7 @@ export default function RuleWorkbench() {
             ? `（已按业务库为准跳过业务已改项：标准 ${skippedStd} 条、规则 ${skippedRule} 条）`
             : '';
         message.success(
-          `同步成功：单项标准新增 ${stdRes.inserted || 0} / 更新 ${stdRes.updated || 0}，组合规则新增 ${ruleRes.inserted || 0} / 更新 ${ruleRes.updated || 0}${skipHint}`,
+          `同步成功：单项标准新增 ${stdRes.inserted || 0} / 更新 ${stdRes.updated || 0}，规则新增 ${ruleRes.inserted || 0} / 更新 ${ruleRes.updated || 0}${skipHint}`,
         );
       }
     } catch (e) {
@@ -194,7 +237,7 @@ export default function RuleWorkbench() {
     }
   };
 
-  const { openEditStandard, openEditRule, dialogs } = useRuleReviewEditors(loadAll);
+  const { openEditStandard, openEditRule, openCreateRule, dialogs } = useRuleReviewEditors(loadAll, categoryConfigs);
 
   const openEditStandardById = (standardId?: string | null) => {
     if (!standardId) return;
@@ -214,15 +257,15 @@ export default function RuleWorkbench() {
 
   const handleRejectRule = (rule: GeneratedRule) => {
     Modal.confirm({
-      title: '确认不采用这条组合规则？',
-      content: '确认后该组合将从列表移除，不会同步到 CDSS（不影响单项指标标准）。',
+      title: '确认不采用这条规则？',
+      content: '确认后该规则将从列表移除，不会同步到 CDSS（不影响单项指标标准）。',
       okText: '确认不采用',
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: async () => {
         await rejectGeneratedRule(rule.id, '人工不采用');
         if (detailRuleId === rule.id) setDetailRuleId(null);
-        message.success('已移除该组合规则');
+        message.success('已移除该规则');
         await loadAll();
       },
     });
@@ -238,26 +281,45 @@ export default function RuleWorkbench() {
     [currentDisease],
   );
 
-  const pendingRuleCount = useMemo(
-    () => (currentDisease?.rules || []).filter((r) => r.status === 'pending' || r.status === 'stale').length,
-    [currentDisease],
-  );
-
-  // ── 表格 1：组合规则列表 ──────────────────────────────────────────
-  const ruleColumns = useMemo<TableColumnType<GeneratedRule>[]>(
+  const suspectedColumns = useMemo<TableColumnType<GeneratedRule>[]>(
     () => buildRuleColumns({ setDetailRuleId, handleApproveRule, openEditRule, loadAll }),
     [loadAll, openEditRule],
   );
 
-  // ── 表格 2：单项指标标准列表 ──────────────────────────────────────
+  const differentialColumns = useMemo<TableColumnType<GeneratedRule>[]>(
+    () => buildDifferentialRuleColumns({ setDetailRuleId, handleApproveRule, openEditRule, loadAll }),
+    [loadAll, openEditRule],
+  );
+
   const stdColumns = useMemo<TableColumnType<BasisStandard>[]>(
     () => buildStdColumns({ openEditStandard, loadAll }),
     [loadAll, openEditStandard],
   );
 
+  const effectiveCategories = useMemo(
+    () => (categoryConfigs.length > 0 ? categoryConfigs : (FALLBACK_CATEGORY_TABS as unknown as RuleCategoryConfig[])),
+    [categoryConfigs],
+  );
+
+  const activeCategoryConfig = useMemo(
+    () => effectiveCategories.find((c) => c.category === activeTab),
+    [effectiveCategories, activeTab],
+  );
+
+  const activeCategoryRules = useMemo(() => {
+    if (!currentDisease || activeTab === 'standards') return [];
+    return currentDisease.rulesByCategory[activeTab] || [];
+  }, [currentDisease, activeTab]);
+
+  const pendingActiveRuleCount = useMemo(
+    () => activeCategoryRules.filter((r) => r.status === 'pending' || r.status === 'stale').length,
+    [activeCategoryRules],
+  );
+
+  const canAutoGenerateCurrentTab = activeTab === 'suspected' || activeTab === 'differential' || activeTab === 'standards';
+
   return (
     <div style={{ display: 'flex', gap: 12, height: 'calc(100vh - 32px)', overflow: 'hidden' }}>
-      {/* ── 左侧：简洁的疾病列表（240px） ── */}
       <DiseaseSidebar
         loading={loading}
         syncing={syncing}
@@ -282,7 +344,6 @@ export default function RuleWorkbench() {
         linkedActive={Boolean(linkedCode || linkedDisease)}
       />
 
-      {/* ── 右侧主区域：规整直观的标准列表（点击「图形详情」看流程图与试算） ── */}
       <div
         style={{
           flex: 1,
@@ -309,7 +370,6 @@ export default function RuleWorkbench() {
           </div>
         ) : (
           <>
-            {/* 顶部：疾病名称 + 列表切换 + 重新生成 / 同步 */}
             <div
               style={{
                 padding: '14px 20px',
@@ -321,19 +381,26 @@ export default function RuleWorkbench() {
                 gap: 12,
               }}
             >
-              <Space size={14} align="center">
+              <Space size={14} align="center" wrap>
                 <Typography.Title level={4} style={{ margin: 0 }}>
                   {currentDisease.diseaseName}
                 </Typography.Title>
                 <Segmented
                   value={activeTab}
-                  onChange={(v) => setActiveTab(v as 'rules' | 'standards')}
+                  onChange={(v) => setActiveTab(v as WorkbenchTab)}
                   options={[
-                    {
-                      value: 'rules',
-                      icon: <ApartmentOutlined />,
-                      label: `组合规则 (${currentDisease.rules.length})`,
-                    },
+                    ...effectiveCategories.map((c) => ({
+                      value: c.category,
+                      icon:
+                        c.category === 'suspected' ? (
+                          <ApartmentOutlined />
+                        ) : c.category === 'differential' ? (
+                          <BranchesOutlined />
+                        ) : (
+                          <TagsOutlined />
+                        ),
+                      label: `${c.display_name} (${(currentDisease.rulesByCategory[c.category] || []).length})`,
+                    })),
                     {
                       value: 'standards',
                       icon: <ExperimentOutlined />,
@@ -344,17 +411,25 @@ export default function RuleWorkbench() {
               </Space>
 
               <Space size={8}>
-                <Popconfirm
-                  title="重新根据指南生成该疾病的规则？"
-                  description="您手工修改并审核通过的内容会被保留，不会被覆盖。"
-                  okText="重新生成"
-                  cancelText="取消"
-                  onConfirm={() => void handleRegenerate(currentDisease.diseaseCode)}
-                >
-                  <Button icon={<ReloadOutlined />} loading={generating}>
-                    重新生成规则
-                  </Button>
-                </Popconfirm>
+                {canAutoGenerateCurrentTab ? (
+                  <Popconfirm
+                    title={`重新根据图谱生成该疾病的${activeTab === 'differential' ? '鉴别诊断规则' : activeTab === 'suspected' ? '疑似疾病规则' : '全部规则'}？`}
+                    description="您手工修改并审核通过的内容会被保留，不会被覆盖。"
+                    okText="重新生成"
+                    cancelText="取消"
+                    onConfirm={() => void handleRegenerate(currentDisease.diseaseCode)}
+                  >
+                    <Button icon={<ReloadOutlined />} loading={generating}>
+                      重新生成规则
+                    </Button>
+                  </Popconfirm>
+                ) : (
+                  <Tooltip title="自定义分类请直接点击「新增规则」手工添加，当前仅疑似/鉴别支持从图谱自动起草">
+                    <Button icon={<ReloadOutlined />} disabled>
+                      重新生成规则
+                    </Button>
+                  </Tooltip>
+                )}
                 <Popconfirm
                   title={`将「${currentDisease.diseaseName}」已通过的规则同步到 CDSS？`}
                   okText="确定同步"
@@ -368,28 +443,41 @@ export default function RuleWorkbench() {
               </Space>
             </div>
 
-            {/* 主体列表区 */}
-            {activeTab === 'rules' ? (
-              <RulesTab
-                currentDisease={currentDisease}
-                ruleColumns={ruleColumns}
-                pendingRuleCount={pendingRuleCount}
-                loadAll={loadAll}
-                setActiveTab={setActiveTab}
-              />
-            ) : (
+            {activeTab === 'standards' ? (
               <StandardsTab
                 currentDisease={currentDisease}
                 stdColumns={stdColumns}
                 pendingStdCount={pendingStdCount}
                 loadAll={loadAll}
               />
+            ) : (
+              <RulesTab
+                ruleCategory={activeTab}
+                categoryConfig={activeCategoryConfig}
+                currentDisease={currentDisease}
+                rules={activeCategoryRules}
+                ruleColumns={
+                  activeCategoryConfig?.rule_template === 'differential' || activeTab === 'differential'
+                    ? differentialColumns
+                    : suspectedColumns
+                }
+                pendingRuleCount={pendingActiveRuleCount}
+                loadAll={loadAll}
+                setActiveTab={setActiveTab}
+                onManageCategoryConfig={() => navigate(`/rules/categories?category=${encodeURIComponent(activeTab)}`)}
+                onCreateRule={() =>
+                  openCreateRule(
+                    currentDisease.diseaseCode,
+                    currentDisease.diseaseName,
+                    activeTab,
+                  )
+                }
+              />
             )}
           </>
         )}
       </div>
 
-      {/* ── 详情抽屉：点击列表「图形详情」打开（内含规则逻辑图形 + 原文出处 + 模拟数据测试） ── */}
       <RuleDetailDrawer
         detailRule={detailRule}
         onClose={() => setDetailRuleId(null)}

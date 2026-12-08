@@ -14,7 +14,7 @@ import {
 // 复查实报：本地试算与后端 judgment.py 在"缺参考区间"等边界仍有分叉，
 // 页面改为以后端 simulate 结果为准（防抖异步），本地仅作即时预览兜底。
 import { simulateGeneratedRule } from '../../../api/knowledge';
-import { KIND_META, STATUS_META, WireItem, plainJudgmentText } from './shared';
+import { DIFF_STATUS_META, KIND_META, LEAF_ROLE_META, STATUS_META, WireItem, plainJudgmentText } from './shared';
 
 export function RuleDetailDrawer(props: {
   detailRule: GeneratedRule | null;
@@ -60,7 +60,10 @@ export function RuleDetailDrawer(props: {
         // 化验项偏高 / 偏低只发真实的参考上限：没有区间时由后端按化验单自带的方向标记判定，不发假上限
         const isLabDirection = leaf.judgment?.kind === 'direction' && leaf.item_kind === 'lab';
         return {
+          leaf_index: i,
+          leaf_role: leaf.leaf_role,
           code: leaf.lab_code,
+          name: leaf.lab_name,
           available: inp ? inp.available : false,
           dir: inp?.dir || 'POS',
           value: Number(inp?.value ?? 0),
@@ -75,6 +78,10 @@ export function RuleDetailDrawer(props: {
           const groupCount = new Set(leaves.map((l, i) => l.group_no ?? i + 1)).size;
           setRemoteEval({
             triggered: r.triggered,
+            diffStatus: r.diff_status,
+            supports: r.supports,
+            againsts: r.againsts,
+            missingTests: r.missing_tests,
             leafResults: (r.leaf_results || []).map((x) => ({ matched: x.matched, detail: x.detail })),
             hitLeaves: r.hit_leaves ?? 0,
             unknownLeaves: (r.leaf_results || []).filter((x) => x.matched === null).length,
@@ -242,6 +249,9 @@ export function RuleDetailDrawer(props: {
                   {(detailRule.condition.leaves || []).map((leaf: GeneratedRuleLeaf, idx: number) => {
                     const km = KIND_META[leaf.item_kind || 'lab'] || KIND_META.lab;
                     const matched = simEval.leafResults[idx]?.matched;
+                    const isDiff = detailRule.rule_category === 'differential' || detailRule.condition.logic_mode === 'differential';
+                    const roleMeta = LEAF_ROLE_META[leaf.leaf_role || 'SUPPORT_TARGET'];
+                    const isAllGroups = detailRule.condition.logic_mode === 'all_groups';
                     return (
                       <div
                         key={leafKey(leaf, idx)}
@@ -256,7 +266,17 @@ export function RuleDetailDrawer(props: {
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                          <Space size={6}>
+                          <Space size={6} wrap>
+                            {isDiff && roleMeta && (
+                              <Tag style={{ margin: 0, background: roleMeta.bg, borderColor: roleMeta.border, color: roleMeta.color }}>
+                                {roleMeta.label}
+                              </Tag>
+                            )}
+                            {isAllGroups && (
+                              <Tag color="default" style={{ margin: 0, fontSize: 11 }}>
+                                第 {leaf.group_no ?? idx + 1} 组
+                              </Tag>
+                            )}
                             <Tag color={km.color} style={{ margin: 0 }}>{km.label}</Tag>
                             <Typography.Text strong>{leaf.lab_name}</Typography.Text>
                           </Space>
@@ -267,7 +287,7 @@ export function RuleDetailDrawer(props: {
                           )}
                         </div>
                         <div style={{ marginTop: 4, fontSize: 12, color: '#0f766e', fontWeight: 600 }}>
-                          {plainJudgmentText(leaf.judgment, leaf.item_kind)}
+                          {leaf.leaf_role === 'SUGGEST_TEST' ? '需确认是否已完成该检查' : plainJudgmentText(leaf.judgment, leaf.item_kind)}
                         </div>
                         {leaf.reference_range && (
                           <div style={{ marginTop: 2, fontSize: 12, color: '#64748b' }}>
@@ -292,16 +312,22 @@ export function RuleDetailDrawer(props: {
                       width: '100%',
                     }}
                   >
-                    <div style={{ fontSize: 12, color: '#64748b' }}>组合条件</div>
+                    <div style={{ fontSize: 12, color: '#64748b' }}>
+                      {detailRule.rule_category === 'differential' || detailRule.condition.logic_mode === 'differential' ? '鉴别评估' : '组合条件'}
+                    </div>
                     <div style={{ fontWeight: 700, fontSize: 13, color: '#0f172a', marginTop: 2 }}>
-                      {detailRule.min_hit >= (detailRule.condition.leaves || []).length
+                      {detailRule.rule_category === 'differential' || detailRule.condition.logic_mode === 'differential'
+                        ? '支持 / 排除 / 补查'
+                        : detailRule.condition.logic_mode === 'all_groups'
+                        ? `全部 ${simEval.totalGroups} 组均满足（组内任一）`
+                        : detailRule.min_hit >= (detailRule.condition.leaves || []).length
                         ? '全部同时满足'
                         : `${(detailRule.condition.leaves || []).length} 项满足 ${detailRule.min_hit} 项`}
                     </div>
                   </div>
                 </div>
 
-                {/* 右：疑似疾病推荐结果 */}
+                {/* 右：CDSS 推荐结果 */}
                 <div style={{ position: 'relative', zIndex: 2, paddingLeft: 14 }}>
                   <div
                     ref={targetRef}
@@ -312,15 +338,33 @@ export function RuleDetailDrawer(props: {
                       border: `2px solid ${simEval.triggered ? '#16a34a' : '#cbd5e1'}`,
                     }}
                   >
-                    <div style={{ fontSize: 12, color: '#64748b' }}>CDSS 推荐结果</div>
-                    <div style={{ fontSize: 15, fontWeight: 700, color: '#0f172a', marginTop: 4 }}>
-                      疑似：{detailRule.disease_name}
-                    </div>
-                    <div style={{ marginTop: 6 }}>
-                      <Tag color={simEval.triggered ? 'success' : 'default'}>
-                        {simEval.triggered ? '✓ 当前模拟已触发' : '当前模拟未触发'}
-                      </Tag>
-                    </div>
+                    <div style={{ fontSize: 12, color: '#64748b' }}>CDSS 医生端显示</div>
+                    {detailRule.rule_category === 'differential' || detailRule.condition.logic_mode === 'differential' ? (
+                      <>
+                        <div style={{ fontSize: 12, color: '#475569', marginTop: 2 }}>
+                          锚疾病：{detailRule.disease_name}
+                        </div>
+                        <div style={{ fontSize: 15, fontWeight: 700, color: '#0f172a', marginTop: 4 }}>
+                          鉴别：{detailRule.target_disease_name || detailRule.condition.target_disease_name}
+                        </div>
+                        <div style={{ marginTop: 6 }}>
+                          <Tag color={(simEval.diffStatus && DIFF_STATUS_META[simEval.diffStatus]?.color) || 'default'}>
+                            {(simEval.diffStatus && DIFF_STATUS_META[simEval.diffStatus]?.label) || '待评估'}
+                          </Tag>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div style={{ fontSize: 15, fontWeight: 700, color: '#0f172a', marginTop: 4 }}>
+                          疑似：{detailRule.disease_name}
+                        </div>
+                        <div style={{ marginTop: 6 }}>
+                          <Tag color={simEval.triggered ? 'success' : 'default'}>
+                            {simEval.triggered ? '✓ 当前模拟已触发' : '当前模拟未触发'}
+                          </Tag>
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -386,13 +430,17 @@ export function RuleDetailDrawer(props: {
                         <Switch
                           size="small"
                           checked={inp.available}
-                          checkedChildren="已查"
-                          unCheckedChildren="未查"
+                          checkedChildren={leaf.leaf_role === 'SUGGEST_TEST' ? '已查' : '已查'}
+                          unCheckedChildren={leaf.leaf_role === 'SUGGEST_TEST' ? '未做' : '未查'}
                           onChange={(c) => setSimInputs((p) => ({ ...p, [k]: { ...inp, available: c } }))}
                         />
                       </div>
                       {inp.available ? (
-                        isQuant ? (
+                        leaf.leaf_role === 'SUGGEST_TEST' ? (
+                          <Typography.Text type="success" style={{ fontSize: 12 }}>
+                            患者已完成该检查，医生端将自动移除此补查建议
+                          </Typography.Text>
+                        ) : isQuant ? (
                           <>
                             <Slider
                               min={0}
@@ -412,7 +460,12 @@ export function RuleDetailDrawer(props: {
                             value={inp.dir}
                             onChange={(v) => setSimInputs((p) => ({ ...p, [k]: { ...inp, dir: String(v) } }))}
                             options={
-                              leaf.judgment?.direction === 'HIGH' || leaf.judgment?.direction === 'LOW'
+                              leaf.item_kind === 'symptom'
+                                ? [
+                                    { value: 'POS', label: '有此症状' },
+                                    { value: 'NEG', label: '无此症状' },
+                                  ]
+                                : leaf.judgment?.direction === 'HIGH' || leaf.judgment?.direction === 'LOW'
                                 ? [
                                     { value: 'HIGH', label: '偏高' },
                                     { value: 'NORMAL', label: '正常' },
@@ -435,6 +488,22 @@ export function RuleDetailDrawer(props: {
                 );
               })}
             </Row>
+            <div style={{ marginTop: 10, padding: '8px 12px', borderRadius: 6, background: '#f8fafc', border: '1px solid #e2e8f0' }}>
+              <Typography.Text style={{ fontSize: 13 }}>{simEval.explanation}</Typography.Text>
+              {(simEval.supports?.length || simEval.againsts?.length || simEval.missingTests?.length) ? (
+                <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                  {simEval.supports && simEval.supports.length > 0 && (
+                    <div><strong style={{ color: '#15803d' }}>命中支持依据：</strong>{simEval.supports.join('；')}</div>
+                  )}
+                  {simEval.againsts && simEval.againsts.length > 0 && (
+                    <div><strong style={{ color: '#0369a1' }}>命中不支持/排除：</strong>{simEval.againsts.join('；')}</div>
+                  )}
+                  {simEval.missingTests && simEval.missingTests.length > 0 && (
+                    <div><strong style={{ color: '#c2410c' }}>建议补查：</strong>{simEval.missingTests.join('、')}</div>
+                  )}
+                </div>
+              ) : null}
+            </div>
           </div>
 
           <Divider style={{ margin: '4px 0' }} />

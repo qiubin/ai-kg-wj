@@ -1,4 +1,4 @@
-import { BasisStandard, GeneratedRule, JudgmentKind, StandardJudgment } from '../../../api/knowledge';
+import { BasisStandard, DiffStatus, GeneratedRule, JudgmentKind, LeafRole, StandardJudgment } from '../../../api/knowledge';
 
 export const STATUS_META: Record<string, { color: string; label: string }> = {
   pending: { color: 'gold', label: '待审核' },
@@ -8,7 +8,7 @@ export const STATUS_META: Record<string, { color: string; label: string }> = {
 };
 
 export const REVIEW_SOURCE_LABELS: Record<string, { color: string; label: string }> = {
-  auto: { color: 'cyan', label: '系统自动通过' },
+  auto: { color: 'cyan', label: '自动通过' },
   human: { color: 'geekblue', label: '人工通过' },
 };
 
@@ -17,9 +17,23 @@ export function reviewSource(reviewedBy?: string | null) {
 }
 
 export const KIND_META: Record<string, { color: string; label: string }> = {
-  lab: { color: 'geekblue', label: '检验' },
-  exam: { color: 'cyan', label: '检查' },
+  lab: { color: 'geekblue', label: '检验依据' },
+  exam: { color: 'cyan', label: '检查依据' },
   symptom: { color: 'purple', label: '症状' },
+};
+
+export const LEAF_ROLE_META: Record<LeafRole, { color: string; bg: string; border: string; label: string }> = {
+  MATCH: { color: '#1d4ed8', bg: '#eff6ff', border: '#bfdbfe', label: '触发依据' },
+  SUPPORT_TARGET: { color: '#15803d', bg: '#f0fdf4', border: '#bbf7d0', label: '支持该病' },
+  RULE_OUT_TARGET: { color: '#0369a1', bg: '#f0f9ff', border: '#bae6fd', label: '排除该病' },
+  SUGGEST_TEST: { color: '#c2410c', bg: '#fff7ed', border: '#fed7aa', label: '建议补查' },
+};
+
+export const DIFF_STATUS_META: Record<DiffStatus, { color: string; label: string }> = {
+  HIGH_SUSPICION: { color: 'warning', label: '倾向考虑' },
+  MUST_RULE_OUT: { color: 'error', label: '高危必排待查' },
+  LOW_LIKELIHOOD: { color: 'default', label: '暂不支持' },
+  PENDING_CHECK: { color: 'processing', label: '待补查' },
 };
 
 /** 通俗直白的异常判断描述（去掉“口径/ULN”等晦涩词） */
@@ -68,10 +82,26 @@ export function errDetail(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/**
+ * 规则审批的硬阻断标记：命中后 approve 接口必然 400，
+ * 只能修上游图谱依据边或重新生成规则，不能靠“通过”按钮绕过。
+ */
+const STRUCTURAL_RULE_BLOCK_FLAGS: Record<string, true> = {
+  upstream_edge_missing: true,
+  upstream_edge_inactive: true,
+};
+
+export function isRuleApprovable(rule: GeneratedRule): boolean {
+  return !(rule.quality_flags || []).some((f) => STRUCTURAL_RULE_BLOCK_FLAGS[f]);
+}
+
 export interface DiseaseBucket {
   diseaseCode: string;
   diseaseName: string;
   rules: GeneratedRule[];
+  suspectedRules: GeneratedRule[];
+  differentialRules: GeneratedRule[];
+  rulesByCategory: Record<string, GeneratedRule[]>;
   standards: BasisStandard[];
   pendingCount: number;
 }

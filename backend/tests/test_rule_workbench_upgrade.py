@@ -30,7 +30,7 @@ from app.services.judgment import evaluate_judgment, infer_lab_reference_range, 
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.rule_generation_service import RuleGenerationService
 from tests.test_business_sync_service import FakeOracleConn
-from tests.test_rule_generation import _FakeLLM, _seed_basis_edge
+from tests.test_rule_generation import _FakeLLM, _seed_basis_edge, _seed_symptom_relation_template
 
 
 def _make_env(root: str):
@@ -49,6 +49,7 @@ def _make_env(root: str):
     db = Database(settings.sqlite_path)
     kc = KnowledgeCenterService(db, settings)
     std_svc = BasisStandardService(db)
+    _seed_symptom_relation_template(db)
     return settings, db, kc, std_svc
 
 

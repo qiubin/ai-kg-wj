@@ -11,6 +11,7 @@ import { DictBindings } from './pages/knowledge/DictBindings';
 import { DictCandidateReview } from './pages/knowledge/DictCandidateReview';
 import { DictSynonyms } from './pages/knowledge/DictSynonyms';
 import RuleWorkbench from './pages/knowledge/RuleWorkbench';
+import RuleCategoryConfigPage from './pages/knowledge/ruleCategories/RuleCategoryConfigPage';
 
 import { SystemSettings } from './pages/settings/SystemSettings';
 
@@ -53,6 +54,7 @@ export default function App() {
         {/* 规则中心：单指标依据标准 + 多指标组合规则统一图形工作台 */}
         <Route path="rules">
           <Route index element={<RuleWorkbench />} />
+          <Route path="categories" element={<RuleCategoryConfigPage />} />
           <Route path="drafts" element={<Navigate to="/rules" replace />} />
           <Route path="standards" element={<Navigate to="/rules" replace />} />
         </Route>

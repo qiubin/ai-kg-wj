@@ -204,6 +204,123 @@ describe('evaluateRule', () => {
     expect(res.groupHits).toBe(2);
     expect(res.explanation).toContain('测试病');
   });
+
+  it('differential：区分支持B、排除B与未查补查项', () => {
+    const diffRule = {
+      id: 'rdiff1',
+      disease_code: 'I21.3',
+      disease_name: 'STEMI',
+      rule_type: 'differential',
+      rule_category: 'differential',
+      target_disease_name: '急性心包炎',
+      priority: 'MUST_RULE_OUT',
+      min_hit: 1,
+      condition: {
+        type: 'differential',
+        logic_mode: 'differential',
+        leaves: [
+          leaf({
+            item_kind: 'exam',
+            lab_code: 'pr_dep',
+            lab_name: 'PR段压低',
+            leaf_role: 'SUPPORT_TARGET',
+            judgment: { kind: 'direction', direction: 'POS' },
+          }),
+          leaf({
+            item_kind: 'lab',
+            lab_code: 'dd',
+            lab_name: 'D-二聚体',
+            leaf_role: 'RULE_OUT_TARGET',
+            judgment: { kind: 'direction', direction: 'NEG' },
+          }),
+          leaf({
+            item_kind: 'exam',
+            lab_code: 'ucg',
+            lab_name: '超声心动图',
+            leaf_role: 'SUGGEST_TEST',
+            judgment: { kind: 'direction', direction: 'POS' },
+          }),
+        ],
+        min_hit: 1,
+      },
+    } as unknown as GeneratedRule;
+
+    const hitRes = evaluateRule(diffRule, {
+      [leafKey(diffRule.condition.leaves[0], 0)]: mkInput('POS'),
+      [leafKey(diffRule.condition.leaves[1], 1)]: mkInput('POS'),
+      [leafKey(diffRule.condition.leaves[2], 2)]: mkInput('POS', false),
+    });
+    expect(hitRes.diffStatus).toBe('HIGH_SUSPICION');
+    expect(hitRes.supports?.length).toBe(1);
+    expect(hitRes.missingTests).toEqual(['超声心动图']);
+
+    const outRes = evaluateRule(diffRule, {
+      [leafKey(diffRule.condition.leaves[0], 0)]: mkInput('NEG'),
+      [leafKey(diffRule.condition.leaves[1], 1)]: mkInput('NEG'),
+      [leafKey(diffRule.condition.leaves[2], 2)]: mkInput('POS', true),
+    });
+    expect(outRes.diffStatus).toBe('LOW_LIKELIHOOD');
+    expect(outRes.missingTests).toEqual([]);
+  });
+
+  it('differential：多条叶子共享同一 edge_id 时 key 互相独立，拨动一项不影响其他项', () => {
+    const sharedEdge = 'kg_rel_shared_diff_edge';
+    const leaves = [
+      leaf({
+        edge_id: sharedEdge,
+        item_kind: 'exam',
+        lab_code: '左心室高电压',
+        lab_name: '左心室高电压',
+        leaf_role: 'SUPPORT_TARGET',
+        judgment: { kind: 'direction', direction: 'POS' },
+      }),
+      leaf({
+        edge_id: sharedEdge,
+        item_kind: 'symptom',
+        lab_code: 'Z100656',
+        lab_name: '发育迟缓',
+        leaf_role: 'SUPPORT_TARGET',
+        judgment: { kind: 'direction', direction: 'POS' },
+      }),
+      leaf({
+        edge_id: sharedEdge,
+        item_kind: 'lab',
+        lab_code: 'L103389',
+        lab_name: '基因检测',
+        leaf_role: 'SUGGEST_TEST',
+        judgment: { kind: 'direction', direction: 'POS' },
+      }),
+    ];
+    const diffRule = {
+      id: 'rdiff_shared',
+      disease_code: 'I42.200',
+      disease_name: '肥厚型心肌病',
+      rule_type: 'differential',
+      rule_category: 'differential',
+      target_disease_name: 'Danon病',
+      priority: 'COMMON',
+      min_hit: 1,
+      condition: { type: 'differential', logic_mode: 'differential', leaves, min_hit: 1 },
+    } as unknown as GeneratedRule;
+
+    const k0 = leafKey(leaves[0], 0);
+    const k1 = leafKey(leaves[1], 1);
+    const k2 = leafKey(leaves[2], 2);
+    expect(new Set([k0, k1, k2]).size).toBe(3);
+
+    const inputs = buildPresetInputs(leaves, 'positive');
+    expect(Object.keys(inputs)).toHaveLength(3);
+    // 仅关闭第 0 项，第 1、2 项必须保持不变
+    const toggled = { ...inputs, [k0]: { ...inputs[k0], available: false } };
+    expect(toggled[k0].available).toBe(false);
+    expect(toggled[k1].available).toBe(true);
+    expect(toggled[k2].available).toBe(true);
+
+    const res = evaluateRule(diffRule, toggled);
+    expect(res.leafResults[0].matched).toBeNull();
+    expect(res.leafResults[1].matched).toBe(true);
+    expect(res.leafResults[2].matched).toBe(true);
+  });
 });
 
 describe('buildPresetInputs', () => {

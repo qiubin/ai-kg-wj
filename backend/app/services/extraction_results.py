@@ -16,6 +16,17 @@ def document_extraction_results(
     include_graph_sources: bool = False,
 ) -> dict[str, Any]:
     tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    rule_cols = (
+        {row["name"] for row in conn.execute("PRAGMA table_info(generated_rules)")}
+        if "generated_rules" in tables
+        else set()
+    )
+    extra_rule_cols = [
+        col
+        for col in ("rule_category", "target_disease_code", "target_disease_name", "priority", "diff_summary")
+        if col in rule_cols
+    ]
+    rule_select = ", ".join(["id", "disease_name", "status", "condition_json", "evidence_texts", *extra_rule_cols])
     queries = {
         "nodes": ("kg_nodes", """
             SELECT id, name, label, status, properties_json, evidence_json
@@ -30,8 +41,8 @@ def document_extraction_results(
             SELECT id, disease_name, item_name, status, judgment_json, evidence_text, source_name
             FROM basis_standards WHERE doc_id = ? ORDER BY disease_name, item_name, id
         """),
-        "rules": ("generated_rules", """
-            SELECT id, disease_name, status, condition_json, evidence_texts
+        "rules": ("generated_rules", f"""
+            SELECT {rule_select}
             FROM generated_rules WHERE doc_id = ?
             ORDER BY disease_name, id
         """),
@@ -68,8 +79,8 @@ def document_extraction_results(
             ORDER BY disease_name, item_name, id
         """)
         params["standards"] = (doc_id, edge_json)
-        queries["rules"] = ("generated_rules", """
-            SELECT id, disease_name, status, condition_json, evidence_texts FROM generated_rules
+        queries["rules"] = ("generated_rules", f"""
+            SELECT {rule_select} FROM generated_rules
             WHERE EXISTS (SELECT 1 FROM json_each(source_edge_ids) WHERE value IN (SELECT value FROM json_each(?)))
               AND NOT EXISTS (SELECT 1 FROM json_each(source_edge_ids) WHERE value NOT IN (SELECT value FROM json_each(?)))
             ORDER BY disease_name, id
@@ -89,6 +100,17 @@ def document_extraction_results(
     for item in results["standards"]:
         item["judgment_text"] = judgment_text(db.json_loads(item.pop("judgment_json"), {}) or {})
     for item in results["rules"]:
-        item["condition_text"] = format_condition_text(db.json_loads(item.pop("condition_json"), {}) or {})
+        cond = db.json_loads(item.pop("condition_json"), {}) or {}
+        if "rule_category" in item:
+            item["rule_category"] = (
+                str(
+                    item.get("rule_category")
+                    or ("differential" if cond.get("logic_mode") == "differential" else "suspected")
+                )
+                .strip()
+                .lower()
+                or "suspected"
+            )
+        item["condition_text"] = format_condition_text(cond, item)
         item["evidence_texts"] = db.json_loads(item["evidence_texts"], []) or []
     return results

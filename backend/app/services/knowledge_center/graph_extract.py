@@ -7,6 +7,7 @@ import logging
 import re
 import unicodedata
 from contextvars import ContextVar
+from functools import partial
 from dataclasses import asdict
 from typing import Any, Callable
 
@@ -29,7 +30,7 @@ from app.templating.v3_graph_schema import (
     basis_relation_codes,
     differential_relation_codes,
 )
-from app.services.knowledge_center.graph_plans import PLAN_CLASS, PlanSection
+from app.services.knowledge_center.graph_plans import PLAN_CLASS, PlanSection, split_heading
 from app.templating.graph_relation_properties import (
     relation_fields_for_edge,
     relation_property_schema,
@@ -71,6 +72,82 @@ _DIFFERENTIAL_CHUNK_RE = re.compile(
     r"鉴别要点|(?:首先|必须)?排除.{0,12}(?:疾病|可能)|differential\s+diagnosis)",
     re.IGNORECASE,
 )
+_DIFFERENTIAL_SECTION_TITLE_RE = re.compile(
+    r"(?:鉴别诊断|鉴别要点|需鉴别的疾病|需要鉴别的疾病|鉴别疾病|拟表型|differential\s+diagnosis)",
+    re.IGNORECASE,
+)
+_DECIMAL_HEADING_PREFIX_RE = re.compile(r"^(\d+(?:\.\d+)*)(?![\d.])")
+_SURGICAL_COMP_QUOTE_RE = re.compile(
+    r"(?:前降支撕裂|酒精泄[露漏]|注入部位不当|术后并发症|围术期并发症|操作相关并发症|"
+    r"手术并发症|介入(?:治疗)?并发症|消融(?:术)?(?:相关)?并发症|穿刺部位血肿|支架内血栓)"
+)
+_GUIDELINE_CLASS = "CLINICAL_GUIDELINES"
+_GUIDELINE_TITLE_PREFIX_RE = re.compile(r"^\d+[_\-\s]+")
+_GUIDELINE_TITLE_JOURNAL_RE = re.compile(r"[_＿]\s*(?:中华[^_＿]+杂志|中国[^_＿]+杂志).*$")
+
+
+def classify_chunk_roles(chunks: list[dict[str, Any]]) -> dict[str, set[int]]:
+    """按章节编号树识别文档中的高风险语义角色切片（全病种通用）。
+
+    - differential：鉴别诊断主节及其全部下级子节（例如「4.4 鉴别诊断」下的
+      「4.4.6 药物因素」「4.4.7 淀粉样变」「4.4.8 法布雷病」…直到进入「4.5」或「5」）。
+      这些切片只应用于抽取 DISEASE_HAS_DIFFERENTIAL，不得向主病种挂出他病的
+      诊断依据、症状、并发症或致病诱因药。
+    - surgical_comp：手术/介入/消融并发症小节或明确描述医源性操作并发症的切片，
+      不得把手术操作并发症直接挂为疾病本身的并发症。
+    """
+    differential: set[int] = set()
+    surgical_comp: set[int] = set()
+    if not chunks:
+        return {"differential": differential, "surgical_comp": surgical_comp}
+
+    diff_decimal_prefix = ""  # e.g. "4.4."
+    diff_cn_rank: float | None = None
+    in_diff = False
+
+    for idx, chunk in enumerate(chunks):
+        sec = unicodedata.normalize("NFKC", str(chunk.get("section_title") or "")).strip()
+        content = unicodedata.normalize("NFKC", str(chunk.get("content") or ""))
+
+        if sec:
+            dec_m = _DECIMAL_HEADING_PREFIX_RE.match(sec)
+            dec_num = dec_m.group(1) if dec_m else ""
+            rank, _ = split_heading(sec)
+
+            if _DIFFERENTIAL_SECTION_TITLE_RE.search(sec):
+                in_diff = True
+                diff_decimal_prefix = f"{dec_num}." if dec_num else ""
+                diff_cn_rank = rank if not dec_num else None
+            elif in_diff:
+                if diff_decimal_prefix:
+                    if dec_num and not (dec_num + ".").startswith(diff_decimal_prefix):
+                        in_diff = False
+                        diff_decimal_prefix = ""
+                    elif not dec_num and rank is not None and rank <= 2.0:
+                        in_diff = False
+                        diff_decimal_prefix = ""
+                elif diff_cn_rank is not None:
+                    if rank is not None and rank <= diff_cn_rank:
+                        in_diff = False
+                        diff_cn_rank = None
+                else:
+                    # 无编号单节标题进入鉴别诊断后，遇到新的非鉴别节标题即退出
+                    in_diff = False
+
+        if in_diff:
+            differential.add(idx)
+
+        if _SURGICAL_COMP_QUOTE_RE.search(content):
+            surgical_comp.add(idx)
+
+    return {"differential": differential, "surgical_comp": surgical_comp}
+
+
+def _clean_guideline_title(title: str) -> str:
+    cleaned = unicodedata.normalize("NFKC", str(title or "")).strip()
+    cleaned = _GUIDELINE_TITLE_PREFIX_RE.sub("", cleaned)
+    cleaned = _GUIDELINE_TITLE_JOURNAL_RE.sub("", cleaned)
+    return cleaned.strip(" 《》")
 
 
 def filter_non_body_chunks(
@@ -142,7 +219,7 @@ class GraphExtractionMixin:
         g-v6: 关系属性参与抽取与校验。
         """
         base = (
-            f"g-v7:tpl={self._payload_fingerprint(payload)}:"
+            f"g-v9:tpl={self._payload_fingerprint(payload)}:"
             f"merge={1 if self._get_config('graph_auto_merge_enabled', True) else 0}:"
             f"minq={self._get_config('graph_min_node_quality', 0.6)}:"
             f"rej={self._get_config('graph_reject_node_quality', 0.3)}:"
@@ -156,6 +233,7 @@ class GraphExtractionMixin:
             f"relmax={self._get_config('graph_relation_candidate_max', 200)}:"
             f"bq={self._get_config('graph_basis_candidate_quota', 40)}:"
             f"strategy={self._get_config('graph_identify_strategy', 'dictionary')}:"
+            f"semmodel={self._get_config('graph_semantic_model', '')}:"
             f"judge={self._get_config('graph_identify_judge_batch', 40)}:"
             f"dict={self._dictionary_signature()}"
         )
@@ -164,7 +242,7 @@ class GraphExtractionMixin:
             focus_sig = hashlib.md5(
                 json.dumps(clean_focus, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:12]
-            return f"{base}:focus-v2={focus_sig}"
+            return f"{base}:focus-v3={focus_sig}"
         return base
 
     async def _extract_graph_with_llm(
@@ -223,7 +301,13 @@ class GraphExtractionMixin:
             parsed["_document_text"] = ""
         if progress:
             progress("saving graph results", 88)
-        nodes, relations = ([], []) if clean_focus and not parsed.get("nodes") else self._persist_graph(
+        # 落库是同步的 CPU+SQLite 工作，大文档（95 切片 / 数百节点）一次要跑几十秒。
+        # 直接在事件循环里调用会把心跳协程饿死：updated_at 超过 90s 不刷新，读路径上的
+        # 陈旧任务清扫就会把这个还活着的任务判成"进程可能已重启"并置 failed——
+        # 实测成人 HCM 2023 在 80% 处被误杀，LLM 调用全部白跑。丢进线程池，
+        # 事件循环得以继续调度心跳。_persist_graph 自己建连接、自己管事务，线程安全。
+        persist = partial(
+            self._persist_graph,
             doc_id,
             parsed,
             payload.get("node_classes", []),
@@ -231,6 +315,10 @@ class GraphExtractionMixin:
             entity_info=entity_info,
             pack_categories=pack_categories,
         )
+        if clean_focus and not parsed.get("nodes"):
+            nodes, relations = [], []
+        else:
+            nodes, relations = await asyncio.get_running_loop().run_in_executor(None, persist)
         if (
             not defer_conflict_resolve
             and bool(self._get_config("graph_auto_resolve_conflicts", True))
@@ -280,6 +368,21 @@ class GraphExtractionMixin:
         relation_templates = payload.get("relation_templates") or payload.get("relationTemplates") or []
         chunks = self._retrieval_chunks(doc_id, text)
         chunks, text = filter_non_body_chunks(chunks, text)
+        strategy = str(self._get_config("graph_identify_strategy", "dictionary")).strip().lower()
+        if strategy == "semantic":
+            from app.services.knowledge_center.graph_semantic_extract import extract_graph_semantic_facts
+
+            return await extract_graph_semantic_facts(
+                self,
+                doc_id=doc_id,
+                title=title,
+                chunks=chunks,
+                payload=payload,
+                model=model,
+                focus_diseases=clean_focus or None,
+                pack_categories=pack_categories,
+                progress=progress,
+            )
         layout_info = self._detect_document_layout(chunks, text)
         doc_layout = layout_info.get("layout", "single_entity_focus")
         retriever = EvidenceRetriever(chunks)
@@ -487,8 +590,13 @@ class GraphExtractionMixin:
         if plan_context.get("plans") is not None:
             # 字典先行下治疗方案只来自章节标题：丢弃 LLM 自己造的方案节点，
             # 挂上按章节确定的"方案→成员""疾病→方案"关系。
+            _plan_focus_roots = (
+                self._focus_disease_names(merged.get("nodes") or [], focus_ctx)
+                if focus_ctx is not None else None
+            )
             self._apply_plan_structure(
                 merged, chunks, plan_context["plans"], plan_context["hits"], relation_templates,
+                focus_roots=_plan_focus_roots,
             )
         if progress:
             progress("verifying graph relations", 75)
@@ -594,9 +702,36 @@ class GraphExtractionMixin:
             logger.warning("orphan disease rescue skipped (non-fatal): %s", exc)
         if plan_context.get("plans") is not None:
             # 孤立疾病补抽也会带进 LLM 造的节点：补抽之后再按章节规则清一遍、补一遍关系。
+            _plan_focus_roots = (
+                self._focus_disease_names(merged.get("nodes") or [], focus_ctx)
+                if focus_ctx is not None else None
+            )
             self._apply_plan_structure(
                 merged, chunks, plan_context["plans"], plan_context["hits"], relation_templates,
+                focus_roots=_plan_focus_roots,
             )
+        # CLINICAL_GUIDELINES 门禁：只保留本篇入库指南本身，过滤 batch 抽取中 LLM 顺手造出的参考文献指南节点
+        cleaned_doc_guide = _clean_guideline_title(title)
+        if cleaned_doc_guide:
+            doc_guide_norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", cleaned_doc_guide)).casefold()
+            dropped_ref_guides: set[str] = set()
+            kept_non_ref_nodes = []
+            for n in merged.get("nodes") or []:
+                if str(n.get("label") or "").strip() == _GUIDELINE_CLASS:
+                    nm = str(n.get("name") or "").strip()
+                    nm_norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", nm)).casefold()
+                    if nm_norm != doc_guide_norm and doc_guide_norm not in nm_norm and nm_norm not in doc_guide_norm:
+                        dropped_ref_guides.add(nm)
+                        continue
+                kept_non_ref_nodes.append(n)
+            if dropped_ref_guides:
+                merged["nodes"] = kept_non_ref_nodes
+                merged["relationships"] = [
+                    r for r in (merged.get("relationships") or [])
+                    if str(r.get("start") or "").strip() not in dropped_ref_guides
+                    and str(r.get("end") or "").strip() not in dropped_ref_guides
+                ]
+                logger.info("guideline filter dropped %d cited reference guideline node(s) doc=%s", len(dropped_ref_guides), doc_id)
         try:
             diff_added = await self._extract_differential_relations(
                 merged, chunks, relation_templates, model, focus_ctx=focus_ctx,
@@ -606,6 +741,38 @@ class GraphExtractionMixin:
         except Exception as exc:
             logger.warning("differential extraction skipped (non-fatal): %s", exc)
         if focus_ctx is not None:
+            # 本篇入库指南节点（CLINICAL_GUIDELINES）确定性挂接到主聚焦病种，避免只因标题含年份
+            # 与正文首句字面差几个字就被 _scope_focused_graph 裁掉。
+            has_gl_rel_tpl = any(
+                str(rt.get("relationCode") or rt.get("code") or "").strip() == "DISEASE_HAS_CLINICAL_GUIDELINES"
+                for rt in (relation_templates or ())
+            )
+            if has_gl_rel_tpl:
+                gl_nodes = [
+                    str(n.get("name") or "").strip()
+                    for n in (merged.get("nodes") or [])
+                    if str(n.get("label") or "").strip() == _GUIDELINE_CLASS and str(n.get("name") or "").strip()
+                ]
+                roots_for_gl = sorted(self._focus_disease_names(merged.get("nodes") or [], focus_ctx))
+                if gl_nodes and roots_for_gl and chunks:
+                    head_ev = str(chunks[0].get("content") or "").strip()[:180]
+                    if head_ev:
+                        existing_gl_triples = {
+                            (str(r.get("start") or ""), str(r.get("type") or ""), str(r.get("end") or ""))
+                            for r in (merged.get("relationships") or [])
+                        }
+                        for root_d in roots_for_gl:
+                            for gl_name in gl_nodes:
+                                key = (root_d, "DISEASE_HAS_CLINICAL_GUIDELINES", gl_name)
+                                if key not in existing_gl_triples:
+                                    merged.setdefault("relationships", []).append({
+                                        "start": root_d,
+                                        "type": "DISEASE_HAS_CLINICAL_GUIDELINES",
+                                        "end": gl_name,
+                                        "evidence": head_ev,
+                                        "confidence": 0.9,
+                                    })
+                                    existing_gl_triples.add(key)
             merged = self._scope_focused_graph(merged, chunks, focus_ctx)
         # 识别证据快照进 parsed：外层抽取缓存命中后 _graph_entity_info 已被
         # 后续文档覆盖，mention 只能从这里恢复（键拼成字符串以进 JSON）。
@@ -705,6 +872,9 @@ class GraphExtractionMixin:
                 if section:
                     focus_sections.add(section)
         scope_locations.update(index for index, chunk in enumerate(chunks) if chunk.get("section_title") in focus_sections)
+        chunk_roles = classify_chunk_roles(chunks)
+        diff_chunks = chunk_roles["differential"]
+        diff_rel_codes = differential_relation_codes()
         labels = {str(node["name"]).strip(): node["label"] for node in nodes}
         other_diseases = {normalized(name) for name, label in labels.items() if label == "Disease" and name not in roots}
         kept = set(roots) if scope_locations else set()
@@ -714,6 +884,7 @@ class GraphExtractionMixin:
         for edge in graph["relationships"]:
             start = str(edge.get("start") or "").strip()
             end = str(edge.get("end") or "").strip()
+            rel_type = str(edge.get("type") or "").strip()
             if start not in labels or end not in labels:
                 continue
             props = edge.get("properties") or {}
@@ -722,17 +893,30 @@ class GraphExtractionMixin:
             locations = {index for index, passage in enumerate(passages) if any(quote and quote in passage for quote in quotes)}
             if not locations:
                 continue
+            # 鉴别诊断章节门禁：纯落在鉴别诊断子树切片中的非鉴别边（如 4.4.6 致病药、
+            # 4.4.7 淀粉样变尿蛋白、4.4.8 法布雷病 ST 压低）不得挂成主病种自身知识。
+            if diff_chunks and rel_type not in diff_rel_codes and locations <= diff_chunks:
+                continue
+            # 鉴别诊断边统一方向为 聚焦病种 -> 鉴别病种，避免产出重复反向边。
+            if rel_type in diff_rel_codes and start not in roots:
+                continue
+            # 手术/介入操作并发症引句不得直接挂为疾病并发症（如 PTSMA 导致的前降支撕裂/酒精泄露心肌梗死）。
+            if rel_type == "DISEASE_HAS_COMPLICATION" and any(
+                _SURGICAL_COMP_QUOTE_RE.search(q) for q in raw_quotes
+            ):
+                continue
             if start in roots or end in roots:
-                locations &= scope_locations
-                if not locations:
-                    continue
+                if not (rel_type in diff_rel_codes and start in roots and locations <= diff_chunks):
+                    locations &= scope_locations
+                    if not locations:
+                        continue
                 other = end if start in roots else start
                 if labels[other] not in {"Disease", "Complication"} and not any(mentions_target(q) for q in raw_quotes):
                     if any(name in quote for name in other_diseases for quote in quotes):
                         continue
                 edges.append(edge)
                 kept.update((start, end))
-                if start in roots and str(edge.get("type") or "").strip() not in differential_relation_codes():
+                if start in roots and rel_type not in diff_rel_codes:
                     continuations.setdefault(end, set()).update(locations)
             else:
                 supporting_edges.append((edge, start, end, locations))
@@ -765,16 +949,37 @@ class GraphExtractionMixin:
     def _focus_disease_names(
         self, nodes: list[dict[str, Any]], focus_ctx: dict[str, set[str]],
     ) -> set[str]:
-        matches = set()
+        """定位当前文档中的目标聚焦病种根节点。
+
+        优先按节点名 + 权威字典码（dict_term_code / code）严格匹配，防止 LLM 在上位泛称
+        （如「心肌病」「心肌肥厚」「心室肥厚」「心肌梗死」）的 properties.icd10 里顺手填入
+        目标病种编码后，把上位泛称也拉成平行根起点并分流出大量重复边。
+        """
+        strict_matches: set[str] = set()
+        fallback_matches: set[str] = set()
+        focus_names = focus_ctx.get("names") or set()
         for node in nodes:
             if node.get("label") != "Disease":
                 continue
             name = str(node.get("name") or "").strip()
+            if not name:
+                continue
+            auth_code = str(node.get("dict_term_code") or node.get("code") or "").strip()
+            if matches_focus_disease(name, focus_ctx, code=auth_code, strict=True):
+                strict_matches.add(name)
+                continue
             props = node.get("properties") or {}
-            code = str(node.get("dict_term_code") or node.get("code") or props.get("icd10") or props.get("code") or "")
-            if name and matches_focus_disease(name, focus_ctx, code=code, strict=True):
-                matches.add(name)
-        return matches
+            prop_code = str(props.get("icd10") or props.get("code") or "").strip()
+            if prop_code and matches_focus_disease(name, focus_ctx, code=prop_code, strict=True):
+                # 排除明显是目标病种真子串的上位泛称（如「心肌病」⊂「肥厚型心肌病」）
+                norm_n = re.sub(r"\s+", "", unicodedata.normalize("NFKC", name)).casefold()
+                is_broad_parent = any(
+                    norm_n and norm_n != fn and norm_n in fn and len(norm_n) < len(fn)
+                    for fn in focus_names
+                )
+                if not is_broad_parent:
+                    fallback_matches.add(name)
+        return strict_matches or fallback_matches
 
     def _dictionary_signature(self) -> str:
         """字典内容指纹：字典先行的识别结果取决于字典与类绑定，必须进抽取缓存键。"""
@@ -873,8 +1078,11 @@ class GraphExtractionMixin:
             keys = [hit.key, _norm(hit.standard_term)]
             return next((plan_by_key[key] for key in keys if key in plan_by_key), None)
 
+        chunk_roles = classify_chunk_roles(chunks)
+        diff_chunks = chunk_roles["differential"]
         candidates: list[dict[str, Any]] = []
         plan_entities: list[dict[str, str]] = []
+        diff_skipped = 0
         for hit in hits:
             plan = plan_of(hit)
             if plan is not None:
@@ -884,12 +1092,24 @@ class GraphExtractionMixin:
                     "scan_mentions": hit.mentions,
                 })
                 continue
+            # 章节语义门禁：仅出现在鉴别诊断子树章节中的非疾病词条（如 4.4.6 致病诱因药、
+            # 4.4.7 淀粉样变尿蛋白、4.4.8 法布雷病 ST 压低）不进入主病种实体候选池。
+            if (
+                diff_chunks
+                and hit.category != "disease"
+                and hit.chunk_indexes
+                and set(hit.chunk_indexes) <= diff_chunks
+            ):
+                diff_skipped += 1
+                continue
             labels = labels_by_category.get(hit.category) or []
             if labels:      # 模板没有这个字典类别的节点类（如中医模板里的西药）→ 不入图
                 candidates.append({
                     "hit": hit, "labels": labels,
                     "category_label": category_labels.get(hit.category, hit.category),
                 })
+        if diff_skipped:
+            logger.info("differential section gate skipped %d non-disease dict term(s) doc=%s", diff_skipped, doc_id)
         covered = {entity["name"] for entity in plan_entities}
         for plan in plans:
             if plan.name in covered:       # 已由同名的治疗字典词建出
@@ -901,20 +1121,37 @@ class GraphExtractionMixin:
                 "section": plan.title[:100], "scan_mentions": len(plan.chunks),
             })
         bound_classes = {code for labels in labels_by_category.values() for code in labels}
+        has_guideline_class = any(class_code(nc) == _GUIDELINE_CLASS for nc in node_classes)
+        # CLINICAL_GUIDELINES 只代表本篇入库指南本身（1 篇文档最多 1 个），
+        # 不交由 LLM 全文扫描以免把正文引用的十余篇参考文献指南全抽成噪音节点。
         unbound_classes = [
             nc for nc in node_classes
-            if class_code(nc) not in bound_classes and class_code(nc) != PLAN_CLASS
+            if class_code(nc) not in bound_classes
+            and class_code(nc) not in {PLAN_CLASS, _GUIDELINE_CLASS}
         ]
-        # 文档里没有任何无字典类的实体是正常情况，不能让整次抽取失败。
+        guideline_entities: list[dict[str, Any]] = []
+        if has_guideline_class:
+            cleaned_guide = _clean_guideline_title(title)
+            if cleaned_guide and chunks:
+                head_ev = str(chunks[0].get("content") or "")[:200]
+                guideline_entities.append({
+                    "label": _GUIDELINE_CLASS,
+                    "name": cleaned_guide,
+                    "evidence": head_ev or cleaned_guide,
+                    "section": str(chunks[0].get("section_title") or "")[:100],
+                    "scan_mentions": 1,
+                })
+        # 文档里没有任何无字典类的实体是正常情况，不能让整次抽取失败；
+        # 即使 unbound_classes 为空仍需调用一次以收集检验标本/临床术语字典候选（dictionary_mentions）。
         identified = await self._identify_graph_entities(
             text, unbound_classes, model, doc_layout=doc_layout,
             focus_diseases=focus_diseases, allow_empty=True,
         )
-        entities: list[dict[str, str]] = [*plan_entities, *identified]
+        entities: list[dict[str, str]] = [*plan_entities, *guideline_entities, *identified]
         if not unbound_classes:
             # 模板的类全部有字典：这一遍只为收集检验标本 / 临床术语类字典候选（dictionary_mentions），
             # 模型顺手列出的其它实体不入图——这些类只认字典词。
-            entities = [*plan_entities] + [item for item in identified if item.get("candidate_category")]
+            entities = [*plan_entities, *guideline_entities] + [item for item in identified if item.get("candidate_category")]
 
         kept_count = 0
         dropped = 0
@@ -1588,6 +1825,9 @@ class GraphExtractionMixin:
         if focus_ctx is not None and not matched_focus_diseases:
             return []
 
+        chunk_roles = classify_chunk_roles(chunks)
+        diff_chunks = chunk_roles["differential"]
+        diff_rel_codes = differential_relation_codes()
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
         for rt in relation_templates:
@@ -1617,10 +1857,14 @@ class GraphExtractionMixin:
                             and t["name"] not in matched_focus_diseases
                         ):
                             continue
+                        if code in diff_rel_codes and s["name"] not in matched_focus_diseases:
+                            continue
                     t_idx = occurrence.get(t["name"], [])
                     if not t_idx:
                         continue
                     shared = [i for i in s_idx if i in t_idx]
+                    if code not in diff_rel_codes and diff_chunks:
+                        shared = [i for i in shared if i not in diff_chunks]
                     if not shared:
                         continue
                     triple = (s["name"], code, t["name"])
@@ -1859,18 +2103,22 @@ class GraphExtractionMixin:
         if not source_diseases:
             return 0
 
+        chunk_roles = classify_chunk_roles(chunks)
+        diff_tree_chunks = chunk_roles["differential"]
         scored_chunks: list[tuple[int, int, dict[str, Any]]] = []
         for idx, chunk in enumerate(chunks):
             sec = str(chunk.get("section_title") or "")
             body = str(chunk.get("content") or "")
+            in_diff_tree = 2 if idx in diff_tree_chunks else 0
             sec_hit = 1 if _DIFFERENTIAL_CHUNK_RE.search(sec) else 0
             body_hit = 1 if _DIFFERENTIAL_CHUNK_RE.search(body) else 0
-            if sec_hit or body_hit:
-                scored_chunks.append((sec_hit, -idx, chunk))
+            score = max(in_diff_tree, sec_hit)
+            if score or body_hit:
+                scored_chunks.append((score, -idx, chunk))
         if not scored_chunks:
             return 0
         scored_chunks.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        diff_chunks = [item[2] for item in scored_chunks[:8]]
+        diff_chunks = [item[2] for item in scored_chunks[:10]]
 
         system, prompt = self.prompt_service.build_graph_differential_extract_prompt(
             source_diseases, diff_chunks,
