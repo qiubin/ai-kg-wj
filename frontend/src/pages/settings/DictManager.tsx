@@ -1,11 +1,12 @@
 import { CloudDownloadOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
-import { Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tooltip, Typography, message } from 'antd';
+import { Button, Form, Input, Modal, Popconfirm, Select, Space, Tooltip, Typography, message } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 import { api } from '../../api/client';
 import type { DictSourceMeta } from '../../api/knowledge';
 import { tableDetailColumn } from '../../components/TableDetails';
+import { SeqTable } from '../../components/SeqTable';
 
 /** 兜底源列表（/dict/status 返回后端权威 sources 前使用） */
 export const DICT_SOURCES: { code: string; table: string; label: string; category: string; local?: boolean }[] = [
@@ -265,7 +266,7 @@ export function CategoryTermSearch({
           </Button>
         )}
       </div>
-      <Table
+      <SeqTable
         className="borderless-table"
         size="small"
         rowKey="id"
@@ -495,7 +496,7 @@ export function DictManager({
           </Button>
         </Space>
       </div>
-      <Table
+      <SeqTable
         className="borderless-table"
         size="small"
         rowKey="code"

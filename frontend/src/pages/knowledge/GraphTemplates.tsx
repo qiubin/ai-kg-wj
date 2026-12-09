@@ -14,7 +14,6 @@ import {
   Modal,
   Popconfirm,
   Space,
-  Table,
   Tooltip,
   Typography,
   message,
@@ -22,6 +21,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
+import { SeqTable } from '../../components/SeqTable';
 import {
   createTemplateGroup,
   deleteKnowledgeTemplate,
@@ -868,7 +868,7 @@ export function GraphTemplates() {
           </div>
 
           <div className="tpl-table-wrap">
-            <Table
+            <SeqTable
               className="borderless-table"
               size="middle"
               loading={loading}
@@ -1035,7 +1035,7 @@ export function GraphTemplates() {
         </div>
 
         <div className="tpl-table-wrap">
-          <Table<GraphTemplateGroup>
+          <SeqTable<GraphTemplateGroup>
             className="borderless-table"
             size="middle"
             rowKey="id"

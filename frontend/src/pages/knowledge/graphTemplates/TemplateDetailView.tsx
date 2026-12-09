@@ -1,5 +1,5 @@
 import { ArrowLeftOutlined, EditOutlined, EyeOutlined, LinkOutlined } from '@ant-design/icons';
-import { Button, Segmented, Space, Spin, Table, Tooltip, Typography } from 'antd';
+import { Button, Segmented, Space, Spin, Tooltip, Typography } from 'antd';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
@@ -10,6 +10,7 @@ import {
   type TemplateClosurePreview,
 } from '../../../api/knowledge';
 import { tableDetailColumn } from '../../../components/TableDetails';
+import { SeqTable } from '../../../components/SeqTable';
 import { countModelRelations, stripModelSuffix, type PageModel, type PropertyItem } from './modelUtils';
 import { TemplatePreviewChart } from './TemplatePreviewChart';
 
@@ -161,7 +162,7 @@ export function TemplateDetailView({
               <div style={{ fontSize: 13.5, fontWeight: 600, color: '#334155', marginBottom: 8 }}>
                 节点属性（{propRows.length}）
               </div>
-              <Table<IndexedRow>
+              <SeqTable<IndexedRow>
                 className="borderless-table"
                 size="small"
                 rowKey="__key"
@@ -212,7 +213,7 @@ export function TemplateDetailView({
               <div style={{ fontSize: 13.5, fontWeight: 600, color: '#334155', marginBottom: 8 }}>
                 出边关系（起点为 {pageModel?.code}，共 {relRows.length} 条）
               </div>
-              <Table<IndexedRow>
+              <SeqTable<IndexedRow>
                 className="borderless-table"
                 size="small"
                 rowKey="__key"
@@ -268,7 +269,7 @@ export function TemplateDetailView({
         ) : closureLoading ? (
           <div style={{ padding: 48, textAlign: 'center' }}><Spin /></div>
         ) : closure ? (
-          <Table<TemplateClosureClass>
+          <SeqTable<TemplateClosureClass>
             className="borderless-table"
             size="small"
             rowKey="class_code"

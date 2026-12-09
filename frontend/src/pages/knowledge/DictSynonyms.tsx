@@ -17,13 +17,13 @@ import {
   Select,
   Space,
   Switch,
-  Table,
   Tooltip,
   Typography,
   message,
 } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
+import { SeqTable } from '../../components/SeqTable';
 import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 import {
   aiSuggestLocalSynonyms,
@@ -592,7 +592,7 @@ export function DictSynonyms() {
         </div>
 
         <div className="tpl-table-wrap">
-          <Table<LocalSynonymItem>
+          <SeqTable<LocalSynonymItem>
             className="borderless-table"
             size="middle"
             rowKey="id"
@@ -851,7 +851,7 @@ export function DictSynonyms() {
           </div>
         )}
 
-        <Table<LocalSynonymAiSuggestion & { key: string }>
+        <SeqTable<LocalSynonymAiSuggestion & { key: string }>
           className="borderless-table"
           size="small"
           rowKey="key"

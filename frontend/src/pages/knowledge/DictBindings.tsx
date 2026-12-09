@@ -17,7 +17,6 @@ import {
   Select,
   Space,
   Switch,
-  Table,
   Tooltip,
   Typography,
   message,
@@ -25,6 +24,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
+import { SeqTable } from '../../components/SeqTable';
 import { api } from '../../api/client';
 import {
   deleteDictBinding,
@@ -579,7 +579,7 @@ export function DictBindings() {
         </div>
 
         <div className="tpl-table-wrap">
-          <Table<DictBindingRow>
+          <SeqTable<DictBindingRow>
             className="borderless-table"
             size="middle"
             rowKey="class_code"

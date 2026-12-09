@@ -1,6 +1,7 @@
-import { Alert, Button, Input, Select, Space, Table, Tag } from 'antd';
+import { Alert, Button, Input, Select, Space, Tag } from 'antd';
 import { useEffect, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
+import { SeqTable } from '../../../components/SeqTable';
 import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import { listKgNodeReviewIssues, type KgNodeReviewIssue, type KgNodeRelationshipItem } from '../../../api/knowledge';
 import { errorText, extractIssueTags } from './constants';
@@ -118,7 +119,7 @@ export function PendingReviewSection({
         <Alert type="error" showIcon message="加载待处理项失败" description={error}
           action={<Button size="small" onClick={() => setRetry((count) => count + 1)}>重试</Button>} />
       )}
-      <Table<KgNodeReviewIssue>
+      <SeqTable<KgNodeReviewIssue>
         size="small"
         rowKey="id"
         loading={loading}

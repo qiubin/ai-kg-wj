@@ -1,10 +1,11 @@
-import { DeleteOutlined, EyeOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined, LoadingOutlined } from '@ant-design/icons';
-import { Button, Drawer, List, message, Modal, Space, Table, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert, Switch } from 'antd';
+import { DeleteOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined, LoadingOutlined } from '@ant-design/icons';
+import { Button, Drawer, List, message, Modal, Space, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert, Switch } from 'antd';
 import type { MenuProps, UploadProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useRef, useState, type Key } from 'react';
 import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocuments } from '../api/documents';
 import { searchDictTermsForSynonym } from '../api/dictSynonyms';
+import { SeqTable } from '../components/SeqTable';
 import { backfillRuleSources, extractGraph, listExtractJobs, listTemplateGroups, getTemplateGroupReadiness, type GraphTemplateGroup, type PackReadiness } from '../api/knowledge';
 import type { ChunkItem, DocumentItem } from '../types';
 
@@ -572,7 +573,15 @@ export function Documents() {
         }
         return <Tag color={statusColor[v] || 'default'}>{statusText[v] || v}</Tag>;
       } },
-    { title: '分块数', dataIndex: 'chunk_count', width: 90 },
+    { title: '分块数', dataIndex: 'chunk_count', width: 90, render: (v: number, record) => (
+        v > 0 ? (
+          <Tooltip title="查看切片">
+            <Button type="link" size="small" style={{ padding: 0 }} onClick={() => viewChunks(record.id)}>
+              {v}
+            </Button>
+          </Tooltip>
+        ) : <Typography.Text type="secondary">{v}</Typography.Text>
+      ) },
     { title: '更新时间', dataIndex: 'updated_at', width: 190, render: (v) => v ? new Date(v).toLocaleString() : '-' },
     {
       title: '操作',
@@ -585,12 +594,6 @@ export function Documents() {
             label: '重新解析',
             disabled: record.status === 'parsing',
             onClick: () => handleParse(record.id)
-          },
-          {
-            key: 'view',
-            icon: <EyeOutlined />,
-            label: '查看切片',
-            onClick: () => viewChunks(record.id)
           },
           {
             key: 'delete',
@@ -657,7 +660,7 @@ export function Documents() {
           批量图谱抽取（{selectedRowKeys.length}）
         </Button>
       </Space>
-      <Table
+      <SeqTable
         rowKey="id"
         loading={loading}
         columns={columns}

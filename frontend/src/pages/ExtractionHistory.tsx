@@ -1,5 +1,5 @@
 import { ReloadOutlined } from '@ant-design/icons';
-import { Alert, Button, Card, Descriptions, Drawer, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, Card, Descriptions, Drawer, Select, Space, Spin, Tabs, Tag, Tooltip, Typography } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../utils/tablePagination';
@@ -9,6 +9,7 @@ import { listDocuments } from '../api/documents';
 import { getExtractionResult, listExtractionHistory, listKnowledgeTemplates, listTemplateGroups } from '../api/knowledge';
 import type { ExtractJob, ExtractionResult } from '../api/knowledge';
 import { tableDetailColumn } from '../components/TableDetails';
+import { SeqTable } from '../components/SeqTable';
 import { buildGraphNodeLabelMap, graphNodeDisplayName } from './knowledge/graph/useGraphMeta';
 
 const jobStatuses = {
@@ -77,7 +78,7 @@ function ResultTabs({ data, nodeLabels }: { data: ExtractionResult; nodeLabels: 
     <Tabs items={[
       {
         key: 'nodes', label: `图谱节点 (${data.nodes.length})`,
-        children: <Table size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.nodes} columns={[
+        children: <SeqTable size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.nodes} columns={[
           { title: '实体', dataIndex: 'name' },
           { title: '类型', dataIndex: 'label', render: (code: string) => graphNodeDisplayName(code, nodeLabels) },
           { title: '状态', dataIndex: 'status', render: itemStatus },
@@ -87,7 +88,7 @@ function ResultTabs({ data, nodeLabels }: { data: ExtractionResult; nodeLabels: 
       },
       {
         key: 'relations', label: `关系 (${data.relations.length})`,
-        children: <Table size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.relations} columns={[
+        children: <SeqTable size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.relations} columns={[
           { title: '起点', dataIndex: 'start_node_name' },
           { title: '关系', render: (_, row) => row.relation_name || row.relation_type },
           { title: '终点', dataIndex: 'end_node_name' },
@@ -98,7 +99,7 @@ function ResultTabs({ data, nodeLabels }: { data: ExtractionResult; nodeLabels: 
       },
       {
         key: 'standards', label: `单项标准 (${data.standards.length})`,
-        children: <Table size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.standards} columns={[
+        children: <SeqTable size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.standards} columns={[
           { title: '病种', dataIndex: 'disease_name' },
           { title: '指标', dataIndex: 'item_name' },
           { title: '判定标准', dataIndex: 'judgment_text' },
@@ -108,7 +109,7 @@ function ResultTabs({ data, nodeLabels }: { data: ExtractionResult; nodeLabels: 
       },
       {
         key: 'rules', label: `组合规则 (${data.rules.length})`,
-        children: <Table size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.rules} columns={[
+        children: <SeqTable size="small" rowKey="id" pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE }} dataSource={data.rules} columns={[
           { title: '病种', dataIndex: 'disease_name' },
           { title: '组合条件', dataIndex: 'condition_text' },
           { title: '状态', dataIndex: 'status', render: itemStatus },
@@ -208,7 +209,7 @@ export function ExtractionHistory() {
           <Button icon={<ReloadOutlined />} onClick={() => setRefresh(value => value + 1)}>刷新</Button>
         </Space>
         {error && <Alert showIcon type="error" title="无法加载抽取记录" description={error} />}
-        <Table
+        <SeqTable
           rowKey="id" loading={loading} dataSource={jobs} scroll={{ x: 930 }}
           pagination={{ current: page, pageSize: DEFAULT_TABLE_PAGE_SIZE, total, showSizeChanger: false, onChange: setPage }}
           locale={{ emptyText: '暂无抽取记录' }}

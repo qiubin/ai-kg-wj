@@ -1,6 +1,7 @@
 import { CheckOutlined } from '@ant-design/icons';
-import { Alert, Button, Table, message, type TableColumnType } from 'antd';
+import { Alert, Button, message, type TableColumnType } from 'antd';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
+import { SeqTable } from '../../../components/SeqTable';
 import { BasisStandard, batchApproveBasisStandards } from '../../../api/knowledge';
 import { DiseaseBucket } from './shared';
 
@@ -36,7 +37,7 @@ export function StandardsTab(props: {
       </div>
 
       <div style={{ flex: 1, minHeight: 0 }}>
-        <Table
+        <SeqTable
           className="fill-table"
           rowKey="id"
           size="middle"

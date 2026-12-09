@@ -21,7 +21,6 @@ import {
   Space,
   Spin,
   Switch,
-  Table,
   Tooltip,
   message,
 } from 'antd';
@@ -85,6 +84,7 @@ import { NodeReviewWorkspace, type ReviewSectionKey } from './graph/NodeReviewWo
 import { adoptedAiPatchKeys, applyNodePropertyPatches, nodeReviewProperties, populateNodeReviewForm } from './graph/nodeReviewForm';
 import { SourceViewModal, useSourceView } from './graph/SourceViewModal';
 import { buildNodeTableColumns, type NodeTableRow } from './graph/nodeTableColumns';
+import { SeqTable } from '../../components/SeqTable';
 import type { RelatedReviewableNode } from './graph/relatedNodes';
 import { toolbarSyncConfirm } from './graph/toolbarSyncConfirm';
 import { useGraphMeta } from './graph/useGraphMeta';
@@ -352,13 +352,13 @@ export function GraphData() {
 
   // ── 工作台进入 / 退出 ─────────────────────────────────────
   const openReviewWorkspace = useCallback(
-    (record: NodeTableRow) => {
+    (record: NodeTableRow, section: ReviewSectionKey = 'pending') => {
       hydratedFormKeyRef.current = '';
       setInlineReviewTarget(undefined);
       setReviewNode(record);
       setReviewSummary(null);
       setLoadedDetailId(null);
-      setActiveSection('pending');
+      setActiveSection(section);
       setReviewingNodeId(record.id);
     },
     [],
@@ -1348,9 +1348,10 @@ export function GraphData() {
           />
 
           <div className="tpl-table-wrap">
-            <Table<NodeTableRow>
+            <SeqTable<NodeTableRow>
               className="borderless-table"
               size="middle"
+              tableLayout="fixed"
               rowKey="id"
               loading={listLoading}
               columns={columns}

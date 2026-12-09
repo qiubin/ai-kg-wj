@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowLeftOutlined, ReloadOutlined, SettingOutlined } from '@ant-design/icons';
-import { Button, Empty, Space, Table, Tag, Tooltip, Typography, message } from 'antd';
+import { Button, Empty, Space, Tag, Tooltip, Typography, message } from 'antd';
 import type { TableColumnType } from 'antd';
+import { SeqTable } from '../../../components/SeqTable';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
 import { EvidenceSource, RuleCategoryConfig, listRuleCategoryConfigs, listRuleLeafKinds } from '../../../api/knowledge';
 import { CategoryConfigDrawer } from './CategoryConfigDrawer';
@@ -153,7 +154,7 @@ export default function RuleCategoryConfigPage() {
       </div>
 
       <div className="tpl-table-wrap">
-        <Table<RuleCategoryConfig>
+        <SeqTable<RuleCategoryConfig>
           className="borderless-table"
           size="middle"
           rowKey="category"

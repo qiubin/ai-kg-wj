@@ -9,11 +9,12 @@ import {
   SearchOutlined,
   StopOutlined,
 } from '@ant-design/icons';
-import { Button, Empty, Input, Popconfirm, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Empty, Input, Popconfirm, Select, Space, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useMemo, useState } from 'react';
 import type { SubgraphNode } from '../../../api/knowledge';
 import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
+import { SeqTable } from '../../../components/SeqTable';
 import { extractIssueTags } from './constants';
 import {
   extractNodeEvidence,
@@ -390,7 +391,7 @@ export function PanoramaAllNodesView({
       </div>
 
       <div className="pano-tree-wrap">
-        <Table<SubgraphNode>
+        <SeqTable<SubgraphNode>
           className="borderless-table"
           size="small"
           rowKey="id"

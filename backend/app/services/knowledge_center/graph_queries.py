@@ -433,10 +433,12 @@ class GraphQueryMixin:
             # 仅为当前页的 N 个节点统计关联关系数和问题关系数
             rel_counts: dict[str, int] = {}
             rel_issue_counts: dict[str, int] = {}
+            related_node_counts: dict[str, int] = {}
             page_ids = [str(r["id"]) for r in page_raws]
             if page_ids and include_summary:
                 ph = ",".join("?" * len(page_ids))
                 seen_per_node: dict[str, set[str]] = {pid: set() for pid in page_ids}
+                neighbor_ids: dict[str, set[str]] = {pid: set() for pid in page_ids}
                 page_id_set = set(page_ids)
                 for rr in conn.execute(
                     f"SELECT id, start_node_id, end_node_id, status, quality_flags "
@@ -448,12 +450,31 @@ class GraphQueryMixin:
                     rid = str(rr["id"])
                     r_flags = _parse_flags(self.db, rr["quality_flags"])
                     r_has_issue, _ = _classify_rel_issues(str(rr["status"] or ""), r_flags)
-                    for end_id in (str(rr["start_node_id"]), str(rr["end_node_id"])):
-                        if end_id in page_id_set and rid not in seen_per_node[end_id]:
-                            seen_per_node[end_id].add(rid)
-                            rel_counts[end_id] = rel_counts.get(end_id, 0) + 1
+                    start_id, end_id = str(rr["start_node_id"]), str(rr["end_node_id"])
+                    for pid in (start_id, end_id):
+                        if pid in page_id_set and rid not in seen_per_node[pid]:
+                            seen_per_node[pid].add(rid)
+                            rel_counts[pid] = rel_counts.get(pid, 0) + 1
                             if r_has_issue:
-                                rel_issue_counts[end_id] = rel_issue_counts.get(end_id, 0) + 1
+                                rel_issue_counts[pid] = rel_issue_counts.get(pid, 0) + 1
+                    if start_id in page_id_set and end_id != start_id:
+                        neighbor_ids[start_id].add(end_id)
+                    if end_id in page_id_set and start_id != end_id:
+                        neighbor_ids[end_id].add(start_id)
+                # 与单节点详情的 related_nodes_count 同口径：只统计 active/pending 的对端节点
+                all_neighbors = set().union(*neighbor_ids.values()) if neighbor_ids else set()
+                alive_neighbors: set[str] = set()
+                if all_neighbors:
+                    nph = ",".join("?" * len(all_neighbors))
+                    alive_neighbors = {
+                        str(row["id"])
+                        for row in conn.execute(
+                            f"SELECT id FROM kg_nodes WHERE id IN ({nph}) AND status IN ('active', 'pending')",
+                            tuple(all_neighbors),
+                        ).fetchall()
+                    }
+                for pid, ids in neighbor_ids.items():
+                    related_node_counts[pid] = len(ids & alive_neighbors)
 
             items = []
             for raw in page_raws:
@@ -461,6 +482,7 @@ class GraphQueryMixin:
                 nid = str(hydrated["id"])
                 hydrated["relation_count"] = rel_counts.get(nid, 0)
                 hydrated["relation_issue_count"] = rel_issue_counts.get(nid, 0)
+                hydrated["related_node_count"] = related_node_counts.get(nid, 0)
                 items.append(hydrated)
 
         label_counts = [

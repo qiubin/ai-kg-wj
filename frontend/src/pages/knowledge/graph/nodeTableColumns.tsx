@@ -31,7 +31,10 @@ export type NodeTableRow = MergeNodeRow & {
   created_at?: string;
   relation_count?: number;
   relation_issue_count?: number;
+  related_node_count?: number;
 };
+
+export type NodeReviewJumpSection = 'related_nodes' | 'relations';
 
 const AI_VERDICT_LABEL: Record<string, string> = {
   approve: 'AI 建议通过',
@@ -54,7 +57,7 @@ export function buildNodeTableColumns({
   docMap: Record<string, DocumentItem>;
   diseaseStatsMap?: Record<string, DiseaseOverviewStats>;
   openSourceView: (docId: string, chunkIndex: number | undefined, quote: string, page?: number, section?: string) => void;
-  openNodeDrawer: (row: NodeTableRow) => void;
+  openNodeDrawer: (row: NodeTableRow, section?: NodeReviewJumpSection) => void;
   openPanorama?: (row: NodeTableRow) => void;
   openResolveExamBasis: (row: NodeTableRow) => void;
   executeSync: (nodeIds?: string[]) => void;
@@ -62,56 +65,8 @@ export function buildNodeTableColumns({
 }): ColumnsType<NodeTableRow> {
   return [
     {
-      title: '状态',
-      width: 82,
-      render: (_, r) => {
-        const aiNote = r.ai_verdict
-          ? `${AI_VERDICT_LABEL[r.ai_verdict] || r.ai_verdict}${r.ai_reason ? `：${r.ai_reason}` : ''}`
-          : '';
-        if (r.status === 'rejected') {
-          return (
-            <Tooltip title="已被驳回，不再出现在实例列表；在「已驳回」视图里可以撤销驳回">
-              <span className="tpl-meta-item" style={{ color: '#b91c1c', fontSize: 13 }}>
-                <span className="tpl-dot tpl-dot-err" />
-                <span>已驳回</span>
-              </span>
-            </Tooltip>
-          );
-        }
-        if (r.status === 'pending') {
-          return (
-            <Tooltip title={aiNote || '待确认：补上字典码或关系后可确认，也可以在「有问题」里批量确认；尚未同步'}>
-              <span className="tpl-meta-item" style={{ color: '#b45309', fontSize: 13 }}>
-                <span className="tpl-dot tpl-dot-warn" />
-                <span>待确认</span>
-              </span>
-            </Tooltip>
-          );
-        }
-        if (r.is_synced) {
-          return (
-            <Tooltip title={aiNote || '已同步到 CDSS 业务库'}>
-              <span className="tpl-meta-item" style={{ color: '#0e7490', fontSize: 13 }}>
-                <span className="tpl-dot tpl-dot-ok" />
-                <span>已同步</span>
-              </span>
-            </Tooltip>
-          );
-        }
-        return (
-          <Tooltip title={aiNote || '尚未同步到 CDSS，点「同步」可直接确认并推送'}>
-            <span className="tpl-meta-item" style={{ color: '#64748b', fontSize: 13 }}>
-              <span className="tpl-dot tpl-dot-muted" />
-              <span>待同步</span>
-            </span>
-          </Tooltip>
-        );
-      },
-    },
-    {
       title: '实体名称',
       dataIndex: 'name',
-      width: 215,
       ellipsis: true,
       render: (v: string, r) => {
         const conflictCount = Object.keys(r.conflicts || {}).length;
@@ -132,14 +87,14 @@ export function buildNodeTableColumns({
     {
       title: '类别',
       dataIndex: 'label',
-      width: 88,
+      width: 72,
       render: (v: string) => (
         <span className="tpl-pill">{labelToNameMap[v] || DEFAULT_LABEL_MAP[v] || v || '—'}</span>
       ),
     },
     {
       title: '标准编码',
-      width: 122,
+      width: 108,
       ellipsis: true,
       render: (_: unknown, r) => {
         const propStr = (key: string): string => {
@@ -171,8 +126,55 @@ export function buildNodeTableColumns({
       },
     },
     {
-      title: '可信度 / 原文',
-      width: 108,
+      title: '状态',
+      width: 70,
+      render: (_, r) => {
+        const aiNote = r.ai_verdict
+            ? `${AI_VERDICT_LABEL[r.ai_verdict] || r.ai_verdict}${r.ai_reason ? `：${r.ai_reason}` : ''}`
+            : '';
+        if (r.status === 'rejected') {
+          return (
+              <Tooltip title="已被驳回，不再出现在实例列表；在「已驳回」视图里可以撤销驳回">
+              <span className="tpl-meta-item" style={{ color: '#b91c1c', fontSize: 13 }}>
+                <span className="tpl-dot tpl-dot-err" />
+                <span>已驳回</span>
+              </span>
+              </Tooltip>
+          );
+        }
+        if (r.status === 'pending') {
+          return (
+              <Tooltip title={aiNote || '待确认：补上字典码或关系后可确认，也可以在「有问题」里批量确认；尚未同步'}>
+              <span className="tpl-meta-item" style={{ color: '#b45309', fontSize: 13 }}>
+                <span className="tpl-dot tpl-dot-warn" />
+                <span>待确认</span>
+              </span>
+              </Tooltip>
+          );
+        }
+        if (r.is_synced) {
+          return (
+              <Tooltip title={aiNote || '已同步到 CDSS 业务库'}>
+              <span className="tpl-meta-item" style={{ color: '#0e7490', fontSize: 13 }}>
+                <span className="tpl-dot tpl-dot-ok" />
+                <span>已同步</span>
+              </span>
+              </Tooltip>
+          );
+        }
+        return (
+            <Tooltip title={aiNote || '尚未同步到 CDSS，点「同步」可直接确认并推送'}>
+            <span className="tpl-meta-item" style={{ color: '#64748b', fontSize: 13 }}>
+              <span className="tpl-dot tpl-dot-muted" />
+              <span>待同步</span>
+            </span>
+            </Tooltip>
+        );
+      },
+    },
+    {
+      title: '可信度',
+      width: 88,
       sorter: (a, b) => storedScore(a) - storedScore(b),
       render: (_, r) => {
         const score = storedScore(r);
@@ -252,47 +254,67 @@ export function buildNodeTableColumns({
       },
     },
     {
-      title: '关系 / 全景',
-      width: 136,
+      title: '节点 / 关系',
+      width: 132,
       align: 'right' as const,
       render: (_, row) => {
         const dStats = diseaseStatsMap?.[row.id];
-        if (dStats) {
-          return (
-            <Space size={4} wrap style={{ justifyContent: 'flex-end' }}>
-              <Tooltip title={`全景含 ${dStats.total_nodes} 节点（含 ${dStats.hop2plus_nodes} 深层多跳）、${dStats.total_edges} 条关系、${dStats.standards_count} 标准、${dStats.rules_count} 规则`}>
-                <span style={{ fontVariantNumeric: 'tabular-nums', color: '#334155', fontSize: 13 }}>
-                  {dStats.total_edges}
-                  {dStats.hop2plus_nodes > 0 && (
-                    <span style={{ color: '#0e7490', fontSize: 11.5, marginLeft: 3 }}>+{dStats.hop2plus_nodes}深层</span>
-                  )}
-                </span>
-              </Tooltip>
-              {dStats.total_pending > 0 && (
-                <Tooltip title={`本病种合计 ${dStats.total_pending} 项待审（节点 ${dStats.pending_nodes} · 关系 ${dStats.pending_edges} · 标准 ${dStats.standards_pending} · 规则 ${dStats.rules_pending}）`}>
-                  <span className="tpl-pill tpl-pill-warn" style={{ fontSize: 11, padding: '0 6px' }}>
-                    {dStats.total_pending}待审
-                  </span>
-                </Tooltip>
-              )}
-            </Space>
-          );
-        }
-        const count = row.relation_count ?? 0;
+        const nodeCount = row.related_node_count;
+        const relCount = row.relation_count;
         const issueCount = row.relation_issue_count ?? 0;
+        const linkStyle = { padding: 0, fontSize: 13, height: 22 };
+
+        let tip: string | null = null;
+        if (dStats) {
+          const hops = dStats.hop2plus_nodes;
+          const extras = [
+            dStats.standards_count > 0 ? `${dStats.standards_count} 标准` : '',
+            dStats.rules_count > 0 ? `${dStats.rules_count} 规则` : ''
+          ].filter(Boolean).join('、');
+          tip = `全景子图：${dStats.total_nodes} 节点${hops > 0 ? `（${hops} 个多跳）` : ''}、${dStats.total_edges} 条关系${extras ? `、${extras}` : ''}；点数字进入对应审核页签`;
+        }
+
+        const counts = (
+          <Space size={2} wrap style={{ justifyContent: 'flex-end' }}>
+            <Button
+              type="link"
+              size="small"
+              disabled={!nodeCount}
+              style={linkStyle}
+              onClick={(e) => {
+                e.stopPropagation();
+                openNodeDrawer(row, 'related_nodes');
+              }}
+            >
+              节点 {nodeCount ?? '—'}
+            </Button>
+            <span style={{ color: '#cbd5e1', fontSize: 12 }}>·</span>
+            <Button
+              type="link"
+              size="small"
+              disabled={!relCount}
+              style={linkStyle}
+              onClick={(e) => {
+                e.stopPropagation();
+                openNodeDrawer(row, 'relations');
+              }}
+            >
+              关系 {relCount ?? '—'}
+            </Button>
+          </Space>
+        );
+
         return (
-          <Space size={4}>
-            <span style={{ fontVariantNumeric: 'tabular-nums', color: count > 0 ? '#334155' : '#94a3b8', fontSize: 13 }}>
-              {count}
-            </span>
-            {issueCount > 0 && (
-              <Tooltip title={`含 ${issueCount} 条标记问题的关系，点「审核」可置顶筛选查看`}>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
+            {tip ? <Tooltip title={tip}>{counts}</Tooltip> : counts}
+            {!dStats && issueCount > 0 && (
+              <Tooltip title={`含 ${issueCount} 条标记问题的关系`}>
                 <span className="tpl-pill tpl-pill-warn" style={{ fontSize: 11, padding: '0 6px' }}>
                   {issueCount}问题
                 </span>
               </Tooltip>
             )}
-          </Space>
+          </div>
         );
       },
     },
@@ -300,7 +322,6 @@ export function buildNodeTableColumns({
       title: '来源文档',
       dataIndex: 'doc_id',
       ellipsis: true,
-      width: 160,
       render: (docId: string, row) => {
         const srcIds: string[] = Array.isArray(row.source_doc_ids) && row.source_doc_ids.length > 0
           ? row.source_doc_ids
@@ -337,8 +358,8 @@ export function buildNodeTableColumns({
     },
     {
       title: '操作',
-      width: 205,
-      align: 'right' as const,
+      width: 190,
+      align: 'center' as const,
       render: (_, row) => {
         const isDisease = String(row.label || '').toLowerCase() === 'disease';
         const canResolveBasis = row.label === 'ExamBasis' && !row.dict_term_code;

@@ -1,5 +1,6 @@
-import { Alert, Button, Drawer, Dropdown, Form, Input, Modal, Select, Space, Table, Tag, Typography, message } from 'antd';
+import { Alert, Button, Drawer, Dropdown, Form, Input, Modal, Select, Space, Tag, Typography, message } from 'antd';
 import type { MenuProps } from 'antd';
+import { SeqTable } from '../../components/SeqTable';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../../api/client';
@@ -379,7 +380,7 @@ export function DictCandidateReview() {
       <Button type="primary" disabled={batchAction === 'alias_local' && !batchTarget} onClick={confirmBatch}>下一步</Button>
       <Button onClick={() => setBatchAction('')}>取消</Button>
     </Space>}
-    <Table<Candidate> rowKey="id" size="middle" loading={loading} dataSource={items} rowSelection={{
+    <SeqTable<Candidate> rowKey="id" size="middle" loading={loading} dataSource={items} rowSelection={{
       selectedRowKeys: selectedKeys, preserveSelectedRowKeys: true,
       onChange: (keys, rows) => { rows.forEach((item) => seen.current.set(item.id, item)); setSelectedKeys(keys.map(String)); },
     }} pagination={{

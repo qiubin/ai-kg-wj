@@ -1,6 +1,7 @@
 import { CheckOutlined, PlusOutlined, SettingOutlined } from '@ant-design/icons';
-import { Alert, Button, Empty, Space, Table, Tag, Tooltip, Typography, message } from 'antd';
+import { Alert, Button, Empty, Space, Tag, Tooltip, Typography, message } from 'antd';
 import type { TableColumnType } from 'antd';
+import { SeqTable } from '../../../components/SeqTable';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
 import { GeneratedRule, RuleCategory, RuleCategoryConfig, approveGeneratedRule } from '../../../api/knowledge';
 import { DiseaseBucket, errDetail, isRuleApprovable } from './shared';
@@ -188,7 +189,7 @@ export function RulesTab(props: {
         </div>
       ) : (
         <div style={{ flex: 1, minHeight: 0 }}>
-          <Table
+          <SeqTable
             className="fill-table"
             rowKey="id"
             size="middle"

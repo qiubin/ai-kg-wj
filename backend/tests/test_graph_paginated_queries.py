@@ -186,6 +186,7 @@ class GraphPaginatedQueriesTests(unittest.TestCase):
             self.assertEqual(dis_items[0]["id"], "d1")
             self.assertEqual(dis_items[0]["relation_count"], 4)
             self.assertEqual(dis_items[0]["relation_issue_count"], 1)
+            self.assertEqual(dis_items[0]["related_node_count"], 4)
 
             # Picker mode with exclude_id & keyword
             res_pick = client.get(

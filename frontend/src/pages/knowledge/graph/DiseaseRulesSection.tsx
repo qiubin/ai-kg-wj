@@ -1,6 +1,7 @@
-import { Alert, Button, Modal, Popconfirm, Select, Space, Table, Tag, Typography, message } from 'antd';
+import { Alert, Button, Modal, Popconfirm, Select, Space, Tag, Typography, message } from 'antd';
 import { useEffect, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
+import { SeqTable } from '../../../components/SeqTable';
 import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import {
   approveBasisStandard,
@@ -230,7 +231,7 @@ export function DiseaseRulesSection({
       {error && <Alert type="error" showIcon message="加载失败" description={error} />}
 
       {section === 'standards' ? (
-        <Table<BasisStandard>
+        <SeqTable<BasisStandard>
           size="small"
           rowKey="id"
           loading={loading}
@@ -308,7 +309,7 @@ export function DiseaseRulesSection({
           ]}
         />
       ) : (
-        <Table<GeneratedRule>
+        <SeqTable<GeneratedRule>
           size="small"
           rowKey="id"
           loading={loading}

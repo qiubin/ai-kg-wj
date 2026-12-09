@@ -149,7 +149,7 @@ export function GraphInspectorPanel(props: GraphInspectorPanelProps) {
               {sum.total_nodes}
               {sum.hop2plus_nodes > 0 && (
                 <span style={{ fontSize: 12, fontWeight: 500, color: '#0066cc', marginLeft: 6 }}>
-                  +{sum.hop2plus_nodes} 深层
+                  +{sum.hop2plus_nodes} 多跳
                 </span>
               )}
             </div>
@@ -160,7 +160,7 @@ export function GraphInspectorPanel(props: GraphInspectorPanelProps) {
               {sum.total_edges}
               {sum.hop2plus_edges > 0 && (
                 <span style={{ fontSize: 12, fontWeight: 500, color: '#0066cc', marginLeft: 6 }}>
-                  +{sum.hop2plus_edges} 深层
+                  +{sum.hop2plus_edges} 多跳
                 </span>
               )}
             </div>

@@ -1,8 +1,9 @@
 import { FileTextOutlined, NodeIndexOutlined, RobotOutlined, SearchOutlined } from '@ant-design/icons';
-import { Button, Input, Segmented, Select, Space, Table, Tag, Tooltip, Typography, message } from 'antd';
+import { Button, Input, Segmented, Select, Space, Tag, Tooltip, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useMemo, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
+import { SeqTable } from '../../../components/SeqTable';
 import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import {
   listKgNodeRelatedNodes,
@@ -396,7 +397,7 @@ export function RelatedNodesTab({
       </div>
 
       {/* 后端真分页紧凑表格 */}
-      <Table<KgRelatedNodeItem>
+      <SeqTable<KgRelatedNodeItem>
         className="borderless-table"
         size="small"
         rowKey={(entry) => entry.node.id}
