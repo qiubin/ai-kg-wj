@@ -50,7 +50,24 @@ def ensure_tables(conn: Any) -> None:
 
 def add_candidate(conn, category, kind, raw, evidence, *, options=(), scope="", job_id="") -> str:
     now = utc_now()
-    key = (category, _norm(raw), kind, scope)
+    normalized = _norm(raw)
+    # 同一个词的「可绑定」与「相近建议」互斥：重扫时旧行改 kind，
+    # 避免同一写法定语重复出现两条候选（旧行为把子串建议存成 bind）。
+    if kind in {"bind", "suggest"}:
+        already = conn.execute(
+            "SELECT 1 FROM dict_candidates WHERE category=? AND normalized=? AND scope=? AND kind=? LIMIT 1",
+            (category, normalized, scope, kind),
+        ).fetchone()
+        previous = None if already else conn.execute(
+            "SELECT id, kind FROM dict_candidates WHERE category=? AND normalized=? AND scope=? "
+            "AND review_status='pending' AND publish_status='none' AND kind IN ('bind','suggest') "
+            "AND kind<>? ORDER BY updated_at DESC LIMIT 1",
+            (category, normalized, scope, kind),
+        ).fetchone()
+        if previous:
+            conn.execute("UPDATE dict_candidates SET kind=?, updated_at=? WHERE id=?",
+                         (kind, now, previous["id"]))
+    key = (category, normalized, kind, scope)
     row = conn.execute(
         "INSERT INTO dict_candidates(id, raw, category, normalized, kind, scope, options_json, created_at, updated_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(category,normalized,kind,scope) DO UPDATE SET "
@@ -332,17 +349,23 @@ def collect_document(
             chunk, quote = located
             source = dict(doc_id=doc_id, page_no=chunk["page_no"], section=chunk["section_title"],
                           quote=quote, node_id=node.get("id", ""), label=label)
-            # 字典里有包含该名称的更长词条（匹配器只提示、不自动挂码）：作为可绑定的选项交给人工
-            options = hits or code_index[(category, code)] or [
+            # 字典里有包含该名称的更长词条（匹配器只提示、不自动挂码）：
+            # 只作为「相近建议」展示，不能当作待绑定项默认选中。
+            direct_options = hits or code_index[(category, code)]
+            suggested_options = [
                 {"business_id": str(s.get("business_id") or ""), "code": str(s.get("code") or ""),
-                 "term": str(s.get("term") or ""), "metadata": {}}
+                 "term": str(s.get("term") or ""), "metadata": {}, "suggested": True}
                 for s in suggested if isinstance(s, dict) and s.get("code")
             ]
+            options = direct_options or suggested_options
             if code and hits and all(hit["code"] != code for hit in hits):
-                options = [*hits, *code_index[(category, code)]]
+                direct_options = [*hits, *code_index[(category, code)]]
+                options = direct_options
             kind = ("ambiguous" if len(options) > 1 or (code and hits and hits[0]["code"] != code)
                     else "alias" if code and options and not hits
-                    else "bind" if options else "missing")
+                    else "bind" if direct_options
+                    else "suggest" if suggested_options
+                    else "missing")
             scope = code if kind == "alias" else ""
             if category == "lab_subitem" and not scope:
                 specimen = (sample_for_quote(sample_terms, quote) or {}).get("business_id", "")
@@ -374,4 +397,24 @@ def candidate_view(row):
     for key in ("options", "decision", "result"):
         item[key] = json.loads(item.pop(f"{key}_json"))
     item["category_label"] = dict_sources.category_labels().get(item["category"], item["category"])
+    identity = dict_sources.default_identity_for_category(item["category"]) or {}
+    item["dict_code"] = identity.get("dict_code") or ("EXAM_BASIS" if item["category"] == "exam_basis" else "")
+    item["dict_name"] = identity.get("dict_name") or item["category_label"]
+    item["source_kind"] = dict_sources.source_kind_for(item["category"], item["dict_code"])
+    item.update(dict_sources.business_meta(item["category"]))
     return item
+
+
+def delete_candidate(db, candidate_id: str) -> dict[str, str]:
+    """删除候选及其出处；已发布/发布中的候选保留审计痕迹，不允许删除。"""
+    with db.connect() as conn:
+        ensure_tables(conn)
+        row = conn.execute("SELECT review_status,publish_status FROM dict_candidates WHERE id=?",
+                           (candidate_id,)).fetchone()
+        if not row:
+            raise KeyError(candidate_id)
+        if row["publish_status"] in {"published", "publishing"}:
+            raise ValueError("已发布或正在发布的候选不能删除")
+        conn.execute("DELETE FROM dict_candidate_sources WHERE candidate_id=?", (candidate_id,))
+        conn.execute("DELETE FROM dict_candidates WHERE id=?", (candidate_id,))
+    return {"deleted": candidate_id}

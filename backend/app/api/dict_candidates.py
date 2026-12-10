@@ -17,11 +17,23 @@ router = APIRouter(prefix="/dict/candidates", tags=["dict"])
 
 @router.get("")
 def list_candidates(
-    category: str = "", status: str = "pending", doc_id: str = "", job_id: str = "", q: str = "",
+    category: str = "", status: str = "pending", publish_status: str = "", state: str = "",
+    doc_id: str = "", job_id: str = "", q: str = "",
     limit: int = Query(10, ge=1, le=100), offset: int = Query(0, ge=0), db: Database = Depends(get_db),
 ):
     clauses, args = [], []
-    for column, value in (("category", category), ("review_status", status)):
+    # 页面只用一个合并状态：待审核 / 待发布 / 已发布 / 转业务维护 / 已驳回。
+    state_clause = {
+        "pending": "c.review_status='pending' AND c.publish_status<>'maintenance'",
+        "approved": "c.review_status='approved' AND c.publish_status IN ('none','queued','publishing','failed')",
+        "published": "c.publish_status='published'",
+        "maintenance": "c.publish_status='maintenance'",
+        "rejected": "c.review_status='rejected'",
+        "resolved": "c.review_status='resolved'",
+    }.get(state)
+    if state_clause:
+        clauses.append(state_clause)
+    for column, value in (("category", category), ("review_status", status), ("publish_status", publish_status)):
         if value:
             clauses.append(f"c.{column}=?")
             args.append(value)
@@ -84,6 +96,24 @@ def propose_candidate(payload: ProposalIn, db: Database = Depends(get_db)):
     return {"id": candidate_id}
 
 
+@router.get("/business-classes")
+def list_business_classes(category: str = Query(...), db: Database = Depends(get_db)):
+    try:
+        return {"items": dict_candidate_publication.business_classes(db, category)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, f"业务分类查询失败: {exc}") from exc
+
+
+@router.get("/business-grades")
+def list_business_grades(category: str = Query(...), db: Database = Depends(get_db)):
+    try:
+        return {"items": dict_candidate_publication.business_grades(db, category)}
+    except Exception as exc:
+        raise HTTPException(502, f"手术等级查询失败: {exc}") from exc
+
+
 @router.get("/{candidate_id}/sources")
 def list_sources(candidate_id: str, db: Database = Depends(get_db)):
     with db.connect() as conn:
@@ -107,6 +137,7 @@ class ReviewIn(BaseModel):
     name: str = Field(default="", max_length=200)
     new_code: str = Field(default="", max_length=200)
     class_id: str = Field(default="", max_length=200)
+    operation_grade: str = Field(default="", max_length=20)
     term_code_rule: str = Field(default="", max_length=100)
     note: str = Field(default="", max_length=500)
 
@@ -150,6 +181,16 @@ def review_candidate(candidate_id: str, payload: ReviewIn, db: Database = Depend
 def publish_candidate(candidate_id: str, db: Database = Depends(get_db)):
     try:
         return dict_candidate_publication.publish(db, candidate_id, import_source=_import_source(db))
+    except KeyError as exc:
+        raise HTTPException(404, "找不到候选") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.delete("/{candidate_id}")
+def delete_candidate(candidate_id: str, db: Database = Depends(get_db)):
+    try:
+        return dict_candidates.delete_candidate(db, candidate_id)
     except KeyError as exc:
         raise HTTPException(404, "找不到候选") from exc
     except ValueError as exc:

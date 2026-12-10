@@ -144,18 +144,30 @@ EXTRA_DICT_IDENTITIES: tuple[dict[str, str], ...] = (
 LOCAL_EDITABLE_CATEGORIES: set[str] = set(LOCAL_DICT_SOURCES.keys())
 
 # CDSS 业务字典新增接口：category → (dict_code, 保存路径)。
-# 只登记本系统能完整提供必填字段的类别；业务分类（药品类别/检查类别/
-# 检验类别/ICD-10 分类/操作类别）必须由业务侧选择，不能由候选审核代猜。
+# 新增标准词条时 code 留空，由业务字典服务按 P_SEQUENCE_DICT 生成；
+# 只有 lab_sample / term_class 等没有序列规则的字典才需要审核人填编码。
 BUSINESS_CREATE_TARGETS: dict[str, tuple[str, str]] = {
     "clinical_term": ("CLINICAL_TERM", "/term/save-term"),
     "term_class": ("CLINICAL_TERM_CLASS", "/term/save-term-class"),
     "lab_sample": ("KNOWLEDGE_LAB_SAMPLE", "/knowledge-dict/lab-sample/save"),
+    "exam": ("KNOWLEDGE_EXAM", "/knowledge-dict/exam/save"),
+    "lab": ("KNOWLEDGE_LAB_ITEM", "/knowledge-dict/lab/save-labItem"),
+    "lab_subitem": ("KNOWLEDGE_LAB_SUBITEM", "/knowledge-dict/lab/save-labISubitem"),
+    "drug": ("KNOWLEDGE_DRUG", "/knowledge-dict/drug/save"),
+    "symptom": ("KNOWLEDGE_SYMPTOM", "/knowledge-dict/symptom/save"),
+    "treatment": ("KNOWLEDGE_TREATMENT", "/knowledge-dict/treatment/save"),
+    "disease": ("ICD10_DICT", "/knowledge-dict/icd10/save-icd10"),
+    "procedure": ("KNOWLEDGE_OPERATION", "/knowledge-dict/operation/save"),
 }
+
+# 这些字典新增时必须选业务分类，否则业务字段为空、后续对照/同步挂不上。
+BUSINESS_CLASS_REQUIRED: set[str] = {"exam", "lab", "lab_subitem", "drug", "clinical_term", "disease", "procedure"}
+
 
 # 业务字典自身的分类字段（与业务表列名一致）：category → (列名, 中文名)。
 # 这些分类不是知识侧的 category；新增业务词条时若有值，必须由审核人显式选择。
 BUSINESS_CLASS_FIELDS: dict[str, tuple[str, str]] = {
-    "disease": ("CLASS_CODE", "ICD-10 分类"),
+    "disease": ("CLASS_CODE", "ICD-10 类别"),
     "drug": ("CLASS_CODE", "药品类别"),
     "lab": ("CLASS_CODE", "检验类别"),
     "lab_subitem": ("CLASS_CODE", "检验类别"),
@@ -175,6 +187,7 @@ def business_meta(category: str) -> dict[str, Any]:
         "can_create_local": category in LOCAL_DICT_SOURCES,
         "business_class_field": class_field,
         "business_class_label": class_label,
+        "business_class_required": category in BUSINESS_CLASS_REQUIRED,
     }
 
 

@@ -2,6 +2,8 @@
 
 import json
 import logging
+import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -17,11 +19,25 @@ from app.services.exam_basis_dict import ExamBasisDict
 from app.services.sys_config_service import SysConfigService
 
 
-BUSINESS_NEW = {
-    "clinical_term": ("CLINICAL_TERM", "/term/save-term"),
-    "term_class": ("CLINICAL_TERM_CLASS", "/term/save-term-class"),
-    "lab_sample": ("KNOWLEDGE_LAB_SAMPLE", "/knowledge-dict/lab-sample/save"),
+BUSINESS_NEW = dict_sources.BUSINESS_CREATE_TARGETS
+
+# 业务保存接口未配置时，知识库直连 Oracle 的字典范围。
+# 术语/术语分类不在此列：它们的编码规则和 K_TERM 关联较多，仍要求走 CDSS 接口。
+DIRECT_INSERT_CATEGORIES = {
+    "exam", "lab", "lab_subitem", "drug", "symptom", "treatment",
+    "disease", "procedure", "lab_sample",
 }
+SEQUENCE_MODULES = {
+    "exam": "K_EXAM_ITEM_DICT",
+    "lab": "K_LAB_ITEM_DICT",
+    "lab_subitem": "K_LAB_SUBITEM_DICT",
+    "drug": "K_DRUG_DICT",
+    "symptom": "K_SYMPTOM_CODE",
+    "treatment": "K_TREATMENT_CODE",
+}
+SEQUENCE_TOKEN_RE = re.compile(r"\{([^}]+)\}")
+DIRECT_OPERATOR = 112
+
 
 
 def _find_local(conn, category, business_id, code):
@@ -56,6 +72,8 @@ def review(db, candidate_id, decision, reviewer):
             decision.update(target_id=target["business_id"], target_code=target["code"], target_term=target["term"])
         if action == "create_business" and category not in BUSINESS_NEW:
             raise ValueError("该标准主数据由业务字典维护，请选择交由业务维护")
+        if action == "create_business" and category in dict_sources.BUSINESS_CLASS_REQUIRED and not decision.get("class_id"):
+            raise ValueError(f"请选择{dict_sources.BUSINESS_CLASS_FIELDS.get(category, ('', '业务分类'))[1]}")
         if action == "create_local" and category != "exam_basis":
             raise ValueError("此类词条由业务字典维护")
         if action == "create_business" and category == "clinical_term":
@@ -68,7 +86,7 @@ def review(db, candidate_id, decision, reviewer):
             _find_local(conn, "term_class", decision["class_id"], None)
         if action in {"create_business", "create_local"}:
             decision["name"] = decision.get("name") or row["raw"]
-            if category in {"lab_sample", "exam_basis"} and not decision.get("new_code"):
+            if category in {"lab_sample", "exam_basis", "disease", "procedure"} and not decision.get("new_code"):
                 raise ValueError("请填写正式编码")
         if action == "resolve_business" and row["publish_status"] != "maintenance":
             raise ValueError("只有待业务维护的候选才能执行业务回收")
@@ -125,6 +143,167 @@ def _read_unique(cur, sql, params):
     return rows[0] if rows else None
 
 
+def _format_sequence(pattern: str, number: int) -> str:
+    """复刻 SequenceFormat：支持 {000000} 数字区和 date/year 等日期区。"""
+    def replace(match: re.Match) -> str:
+        token = match.group(1)
+        if token.isdigit():
+            return str(number).zfill(len(token))
+        now = datetime.now()
+        return {
+            "date": now.strftime("%Y%m%d"),
+            "yyyyMMdd": now.strftime("%Y%m%d"),
+            "yyyy": now.strftime("%Y"),
+            "MM": now.strftime("%m"),
+            "dd": now.strftime("%d"),
+            "hh": now.strftime("%H"),
+            "mm": now.strftime("%M"),
+            "ss": now.strftime("%S"),
+        }.get(token, token)
+    return SEQUENCE_TOKEN_RE.sub(replace, pattern)
+
+
+def _next_sequence_code(cur, module: str) -> str:
+    """按 P_SEQUENCE_DICT 生成编码；一次推进 pre 步，与业务 SequenceService 一致。"""
+    cur.execute("SELECT ID, SEQUENCE_CONFIG FROM ZYCDSS.P_SEQUENCE_DICT "
+                "WHERE MODULE_CODE=:module AND SEQUENCE_COLUMN='CODE' AND VALID_FLAG=1 FOR UPDATE",
+                {"module": module})
+    row = cur.fetchone()
+    if not row:
+        raise ValueError(f"业务序列未配置：{module}")
+    raw = row[1]
+    if hasattr(raw, "read"):
+        raw = raw.read()
+    config = json.loads(raw or "{}")
+    current = max(int(config.get("current") or 1), int(config.get("min") or 1))
+    step = max(int(config.get("step") or 1), 1)
+    pre = max(int(config.get("pre") or 1), 1)
+    code = _format_sequence(str(config.get("format") or ""), current) if config.get("format") else str(current)
+    config["current"] = current + step * pre
+    cur.execute("UPDATE ZYCDSS.P_SEQUENCE_DICT SET SEQUENCE_CONFIG=:config WHERE ID=:id",
+                {"config": json.dumps(config, ensure_ascii=False), "id": row[0]})
+    return code
+
+
+def _direct_insert(cur, category: str, decision: dict) -> dict:
+    """CDSS 保存接口不可用时，按业务表结构直接新增标准词。"""
+    dict_code, _ = BUSINESS_NEW[category]
+    source = dict_sources.get_source(dict_code)
+    if not isinstance(source, dict_sources.DictTableSource):
+        raise ValueError(f"{category} 暂不支持直连业务库新增，请配置 CDSS_DICT_API_URL")
+    name = str(decision.get("name") or "").strip()
+    code = str(decision.get("new_code") or "").strip()
+    class_id = str(decision.get("class_id") or "").strip()
+    class_field = dict_sources.BUSINESS_CLASS_FIELDS.get(category, ("", ""))[0]
+    match = f"{source.name_col}=:name"
+    params: dict[str, Any] = {"name": name}
+    if class_id and class_field:
+        match += f" AND {class_field}=:class_id"
+        params["class_id"] = class_id
+    existing = _read_unique(
+        cur, f"SELECT ID,{source.code_col} FROM ZYCDSS.{source.table} WHERE VALID_FLAG=1 AND {match}", params,
+    )
+    if existing:
+        if code and str(existing[1] or "") != code:
+            raise ValueError("业务库已有同名词条但编码不同，请核对")
+        return {"business_id": str(existing[0]), "code": str(existing[1] or ""), "dict_code": dict_code}
+    if not code:
+        module = SEQUENCE_MODULES.get(category)
+        if not module:
+            raise ValueError("请填写正式编码")
+        code = _next_sequence_code(cur, module)
+    now = datetime.now()
+    fields: dict[str, Any] = {
+        "ID": uuid.uuid4().hex.upper(),
+        "CODE": code,
+        "NAME": name,
+        "VALID_FLAG": 1,
+        "SORT_NO": int("".join(ch for ch in code if ch.isdigit()) or 0),
+        "CREATE_TIME": now,
+        "CREATE_OPERATOR": DIRECT_OPERATOR,
+    }
+    if category == "exam":
+        fields["EXAM_CLASS"] = class_id
+    elif category in {"lab", "lab_subitem", "drug"}:
+        fields["CLASS_CODE"] = class_id
+    elif category == "disease":
+        fields["CRB_FLAG"] = 0
+        if class_id:
+            fields["CLASS_CODE"] = class_id
+    elif category == "procedure":
+        fields["CLASS_CODE"] = class_id
+        if decision.get("operation_grade"):
+            fields["OPERATION_GRADE"] = str(decision["operation_grade"])
+    elif category == "lab_sample" and class_id:
+        fields["CLASS_CODE"] = class_id
+    if source.table != "K_LAB_SAMPLE_DICT":
+        fields["VERSION"] = "V1.0"
+        fields["SOURCE"] = "知识库补充"
+    columns = list(fields)
+    cur.execute(
+        f"INSERT INTO ZYCDSS.{source.table} ({','.join(columns)}) "
+        f"VALUES ({','.join(':' + column for column in columns)})",
+        fields,
+    )
+    return {"business_id": fields["ID"], "code": code, "dict_code": dict_code}
+
+
+BUSINESS_CLASS_CATEGORIES = {"exam", "lab", "lab_subitem", "drug", "disease", "procedure"}
+
+
+def business_classes(db, category: str) -> list[dict[str, str]]:
+    """业务字典新增时可选分类：检查/检验取 K_CLINIC_CLASS_DICT，药品取 K_DRUG_CLASS_DICT。"""
+    if category not in BUSINESS_CLASS_CATEGORIES:
+        raise ValueError("该字典不需要业务分类")
+    config = SysConfigService(db).get_all_configs()
+    oracle = oracle_connect(config_from_mapping(config))
+    try:
+        cur = oracle.cursor()
+        if category == "drug":
+            cur.execute("SELECT CODE, NAME FROM ZYCDSS.K_DRUG_CLASS_DICT "
+                        "WHERE VALID_FLAG = 1 ORDER BY SORT_NO, CODE")
+            rows = cur.fetchall()
+            return [{"value": str(code), "label": str(name or "").strip()} for code, name in rows
+                    if code and str(name or "").strip()]
+        if category == "disease":
+            cur.execute("SELECT CODE, NAME FROM ZYCDSS.K_ICD10_CLASS_DICT "
+                        "WHERE VALID_FLAG = 1 AND LENGTH(CODE) <= 3 ORDER BY CODE")
+            rows = cur.fetchall()
+            return [{"value": str(code), "label": str(name or "").strip()} for code, name in rows
+                    if code and str(name or "").strip()]
+        if category == "procedure":
+            cur.execute("SELECT CODE, NAME FROM ZYCDSS.P_BASE_DICT WHERE DICT_NAME='OPERATION_HANDLE_CLASS_CODE_DICT' "
+                        "AND VALID_FLAG=1 ORDER BY SORT_NO, CODE")
+            rows = cur.fetchall()
+            return [{"value": str(code), "label": str(name or "").strip()} for code, name in rows
+                    if code and str(name or "").strip()]
+        prefix = "E" if category == "exam" else "D"
+        cur.execute("SELECT ITEM_CLASS, ITEM_CLASS_NAME FROM ZYCDSS.K_CLINIC_CLASS_DICT "
+                    "WHERE VALID_FLAG = 1 AND ITEM_CLASS LIKE :prefix ORDER BY SORT_NO, ITEM_CLASS",
+                    {"prefix": f"{prefix}%"})
+        rows = cur.fetchall()
+        return [{"value": str(code), "label": str(name or "").strip()} for code, name in rows
+                if code and str(name or "").strip()]
+    finally:
+        oracle.close()
+
+
+def business_grades(db, category: str) -> list[dict[str, str]]:
+    if category != "procedure":
+        return []
+    config = SysConfigService(db).get_all_configs()
+    oracle = oracle_connect(config_from_mapping(config))
+    try:
+        cur = oracle.cursor()
+        cur.execute("SELECT CODE, NAME FROM ZYCDSS.P_BASE_DICT WHERE DICT_NAME='OPERATION_GRADE_DICT' "
+                    "AND VALID_FLAG=1 ORDER BY SORT_NO, CODE")
+        rows = cur.fetchall()
+        return [{"value": str(code), "label": str(name or "").strip()} for code, name in rows
+                if code and str(name or "").strip()]
+    finally:
+        oracle.close()
+
+
 def _new_business(cur, category, decision):
     dict_code, path = BUSINESS_NEW[category]
     name, code = decision["name"], decision.get("new_code") or ""
@@ -141,6 +320,25 @@ def _new_business(cur, category, decision):
         fields.update(className=name, classCode=code, pid=class_id, termCodeRule=decision.get("term_code_rule", ""))
         match += " AND NVL(PID, ' ') = :class_id"
         params["class_id"] = class_id or " "
+    elif category == "exam":
+        fields.update(name=name, examClass=class_id)
+        match += " AND EXAM_CLASS = :class_id"
+        params["class_id"] = class_id
+    elif category in {"lab", "lab_subitem", "drug"}:
+        fields.update(name=name, classCode=class_id)
+        match += " AND CLASS_CODE = :class_id"
+        params["class_id"] = class_id
+    elif category in {"symptom", "treatment"}:
+        fields.update(name=name, version="V1.0")
+    elif category == "disease":
+        fields.update(name=name, code=code, classCode=class_id)
+        match += " AND CLASS_CODE = :class_id"
+        params["class_id"] = class_id
+    elif category == "procedure":
+        fields.update(name=name, code=code, classCode=class_id, operationGrade=decision.get("operation_grade", ""),
+                      version="V1.0")
+        match += " AND CLASS_CODE = :class_id"
+        params["class_id"] = class_id
     else:
         fields.update(name=name, code=code)
     sql = f"SELECT ID,{source.code_col} FROM ZYCDSS.{source.table} WHERE VALID_FLAG=1 AND {match}"
@@ -301,8 +499,12 @@ def publish(db, candidate_id, *, import_source):
                 oracle = oracle_connect(config_from_mapping(config))
                 try:
                     cur = oracle.cursor()
-                    result = (_new_business(cur, category, decision) if action == "create_business"
-                              else _publish_alias(cur, category, raw, decision))
+                    if action == "create_business" and not get_settings().cdss_dict_api_url:
+                        result = _direct_insert(cur, category, decision)
+                        oracle.commit()
+                    else:
+                        result = (_new_business(cur, category, decision) if action == "create_business"
+                                  else _publish_alias(cur, category, raw, decision))
                 finally:
                     oracle.close()
                 with db.connect() as conn:

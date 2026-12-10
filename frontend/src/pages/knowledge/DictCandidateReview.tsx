@@ -1,50 +1,92 @@
-import { Alert, Button, Drawer, Dropdown, Form, Input, Modal, Select, Space, Tag, Typography, message } from 'antd';
-import type { MenuProps } from 'antd';
+import { Alert, Button, Form, Input, Modal, Popconfirm, Segmented, Select, Space, Tag, Typography, message } from 'antd';
 import { SeqTable } from '../../components/SeqTable';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../../api/client';
-import { listDocuments } from '../../api/documents';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 
-type Term = { id: string; business_id: string; code: string; term: string; metadata?: {
+type Term = { id?: string; business_id: string; code: string; term: string; suggested?: boolean; metadata?: {
   contexts?: { sample_id: string; method: string; unit: string }[];
 } };
 type Candidate = {
   id: string; raw: string; category: string; category_label: string; kind: string; scope: string;
+  dict_code?: string; dict_name?: string; source_kind?: string;
+  can_create_business?: boolean; can_create_local?: boolean;
+  business_class_field?: string; business_class_label?: string; business_class_required?: boolean;
   options: Term[]; source_count: number; review_status: string; publish_status: string;
   reviewed_by: string; error: string; decision: Partial<Review>;
   result: { code?: string; business_id?: string; updated_nodes?: number; conflicts?: string[] };
 };
 type Evidence = { doc_id: string; title: string; page_no: number; section: string; quote: string };
 type Review = { action: string; reviewer: string; target_id?: string; target_code?: string; target?: string;
-  name?: string; new_code?: string; class_id?: string; term_code_rule?: string; note?: string };
-type Proposal = { doc_id: string; category: string; raw: string; quote: string };
-type BatchResult = { results: { id: string; ok: boolean; error?: string }[]; ok: number; failed: number };
-type BatchOutcome = { title: string; rows: { raw: string; error: string }[] };
-// 批量审核只放不需要逐条指定目标的动作；create_local 的正式编码在弹窗里逐条填
-const batchActions = ['maintenance', 'reject', 'alias_local', 'create_local'];
-const REVIEW_BATCH_LIMIT = 200;
-const PUBLISH_BATCH_LIMIT = 50;
+  target_term?: string; name?: string; new_code?: string; class_id?: string; operation_grade?: string;
+  term_code_rule?: string; note?: string };
 
-const kindLabels: Record<string, string> = { bind: '待绑定', alias: '新别名', missing: '疑似缺词', ambiguous: '编码冲突' };
-const publishLabels: Record<string, string> = {
-  none: '未发布', queued: '待发布', publishing: '发布中', published: '已发布', failed: '发布失败', maintenance: '待业务维护',
+const kindLabels: Record<string, string> = {
+  bind: '待绑定', alias: '新别名', missing: '疑似缺词', ambiguous: '编码冲突', suggest: '相近建议',
 };
-const reviewLabels: Record<string, string> = { pending: '待审核', approved: '已通过', rejected: '已驳回', resolved: '无需审核' };
-const reviewActions = [
-  { value: 'bind', label: '匹配已有词条' }, { value: 'alias_local', label: '发布为本地同义词' },
-  { value: 'alias_business', label: '发布为业务同义词' }, { value: 'create_business', label: '新增业务词条' },
-  { value: 'create_local', label: '新增本地检查所见' }, { value: 'maintenance', label: '交由业务维护' },
-  { value: 'resolve_business', label: '确认业务侧已维护' }, { value: 'reject', label: '驳回' },
-];
-const allowCreate = ['clinical_term', 'term_class', 'lab_sample'];
-const targets = ['bind', 'alias_local', 'alias_business', 'resolve_business'];
+const stateMeta: Record<string, { label: string; color?: string }> = {
+  pending: { label: '待审核', color: 'warning' },
+  approved: { label: '待发布', color: 'processing' },
+  published: { label: '已发布', color: 'success' },
+  maintenance: { label: '转业务维护', color: 'orange' },
+  rejected: { label: '已驳回' },
+  resolved: { label: '无需审核', color: 'success' },
+};
+const stateFilters = ['pending', 'approved', 'published'];
+// 本页只注册标准字典；同义词走「同义词管理」。
+const actionLabels: Record<string, string> = {
+  bind: '匹配已有词条（仅补编码）',
+  create_business: '注册业务标准词条',
+  create_local: '注册本地检查所见',
+  alias_local: '发布为本地同义词（旧）',
+  alias_business: '发布为业务同义词（旧）',
+  maintenance: '转业务维护（旧）',
+  resolve_business: '确认业务侧已补录（旧）',
+  reject: '驳回（旧）',
+};
+const AUTO_CODE_CATEGORIES: Record<string, true> = {
+  exam: true, lab: true, lab_subitem: true, drug: true, symptom: true, treatment: true,
+};
 
 function errorText(error: unknown) {
-  const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
-  return typeof detail === 'string' ? detail : '操作失败，请刷新后重试';
+  if (error && typeof error === 'object' && 'response' in error) {
+    const response = error.response;
+    if (response && typeof response === 'object' && 'data' in response) {
+      const data = response.data;
+      if (data && typeof data === 'object' && 'detail' in data && typeof data.detail === 'string') {
+        return data.detail;
+      }
+    }
+  }
+  return '操作失败，请刷新后重试';
+}
+
+function candidateState(item: Candidate): string {
+  if (item.review_status === 'resolved') return 'resolved';
+  if (item.review_status === 'rejected') return 'rejected';
+  if (item.publish_status === 'published') return 'published';
+  if (item.publish_status === 'maintenance') return 'maintenance';
+  if (item.review_status === 'approved') return 'approved';
+  return 'pending';
+}
+
+function stateTag(item: Candidate) {
+  const state = candidateState(item);
+  const meta = stateMeta[state] ?? { label: state };
+  return <Tag color={item.publish_status === 'failed' ? 'error' : meta.color} title={item.error || undefined}>
+    {meta.label}
+  </Tag>;
+}
+
+function actionLabel(action?: string) {
+  return action ? actionLabels[action] ?? action : '—';
+}
+
+function canOpenCandidate(item: Candidate): boolean {
+  return item.publish_status === 'published' || item.review_status === 'resolved'
+    || Boolean(item.can_create_business || item.can_create_local) || item.options.length > 0;
 }
 
 function TermSelect({ category, suggestions, value, onChange, idOnly = false }: {
@@ -72,7 +114,7 @@ function TermSelect({ category, suggestions, value, onChange, idOnly = false }: 
   return <Select showSearch filterOption={false} onSearch={setKeyword} loading={loading} value={value} onChange={onChange}
     placeholder="按名称或编码搜索" options={[...unique.entries()].map(([key, term]) => ({
       value: idOnly ? term.business_id : key,
-      label: [term.term, term.code, !idOnly && term.business_id, ...new Set(
+      label: [term.term, term.code, !idOnly && term.business_id, term.suggested && '相近建议', ...new Set(
         (term.metadata?.contexts ?? []).map(({ method, unit }) => [method, unit].filter(Boolean).join(' ')),
       )].filter(Boolean).join(' · '),
     }))} />;
@@ -80,12 +122,11 @@ function TermSelect({ category, suggestions, value, onChange, idOnly = false }: 
 
 export function DictCandidateReview() {
   const [search, setSearch] = useSearchParams();
-  const docId = search.get('doc_id') ?? '';
   const jobId = search.get('job_id') ?? '';
   const [items, setItems] = useState<Candidate[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [status, setStatus] = useState(jobId ? '' : 'pending');
+  const [state, setState] = useState(jobId ? '' : 'pending');
   const [category, setCategory] = useState('');
   const [keyword, setKeyword] = useState('');
   const [categories, setCategories] = useState<Record<string, string>>({});
@@ -93,38 +134,33 @@ export function DictCandidateReview() {
   const [busy, setBusy] = useState(false);
   const [active, setActive] = useState<Candidate>();
   const [evidence, setEvidence] = useState<Evidence[]>([]);
-  const [proposing, setProposing] = useState(false);
-  const [documents, setDocuments] = useState<{ value: string; label: string }[]>([]);
+  const [businessClasses, setBusinessClasses] = useState<{ value: string; label: string }[]>([]);
+  const [businessGrades, setBusinessGrades] = useState<{ value: string; label: string }[]>([]);
+  const [classLoading, setClassLoading] = useState(false);
+  const [mode, setMode] = useState<'register' | 'bind'>('register');
   const [form] = Form.useForm<Review>();
-  const [proposalForm] = Form.useForm<Proposal>();
-  const [codeForm] = Form.useForm<{ codes: { code?: string }[] }>();
-  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
-  const [batchAction, setBatchAction] = useState('');
-  const [batchTarget, setBatchTarget] = useState<string>();
-  const [batchNote, setBatchNote] = useState('');
-  const [coding, setCoding] = useState(false);
-  const [batchResult, setBatchResult] = useState<BatchOutcome>();
-  // 跨页保留选中项：记住翻过的候选，批量结果里按 id 取名称
-  const seen = useRef(new Map<string, Candidate>());
-  const action = Form.useWatch('action', form);
+  const classCategory = active?.business_class_required && !['clinical_term', 'term_class'].includes(active.category)
+    ? active.category : '';
   const pageSize = DEFAULT_TABLE_PAGE_SIZE;
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
       const { data } = await api.get<{ total: number; items: Candidate[] }>('/dict/candidates', {
-        params: { category, status, doc_id: docId, job_id: jobId, q: keyword, limit: pageSize, offset: (page - 1) * pageSize },
+        params: {
+          category, status: '', state, job_id: jobId, q: keyword,
+          limit: pageSize, offset: (page - 1) * pageSize,
+        },
         signal,
       });
       setTotal(data.total);
       setItems(data.items);
-      data.items.forEach((item) => seen.current.set(item.id, item));
     } catch (error) {
       if (!signal?.aborted) void message.error(errorText(error));
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [category, docId, jobId, keyword, page, status]);
+  }, [category, jobId, keyword, page, state]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -148,300 +184,321 @@ export function DictCandidateReview() {
     return () => controller.abort();
   }, [activeId]);
 
+  useEffect(() => {
+    if (!classCategory || mode !== 'register') {
+      setBusinessClasses([]);
+      return;
+    }
+    const controller = new AbortController();
+    setClassLoading(true);
+    api.get<{ items: { value: string; label: string }[] }>('/dict/candidates/business-classes', {
+      params: { category: classCategory }, signal: controller.signal,
+    }).then(({ data }) => setBusinessClasses(data.items)).catch((error) => {
+      if (!controller.signal.aborted) void message.error(errorText(error));
+    }).finally(() => { if (!controller.signal.aborted) setClassLoading(false); });
+    return () => controller.abort();
+  }, [classCategory, mode]);
+
+  useEffect(() => {
+    if (classCategory !== 'procedure' || mode !== 'register') {
+      setBusinessGrades([]);
+      return;
+    }
+    const controller = new AbortController();
+    api.get<{ items: { value: string; label: string }[] }>('/dict/candidates/business-grades', {
+      params: { category: 'procedure' }, signal: controller.signal,
+    }).then(({ data }) => setBusinessGrades(data.items)).catch((error) => {
+      if (!controller.signal.aborted) void message.error(errorText(error));
+    });
+    return () => controller.abort();
+  }, [classCategory, mode]);
+
   function open(item: Candidate) {
     setEvidence([]);
     setActive(item);
     form.resetFields();
-    const first = item.options.length === 1 ? item.options[0] : undefined;
+    const saved = item.decision.action;
+    setMode(saved === 'bind' ? 'bind'
+      : saved === 'create_business' || saved === 'create_local' ? 'register'
+        : item.can_create_business || item.can_create_local ? 'register' : 'bind');
+    // 相近建议不是同名词条：不预选目标；本页优先注册标准词，只有明确的已有词才补编码。
+    const first = item.options.length === 1 && item.kind !== 'suggest' ? item.options[0] : undefined;
     const selectedId = item.decision.target_id || first?.business_id;
     const selectedCode = item.decision.target_code || first?.code;
     form.setFieldsValue({
       ...item.decision, name: item.decision.name || item.raw, reviewer: item.reviewed_by,
       target: selectedId ? `id:${selectedId}` : selectedCode ? `code:${selectedCode}` : undefined,
-      action: item.publish_status === 'maintenance' ? 'resolve_business' : item.decision.action ||
-        (item.kind === 'alias' ? 'alias_local' : item.kind === 'missing' ? 'maintenance' : 'bind'),
     });
   }
 
-  async function save(publish: boolean, retry = false) {
-    if (!active || busy) return;
-    let values: Review | undefined;
-    if (!retry) {
-      try { values = await form.validateFields(); } catch { return; }
-    }
+  async function saveReview(): Promise<Candidate | undefined> {
+    if (!active || busy) return undefined;
+    let values: Review;
+    try { values = await form.validateFields(); } catch { return undefined; }
     setBusy(true);
     try {
-      let item = active;
-      if (values) {
-        const { target, ...decision } = values;
-        const { data } = await api.post<Candidate>(`/dict/candidates/${active.id}/review`, {
-          ...decision, target_id: target?.startsWith('id:') ? target.slice(3) : '',
-          target_code: target?.startsWith('code:') ? target.slice(5) : '',
-        });
-        item = data;
-        setActive(item);
-      }
-      if (publish && ['queued', 'failed', 'publishing'].includes(item.publish_status)) {
-        const { data } = await api.post<Candidate>(`/dict/candidates/${item.id}/publish`);
-        item = data;
-        setActive(item);
-      }
-      if (item.publish_status === 'failed') void message.error(item.error || '发布失败');
-      else void message.success(item.publish_status === 'published' ? '发布成功' : '审核已保存');
+      const { target, ...decision } = values;
+      const action = mode === 'bind' ? 'bind'
+        : active.can_create_business ? 'create_business' : 'create_local';
+      const { data } = await api.post<Candidate>(`/dict/candidates/${active.id}/review`, {
+        ...decision, action,
+        target_id: target?.startsWith('id:') ? target.slice(3) : '',
+        target_code: target?.startsWith('code:') ? target.slice(5) : '',
+      });
+      setActive(data);
+      await load();
+      void message.success('审核建议已保存（未写入字典）');
+      return data;
+    } catch (error) {
+      void message.error(errorText(error));
+      return undefined;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runPublish(item: Candidate) {
+    setBusy(true);
+    try {
+      const { data } = await api.post<Candidate>(`/dict/candidates/${item.id}/publish`);
+      setActive(data);
+      await load();
+      if (data.publish_status === 'published') {
+        void message.success(data.result.code ? `发布成功，业务编号：${data.result.code}` : '发布成功');
+      } else void message.error(data.error || '发布失败');
+    } catch (error) {
+      void message.error(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function confirmPublish(item: Candidate) {
+    const decision = item.decision ?? {};
+    const name = decision.name || decision.target_term || item.raw;
+    const code = decision.new_code || decision.target_code || item.result.code || '';
+    const rows: [string, string][] = [
+      ['目标字典', `${item.category_label}${item.dict_code ? `（${item.dict_code}）` : '（本地词典）'}`],
+      ['写入方式', actionLabel(decision.action)],
+      ['名称', name],
+      ['编号', code || '发布后由业务系统生成'],
+    ];
+    const classLabel = businessClasses.find((option) => option.value === decision.class_id)?.label || decision.class_id;
+    if (item.business_class_label && classLabel) rows.push([item.business_class_label, classLabel]);
+    const gradeLabel = businessGrades.find((option) => option.value === decision.operation_grade)?.label
+      || decision.operation_grade || '';
+    if (gradeLabel) rows.push(['手术等级', gradeLabel]);
+    Modal.confirm({
+      title: '确认发布到字典？',
+      okText: '确认发布',
+      cancelText: '取消',
+      width: 520,
+      content: <div style={{ marginTop: 12 }}>
+        <Typography.Paragraph type="secondary">
+          发布后会写入目标字典并回写图谱节点编码，操作不可撤销。
+        </Typography.Paragraph>
+        {!code && <Typography.Paragraph type="secondary">
+          编号在确认发布后由业务系统按字典序列生成，现在还没有。
+        </Typography.Paragraph>}
+        {rows.map(([label, value]) => <div key={label} style={{ display: 'flex', gap: 12, marginBottom: 6 }}>
+          <span style={{ color: '#64748b', minWidth: 72 }}>{label}</span>
+          <span style={{ fontWeight: label === '名称' || label === '编号' ? 600 : 400 }}>{value}</span>
+        </div>)}
+      </div>,
+      onOk: () => runPublish(item),
+    });
+  }
+
+  async function preparePublish() {
+    const item = await saveReview();
+    if (!item) return;
+    if (item.review_status !== 'approved') {
+      void message.info('当前审核建议不需要发布');
+      return;
+    }
+    confirmPublish(item);
+  }
+
+  async function remove(item: Candidate) {
+    try {
+      await api.delete(`/dict/candidates/${encodeURIComponent(item.id)}`);
+      if (active?.id === item.id) setActive(undefined);
+      void message.success(`已删除候选「${item.raw}」`);
       await load();
     } catch (error) {
       void message.error(errorText(error));
-    } finally { setBusy(false); }
-  }
-
-  async function backfill() {
-    setBusy(true);
-    try {
-      let cursor = '';
-      let count = 0;
-      do {
-        const response: { data: { documents: number; next: string } } = await api.post('/dict/candidates/backfill', null, {
-          params: { doc_id: docId, after: cursor },
-        });
-        count += response.data.documents;
-        cursor = response.data.next;
-      } while (cursor);
-      void message.success(`已扫描 ${count} 份文档`);
-      await load();
-    } catch (error) { void message.error(errorText(error)); }
-    finally { setBusy(false); }
-  }
-
-  async function openProposal() {
-    proposalForm.resetFields();
-    proposalForm.setFieldsValue({ doc_id: docId || undefined, category: category || undefined });
-    setProposing(true);
-    try {
-      const docs = await listDocuments();
-      setDocuments(docs.map((doc) => ({ value: doc.id, label: doc.title })));
-    } catch (error) { void message.error(errorText(error)); }
-  }
-
-  async function submitProposal() {
-    let proposal: Proposal;
-    try { proposal = await proposalForm.validateFields(); } catch { return; }
-    setBusy(true);
-    try {
-      await api.post('/dict/candidates', proposal);
-      setProposing(false);
-      setSearch({});
-      setCategory('');
-      setStatus('pending');
-      setPage(1);
-      await load();
-      void message.success('已提交字典候选');
-    } catch (error) { void message.error(errorText(error)); }
-    finally { setBusy(false); }
-  }
-
-  const selected = selectedKeys.flatMap((id) => { const item = seen.current.get(id); return item ? [item] : []; });
-  const selectedCategories = new Set(selected.map((item) => item.category));
-  // 批量动作的置灰原因：不满足时下拉项置灰，并在操作条上说明
-  const batchLimits: Record<string, string> = {};
-  if (selectedCategories.size !== 1) batchLimits.alias_local = '所选候选需属于同一字典，才能共用一个标准词条';
-  else if (selected.some((item) => item.category === 'term_class')) batchLimits.alias_local = '术语分类不支持发布为本地同义词';
-  if (selected.some((item) => item.category !== 'exam_basis')) batchLimits.create_local = '仅检查所见类候选可用';
-  const batchLabel = (action: string) => reviewActions.find((item) => item.value === action)?.label ?? action;
-  const batchMenu: MenuProps['items'] = batchActions.map((value) => ({
-    key: value, label: batchLabel(value), disabled: Boolean(batchLimits[value]),
-  }));
-  const batchHints = batchActions.filter((value) => batchLimits[value]).map((value) => `${batchLabel(value)}：${batchLimits[value]}`);
-  const reviewTooMany = selectedKeys.length > REVIEW_BATCH_LIMIT;
-  const publishTooMany = selectedKeys.length > PUBLISH_BATCH_LIMIT;
-
-  async function pickBatch(action: string) {
-    if (batchLimits[action]) return;
-    // 批量审核沿用抽屉里的审核人字段和必填校验
-    try { await form.validateFields(['reviewer']); } catch { return; }
-    if (action === 'create_local') {
-      codeForm.setFieldsValue({ codes: selected.map(() => ({ code: '' })) });
-      setCoding(true);
-      return;
     }
-    setBatchTarget(undefined);
-    setBatchNote('');
-    setBatchAction(action);
   }
 
-  function confirmBatch() {
-    Modal.confirm({
-      title: `批量${batchLabel(batchAction)}`, okText: '确认执行', okButtonProps: { danger: batchAction === 'reject' },
-      content: `将作用于 ${selectedKeys.length} 条候选，确认执行？`,
-      onOk: () => runBatchReview(batchAction, batchTarget, batchNote, batchLabel(batchAction)),
-    });
+  function resetFilters() {
+    setKeyword('');
+    setState('');
+    setCategory('');
+    setPage(1);
+    if (jobId) setSearch({});
   }
 
-  function confirmPublish() {
-    const approved = selected.filter((item) => item.review_status === 'approved').length;
-    Modal.confirm({
-      title: '批量发布', okText: '确认发布',
-      content: `将作用于 ${selectedKeys.length} 条候选：已审核通过的 ${approved} 条会被发布，其余标为失败。确认执行？`,
-      onOk: runBatchPublish,
-    });
+  function clearJobFilter() {
+    const next = new URLSearchParams(search);
+    next.delete('job_id');
+    next.delete('doc_id');
+    setSearch(next);
+    setPage(1);
   }
 
-  async function runBatchReview(action: string, target: string | undefined, note: string, label: string, codes?: Record<string, string>) {
-    setBusy(true);
-    try {
-      const { data } = await api.post<BatchResult>('/dict/candidates/review-batch', {
-        ids: selectedKeys, action, reviewer: String(form.getFieldValue('reviewer') ?? '').trim(), note,
-        target_id: target?.startsWith('id:') ? target.slice(3) : '',
-        target_code: target?.startsWith('code:') ? target.slice(5) : '',
-        ...(codes ? { codes } : {}),
-      });
-      await reportBatch(label, data);
-    } catch (error) { void message.error(errorText(error)); }
-    finally { setBusy(false); }
-  }
+  const locked = active && (active.review_status === 'resolved'
+    || ['published', 'publishing'].includes(active.publish_status));
+  const canRegister = active ? Boolean(active.can_create_business || active.can_create_local) : false;
+  const canBind = active ? active.options.length > 0
+    || ['bind', 'alias', 'ambiguous', 'suggest'].includes(active.kind) : false;
+  const hasClassField = active ? Boolean(active.business_class_required)
+    || ['clinical_term', 'term_class'].includes(active.category) : false;
+  const hasCodeField = active ? ['exam_basis', 'lab_sample', 'disease', 'clinical_term', 'term_class', 'procedure']
+    .includes(active.category) : false;
+  const nameFullWidth = active ? !hasClassField && !hasCodeField : false;
+  const hasAction = mode === 'bind' ? canBind : canRegister;
+  const publishable = Boolean(active) && !locked && hasAction;
+  const hasFilter = Boolean(keyword || state || category || jobId);
 
-  async function submitCodes() {
-    let values: { codes: { code?: string }[] };
-    try { values = await codeForm.validateFields(); } catch { return; }
-    const codes: Record<string, string> = {};
-    selected.forEach((item, index) => {
-      const code = values.codes[index]?.code?.trim();
-      if (code) codes[item.id] = code;
-    });
-    setCoding(false);
-    await runBatchReview('create_local', undefined, '', batchLabel('create_local'), codes);
-  }
-
-  async function runBatchPublish() {
-    setBusy(true);
-    try {
-      const { data } = await api.post<BatchResult>('/dict/candidates/publish-batch', { ids: selectedKeys });
-      await reportBatch('发布', data);
-    } catch (error) { void message.error(errorText(error)); }
-    finally { setBusy(false); }
-  }
-
-  async function reportBatch(label: string, data: BatchResult) {
-    // 批量操作后刷新列表并清空选择；失败的逐条列出名称和原因
-    setBatchAction('');
-    setSelectedKeys([]);
-    await load();
-    if (!data.failed) { void message.success(`批量${label}完成：成功 ${data.ok} 条`); return; }
-    setBatchResult({
-      title: `批量${label}完成：成功 ${data.ok} 条，失败 ${data.failed} 条`,
-      rows: data.results.filter((item) => !item.ok).map((item) => ({
-        raw: seen.current.get(item.id)?.raw ?? item.id, error: item.error ?? '',
-      })),
-    });
-  }
-
-  const locked = active && (active.review_status === 'resolved' || ['publishing', 'published', 'failed'].includes(active.publish_status));
   return <div className="tpl-main">
     <div className="tpl-main-header">
-      <h2 className="tpl-main-title">字典补充审核</h2>
-      <Space wrap>
-        <Button loading={busy} disabled={Boolean(jobId)} onClick={() => void backfill()}>扫描历史结果</Button>
-        <Button type="primary" onClick={() => void openProposal()}>提交候选</Button>
+      <div>
+        <h2 className="tpl-main-title">字典补充审核</h2>
+        <div className="tpl-meta-row">
+          <span>本页只注册标准字典；编码由业务系统生成。审核只保存建议，发布前再次确认名称和编号</span>
+        </div>
+      </div>
+    </div>
+    <div className="tpl-toolbar">
+      <Space size={8} wrap>
+        <Select showSearch={SEARCHABLE_SELECT} allowClear style={{ width: 185 }} value={category}
+          onChange={(value) => { setCategory(value ?? ''); setPage(1); }} options={[
+            { value: '', label: '全部字典' }, ...Object.entries(categories).map(([value, label]) => ({ value, label })),
+          ]} />
+        <Select showSearch={SEARCHABLE_SELECT} allowClear style={{ width: 140 }} value={state || undefined}
+          onChange={(value) => { setState(value ?? ''); setPage(1); }} options={[
+            { value: '', label: '全部状态' },
+            ...stateFilters.map((value) => ({ value, label: stateMeta[value].label })),
+          ]} />
+        <Input.Search placeholder="搜索原词" allowClear style={{ width: 220 }}
+          onSearch={(value) => { setKeyword(value); setPage(1); }} />
+        {jobId && <Tag closable onClose={clearJobFilter} title={jobId}>抽取记录 {jobId.slice(0, 10)}…</Tag>}
+        {hasFilter && <Button type="text" size="small" onClick={resetFilters}>重置</Button>}
       </Space>
     </div>
-    <Space wrap className="tpl-toolbar">
-      <Input.Search placeholder="搜索原词" allowClear onSearch={(value) => { setKeyword(value); setPage(1); }} />
-      <Select showSearch={SEARCHABLE_SELECT} style={{ width: 145 }} value={status} onChange={(value) => { setStatus(value); setPage(1); }} options={[
-        { value: '', label: '全部审核状态' }, ...Object.entries(reviewLabels).map(([value, label]) => ({ value, label })),
-      ]} />
-      <Select showSearch={SEARCHABLE_SELECT} style={{ width: 185 }} value={category} onChange={(value) => { setCategory(value); setPage(1); }} options={[
-        { value: '', label: '全部字典' }, ...Object.entries(categories).map(([value, label]) => ({ value, label })),
-      ]} />
-      {(jobId || docId) && <Tag closable onClose={() => { setSearch({}); setPage(1); }}>按抽取记录筛选</Tag>}
-    </Space>
-    {selectedKeys.length > 0 && <Space wrap style={{ marginBottom: 12 }}>
-      <Typography.Text>已选 {selectedKeys.length} 条</Typography.Text>
-      <Button type="link" size="small" onClick={() => setSelectedKeys([])}>清空选择</Button>
-      <Form form={form} layout="inline">
-        <Form.Item name="reviewer" label="审核人" rules={[{ required: true, whitespace: true }]} style={{ marginBottom: 0 }}>
-          <Input maxLength={80} style={{ width: 140 }} />
-        </Form.Item>
-      </Form>
-      <Dropdown menu={{ items: batchMenu, onClick: ({ key }) => void pickBatch(key) }}>
-        <Button disabled={busy || reviewTooMany}>批量审核</Button>
-      </Dropdown>
-      <Button disabled={busy || publishTooMany} onClick={confirmPublish}>批量发布</Button>
-      {reviewTooMany && <Typography.Text type="warning">一次最多审核 {REVIEW_BATCH_LIMIT} 条，请减少选择</Typography.Text>}
-      {publishTooMany && <Typography.Text type="warning">一次最多发布 {PUBLISH_BATCH_LIMIT} 条，请减少选择</Typography.Text>}
-      {!reviewTooMany && batchHints.length > 0 && <Typography.Text type="secondary">不可用：{batchHints.join('；')}</Typography.Text>}
-    </Space>}
-    {batchAction && selectedKeys.length > 0 && <Space wrap style={{ marginBottom: 12 }}>
-      <Typography.Text strong>批量{batchLabel(batchAction)}</Typography.Text>
-      {batchAction === 'alias_local' && <span style={{ display: 'inline-block', width: 280 }}>
-        <TermSelect key={selected[0].category} category={selected[0].category} value={batchTarget} onChange={setBatchTarget} />
-      </span>}
-      <Input placeholder="审核意见（选填）" maxLength={500} value={batchNote}
-        onChange={(event) => setBatchNote(event.target.value)} style={{ width: 240 }} />
-      <Typography.Text type="secondary">将作用于 {selectedKeys.length} 条候选</Typography.Text>
-      <Button type="primary" disabled={batchAction === 'alias_local' && !batchTarget} onClick={confirmBatch}>下一步</Button>
-      <Button onClick={() => setBatchAction('')}>取消</Button>
-    </Space>}
-    <SeqTable<Candidate> rowKey="id" size="middle" loading={loading} dataSource={items} rowSelection={{
-      selectedRowKeys: selectedKeys, preserveSelectedRowKeys: true,
-      onChange: (keys, rows) => { rows.forEach((item) => seen.current.set(item.id, item)); setSelectedKeys(keys.map(String)); },
-    }} pagination={{
-      current: page, pageSize, total, showSizeChanger: false, onChange: setPage,
-    }} columns={[
-      { title: '原词', dataIndex: 'raw' }, { title: '目标字典', dataIndex: 'category_label' },
-      { title: '候选类型', render: (_, item) => item.review_status === 'resolved' ? '已匹配标准词' : kindLabels[item.kind] || item.kind },
-      { title: '原文出处', dataIndex: 'source_count' },
-      { title: '审核', render: (_, item) => reviewLabels[item.review_status] || item.review_status },
-      { title: '发布', render: (_, item) => <Tag color={item.publish_status === 'failed' ? 'error' : item.publish_status === 'published' ? 'success' : undefined}>
-        {publishLabels[item.publish_status] || item.publish_status}</Tag> },
-      { title: '操作', render: (_, item) => <Button type="link" onClick={() => open(item)}>查看</Button> },
-    ]} />
-    <Modal title="提交字典候选" open={proposing} okText="提交" confirmLoading={busy}
-      onCancel={() => setProposing(false)} onOk={() => void submitProposal()}>
-      <Form form={proposalForm} layout="vertical">
-        <Form.Item name="doc_id" label="来源文档" rules={[{ required: true }]}>
-          <Select showSearch optionFilterProp="label" options={documents} />
-        </Form.Item>
-        <Form.Item name="category" label="目标字典" rules={[{ required: true }]}>
-          <Select options={Object.entries(categories).map(([value, label]) => ({ value, label }))} />
-        </Form.Item>
-        <Form.Item name="raw" label="原词" rules={[{ required: true, min: 2 }]}><Input maxLength={160} /></Form.Item>
-        <Form.Item name="quote" label="包含原词的原文" rules={[{ required: true }]}><Input.TextArea maxLength={1200} /></Form.Item>
-      </Form>
-    </Modal>
-    <Drawer title={active?.raw} open={Boolean(active)} onClose={() => setActive(undefined)} width="min(720px, 100vw)"
-      extra={active && <Space>
-        {!locked && <Button loading={busy} onClick={() => void save(false)}>保存审核</Button>}
-        {!locked && <Button type="primary" loading={busy} onClick={() => void save(true)}>通过并发布</Button>}
-        {['queued', 'failed', 'publishing'].includes(active.publish_status) &&
-          <Button loading={busy} onClick={() => void save(true, true)}>{active.publish_status === 'queued' ? '发布已审核结果' : '重试发布'}</Button>}
+    <div className="tpl-table-wrap">
+      <SeqTable<Candidate> rowKey="id" size="middle" loading={loading} dataSource={items}
+        pagination={{
+          current: page, pageSize, total, showSizeChanger: false, onChange: setPage,
+          showTotal: (count) => `共 ${count} 条`,
+        }}
+        columns={[
+          { title: '原词', dataIndex: 'raw', width: 300, ellipsis: true },
+          {
+            title: '目标字典', dataIndex: 'category_label', width: 140,
+          },
+          { title: '候选类型', width: 110, render: (_, item) => item.review_status === 'resolved' ? '已匹配标准词' : kindLabels[item.kind] || item.kind },
+          { title: '状态', width: 100, render: (_, item) => stateTag(item) },
+          {
+            title: '操作', width: 120, render: (_, item) => <Space size={2}>
+              {canOpenCandidate(item) && <Button type="link" size="small" onClick={() => open(item)}>
+                {item.publish_status === 'published' || item.review_status === 'resolved' ? '查看' : '审核'}
+              </Button>}
+              <Popconfirm
+                title={`删除候选「${item.raw}」？`}
+                description="只删除待审/待发布候选，已发布记录保留。"
+                okText="删除" okType="danger" cancelText="取消"
+                disabled={item.publish_status === 'published' || item.publish_status === 'publishing'}
+                onConfirm={() => void remove(item)}
+              >
+                <Button type="link" size="small" danger
+                  disabled={item.publish_status === 'published' || item.publish_status === 'publishing'}>
+                  删除
+                </Button>
+              </Popconfirm>
+            </Space>,
+          },
+        ]} />
+    </div>
+    <Modal title={active?.raw} open={Boolean(active)} onCancel={() => setActive(undefined)}
+      width="min(1040px, 96vw)" centered
+      footer={active && <Space>
+        <Button onClick={() => setActive(undefined)}>{locked ? '关闭' : '取消'}</Button>
+        {!locked && hasAction && <Button loading={busy} onClick={() => void saveReview()}>保存</Button>}
+        {publishable && <Button type="primary" loading={busy} onClick={() => void preparePublish()}>
+          {active.publish_status === 'failed' ? '重试发布' : '发布'}
+        </Button>}
       </Space>}>
-      {active && <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-        <Space wrap><Tag>{active.category_label}</Tag><Tag>{active.review_status === 'resolved' ? '已匹配标准词' : kindLabels[active.kind]}</Tag><Tag>{publishLabels[active.publish_status]}</Tag></Space>
-        {active.review_status === 'resolved' && <Alert type="success" showIcon title={active.decision.note} />}
+      {active && <Space orientation="vertical" size={14} style={{ width: '100%' }}>
+        <Space wrap>
+          <Tag>{active.category_label}</Tag>
+          <Tag>{active.review_status === 'resolved' ? '已匹配标准词' : kindLabels[active.kind] || active.kind}</Tag>
+          {stateTag(active)}
+        </Space>
+        <Typography.Text type="secondary">
+          目标字典：{active.dict_name || active.category_label}（{active.dict_code || '本地词典'}）
+          {active.business_class_label ? ` · ${active.business_class_label}` : ''}
+        </Typography.Text>
+        {canRegister && canBind && <Segmented value={mode}
+          onChange={(value) => setMode(value === 'bind' ? 'bind' : 'register')}
+          options={[
+            { label: '注册新标准词', value: 'register' },
+            { label: '匹配已有词条', value: 'bind' },
+          ]} />}
+        {active.kind === 'suggest' && <Typography.Text type="warning">
+          这里只有相近词条，不是同名词条；如确需绑定请切到「匹配已有词条」显式选择。
+        </Typography.Text>}
         {active.error && <Alert type="error" showIcon title={active.error} />}
-        {active.result.code && <Typography.Text>确认编码 {active.result.code}</Typography.Text>}
+        {active.result.code && <Typography.Text>业务编码 {active.result.code}</Typography.Text>}
         {active.result.business_id && <Typography.Text>业务记录 {active.result.business_id}</Typography.Text>}
         {Boolean(active.result.conflicts?.length) && <Alert showIcon type="warning" title={`有 ${active.result.conflicts?.length} 个图谱节点需核对`} />}
-        <Form form={form} layout="vertical" disabled={Boolean(locked)}>
-          <Form.Item name="action" label="审核结论" rules={[{ required: true }]}><Select options={reviewActions.filter(({ value }) =>
-            (value !== 'create_business' || allowCreate.includes(active.category)) && (value !== 'create_local' || active.category === 'exam_basis') &&
-            (active.category !== 'term_class' || !['alias_local', 'alias_business'].includes(value)) &&
-            (value !== 'resolve_business' || active.publish_status === 'maintenance'))} /></Form.Item>
-          {targets.includes(action) && <Form.Item name="target" label="标准词条" rules={[{ required: true }]}>
+        <Form form={form} layout="vertical" disabled={Boolean(locked)}
+          style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', columnGap: 16 }}>
+          {mode === 'bind' && <Form.Item name="target" label="匹配到已有词条" rules={[{ required: true }]}
+            extra="只回写编码，不新增字典词条" style={{ gridColumn: '1 / -1' }}>
             <TermSelect key={active.category} category={active.category} suggestions={active.options} />
           </Form.Item>}
-          {['create_business', 'create_local'].includes(action) && <>
-            <Form.Item name="name" label="标准名称" rules={[{ required: true }]}><Input maxLength={200} /></Form.Item>
-            <Form.Item name="new_code" label="正式编码" rules={[{ required: ['lab_sample', 'exam_basis'].includes(active.category) }]}>
-              <Input maxLength={200} />
-            </Form.Item>
+          {mode === 'register' && <>
+            <Form.Item name="name" label="标准名称" rules={[{ required: true }]}
+              style={nameFullWidth ? { gridColumn: '1 / -1' } : undefined}><Input maxLength={200} /></Form.Item>
+            {active.business_class_required && !['clinical_term', 'term_class'].includes(active.category) &&
+              <Form.Item name="class_id" label={active.business_class_label || '业务分类'} rules={[{ required: true }]}>
+                <Select showSearch loading={classLoading} options={businessClasses}
+                  placeholder={`请选择${active.business_class_label || '业务分类'}`} />
+              </Form.Item>}
             {['clinical_term', 'term_class'].includes(active.category) && <Form.Item name="class_id"
               label={active.category === 'clinical_term' ? '术语分类' : '上级分类'} rules={[{ required: active.category === 'clinical_term' }]}>
               <TermSelect category="term_class" idOnly />
             </Form.Item>}
+            {active.category === 'exam_basis' && <Form.Item name="new_code" label="正式编码" rules={[{ required: true }]}>
+              <Input maxLength={200} />
+            </Form.Item>}
+            {active.category === 'lab_sample' && <Form.Item name="new_code" label="正式编码" rules={[{ required: true }]}
+              extra="检验标本没有序列规则，必须填写编码">
+              <Input maxLength={200} />
+            </Form.Item>}
+            {active.category === 'disease' && <Form.Item name="new_code" label="ICD-10 编码" rules={[{ required: true }]}
+              extra="填写标准 ICD-10 编码，业务系统不生成">
+              <Input maxLength={200} />
+            </Form.Item>}
+            {active.category === 'procedure' && <Form.Item name="operation_grade" label="手术等级">
+              <Select showSearch options={businessGrades} placeholder="请选择手术等级" allowClear />
+            </Form.Item>}
+            {active.category === 'procedure' && <Form.Item name="new_code" label="手术编码（ICD-9）" rules={[{ required: true }]}
+              extra="业务系统不生成编码">
+              <Input maxLength={200} />
+            </Form.Item>}
+            {['clinical_term', 'term_class'].includes(active.category) && <Form.Item name="new_code" label="正式编码"
+              extra="留空则按术语分类的编码规则生成">
+              <Input maxLength={200} />
+            </Form.Item>}
+            {AUTO_CODE_CATEGORIES[active.category] && <Typography.Text type="secondary" style={{ gridColumn: '1 / -1' }}>
+              编码由业务系统按字典序列自动生成，发布后回显。
+            </Typography.Text>}
             {active.category === 'term_class' && <Form.Item name="term_code_rule" label="术语编码规则"><Input maxLength={100} /></Form.Item>}
           </>}
           <Form.Item name="reviewer" label="审核人" rules={[{ required: true, whitespace: true }]}><Input maxLength={80} /></Form.Item>
-          <Form.Item name="note" label="审核意见"><Input.TextArea maxLength={500} /></Form.Item>
+          <Form.Item name="note" label="审核意见" style={{ gridColumn: '1 / -1' }}><Input.TextArea maxLength={500} /></Form.Item>
         </Form>
         <Typography.Title level={5}>原文出处</Typography.Title>
         {evidence.map((source, index) => <div key={`${source.doc_id}-${index}`}>
@@ -450,30 +507,6 @@ export function DictCandidateReview() {
           <Typography.Paragraph>{source.quote}</Typography.Paragraph>
         </div>)}
       </Space>}
-    </Drawer>
-    <Modal title={`批量${batchLabel('create_local')}（${selectedKeys.length} 条）`} open={coding} okText="确认执行" confirmLoading={busy}
-      onCancel={() => setCoding(false)} onOk={() => void submitCodes()} styles={{ body: { maxHeight: '60vh', overflowY: 'auto' } }}>
-      <Typography.Paragraph type="secondary">
-        检查所见没有外部标准字典，每条候选都要填写正式编码；将作用于 {selectedKeys.length} 条候选。
-      </Typography.Paragraph>
-      <Form form={codeForm} layout="vertical">
-        <Form.List name="codes">{(fields) => fields.map((field) => <Space key={field.key} align="baseline">
-          <Typography.Text style={{ minWidth: 160 }}>{selected[field.name]?.raw}</Typography.Text>
-          <Form.Item name={[field.name, 'code']} label="正式编码" rules={[{ required: true, whitespace: true }, {
-            validator: async (_, value: string = '') => {
-              const typed: (string | undefined)[] = (codeForm.getFieldValue('codes') ?? []).map((row: { code?: string }) => row.code?.trim());
-              if (value.trim() && typed.filter((code) => code === value.trim()).length > 1) throw new Error('正式编码重复');
-            },
-          }]}><Input maxLength={200} /></Form.Item>
-        </Space>)}</Form.List>
-      </Form>
-    </Modal>
-    <Modal title={batchResult?.title} open={Boolean(batchResult)} footer={null} width={560}
-      onCancel={() => setBatchResult(undefined)}>
-      {batchResult?.rows.map((row, index) => <div key={`${row.raw}-${index}`}>
-        <Typography.Text strong>{row.raw}</Typography.Text>
-        <Typography.Text type="danger"> {row.error}</Typography.Text>
-      </div>)}
     </Modal>
   </div>;
 }

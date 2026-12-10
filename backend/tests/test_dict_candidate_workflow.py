@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -139,6 +140,8 @@ def test_business_write_is_reconciled_before_retried_mirror_refresh(tmp_path, mo
 
     monkeypatch.setattr(publication, "config_from_mapping", lambda _: None)
     monkeypatch.setattr(publication, "oracle_connect", lambda _: Oracle())
+    monkeypatch.setattr(publication, "get_settings", lambda: SimpleNamespace(
+        cdss_dict_api_url="http://cdss", cdss_dict_api_token="", cdss_term_center_refresh_url=""))
     monkeypatch.setattr(publication, "_new_business", lambda *_: calls.append("write") or
                         {"business_id": "B1", "code": "S001", "dict_code": "KNOWLEDGE_LAB_SAMPLE"})
 
@@ -240,8 +243,8 @@ def test_document_delete_removes_orphan_candidates(tmp_path):
     assert remaining == {"审过的候选"}
 
 
-def test_suggested_longer_terms_become_bind_candidates(tmp_path):
-    """匹配器只提示不挂码的名称：相近词条作为可绑定的选项进入候选，由人决定。"""
+def test_suggested_longer_terms_become_suggest_candidates(tmp_path):
+    """匹配器只提示不挂码的名称：相近词条作为「相近建议」进入候选，不能默认当绑定。"""
     from app.services import dict_bindings
 
     db = Database(tmp_path / "test.db")
@@ -259,8 +262,9 @@ def test_suggested_longer_terms_become_bind_candidates(tmp_path):
         )
         assert dict_candidates.collect_document(db, "doc", nodes=[node], conn=conn) == 1
         row = dict_candidates.candidate_view(conn.execute("SELECT * FROM dict_candidates").fetchone())
-    assert row["kind"] == "bind"
+    assert row["kind"] == "suggest"
     assert [option["term"] for option in row["options"]] == ["间脑出血"]
+    assert row["options"][0]["suggested"] is True
 
 
 def test_published_bind_is_reused_for_any_document(tmp_path):
@@ -438,3 +442,227 @@ def test_batch_endpoints_reject_empty_and_oversized_batches(tmp_path):
     assert client.post("/dict/candidates/publish-batch", json={"ids": []}).status_code == 422
     assert client.post("/dict/candidates/publish-batch", json={"ids": [f"id{i}" for i in range(51)]}).status_code == 422
     assert client.post("/dict/candidates/review-batch", json={**review, "ids": ["不存在"]}).status_code == 200
+
+
+def test_suggestion_only_candidate_never_defaults_to_bind(tmp_path):
+    """字典里只有更长词条时（超声心动图 → 负荷超声心动图），候选是相近建议而不是待绑定。"""
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    seed_terms(db, "exam", ("E1", "E121006", "负荷超声心动图", {}))
+    with db.connect() as conn:
+        conn.execute("UPDATE chunks SET content=?", ("建议接受负荷超声心动图检查。",))
+    nodes = [{
+        "label": "Check", "name": "超声心动图",
+        "evidence_json": json.dumps({
+            "mention": {"quote": "建议接受负荷超声心动图检查。"},
+            "dictionary_suggestions": [{"business_id": "E1", "code": "E121006", "term": "负荷超声心动图"}],
+        }),
+    }]
+    assert dict_candidates.collect_document(db, "doc", nodes=nodes) == 1
+    client = make_client(db)
+    item = client.get("/dict/candidates").json()["items"][0]
+    assert item["kind"] == "suggest"
+    assert item["dict_code"] == "KNOWLEDGE_EXAM"
+    assert item["can_create_business"] is True
+    assert item["business_class_required"] is True
+    assert item["business_class_label"] == "检查类别"
+    assert item["options"] == [{"business_id": "E1", "code": "E121006", "term": "负荷超声心动图",
+                                "metadata": {}, "suggested": True}]
+    # 不显式指定目标时不能把建议直接当绑定发布
+    review = client.post(f"/dict/candidates/{item['id']}/review",
+                         json={"action": "bind", "reviewer": "reviewer"})
+    assert review.status_code == 409
+    approved = client.post(f"/dict/candidates/{item['id']}/review", json={
+        "action": "bind", "reviewer": "reviewer", "target_code": "E121006",
+    })
+    assert approved.status_code == 200 and approved.json()["publish_status"] == "queued"
+
+
+def test_candidate_kind_migrates_between_bind_and_suggest_without_duplicate(tmp_path):
+    db = Database(tmp_path / "test.db")
+    seed_document(db)
+    evidence = {"doc_id": "doc", "quote": "枸橼酸血浆", "page_no": 2}
+    with db.connect() as conn:
+        dict_candidates.ensure_tables(conn)
+        first = dict_candidates.add_candidate(conn, "exam", "bind", "超声心动图", evidence,
+                                              options=[{"code": "E1", "term": "负荷超声心动图"}])
+        second = dict_candidates.add_candidate(conn, "exam", "suggest", "超声心动图", evidence,
+                                               options=[{"code": "E1", "term": "负荷超声心动图", "suggested": True}])
+        assert second == first
+        rows = conn.execute("SELECT kind FROM dict_candidates WHERE normalized='超声心动图'").fetchall()
+        assert [row[0] for row in rows] == ["suggest"]
+
+
+def test_list_candidates_filters_by_publish_status(tmp_path):
+    db = Database(tmp_path / "test.db")
+    seed_terms(db, "exam_basis", ("ST", "ST段抬高", "ST段抬高", {}))
+    ids = _seed_candidates(db, ("exam_basis", "新出现象", "missing"), ("exam_basis", "另一个", "missing"))
+    client = make_client(db)
+    assert client.post("/dict/candidates/review-batch", json={
+        "ids": [ids["新出现象"]], "action": "create_local", "reviewer": "reviewer", "codes": {ids["新出现象"]: "NEW1"},
+    }).json()["ok"] == 1
+    assert client.post(f"/dict/candidates/{ids['另一个']}/review",
+                       json={"action": "maintenance", "reviewer": "reviewer"}).status_code == 200
+    queued = client.get("/dict/candidates", params={"status": "", "publish_status": "queued"}).json()
+    assert [item["raw"] for item in queued["items"]] == ["新出现象"]
+    maintained = client.get("/dict/candidates", params={"status": "", "publish_status": "maintenance"}).json()
+    assert [item["raw"] for item in maintained["items"]] == ["另一个"]
+
+
+def test_merged_state_filter_and_candidate_delete(tmp_path):
+    db = Database(tmp_path / "test.db")
+    seed_terms(db, "exam_basis", ("ST", "ST段抬高", "ST段抬高", {}))
+    ids = _seed_candidates(db, ("exam_basis", "待审的", "missing"), ("exam_basis", "待发布的", "missing"),
+                           ("exam_basis", "转业务的", "missing"), ("exam_basis", "驳回的", "missing"))
+    client = make_client(db)
+    assert client.post(f"/dict/candidates/{ids['待发布的']}/review", json={
+        "action": "create_local", "reviewer": "r", "new_code": "NEW1",
+    }).json()["publish_status"] == "queued"
+    assert client.post(f"/dict/candidates/{ids['转业务的']}/review", json={
+        "action": "maintenance", "reviewer": "r",
+    }).json()["publish_status"] == "maintenance"
+    assert client.post(f"/dict/candidates/{ids['驳回的']}/review", json={
+        "action": "reject", "reviewer": "r",
+    }).json()["review_status"] == "rejected"
+
+    def raws(state):
+        return sorted(item["raw"] for item in client.get(
+            "/dict/candidates", params={"status": "", "state": state}).json()["items"])
+
+    assert raws("pending") == ["待审的"]
+    assert raws("approved") == ["待发布的"]
+    assert raws("maintenance") == ["转业务的"]
+    assert raws("rejected") == ["驳回的"]
+    assert client.delete(f"/dict/candidates/{ids['待审的']}").status_code == 200
+    assert client.delete(f"/dict/candidates/{ids['待审的']}").status_code == 404
+    with db.connect() as conn:
+        conn.execute("UPDATE dict_candidates SET publish_status='published' WHERE id=?", (ids["待发布的"],))
+    assert client.delete(f"/dict/candidates/{ids['待发布的']}").status_code == 409
+
+
+def test_create_business_requires_business_class_and_generates_code(tmp_path, monkeypatch):
+    db = Database(tmp_path / "test.db")
+    ids = _seed_candidates(db, ("exam", "连续波多普勒", "missing"))
+    client = make_client(db)
+    target = f"/dict/candidates/{ids['连续波多普勒']}"
+    missing_class = client.post(f"{target}/review", json={
+        "action": "create_business", "reviewer": "r", "name": "连续波多普勒",
+    })
+    assert missing_class.status_code == 409 and "检查类别" in missing_class.json()["detail"]
+    approved = client.post(f"{target}/review", json={
+        "action": "create_business", "reviewer": "r", "name": "连续波多普勒", "class_id": "E020",
+    })
+    assert approved.status_code == 200 and approved.json()["publish_status"] == "queued"
+
+    written: list[dict] = []
+
+    class Cursor:
+        def execute(self, sql, params):
+            assert "K_EXAM_ITEM_DICT" in sql and "EXAM_CLASS = :class_id" in sql
+            assert params == {"name": "连续波多普勒", "class_id": "E020"}
+
+        def fetchmany(self, size):
+            return [("B1", "E300001")] if written else []
+
+    def post(path, fields):
+        assert path == "/knowledge-dict/exam/save"
+        written.append(fields)
+
+    monkeypatch.setattr(publication, "_business_post", post)
+    result = publication._new_business(Cursor(), "exam", {
+        "name": "连续波多普勒", "class_id": "E020",
+    })
+    assert result == {"business_id": "B1", "code": "E300001", "dict_code": "KNOWLEDGE_EXAM"}
+    assert written == [{"validFlag": "1", "name": "连续波多普勒", "examClass": "E020"}]
+
+
+def test_business_class_options_endpoint(tmp_path, monkeypatch):
+    db = Database(tmp_path / "test.db")
+    client = make_client(db)
+    monkeypatch.setattr(publication, "business_classes", lambda _db, category: [
+        {"value": "E020", "label": "皮肤科检查"},
+    ] if category == "exam" else [])
+    response = client.get("/dict/candidates/business-classes", params={"category": "exam"})
+    assert response.status_code == 200
+    assert response.json()["items"] == [{"value": "E020", "label": "皮肤科检查"}]
+    assert client.get("/dict/candidates/business-classes", params={"category": "disease"}).json()["items"] == []
+
+
+def test_create_business_disease_uses_icd10_code(tmp_path, monkeypatch):
+    db = Database(tmp_path / "test.db")
+    ids = _seed_candidates(db, ("disease", "急性心肌梗死", "missing"))
+    client = make_client(db)
+    target = f"/dict/candidates/{ids['急性心肌梗死']}"
+    assert client.post(f"{target}/review", json={
+        "action": "create_business", "reviewer": "r", "name": "急性心肌梗死",
+    }).status_code == 409
+    assert client.post(f"{target}/review", json={
+        "action": "create_business", "reviewer": "r", "name": "急性心肌梗死", "class_id": "I21",
+    }).status_code == 409
+    approved = client.post(f"{target}/review", json={
+        "action": "create_business", "reviewer": "r", "name": "急性心肌梗死",
+        "new_code": "I21.900", "class_id": "I21",
+    })
+    assert approved.status_code == 200 and approved.json()["publish_status"] == "queued"
+
+    written: list[dict] = []
+
+    class Cursor:
+        def execute(self, sql, params):
+            assert "K_ICD10_DICT" in sql and "NAME = :name" in sql and "CLASS_CODE = :class_id" in sql
+            assert params == {"name": "急性心肌梗死", "class_id": "I21"}
+
+        def fetchmany(self, size):
+            return [("B1", "I21.900")] if written else []
+
+    def post(path, fields):
+        assert path == "/knowledge-dict/icd10/save-icd10"
+        written.append(fields)
+
+    monkeypatch.setattr(publication, "_business_post", post)
+    result = publication._new_business(Cursor(), "disease", {
+        "name": "急性心肌梗死", "new_code": "I21.900", "class_id": "I21",
+    })
+    assert result == {"business_id": "B1", "code": "I21.900", "dict_code": "ICD10_DICT"}
+    assert written == [{"validFlag": "1", "name": "急性心肌梗死", "code": "I21.900", "classCode": "I21"}]
+
+
+def test_direct_insert_generates_code_from_sequence():
+    """CDSS 接口未配置时，直连 Oracle 按 P_SEQUENCE_DICT 生成编码并插入。"""
+    config = json.dumps({"current": 300000, "min": 100000, "pre": 1, "step": 1, "format": "E{000000}"})
+    calls = []
+
+    class Cursor:
+        def execute(self, sql, params):
+            calls.append((sql, params))
+
+        def fetchmany(self, size):
+            return []
+
+        def fetchone(self):
+            return ("SEQ1", config)
+
+    result = publication._direct_insert(Cursor(), "exam", {
+        "name": "连续波多普勒", "class_id": "E020",
+    })
+    assert result["code"] == "E300000"
+    assert result["dict_code"] == "KNOWLEDGE_EXAM"
+    insert_sql, fields = calls[-1]
+    assert "INSERT INTO ZYCDSS.K_EXAM_ITEM_DICT" in insert_sql
+    assert fields["CODE"] == "E300000" and fields["EXAM_CLASS"] == "E020"
+    assert fields["VALID_FLAG"] == 1 and fields["SOURCE"] == "知识库补充"
+
+
+def test_create_business_procedure_requires_class_code_and_grade(tmp_path):
+    db = Database(tmp_path / "test.db")
+    ids = _seed_candidates(db, ("procedure", "室间隔减容术", "missing"))
+    client = make_client(db)
+    target = f"/dict/candidates/{ids['室间隔减容术']}"
+    assert client.post(f"{target}/review", json={
+        "action": "create_business", "reviewer": "r", "name": "室间隔减容术",
+    }).status_code == 409
+    approved = client.post(f"{target}/review", json={
+        "action": "create_business", "reviewer": "r", "name": "室间隔减容术",
+        "class_id": "0", "operation_grade": "2", "new_code": "37.3300",
+    })
+    assert approved.status_code == 200 and approved.json()["publish_status"] == "queued"
