@@ -13,6 +13,10 @@ export interface DocumentItem {
   /** 解析降级通过时被丢弃的页码（后端 get_document 透出，≤20% 缺页仍可解析） */
   dropped_pages?: number[];
   source_page_count?: number | null;
+  parse_quality?: {
+    needs_review?: boolean;
+    issues?: { code: string; message: string; page_no?: number | null; block_id?: string }[];
+  } | null;
 }
 
 export interface ChunkItem {

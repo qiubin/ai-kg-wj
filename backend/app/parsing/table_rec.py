@@ -262,58 +262,86 @@ def find_hline_regions(
 
 
 class LinelessRecognizer:
-    """Lazily initialized LORE + RapidOCR stack (ONNX, CPU)."""
+    """Lazily initialized LORE + RapidOCR stack (ONNX, CPU).
+
+    For digital text-layer PDFs, callers can supply exact PDF vector text
+    tokens via `ocr_result` so RapidOCR is bypassed completely (faster on CPU
+    and zero OCR typos on dosages/numbers/Greek letters). RapidOCR is loaded
+    lazily only when a region lacks a usable text layer (scanned/image tables).
+    """
 
     def __init__(self) -> None:
         self._rec = None
         self._ocr = None
+        self._np = None
 
     def available(self) -> bool:
         try:
             import lineless_table_rec  # noqa: F401
-            import rapidocr  # noqa: F401
 
             return True
         except ImportError:
             return False
 
-    def _ensure(self) -> bool:
+    def _ensure_rec(self) -> bool:
         if self._rec is not None:
             return True
         try:
             import numpy as np
             from lineless_table_rec import LinelessTableRecognition
             from lineless_table_rec.main import LinelessTableInput
-            from rapidocr import RapidOCR
 
             self._rec = LinelessTableRecognition(LinelessTableInput())
-            self._ocr = RapidOCR()
             self._np = np
             return True
         except Exception as exc:
             logger.warning("lineless table recognizer unavailable: %s", exc)
             return False
 
-    def recognize(self, image) -> list[list[str]] | None:
+    def _ensure_ocr(self) -> bool:
+        if self._ocr is not None:
+            return True
+        try:
+            from rapidocr import RapidOCR
+
+            self._ocr = RapidOCR()
+            return True
+        except Exception as exc:
+            logger.warning("rapidocr unavailable for lineless table fallback: %s", exc)
+            return False
+
+    def recognize(
+        self,
+        image,
+        ocr_result: list[list[Any]] | None = None,
+    ) -> list[list[str]] | None:
         """Image (HxWx3 uint8) -> HTML -> cell matrix; None on failure."""
-        if not self._ensure():
+        if not self._ensure_rec():
             return None
         try:
             np = self._np
-            result = self._ocr(np.ascontiguousarray(image))
-            # 空白区域（误检出的纯线条/纯图带）OCR 返回 None，RapidOCR 直接
-            # 给 (None, None, None)，zip 会 TypeError；按"无单元格"处理。
-            boxes = getattr(result, "boxes", None)
-            texts = getattr(result, "txts", None)
-            scores = getattr(result, "scores", None)
-            boxes = [] if boxes is None else boxes
-            texts = [] if texts is None else texts
-            scores = [] if scores is None else scores
-            pairs = [
-                [np.array(box), text, float(score)]
-                for box, text, score in zip(boxes, texts, scores)
-            ]
-            out = self._rec(np.ascontiguousarray(image), ocr_result=pairs)
+            contiguous = np.ascontiguousarray(image)
+            if ocr_result is not None:
+                pairs = ocr_result
+            else:
+                if not self._ensure_ocr():
+                    return None
+                result = self._ocr(contiguous)
+                # 空白区域（误检出的纯线条/纯图带）OCR 返回 None，RapidOCR 直接
+                # 给 (None, None, None)，zip 会 TypeError；按"无单元格"处理。
+                boxes = getattr(result, "boxes", None)
+                texts = getattr(result, "txts", None)
+                scores = getattr(result, "scores", None)
+                boxes = [] if boxes is None else boxes
+                texts = [] if texts is None else texts
+                scores = [] if scores is None else scores
+                pairs = [
+                    [np.array(box), text, float(score)]
+                    for box, text, score in zip(boxes, texts, scores)
+                ]
+            if not pairs:
+                return None
+            out = self._rec(contiguous, ocr_result=pairs)
             html = getattr(out, "pred_html", "") or ""
             return html_to_matrix(html)
         except Exception as exc:
@@ -364,30 +392,228 @@ def html_to_matrix(html: str) -> list[list[str]]:
     return grid
 
 
+_VECTOR_GARBLED_RE = re.compile(r"[\ufffd\u0000-\u0008\u000b\u000c\u000e-\u001f]")
+
+
+def _fragmented_numeric_cells(matrix: list[list[str]]) -> bool:
+    """Detect broken numeric runs, distinct from ordinary thousands grouping."""
+    broken = 0
+    for row in matrix:
+        for cell in row:
+            for match in re.finditer(r"\d+(?: +\d+)+", str(cell)):
+                groups = match.group().split()
+                if len(groups) >= 3 and any(len(group) != 3 for group in groups[1:]):
+                    broken += 1
+            if re.search(r"\d\s*\.\s*[A-Za-z]\d", str(cell)):
+                broken += 1
+    return broken >= 2
+
+
+def extract_pdf_vector_tokens(
+    page: Any,
+    rect: Any,
+    img_width: int,
+    img_height: int,
+    dpi: int = 200,
+) -> list[list[Any]] | None:
+    """Extract PDF embedded text spans inside `rect` as LORE pixel-space tokens.
+
+    Returns ``[[box_4x2_ndarray, text, 1.0], ...]`` in the cropped image's pixel
+    coordinates, or ``None`` when the region lacks a clean vector text layer
+    (e.g. raster/scanned table image or garbled ToUnicode CMap).
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    try:
+        data = page.get_text("dict", clip=rect)
+    except Exception:
+        return None
+
+    scale = float(dpi) / 72.0
+    rx0, ry0 = float(rect.x0), float(rect.y0)
+    raw_spans: list[tuple[float, float, float, float, float, str]] = []
+    for block in data.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                text = span.get("text") or ""
+                if not text.strip():
+                    continue
+                bbox = span.get("bbox")
+                if not bbox or len(bbox) < 4:
+                    continue
+                size = float(span.get("size") or 9.0)
+                x0, y0, x1, y1 = (float(v) for v in bbox[:4])
+                origin = span.get("origin")
+                # Some embedded CJK fonts report a box >2 font sizes tall
+                # for digits/Roman numerals. Such boxes cross adjacent rows,
+                # causing LORE to drop labels or assign them to the wrong row.
+                if origin and y1 - y0 > size * 1.6:
+                    baseline = float(origin[1])
+                    y0, y1 = baseline - size * 0.9, baseline + size * 0.2
+                raw_spans.append(
+                    (x0, y0, x1, y1, size, text)
+                )
+
+    if not raw_spans:
+        return None
+
+    full_text = "".join(s[5] for s in raw_spans)
+    compact_len = len(re.sub(r"\s+", "", full_text))
+    if compact_len < 8:
+        return None
+    garbled = len(_VECTOR_GARBLED_RE.findall(full_text))
+    if garbled / max(len(full_text), 1) > 0.05:
+        return None
+
+    # Sort by baseline (y0) then x0, and merge horizontally contiguous spans on
+    # the same visual line (e.g. kerned digits "0" + "." + "25") WITHOUT fusing
+    # adjacent table columns (which have a larger horizontal gap).
+    # Font-specific ascenders give punctuation/digits different y0 values on
+    # one visual line. Group first, then sort by x; sorting only by y0 can
+    # reorder "1995" or move all slashes to the end of a sentence.
+    visual_lines: list[list[Any]] = []
+    for span in sorted(raw_spans, key=lambda s: ((s[1] + s[3]) / 2, s[0])):
+        center = (span[1] + span[3]) / 2
+        if visual_lines:
+            last = visual_lines[-1]
+            line_center = sum((s[1] + s[3]) / 2 for s in last) / len(last)
+            if abs(center - line_center) <= max(2.0, span[4] * 0.3):
+                last.append(span)
+                continue
+        visual_lines.append([span])
+    raw_spans = [s for line in visual_lines for s in sorted(line, key=lambda s: s[0])]
+    merged: list[list[Any]] = []
+    for x0, y0, x1, y1, size, text in raw_spans:
+        yc = (y0 + y1) / 2.0
+        placed = False
+        for entry in reversed(merged[-6:]):
+            eyc = (entry[1] + entry[3]) / 2.0
+            min_h = max(1.0, min(entry[3] - entry[1], y1 - y0))
+            overlap_y = min(entry[3], y1) - max(entry[1], y0)
+            same_line = overlap_y / min_h >= 0.45 or abs(yc - eyc) <= 3.5
+            gap_x = x0 - entry[2]
+            max_gap = max(size * 0.6, 4.5)
+            if same_line and -2.0 <= gap_x <= max_gap:
+                entry[0] = min(entry[0], x0)
+                entry[1] = min(entry[1], y0)
+                entry[2] = max(entry[2], x1)
+                entry[3] = max(entry[3], y1)
+                entry[4] = max(entry[4], size)
+                # Preserve a space between ASCII words when there is a small gap.
+                if (
+                    gap_x > 1.5
+                    and entry[5]
+                    and entry[5][-1].isascii()
+                    and text[0].isascii()
+                    and not entry[5].endswith(" ")
+                    and not text.startswith(" ")
+                ):
+                    entry[5] += " " + text
+                else:
+                    entry[5] += text
+                placed = True
+                break
+        if not placed:
+            merged.append([x0, y0, x1, y1, size, text])
+
+    pairs: list[list[Any]] = []
+    max_w = float(img_width)
+    max_h = float(img_height)
+    for x0, y0, x1, y1, _size, text in merged:
+        cleaned = normalize_noise(text)
+        if not cleaned:
+            continue
+        px0 = max(0.0, min(max_w, (x0 - rx0) * scale))
+        py0 = max(0.0, min(max_h, (y0 - ry0) * scale))
+        px1 = max(0.0, min(max_w, (x1 - rx0) * scale))
+        py1 = max(0.0, min(max_h, (y1 - ry0) * scale))
+        if px1 <= px0 + 0.5 or py1 <= py0 + 0.5:
+            continue
+        box = np.array(
+            [[px0, py0], [px1, py0], [px1, py1], [px0, py1]],
+            dtype=np.float32,
+        )
+        pairs.append([box, cleaned, 1.0])
+
+    return pairs if len(pairs) >= 4 else None
+
+
+def _clip_has_raster_image(page: Any, rect: Any) -> bool:
+    """True when an embedded raster image intersects `rect` on `page`."""
+    try:
+        for info in page.get_image_info(xrefs=False):
+            bbox = info.get("bbox")
+            if not bbox or len(bbox) < 4:
+                continue
+            ix0, iy0, ix1, iy1 = (float(v) for v in bbox[:4])
+            if ix1 > float(rect.x0) and ix0 < float(rect.x1) and iy1 > float(rect.y0) and iy0 < float(rect.y1):
+                return True
+    except Exception:
+        return True
+    return False
+
+
 def extract_lineless_tables(
     pdf_path: Path,
     page_no: int,
     recognizer: LinelessRecognizer,
     clip: tuple[float, float, float, float],
+    use_vector_text: bool = True,
 ) -> list[list[list[str]]]:
-    """Render one region and recognize it as a borderless table."""
+    """Render one region and recognize it as a borderless table.
+
+    When `use_vector_text` is enabled and the clip contains a clean PDF text
+    layer, exact PDF text spans are fed into LORE's cell matcher instead of
+    running RapidOCR (zero OCR typos on numbers/units and faster on CPU).
+    Falls back to RapidOCR only when the region is a raster/scanned table
+    (no clean vector text layer, or an embedded image is present) or when LORE
+    returned None on vector tokens. Blank decorative line bands with neither
+    vector text nor raster images skip OCR entirely.
+    """
     try:
         import fitz
         import numpy as np
     except ImportError:
         return []
     try:
+        dpi = 200
+        vector_tokens: list[list[Any]] | None = None
+        has_image = False
+        has_raw_text = False
         with fitz.open(str(pdf_path)) as doc:
             page = doc.load_page(page_no - 1)
             rect = fitz.Rect(*clip) & page.rect
             if rect.is_empty or rect.height < 8 or rect.width < 40:
                 return []
-            pix = page.get_pixmap(dpi=200, clip=rect)
+            if use_vector_text:
+                has_raw_text = bool((page.get_text("text", clip=rect) or "").strip())
+                has_image = _clip_has_raster_image(page, rect)
+                if not has_raw_text and not has_image:
+                    # Pure decorative rule band with no text and no image:
+                    # skip bitmap rendering and RapidOCR completely.
+                    return []
+            pix = page.get_pixmap(dpi=dpi, clip=rect)
             image = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
                 pix.height, pix.width, pix.n
             )
             if pix.n == 4:
                 image = image[:, :, :3]
+            if use_vector_text and has_raw_text and not has_image:
+                vector_tokens = extract_pdf_vector_tokens(
+                    page, rect, pix.width, pix.height, dpi=dpi
+                )
+        if vector_tokens:
+            matrix = recognizer.recognize(image, ocr_result=vector_tokens)
+            if matrix is not None:
+                matrix = _trim_lineless_matrix(matrix)
+                if gate_matrix(matrix) and not _fragmented_numeric_cells(matrix):
+                    return [matrix]
+            # Invalid vector matching still deserves the OCR recovery path.
+        # Fallback to RapidOCR (scanned/image tables or broken text layer).
         matrix = recognizer.recognize(image)
         if matrix is None:
             return []

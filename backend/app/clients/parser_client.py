@@ -1,12 +1,16 @@
 ﻿import asyncio
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 from app.core.config import Settings
+from app.parsing.base import ParseBlock
+from app.parsing.quality import assess_quality, explain_low_quality
 from app.parsing.router import ParseRouter
+from app.parsing.worker import get_subprocess_parse_runner
 
 
 def _bounded_gate(limit: int) -> threading.BoundedSemaphore:
@@ -58,6 +62,13 @@ class ParserClient:
         return await self._parse_local(file_path, mime_type)
 
     async def _parse_with_cloud(self, file_path: Path, mime_type: str | None) -> dict[str, Any]:
+        # 云端解析同样走内容哈希缓存与质量门禁，避免重复付费或接收乱码/空结果。
+        cloud_profile = f"cloud|{self.CONTRACT_VERSION}|{self.settings.parser_api_url}"
+        cache_key = self.router.cache.cache_key(file_path, cloud_profile)
+        cached = self.router.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         headers = {}
         if self.settings.parser_api_key:
             headers["Authorization"] = f"Bearer {self.settings.parser_api_key}"
@@ -69,19 +80,84 @@ class ParserClient:
                 response.raise_for_status()
                 data = response.json()
 
-        return self._normalize_response(data, file_path)
+        normalized = self._normalize_response(data, file_path)
+        blocks = [
+            ParseBlock(
+                type=str(b.get("type") or "text"),
+                text=str(b.get("text") or ""),
+                page_no=int(b.get("page_no") or 1),
+                section_title=str(b.get("section_title") or ""),
+                level=int(b.get("level") or 0),
+                order=int(b.get("order") or idx),
+                table=b.get("table"),
+                metadata=dict(b.get("metadata") or {}),
+            )
+            for idx, b in enumerate(normalized.get("blocks") or [], start=1)
+        ]
+        quality = assess_quality(
+            blocks,
+            source_page_count=len(normalized.get("pages") or []) or None,
+        )
+        normalized["quality"] = quality
+        low_reasons = explain_low_quality(quality, self.settings.parser_quality_threshold)
+        if low_reasons:
+            raise RuntimeError(f"云端文档解析质量不达标：{'；'.join(low_reasons)}")
+        self.router.cache.put(cache_key, normalized)
+        return normalized
 
     async def _parse_local(self, file_path: Path, mime_type: str | None) -> dict[str, Any]:
-        """Run the structural engine router in a thread (CPU-bound work).
+        """Run the structural engine router (subprocess-isolated for PDFs).
 
-        Engine-level concurrency is enforced inside ParseRouter via the tiered
-        light/heavy gates, so this wrapper only offloads the event loop.
+        When `parser_subprocess_enabled` is True, PDF files run inside a
+        persistent recyclable worker subprocess so timeouts hard-kill hung
+        native threads (MuPDF/ONNX/Docling) and reclaim RAM. Cache hits are
+        served directly in-process without IPC overhead.
         """
 
+        outer = float(self.settings.parser_local_timeout_seconds)
+        deadline = time.monotonic() + max(0.05, outer - min(2.0, outer * 0.2))
+        cancelled = threading.Event()
+
         def run() -> dict[str, Any]:
+            if (
+                self.settings.parser_subprocess_enabled
+                and file_path.suffix.lower() == ".pdf"
+            ):
+                # Fast in-process cache hit avoids any IPC overhead.
+                cache_key = self.router.cache.cache_key(
+                    file_path, self.router._cache_profile(file_path)
+                )
+                cached = self.router.cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                runner = get_subprocess_parse_runner(
+                    max_tasks=self.settings.parser_worker_max_tasks
+                )
+                acquired = False
+                try:
+                    while not cancelled.is_set() and time.monotonic() < deadline:
+                        acquired = self.heavy_gate.acquire(timeout=min(0.1, max(0.0, deadline - time.monotonic())))
+                        if acquired:
+                            break
+                    if not acquired or cancelled.is_set() or time.monotonic() >= deadline:
+                        raise TimeoutError("解析排队超时，任务未提交到子进程")
+                    return runner.parse(
+                        self.settings,
+                        file_path,
+                        mime_type=mime_type,
+                        timeout_seconds=max(0.001, deadline - time.monotonic()),
+                        deadline=deadline,
+                        cancelled=cancelled,
+                    )
+                finally:
+                    if acquired:
+                        self.heavy_gate.release()
             return self.router.parse(file_path, mime_type)
 
-        return await asyncio.to_thread(run)
+        try:
+            return await asyncio.to_thread(run)
+        finally:
+            cancelled.set()
 
     def _normalize_response(self, data: dict[str, Any], file_path: Path) -> dict[str, Any]:
         markdown = data.get("markdown")

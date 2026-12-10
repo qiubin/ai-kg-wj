@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.core.config import Settings
-from app.parsing.base import normalize_noise  # noqa: F401  (re-exported for callers)
+from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401  (re-exported for callers)
 
 # Bumped whenever the chunking algorithm changes materially; task_service
 # uses it to detect stale chunk sets produced by an older chunker.
@@ -11,7 +11,9 @@ from app.parsing.base import normalize_noise  # noqa: F401  (re-exported for cal
 # v6: 表格切片带上表名（[TABLE] 表1 推荐类别）与表注。
 # v7: 表格行改用制表符分列（单元格里的半角逗号不再让列右移）。
 # v8: 长英文跑马页眉去重、写作组/专家组名单截断、网页打印噪音过滤、幂等数字归一。
-CHUNKER_VERSION = 8
+# v9: 参考文献后「附录/附表」恢复、超长表格按行组拆分并重复表头、层级路径 section_path、
+#     坐标溯源 bboxes 透传、Markdown 管道表结构化切块、page_no=None 安全防护。
+CHUNKER_VERSION = 10
 
 
 @dataclass
@@ -59,12 +61,18 @@ _FUSED_HEADING_RE = re.compile(
     r"^([0-9]+(?:[.、][0-9]+)*[.、]?\s*[\u4e00-\u9fff\u3040-\u30ffA-Za-z]"
     r"[\u4e00-\u9fff\u3040-\u30ffA-Za-z·、（）()\- ]{0,14}?)\s+[\u4e00-\u9fff]"
 )
-# "参考文献" chapter headings; anything after it is citation noise.
+# "参考文献" chapter headings; citation entries are noise, but an appendix
+# ("附录" / "附表" / "Appendix") placed AFTER references resumes extraction.
 _REF_HEADING_RE = re.compile(
     r"^(?:第\s*[0-9一二三四五六七八九十]+\s*[章节部]?\s*)?"
     r"(?:参考文献|参考文献列表|参考书目|References?|Bibliography)$",
     re.IGNORECASE,
 )
+_APPENDIX_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:附录|附表|附件|Appendix)(?:\s*[0-9一二三四五六七八九十A-Za-z]+)?(?:\s*[:：.\-、]?\s*\S*)?$",
+    re.IGNORECASE,
+)
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
 # Committee/author-list chapters at the end of guidelines ("中国高血压
 # 防治指南(2024年修订版)修订委员会") — name+affiliation lists carry no
 # extraction value. "国家卫生健康委员会" style body mentions never match.
@@ -209,7 +217,13 @@ class ChunkService:
                 blocks, doc_title, parsed.get("metadata") or {}, confirmed_headings
             )
             if chunks:
-                return self._merge_small_fragments(chunks)
+                chunks = self._merge_small_fragments(chunks)
+                if (parsed.get("metadata") or {}).get("page_numbers_known") is False:
+                    for chunk in chunks:
+                        chunk.page_no = None
+                        chunk.metadata["page_no"] = None
+                        chunk.metadata["page_numbers_known"] = False
+                return chunks
 
         text = parsed.get("markdown") or parsed.get("text") or ""
         pages = parsed.get("pages") or []
@@ -246,8 +260,12 @@ class ChunkService:
         if not (_MULTI_DOT_RE.match(prefix) or _CHAPTER_RE.match(prefix)):
             return None
         heading = prefix.strip()
-        rest = digits_fixed[fused.end():].strip()
+        rest = digits_fixed[fused.end(1):].strip()
         if not rest:
+            return None
+        # A short mixed-language heading ("4.4.11 Friedreich 共济失调")
+        # contains a space too, but has no attached body paragraph.
+        if len(digits_fixed) <= _MAX_HEADING_LEN and not _MID_SENTENCE_END_RE.search(rest):
             return None
         return heading, rest
 
@@ -261,9 +279,15 @@ class ChunkService:
         stripped = text.strip()
         if "\n" in stripped:
             return False
+        header = _JOURNAL_HEADER_RE.match(stripped)
+        if header:
+            suffix = re.sub(r"[年月第卷期总]", "", stripped[header.end():])
+            # A running head fused with Chinese body/caption text is not a
+            # disposable banner. Keep it rather than lose the paragraph.
+            if not re.search(r"[\u4e00-\u9fff]", suffix):
+                return True
         return (
             bool(_PAGE_NUMBER_RE.match(stripped))
-            or bool(_JOURNAL_HEADER_RE.match(stripped))
             or bool(_WEB_UI_NOISE_RE.match(stripped))
         )
 
@@ -283,6 +307,243 @@ class ChunkService:
     @staticmethod
     def _is_reference_heading(text: str) -> bool:
         return bool(_REF_HEADING_RE.match(str(text).strip()))
+
+    @staticmethod
+    def _is_appendix_heading(text: str) -> bool:
+        """True for appendix/supplement headings that resume content after references."""
+        stripped = str(text).strip()
+        if not stripped or len(stripped) > _MAX_HEADING_LEN:
+            return False
+        if _MID_SENTENCE_END_RE.search(stripped):
+            return False
+        return bool(_APPENDIX_HEADING_RE.match(stripped))
+
+    @staticmethod
+    def _split_markdown_tables(block: dict[str, Any]) -> list[dict[str, Any]]:
+        """Split a plain text/markdown block if it embeds GFM pipe tables."""
+        raw_text = str(block.get("text") or "")
+        if "|" not in raw_text or "\n" not in raw_text:
+            return [block]
+        lines = raw_text.splitlines()
+        out: list[dict[str, Any]] = []
+        prose: list[str] = []
+        idx = 0
+        found_table = False
+
+        def flush_prose() -> None:
+            if not prose:
+                return
+            joined = "\n".join(prose).strip()
+            if joined:
+                out.append({**block, "type": block.get("type") or "text", "text": joined})
+            prose.clear()
+
+        def parse_row(line: str) -> list[str]:
+            stripped = line.strip()
+            if stripped.startswith("|"):
+                stripped = stripped[1:]
+            if stripped.endswith("|"):
+                stripped = stripped[:-1]
+            return [cell.strip() for cell in stripped.split("|")]
+
+        while idx < len(lines):
+            if (
+                idx + 1 < len(lines)
+                and "|" in lines[idx]
+                and _MD_TABLE_SEP_RE.match(lines[idx + 1])
+            ):
+                header_cells = parse_row(lines[idx])
+                if len(header_cells) >= 2:
+                    matrix = [header_cells]
+                    j = idx + 2
+                    while j < len(lines) and "|" in lines[j] and lines[j].strip():
+                        row_cells = parse_row(lines[j])
+                        if len(row_cells) < 2:
+                            break
+                        if len(row_cells) < len(header_cells):
+                            row_cells.extend([""] * (len(header_cells) - len(row_cells)))
+                        matrix.append(row_cells[: len(header_cells)])
+                        j += 1
+                    if len(matrix) >= 2:
+                        flush_prose()
+                        found_table = True
+                        out.append(
+                            {
+                                "id": f"{block.get('id') or 'block'}_mdtbl_{len(out) + 1}",
+                                "type": "table",
+                                "page_no": block.get("page_no") or 1,
+                                "section_title": block.get("section_title") or "",
+                                "text": "",
+                                "table": matrix,
+                                "metadata": {**(block.get("metadata") or {}), "content_type": "table"},
+                            }
+                        )
+                        idx = j
+                        continue
+            prose.append(lines[idx])
+            idx += 1
+
+        if not found_table:
+            return [block]
+        flush_prose()
+        return out
+
+    @staticmethod
+    def _extract_block_bboxes(block: dict[str, Any], page_no: int | None) -> list[dict[str, Any]]:
+        """Collect provenance bbox entries from a block's metadata."""
+        meta = block.get("metadata") or {}
+        entries: list[dict[str, Any]] = []
+        multi = meta.get("bboxes")
+        if isinstance(multi, list):
+            for item in multi:
+                if isinstance(item, dict) and item.get("bbox"):
+                    entries.append(item)
+        if not entries and meta.get("bbox"):
+            entries.append({"page_no": int(page_no or 0), "bbox": meta["bbox"]})
+        return entries
+
+    def _build_table_chunks(
+        self,
+        block: dict[str, Any],
+        doc_title: str,
+        page_no: int | None,
+        current_section: str,
+        section_path: list[str],
+        parse_metadata: dict[str, Any],
+    ) -> list[ChunkDraft]:
+        """Build one or more table chunks; split oversized tables repeating caption+header+footnote."""
+        table = block.get("table")
+        rendered = self._render_table(table)
+        if not rendered.strip():
+            return []
+
+        block_id = block.get("id") or ""
+        block_meta = block.get("metadata") or {}
+        caption = (block.get("text") or "").strip()
+        base_header = "[TABLE]" if not caption or caption == "表格" else f"[TABLE] {caption}"
+        footnote = str(block_meta.get("table_footnote") or "").strip()
+        bboxes = self._extract_block_bboxes(block, page_no)
+        page_range = block_meta.get("page_range")
+        max_table_chars = max(
+            int(getattr(self.settings, "parser_max_table_chunk_chars", 2400)),
+            self.settings.chunk_size * 2,
+        )
+
+        def make_chunk(
+            content_text: str,
+            part_index: int | None = None,
+            parts_total: int | None = None,
+            source_row_range: list[int] | None = None,
+        ) -> ChunkDraft:
+            meta: dict[str, Any] = {
+                "doc_title": doc_title,
+                "block_id": block_id,
+                "table_caption": caption,
+                "section_title": current_section or "",
+                "section_path": list(section_path),
+                "page_no": page_no or 0,
+                "content_type": "table",
+                "chunker_version": CHUNKER_VERSION,
+                "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
+            }
+            for key in ("needs_review", "review_reasons", "table_recovery", "table_recovery_candidate"):
+                if key in block_meta:
+                    meta[key] = block_meta[key]
+            if bboxes:
+                meta["bboxes"] = bboxes
+            if page_range:
+                meta["page_range"] = page_range
+            if source_row_range:
+                meta["source_row_range"] = source_row_range
+            if len(content_text) > max_table_chars:
+                meta["oversized_row_group"] = True
+                meta["needs_review"] = True
+            if part_index is not None and parts_total is not None:
+                meta["table_part"] = part_index
+                meta["table_parts_total"] = parts_total
+            return ChunkDraft(
+                content=content_text,
+                page_no=page_no,
+                section_title=current_section or caption or "table",
+                content_type="table",
+                metadata=meta,
+            )
+
+        full_content = f"{base_header}\n{rendered}" + (f"\n{footnote}" if footnote else "")
+        if block_meta.get("suspected_diagram"):
+            text = "\n".join(str(cell) for row in table for cell in row if str(cell).strip())
+            if block_meta.get("source_regions"):
+                text += "\n[原始区域文字]\n" + "\n".join(s["text"] for s in block_meta["source_regions"])
+            chunk = make_chunk("[疑似流程图局部文字：箭头及分支关系未恢复]\n" + text)
+            chunk.content_type = "text"
+            chunk.metadata["content_type"] = "text"
+            chunk.metadata["suspected_diagram"] = True
+            return [chunk]
+        source_regions = block_meta.get("source_regions") or []
+        if source_regions:
+            source_text = "\n".join(str(s.get("text") or "") for s in source_regions)
+            # Never present an incomplete matrix as a reliable column mapping.
+            # Keep the original region as its own source unit for review.
+            full_content += "\n[原始区域文字：表格内容存在差异，行列对应待复核]\n" + source_text
+            chunk = make_chunk(full_content)
+            chunk.metadata["source_regions"] = source_regions
+            return [chunk]
+        if (
+            len(full_content) <= max_table_chars
+            or not (isinstance(table, list) and len(table) >= 3 and isinstance(table[0], list))
+        ):
+            return [make_chunk(full_content)]
+
+        # Split oversized matrix by row groups while preserving header row + caption + footnote.
+        header_row = "\t".join(str(cell) for cell in table[0])
+        # Keep merged/blank-label row groups intact without inventing labels.
+        row_groups: list[list[str]] = []
+        for row in table[1:]:
+            line = "\t".join(str(cell) for cell in row)
+            if row_groups and row and not str(row[0]).strip():
+                row_groups[-1].append(line)
+            else:
+                row_groups.append([line])
+        body_lines = ["\n".join(group) for group in row_groups]
+        overhead = len(base_header) + len(header_row) + len(footnote) + 32
+        row_budget = max(300, max_table_chars - overhead)
+
+        groups: list[list[str]] = []
+        current_rows: list[str] = []
+        current_len = 0
+        for row_line in body_lines:
+            line_len = len(row_line) + 1
+            if current_rows and current_len + line_len > row_budget:
+                groups.append(current_rows)
+                current_rows = [row_line]
+                current_len = line_len
+            else:
+                current_rows.append(row_line)
+                current_len += line_len
+        if current_rows:
+            groups.append(current_rows)
+
+        if len(groups) <= 1:
+            return [make_chunk(full_content)]
+
+        total = len(groups)
+        drafts: list[ChunkDraft] = []
+        row_start = 1
+        group_start = 0
+        for idx_part, row_group in enumerate(groups, start=1):
+            part_header = (
+                f"[TABLE] {caption} (第{idx_part}/{total}部分)"
+                if caption and caption != "表格"
+                else f"[TABLE] (第{idx_part}/{total}部分)"
+            )
+            body_text = "\n".join([header_row, *row_group])
+            content_text = f"{part_header}\n{body_text}" + (f"\n{footnote}" if footnote else "")
+            row_count = sum(len(g) for g in row_groups[group_start:group_start + len(row_group)])
+            drafts.append(make_chunk(content_text, part_index=idx_part, parts_total=total,
+                                     source_row_range=[row_start, row_start + row_count]))
+            row_start += row_count
+            group_start += len(row_group)
+        return drafts
 
     @staticmethod
     def _is_noise_heading(text: str) -> bool:
@@ -340,9 +601,18 @@ class ChunkService:
     ) -> list[ChunkDraft]:
         confirmed_keys = set(confirmed_headings) if confirmed_headings else None
 
+        # Pass 0: expand any embedded Markdown pipe tables in text blocks.
+        expanded_blocks: list[dict[str, Any]] = []
+        for block in blocks:
+            btype = str(block.get("type") or "text").lower()
+            if btype == "text":
+                expanded_blocks.extend(self._split_markdown_tables(block))
+            else:
+                expanded_blocks.append(block)
+
         # Pass 1: normalize text and drop pure noise fragments.
         cleaned: list[dict[str, Any]] = []
-        for block in blocks:
+        for block in expanded_blocks:
             block_type = str(block.get("type") or "text").lower()
             if block_type == "table":
                 cleaned.append(block)
@@ -372,25 +642,42 @@ class ChunkService:
         # Pass 2: drop running headers/footers (short text repeated across
         # most pages — chapter running heads, page banners, footnotes).
         cleaned = self._drop_running_headers(cleaned)
+        source_ranges = {
+            b.get("id"): (b.get("metadata") or {}).get("page_range")
+            or [b.get("page_no") or 0, b.get("page_no") or 0]
+            for b in cleaned
+        }
+        source_types = {b.get("id"): b.get("type") for b in cleaned}
 
         # Pass 3: merge consecutive small blocks of the same section into
         # ~chunk_size semantic chunks; headings and tables are boundaries.
         chunks: list[ChunkDraft] = []
         current_section = ""
+        section_stack: list[tuple[int, str]] = []
         buffer: list[str] = []
         buffer_page: int | None = None
         buffer_section = ""
+        buffer_section_path: list[str] = []
         buffer_block_ids: list[str] = []
+        buffer_bboxes: list[dict[str, Any]] = []
         # Reference lists at the end of medical guidelines are citation
         # noise: once a 参考文献 heading appears past 40% of the document,
-        # everything after it is dropped. Small documents never cut (the
-        # threshold page is at least 1 and the heading must come after it).
+        # citations are skipped — unless an explicit 附录/附表/Appendix heading
+        # appears afterwards, which resumes extraction for clinical appendices.
         total_pages = max(
             (int(b.get("page_no") or b.get("page") or 0) for b in cleaned),
             default=0,
         )
         ref_threshold_page = max(1, int(total_pages * 0.4))
         in_references = False
+
+        def push_heading(heading_text: str, level: int = 0) -> None:
+            nonlocal current_section
+            lvl = int(level) if level and int(level) > 0 else infer_heading_level(heading_text, default=1)
+            while section_stack and section_stack[-1][0] >= lvl:
+                section_stack.pop()
+            section_stack.append((lvl, heading_text))
+            current_section = heading_text
 
         def flush() -> None:
             if not buffer:
@@ -406,20 +693,25 @@ class ChunkService:
                 # A whole buffer that stays under the size limit is one
                 # semantic unit — keep it even when short. Only the tail
                 # fragments of an oversized window are dropped as noise.
-                if len(pieces) > 1 and len(piece.strip()) < 20:
-                    continue
                 if not piece.strip():
                     continue
-                metadata = {
+                metadata: dict[str, Any] = {
                     "doc_title": doc_title,
                     "block_id": buffer_block_ids[0] if buffer_block_ids else "",
                     "block_ids": list(buffer_block_ids),
                     "section_title": buffer_section or "",
+                    "section_path": list(buffer_section_path),
                     "page_no": buffer_page or 0,
                     "content_type": "text",
                     "chunker_version": CHUNKER_VERSION,
                     "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
                 }
+                metadata["heading_only"] = bool(buffer_block_ids) and all(source_types.get(bid) == "heading" for bid in buffer_block_ids)
+                if buffer_bboxes:
+                    metadata["bboxes"] = list(buffer_bboxes)
+                pages = [int(p) for bid in buffer_block_ids for p in source_ranges.get(bid, []) if p]
+                if pages and min(pages) != max(pages):
+                    metadata["page_range"] = [min(pages), max(pages)]
                 chunks.append(
                     ChunkDraft(
                         content=piece.strip(),
@@ -431,19 +723,35 @@ class ChunkService:
                 )
             buffer.clear()
             buffer_block_ids.clear()
+            buffer_bboxes.clear()
 
-        def append_text(text: str, page_no: int | None, block_id: str) -> None:
-            nonlocal buffer_page, buffer_section
+        def append_text(
+            text: str,
+            page_no: int | None,
+            block_id: str,
+            bboxes: list[dict[str, Any]] | None = None,
+        ) -> None:
+            nonlocal buffer_page, buffer_section, buffer_section_path
             if buffer and len("\n".join(buffer)) + len(text) + 1 > self.settings.chunk_size:
                 flush()
             if not buffer:
                 buffer_page = page_no
                 buffer_section = current_section
+                buffer_section_path = [title for _, title in section_stack]
             buffer.append(text)
             if block_id and (not buffer_block_ids or buffer_block_ids[-1] != block_id):
                 buffer_block_ids.append(block_id)
+            if bboxes:
+                for entry in bboxes:
+                    if not buffer_bboxes or buffer_bboxes[-1] != entry:
+                        buffer_bboxes.append(entry)
 
-        def apply_inline_heading(text: str, page_no: int | None, block_id: str) -> bool:
+        def apply_inline_heading(
+            text: str,
+            page_no: int | None,
+            block_id: str,
+            bboxes: list[dict[str, Any]] | None = None,
+        ) -> bool:
             """Split a block at every inline heading line, if any.
 
             Returns True when at least one heading boundary was applied. With a
@@ -451,17 +759,20 @@ class ChunkService:
             of a fused line); otherwise the regex heuristic decides, with a
             list-item guard and the reference-chapter cut-off.
             """
-            nonlocal current_section, in_references
+            nonlocal in_references
             lines = text.split("\n")
             applied = False
             pending: list[str] = []
+            safe_page = int(page_no or 0)
             for index, line in enumerate(lines):
                 stripped = line.strip()
                 if not stripped:
                     continue
-                # Pure-text noise titles (参考文献 / 修订委员会) cut the
-                # document even though they carry no numbering prefix.
-                if self._is_noise_heading(stripped) and page_no > ref_threshold_page:
+                # Pure-text noise titles (参考文献 / 修订委员会) pause extraction
+                # until an explicit appendix heading appears.
+                if self._is_noise_heading(stripped) and safe_page > ref_threshold_page:
+                    if pending:
+                        append_text("\n".join(pending), page_no, block_id, bboxes)
                     flush()
                     in_references = True
                     return True
@@ -478,7 +789,15 @@ class ChunkService:
                         for cand_key, cand_text in confirmed_headings.items():
                             if key.startswith(cand_key) and len(stripped) > len(cand_text):
                                 heading_text = cand_text
-                                rest_offset = len(cand_text)
+                                # Candidate matching ignores whitespace, so
+                                # its raw length is not a source-text offset.
+                                seen = 0
+                                for pos, char in enumerate(stripped):
+                                    if not char.isspace():
+                                        seen += len(char.lower())
+                                    if seen >= len(cand_key):
+                                        rest_offset = pos + 1
+                                        break
                                 break
                 else:
                     detected = self._deterministic_heading_line(lines, index, stripped)
@@ -487,68 +806,57 @@ class ChunkService:
                 if heading_text is None:
                     pending.append(lines[index])
                     continue
-                # 参考文献 heading past the guard page cuts the document.
-                if self._is_reference_heading(heading_text) and page_no > ref_threshold_page:
+                # 参考文献 heading past the guard page pauses extraction.
+                if self._is_reference_heading(heading_text) and safe_page > ref_threshold_page:
+                    if pending:
+                        append_text("\n".join(pending), page_no, block_id, bboxes)
                     flush()
                     in_references = True
                     return True
                 prefix = "\n".join(pending).strip()
                 if prefix:
-                    append_text(prefix, page_no, block_id)
+                    append_text(prefix, page_no, block_id, bboxes)
                 pending = []
                 flush()
-                current_section = heading_text
-                append_text(heading_text, page_no, block_id)
+                push_heading(heading_text)
+                append_text(heading_text, page_no, block_id, bboxes)
                 rest = stripped[rest_offset:].strip()
                 if rest:
-                    append_text(rest, page_no, block_id)
+                    append_text(rest, page_no, block_id, bboxes)
                 applied = True
             remaining = "\n".join(pending).strip()
             if applied and remaining:
-                append_text(remaining, page_no, block_id)
+                append_text(remaining, page_no, block_id, bboxes)
             return applied
 
         for block in cleaned:
             block_type = block["type"]
             page_no = block.get("page_no") or block.get("page")
+            safe_page = int(page_no or 0)
             block_id = block.get("id") or ""
+            block_bboxes = self._extract_block_bboxes(block, page_no)
 
             if in_references:
-                # Reference-list mode: citation entries are pure noise for
-                # knowledge extraction; skip everything until the end.
+                # Resume if an explicit appendix ("附录" / "附表" / "Appendix")
+                # starts after the reference/committee section.
+                if block_type != "table":
+                    first_line = str(block.get("text") or "").strip().split("\n", 1)[0].strip()
+                    if self._is_appendix_heading(first_line):
+                        in_references = False
+                        push_heading(first_line, int(block.get("level") or 1))
+                        append_text(block["text"], page_no, block_id, block_bboxes)
                 continue
 
             if block_type == "table":
                 flush()
-                rendered = self._render_table(block.get("table"))
-                if len(rendered.strip()) < 10:
-                    continue
-                # 表名与表注是表格语义的一部分（"表1 推荐类别" 决定这张表
-                # 说的是什么；"注:a为患病粗率" 决定数字怎么读），必须进切片，
-                # 否则检索和抽取只看到一堆裸单元格。
-                block_meta = block.get("metadata") or {}
-                caption = (block.get("text") or "").strip()
-                header = "[TABLE]" if not caption or caption == "表格" else f"[TABLE] {caption}"
-                footnote = str(block_meta.get("table_footnote") or "").strip()
-                content = f"{header}\n{rendered}"
-                if footnote:
-                    content += f"\n{footnote}"
-                chunks.append(
-                    ChunkDraft(
-                        content=content,
-                        page_no=page_no,
-                        section_title=current_section or caption or "table",
-                        content_type="table",
-                        metadata={
-                            "doc_title": doc_title,
-                            "block_id": block_id,
-                            "table_caption": caption,
-                            "section_title": current_section or "",
-                            "page_no": page_no or 0,
-                            "content_type": "table",
-                            "chunker_version": CHUNKER_VERSION,
-                            "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
-                        },
+                chunks.extend(
+                    self._build_table_chunks(
+                        block,
+                        doc_title,
+                        page_no,
+                        current_section,
+                        [title for _, title in section_stack],
+                        parse_metadata,
                     )
                 )
                 continue
@@ -556,18 +864,18 @@ class ChunkService:
             text = block["text"]
             if block_type == "heading":
                 if confirmed_keys is not None:
-                    trusted = heading_key(text) in confirmed_keys
+                    trusted = heading_key(text) in confirmed_keys or self._is_appendix_heading(text)
                 else:
                     # Deterministic path: the layout model mislabels table
                     # cells ("7.7") and whole paragraphs as headings; only
                     # structurally plausible ones may act as boundaries.
-                    trusted = looks_like_heading(text)
-                if self._is_noise_heading(text) and page_no > ref_threshold_page:
+                    trusted = looks_like_heading(text) or self._is_appendix_heading(text)
+                if self._is_noise_heading(text) and safe_page > ref_threshold_page:
                     flush()
                     in_references = True
                     continue
                 if not trusted:
-                    append_text(text, page_no, block_id)
+                    append_text(text, page_no, block_id, block_bboxes)
                     continue
                 # 语义分块：换节不立即 flush —— 段落块已在引擎层合并
                 # （~200-400 字），同一节的后续小标题继续装填至软上限再切。
@@ -584,20 +892,20 @@ class ChunkService:
                     or not same_section
                 ):
                     flush()
-                current_section = text
-                append_text(text, page_no, block_id)
+                push_heading(text, level)
+                append_text(text, page_no, block_id, block_bboxes)
                 continue
 
             # text / list: skip tail-of-document author/expert affiliation rosters
             # that appear without a standalone committee heading.
-            if (page_no or 0) > ref_threshold_page and self._is_roster_block(text):
+            if safe_page > ref_threshold_page and self._is_roster_block(text):
                 flush()
                 continue
             # an inline numbering header ("1.3.5 过量饮酒") that
             # the layout model missed still re-anchors the section.
-            if apply_inline_heading(text, page_no, block_id):
+            if apply_inline_heading(text, page_no, block_id, block_bboxes):
                 continue
-            append_text(text, page_no, block_id)
+            append_text(text, page_no, block_id, block_bboxes)
 
         flush()
         return chunks
@@ -698,7 +1006,7 @@ class ChunkService:
         chunks: list[ChunkDraft] = []
         for index, table in enumerate(tables):
             rendered = self._render_table(table)
-            if len(rendered.strip()) < 10:
+            if not rendered.strip():
                 continue
             section_title = f"table_{index + 1}"
             chunks.append(
@@ -769,6 +1077,10 @@ class ChunkService:
             return [text]
         chunks = []
         start = 0
+        measurements = list(re.finditer(
+            r"\d+(?:\.\d+)?(?:[~～–−-]\d+(?:\.\d+)?)?\s*(?:mmHg|mmol/L|μg|µg|ug|mg|kg|ml|mL|cm|mm|%|g)?",
+            text,
+        ))
         while start < len(text):
             end = min(start + size, len(text))
             if end < len(text):
@@ -796,10 +1108,19 @@ class ChunkService:
                 )
                 if boundary >= 0:
                     end = start + boundary + 1
+            for measurement in measurements:
+                if measurement.start() < end < measurement.end():
+                    end = measurement.end()
+                    break
             chunks.append(text[start:end])
             if end >= len(text):
                 break
-            start = max(end - overlap, start + 1)
+            next_start = max(end - overlap, start + 1)
+            for measurement in measurements:
+                if measurement.start() < next_start < measurement.end():
+                    next_start = max(measurement.start(), start + 1)
+                    break
+            start = next_start
         return chunks
 
     # Fragments shorter than this are merged back into a neighbour unless
@@ -823,6 +1144,16 @@ class ChunkService:
         # 回归 2026-11：next_index=len(merged)+1 用合并后列表长度估算原文
         # 邻居，片段被并入错误对象导致文本顺序错乱。改用原列表下标取邻居。
         for idx, draft in enumerate(chunks):
+            # Do not leave a chapter title as a 4-character retrieval unit.
+            # Attach it to its immediate content/table, including across a
+            # page break, while preserving both sources.
+            if draft.metadata.get("heading_only") and idx + 1 < len(chunks):
+                nxt = chunks[idx + 1]
+                if draft.section_title == nxt.section_title:
+                    if not heading_key(nxt.content).startswith(heading_key(draft.content)):
+                        nxt.content = draft.content.rstrip() + "\n" + nxt.content.lstrip()
+                    self._merge_provenance(nxt, draft)
+                    continue
             if draft.content_type == "table":
                 merged.append(draft)
                 continue
@@ -840,10 +1171,12 @@ class ChunkService:
                 target_index >= 0
                 and merged[target_index].content_type != "table"
                 and merged[target_index].page_no == draft.page_no
+                and merged[target_index].section_title == draft.section_title
             ):
                 prev = merged[target_index]
                 if not is_heading_line(prev.content.strip()):
                     prev.content = (prev.content.rstrip() + "\n" + content).strip()
+                    self._merge_provenance(prev, draft)
                     continue
             # The chunk right after the current draft in the original list.
             next_index = idx + 1
@@ -851,9 +1184,24 @@ class ChunkService:
                 next_index < len(chunks)
                 and chunks[next_index].content_type != "table"
                 and chunks[next_index].page_no == draft.page_no
+                and chunks[next_index].section_title == draft.section_title
             ):
                 nxt = chunks[next_index]
                 nxt.content = (content + "\n" + nxt.content.lstrip()).strip()
+                self._merge_provenance(nxt, draft)
                 continue
             merged.append(draft)
         return merged
+
+    @staticmethod
+    def _merge_provenance(target: ChunkDraft, source: ChunkDraft) -> None:
+        pages = [p for chunk in (target, source) for p in (chunk.metadata.get("page_range") or [chunk.page_no]) if p]
+        if pages and min(pages) != max(pages):
+            target.metadata["page_range"] = [min(pages), max(pages)]
+        for key in ("block_ids", "bboxes"):
+            entries = list(target.metadata.get(key) or [])
+            for entry in source.metadata.get(key) or []:
+                if entry not in entries:
+                    entries.append(entry)
+            if entries:
+                target.metadata[key] = entries

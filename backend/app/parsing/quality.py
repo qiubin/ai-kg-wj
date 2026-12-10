@@ -40,6 +40,30 @@ def _text_of(blocks: list[ParseBlock]) -> str:
     return "\n".join(parts)
 
 
+def _block_pages(block: ParseBlock) -> set[int]:
+    """All 1-based page numbers covered by a block (including cross-page merges)."""
+    pages: set[int] = set()
+    if block.page_no:
+        pages.add(int(block.page_no))
+    meta = block.metadata or {}
+    merged = meta.get("merged_from_pages")
+    if isinstance(merged, list):
+        for p in merged:
+            try:
+                pages.add(int(p))
+            except (TypeError, ValueError):
+                pass
+    page_range = meta.get("page_range")
+    if isinstance(page_range, (list, tuple)) and len(page_range) == 2:
+        try:
+            start_p, end_p = int(page_range[0]), int(page_range[1])
+            if 1 <= start_p <= end_p:
+                pages.update(range(start_p, end_p + 1))
+        except (TypeError, ValueError):
+            pass
+    return pages
+
+
 def assess_quality(
     blocks: list[ParseBlock],
     char_count: int | None = None,
@@ -70,8 +94,13 @@ def assess_quality(
     visible = len(_VISIBLE_PATTERN.findall(text))
     garbled_ratio = round(garbled / max(len(text), 1), 4)
 
-    page_nos = {b.page_no for b in blocks}
-    pages_with_text = {b.page_no for b in blocks if (b.text.strip() or (b.type == BLOCK_TABLE and b.table))}
+    page_nos: set[int] = set()
+    pages_with_text: set[int] = set()
+    for b in blocks:
+        b_pages = _block_pages(b)
+        page_nos.update(b_pages)
+        if b.text.strip() or (b.type == BLOCK_TABLE and b.table):
+            pages_with_text.update(b_pages)
     observed_page_count = max(page_nos, default=0)
     effective_page_count = source_page_count or observed_page_count
     if processed_page_count is None:

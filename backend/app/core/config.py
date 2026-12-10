@@ -87,10 +87,26 @@ class Settings(BaseSettings):
     # 标题（半份复核会把未复核的真标题静默降级，宁缺毋滥）。
     parser_structure_review_slice_size: int = 60
     parser_structure_review_max_parallel: int = 3
+    # 长指南候选标题上限（原 150 会静默丢弃 151+ 真实章节标题）；600 覆盖 300 页教材。
+    parser_structure_review_max_candidates: int = 600
     # 复核结果按内容缓存：候选列表由解析产物决定（同文件重传必同候选），
     # 而引擎解析已有 content-hash 缓存——不缓存复核时，删除重传同一文件
     # 仍要重付 ~29s + ~5K tokens。键含 profile/模型/候选全文。
     parser_structure_review_cache_enabled: bool = True
+    # 超长表格按行组拆分为多切片（每片重复表题+表头+表注），避免巨型表撑爆上下文。
+    parser_max_table_chunk_chars: int = 2400
+    # 电子 PDF 无框表优先用矢量文字层坐标映射填格（零 OCR 误差、更快）；无文字层自动回退 RapidOCR。
+    parser_table_vector_text_enabled: bool = True
+    # 跨页续表与跨页断句自动拼接。
+    parser_cross_page_merge_enabled: bool = True
+    # 解析子进程隔离：超时可真正 kill 僵死 C++/ONNX 进程，释放 CPU/RAM 与并发闸。
+    # 仅对 .pdf 启用（.txt/.docx 毫秒级直跑无需进程通信开销）。
+    parser_subprocess_enabled: bool = True
+    parser_worker_max_tasks: int = 20
+    # Existing text model only; candidates never silently replace source data.
+    parser_table_recovery_enabled: bool = True
+    parser_table_recovery_max_tables: int = 3
+    parser_table_recovery_timeout_seconds: int = 45
     # 解析缓存 LRU 上限：防止长期运行后 parsed_dir/cache 无界增长撑爆磁盘。
     parser_cache_max_entries: int = 500
     parser_cache_max_bytes: int = 512 * 1024 * 1024

@@ -14,6 +14,7 @@ from app.db.database import Database, utc_now
 from app.services.chunk_service import CHUNKER_VERSION, ChunkService, ChunkDraft
 from app.services.fts_search_service import FtsSearchService
 from app.services.structure_service import StructureService
+from app.services.table_recovery_service import TableRecoveryService
 from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
@@ -49,6 +50,7 @@ class DocumentService:
         # extraction main path stays on the primary model.
         llm = LLMClient(settings, SysConfigService(db))
         self.structure = StructureService(settings, llm)
+        self.table_recovery = TableRecoveryService(settings, llm)
 
     def create_document(self, filename: str, mime_type: str | None, file_obj) -> dict[str, Any]:
         safe_name = Path(filename).name
@@ -117,6 +119,15 @@ class DocumentService:
             path = Path(__file__).resolve().parent.parent.parent / path
         return path
 
+    def _attach_quality_fields(self, doc: dict[str, Any], quality: dict[str, Any]) -> None:
+        if not isinstance(quality, dict) or not quality:
+            return
+        dropped = quality.get("dropped_pages") or []
+        if dropped:
+            doc["dropped_pages"] = dropped
+            doc["source_page_count"] = quality.get("source_page_count")
+        doc["parse_quality"] = quality
+
     def list_documents(self) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             rows = conn.execute(
@@ -129,29 +140,33 @@ class DocumentService:
                 """
             ).fetchall()
         docs = [dict(row) for row in rows]
-        # 复查实报：列表页读的是本接口——缺页明细必须在这里透出，
-        # 否则前端的「已解析·缺页」黄标永远不出现。一次性取各文档
-        # 首个 chunk 的解析元数据（dropped_pages 存于 parse_quality）。
-        try:
-            doc_ids = [d["id"] for d in docs]
-            if doc_ids:
-                placeholders = ",".join("?" * len(doc_ids))
+        legacy_doc_ids: list[str] = []
+        for d in docs:
+            raw_q = d.pop("parse_quality_json", None)
+            if raw_q:
+                quality = self.db.json_loads(raw_q, {}) or {}
+                self._attach_quality_fields(d, quality)
+            else:
+                legacy_doc_ids.append(d["id"])
+        # 兼容升级前解析的历史文档（parse_quality 仅存于首个 chunk）。
+        if legacy_doc_ids:
+            try:
+                placeholders = ",".join("?" * len(legacy_doc_ids))
                 with self.db.connect() as conn2:
                     meta_rows = conn2.execute(
                         "SELECT doc_id, metadata_json FROM chunks c "
                         f"WHERE doc_id IN ({placeholders}) "
                         "AND chunk_index = (SELECT MIN(chunk_index) FROM chunks WHERE doc_id = c.doc_id)",
-                        doc_ids,
+                        legacy_doc_ids,
                     ).fetchall()
                 by_doc = {r["doc_id"]: r["metadata_json"] for r in meta_rows}
                 for d in docs:
+                    if d["id"] not in by_doc:
+                        continue
                     quality = (self.db.json_loads(by_doc.get(d["id"]) or "{}", {}) or {}).get("parse_quality") or {}
-                    dropped = quality.get("dropped_pages") or []
-                    if dropped:
-                        d["dropped_pages"] = dropped
-                        d["source_page_count"] = quality.get("source_page_count")
-        except Exception:  # 元数据缺失不影响列表
-            pass
+                    self._attach_quality_fields(d, quality)
+            except Exception:  # 元数据缺失不影响列表
+                pass
         return docs
 
     def get_document(self, doc_id: str) -> dict[str, Any]:
@@ -169,22 +184,23 @@ class DocumentService:
         if not row:
             raise KeyError(f"Document not found: {doc_id}")
         item = dict(row)
-        # 复查实报：小幅缺页（≤20%）降级通过后，用户在页面上看不到
-        # 缺了哪几页——从首个 chunk 的解析元数据透出，前端黄标提示。
-        try:
-            with self.db.connect() as conn:
-                meta_row = conn.execute(
-                    "SELECT metadata_json FROM chunks WHERE doc_id = ? ORDER BY chunk_index LIMIT 1",
-                    (doc_id,),
-                ).fetchone()
-            if meta_row and meta_row["metadata_json"]:
-                quality = (self.db.json_loads(meta_row["metadata_json"], {}) or {}).get("parse_quality") or {}
-                dropped = quality.get("dropped_pages") or []
-                if dropped:
-                    item["dropped_pages"] = dropped
-                    item["source_page_count"] = quality.get("source_page_count")
-        except Exception:  # 元数据缺失不应影响文档读取
-            pass
+        raw_q = item.pop("parse_quality_json", None)
+        if raw_q:
+            quality = self.db.json_loads(raw_q, {}) or {}
+            self._attach_quality_fields(item, quality)
+        else:
+            # 兼容升级前解析的历史文档。
+            try:
+                with self.db.connect() as conn:
+                    meta_row = conn.execute(
+                        "SELECT metadata_json FROM chunks WHERE doc_id = ? ORDER BY chunk_index LIMIT 1",
+                        (doc_id,),
+                    ).fetchone()
+                if meta_row and meta_row["metadata_json"]:
+                    quality = (self.db.json_loads(meta_row["metadata_json"], {}) or {}).get("parse_quality") or {}
+                    self._attach_quality_fields(item, quality)
+            except Exception:  # 元数据缺失不应影响文档读取
+                pass
         return item
 
     def get_chunks(self, doc_id: str) -> list[dict[str, Any]]:
@@ -234,6 +250,7 @@ class DocumentService:
                 timeout=self.settings.parser_local_timeout_seconds,
             )
             parse_elapsed = time.perf_counter() - parse_started
+            await self.table_recovery.recover(parsed)
             quality = parsed.get("quality") or {}
             logger.info(
                 "parse done doc=%s engine=%s elapsed=%.1fs quality=%s",
@@ -273,8 +290,8 @@ class DocumentService:
             db_elapsed = time.perf_counter() - db_started
             with self.db.connect() as conn:
                 conn.execute(
-                    "UPDATE documents SET status = ?, parsed_path = ?, error = NULL, updated_at = ? WHERE id = ?",
-                    ("parsed", str(parsed_path), utc_now(), doc_id),
+                    "UPDATE documents SET status = ?, parsed_path = ?, parse_quality_json = ?, error = NULL, updated_at = ? WHERE id = ?",
+                    ("parsed", str(parsed_path), self.db.json_dumps(quality) if quality else None, utc_now(), doc_id),
                 )
             logger.info(
                 "parse pipeline doc=%s total=%.1fs parse=%.1fs structure=%.1fs "

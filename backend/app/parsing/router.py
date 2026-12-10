@@ -46,6 +46,8 @@ from app.parsing.table_rec import (
 )
 from app.parsing.table_rec import TABLE_CAPTION_RE as TABLE_CAPTION_PROBE_RE
 from app.parsing.text_engine import TextEngine
+from app.parsing.postprocess import postprocess_parse_result
+from app.parsing.diagnostics import annotate_parse_issues, attach_source_evidence
 from app.parsing.quality import assess_quality, explain_low_quality, is_garbled, is_low_quality
 
 logger = logging.getLogger("zoe-cdss")
@@ -170,11 +172,15 @@ class ParseRouter:
                 # v12: 修复 Docling 空表误杀表题、replace=True 盲删 0 块页、fitz 路径
                 #      按页 OCR 闭环（含 image_heavy_pages）、fitz 段落合并防倒粘页眉、
                 #      窄边距表区裁剪、OCR 后残余少量纯图/空白页降级放行。
-                "parse-router-v12",
+                # v13: 电子 PDF 无框表矢量文字落格（零 OCR 误差）、PDF 原生 TOC 提取与
+                #      层级校准、跨页续表/跨页断句自动合并、同页回补块坐标排序修复。
+                "parse-router-v17",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",
                 f"batch={self.settings.parser_pdf_batch_pages}",
+                f"vec_tbl={self.settings.parser_table_vector_text_enabled}",
+                f"xpage={self.settings.parser_cross_page_merge_enabled}",
                 f"table_first={self.settings.parser_table_page_detection}:"
                 f"{self.settings.parser_table_page_min_drawings}:"
                 f"{self.settings.parser_table_page_max_ratio}",
@@ -486,6 +492,37 @@ class ParseRouter:
                 )
                 result.quality = quality
 
+        # Document-level post-processing: native PDF TOC enrichment, cross-page
+        # continuation table merging, and cross-page broken paragraph stitching.
+        stage = time.perf_counter()
+        pp_stats = postprocess_parse_result(
+            result,
+            file_path,
+            merge_tables=self.settings.parser_cross_page_merge_enabled,
+            merge_paragraphs=self.settings.parser_cross_page_merge_enabled,
+        )
+        if (
+            pp_stats["merged_tables"]
+            or pp_stats["stitched_paragraphs"]
+            or pp_stats["toc_updated"]
+        ):
+            metadata = result.metadata or {}
+            result.markdown = DoclingEngine._blocks_to_markdown(result.blocks)
+            result.text = DoclingEngine._blocks_to_text(result.blocks)
+            result.pages = DoclingEngine._build_pages(
+                result.blocks, metadata.get("source_page_count")
+            )
+            quality = assess_quality(
+                result.blocks,
+                source_page_count=metadata.get("source_page_count"),
+                processed_page_count=metadata.get("processed_page_count"),
+                failed_pages=metadata.get("failed_pages"),
+                dropped_pages=metadata.get("dropped_pages"),
+                image_heavy_pages=metadata.get("image_heavy_pages"),
+            )
+            result.quality = quality
+        timings["postprocess"] = round(time.perf_counter() - stage, 3)
+
         low_reasons = explain_low_quality(quality, self.settings.parser_quality_threshold)
         if low_reasons:
             reason_text = "；".join(low_reasons)
@@ -501,6 +538,8 @@ class ParseRouter:
 
         stage = time.perf_counter()
         data = result.to_dict()
+        attach_source_evidence(data, file_path)
+        annotate_parse_issues(data)
         self.cache.put(file_hash, data)
         timings["cache_put"] = round(time.perf_counter() - stage, 3)
         logger.info(
@@ -695,9 +734,14 @@ class ParseRouter:
                 if entry["method"] == "ruled" and _rect_overlap(clip, entry["rect"]) > 0
             ]
             if not overlapping:
-                for matrix in extract_lineless_tables(
-                    file_path, page_no, recognizer, clip
-                ):
+                lineless_out = (
+                    extract_lineless_tables(file_path, page_no, recognizer, clip)
+                    if self.settings.parser_table_vector_text_enabled
+                    else extract_lineless_tables(
+                        file_path, page_no, recognizer, clip, use_vector_text=False
+                    )
+                )
+                for matrix in lineless_out:
                     found.append({"rect": clip, "matrix": matrix, "method": "local-model"})
                 continue
             # 某些半框表（如部分行缺竖线）会被 pdfplumber 截断只剩 2 行；
@@ -722,8 +766,12 @@ class ParseRouter:
                 clip[2],
                 clip[3],
             )
-            candidates = extract_lineless_tables(
-                file_path, page_no, recognizer, lore_clip
+            candidates = (
+                extract_lineless_tables(file_path, page_no, recognizer, lore_clip)
+                if self.settings.parser_table_vector_text_enabled
+                else extract_lineless_tables(
+                    file_path, page_no, recognizer, lore_clip, use_vector_text=False
+                )
             )
             if not candidates:
                 continue
@@ -742,9 +790,14 @@ class ParseRouter:
             for hint in hint_regions or []:
                 if any(_rect_overlap(hint, entry["rect"]) > 0 for entry in found):
                     continue
-                for matrix in extract_lineless_tables(
-                    file_path, page_no, recognizer, hint
-                ):
+                hint_out = (
+                    extract_lineless_tables(file_path, page_no, recognizer, hint)
+                    if self.settings.parser_table_vector_text_enabled
+                    else extract_lineless_tables(
+                        file_path, page_no, recognizer, hint, use_vector_text=False
+                    )
+                )
+                for matrix in hint_out:
                     found.append({"rect": hint, "matrix": matrix, "method": "local-model"})
 
         if not found:
@@ -932,8 +985,23 @@ class ParseRouter:
                 if replace
                 else base.blocks
             )
+            # Preserve intra-page reading order even when base blocks and retry
+            # blocks coexist on the same page (e.g. keep_pages / replace=False):
+            # retry blocks have local order starting at 1 while base blocks carry
+            # global doc order, so mixing them by raw order would invert the page.
+            # When pages are disjoint, (page_no, source_rank, order) stays identical;
+            # on shared pages, sort by bbox y0 when available.
+            shared_pages = {b.page_no for b in base_blocks} & {b.page_no for b in retry_blocks}
             merged = [*base_blocks, *retry_blocks]
-            merged.sort(key=lambda b: (b.page_no, b.order))
+
+            def _merge_sort_key(block: ParseBlock) -> tuple[int, float, int]:
+                if block.page_no in shared_pages:
+                    bb = (block.metadata or {}).get("bbox")
+                    if bb and len(bb) >= 4:
+                        return (block.page_no, float(bb[1]), block.order)
+                return (block.page_no, 0.0, block.order)
+
+            merged.sort(key=_merge_sort_key)
             for order, block in enumerate(merged, start=1):
                 block.order = order
 

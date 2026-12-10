@@ -51,6 +51,7 @@ class Database:
                     status TEXT NOT NULL,
                     file_path TEXT NOT NULL,
                     parsed_path TEXT,
+                    parse_quality_json TEXT,
                     error TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -104,6 +105,13 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_extraction_cache_created ON extraction_cache(created_at);
                 """
             )
+            # Idempotent migration for existing SQLite databases.
+            doc_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(documents)").fetchall()
+            }
+            if "parse_quality_json" not in doc_cols:
+                conn.execute("ALTER TABLE documents ADD COLUMN parse_quality_json TEXT")
 
     @staticmethod
     def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:

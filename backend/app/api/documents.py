@@ -120,7 +120,11 @@ def get_document_chunks(doc_id: str, service: DocumentService = Depends(get_docu
 
 
 @router.post("/{doc_id}/parse", response_model=ParseResult)
-async def parse_document(doc_id: str, service: DocumentService = Depends(get_document_service)):
+async def parse_document(
+    doc_id: str,
+    sync: bool = False,
+    service: DocumentService = Depends(get_document_service),
+):
     # 回归：入口未查状态，POST /parse 可与在跑解析并发，状态互踩。
     try:
         doc = service.get_document(doc_id)
@@ -129,6 +133,15 @@ async def parse_document(doc_id: str, service: DocumentService = Depends(get_doc
     in_flight = doc_id in _parse_tasks and not _parse_tasks[doc_id].done()
     if doc.get("status") == "parsing" or in_flight:
         raise HTTPException(status_code=409, detail="该文档正在解析中，请勿重复触发")
+    if not sync:
+        # 统一走后台异步解析 + WebSocket 推送，避免大文件解析阻塞 HTTP 请求超时。
+        service._update_doc_status(doc_id, "parsing", None)
+        _start_background_parse(doc_id)
+        return {
+            "doc_id": doc_id,
+            "status": "parsing",
+            "chunk_count": int(doc.get("chunk_count") or 0),
+        }
     try:
         return await service.parse_document(doc_id)
     except KeyError as exc:

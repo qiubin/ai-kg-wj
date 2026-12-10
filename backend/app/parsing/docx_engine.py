@@ -20,6 +20,9 @@ from app.parsing.base import (
     ParseBlock,
     ParseEngine,
     ParseResult,
+    infer_heading_level,
+    table_block_to_markdown,
+    table_block_to_text,
 )
 
 # Heading style names, both English ("Heading 1") and Chinese ("标题 1").
@@ -103,7 +106,8 @@ class DocxEngine(ParseEngine):
             markdown=self._blocks_to_markdown(blocks),
             text=text,
             pages=[{"page_no": 1, "text": text, "tables": self._collect_tables(blocks)}],
-            metadata={"file_name": self.file_path.name, "parser": self.name},
+            metadata={"file_name": self.file_path.name, "parser": self.name,
+                      "page_numbers_known": False},
         )
         return result
 
@@ -114,6 +118,19 @@ class DocxEngine(ParseEngine):
     ) -> ParseBlock | None:
         text = "".join(run.text for run in paragraph.runs).strip()
         style_name = (paragraph.style.name if paragraph.style is not None else "") or ""
+        # Also recover text inside Word text boxes (w:txbxContent), commonly
+        # used for clinical guideline recommendation callout boxes.
+        txbx_texts = [
+            "".join(
+                (node.text or "") if node.tag.endswith("}t")
+                else "\t" if node.tag.endswith("}tab") else "\n"
+                for node in p_el.xpath(".//w:t | .//w:tab | .//w:br")
+            ).strip()
+            for p_el in paragraph._element.xpath(".//w:txbxContent//w:p")
+        ]
+        txbx_joined = "\n".join(t for t in txbx_texts if t).strip()
+        if txbx_joined and txbx_joined not in text:
+            text = f"{text}\n{txbx_joined}".strip() if text else txbx_joined
         if not text and not paragraph._element.xpath(".//w:drawing"):
             return None
 
@@ -138,7 +155,7 @@ class DocxEngine(ParseEngine):
                 text=text,
                 page_no=1,
                 section_title=current_section,
-                level=1,
+                level=infer_heading_level(text, default=1),
                 order=order,
                 metadata={"block_id": f"block_{order}", "content_type": "heading"},
             )
@@ -174,8 +191,7 @@ class DocxEngine(ParseEngine):
             if block.type == BLOCK_HEADING:
                 parts.append(f"## {block.text}")
             elif block.type == BLOCK_TABLE and block.table:
-                rows = [", ".join(str(c) for c in row) for row in block.table]
-                parts.append("[TABLE]\n" + "\n".join(rows))
+                parts.append(table_block_to_text(block))
             elif block.text:
                 parts.append(block.text)
         return "\n\n".join(p for p in parts if p)
@@ -187,16 +203,7 @@ class DocxEngine(ParseEngine):
             if block.type == BLOCK_HEADING:
                 parts.append(f"{'#' * max(1, block.level)} {block.text}")
             elif block.type == BLOCK_TABLE and block.table:
-                rows = block.table
-                if not rows:
-                    continue
-                header = "| " + " | ".join(str(c) for c in rows[0]) + " |"
-                sep = "| " + " | ".join("---" for _ in rows[0]) + " |"
-                body = [
-                    "| " + " | ".join(str(c) for c in row) + " |"
-                    for row in rows[1:]
-                ]
-                parts.append("\n".join([header, sep, *body]))
+                parts.append(table_block_to_markdown(block))
             elif block.text:
                 parts.append(block.text)
         return "\n\n".join(parts)

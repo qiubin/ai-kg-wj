@@ -31,7 +31,7 @@ logger = logging.getLogger("zoe-cdss")
 # from an older prompt wording are never reused.
 _REVIEW_PROFILE = "structure-v2"
 
-_MAX_CANDIDATES = 150
+_MAX_CANDIDATES = 600
 
 _SYSTEM = (
     "你是中文文档结构分析助手。输入是按出现顺序编号的候选标题列表，"
@@ -86,7 +86,12 @@ class StructureService:
         except ValueError:
             return None
 
-        candidates = self._candidate_headings(parsed)
+        max_candidates = max(
+            150, int(getattr(self.settings, "parser_structure_review_max_candidates", _MAX_CANDIDATES))
+        )
+        candidates, overflowed = self._candidate_headings_with_overflow(
+            parsed, max_candidates=max_candidates
+        )
         if len(candidates) < 2:
             return None
 
@@ -101,6 +106,9 @@ class StructureService:
                     if key in valid
                 }
                 if keys:
+                    if overflowed:
+                        for text in overflowed:
+                            keys.setdefault(heading_key(text), text)
                     logger.info(
                         "structure review cache hit candidates=%d confirmed=%d model=%s",
                         len(candidates), len(keys), model,
@@ -192,6 +200,10 @@ class StructureService:
         )
         if self.settings.parser_structure_review_cache_enabled:
             self.cache.put(cache_key, {"keys": confirmed, "model": model})
+        # 若极端超长文档仍超出候选上限，保留未送审的后半段确定性标题（不再静默降级为正文）。
+        if overflowed:
+            for text in overflowed:
+                confirmed.setdefault(heading_key(text), text)
         return confirmed
 
     @staticmethod
@@ -205,9 +217,22 @@ class StructureService:
         return digest.hexdigest()
 
     @staticmethod
-    def _candidate_headings(parsed: dict[str, Any]) -> list[str]:
+    def _candidate_headings(
+        parsed: dict[str, Any], max_candidates: int = _MAX_CANDIDATES
+    ) -> list[str]:
         """Collect candidate heading texts in reading order (deduped)."""
+        candidates, _ = StructureService._candidate_headings_with_overflow(
+            parsed, max_candidates=max_candidates
+        )
+        return candidates
+
+    @staticmethod
+    def _candidate_headings_with_overflow(
+        parsed: dict[str, Any], max_candidates: int = _MAX_CANDIDATES
+    ) -> tuple[list[str], list[str]]:
+        """Collect candidate headings; overflow beyond `max_candidates` is tracked separately."""
         candidates: list[str] = []
+        overflowed: list[str] = []
         seen: set[str] = set()
 
         def add(text: str) -> None:
@@ -218,11 +243,17 @@ class StructureService:
             if key in seen:
                 return
             seen.add(key)
-            candidates.append(text)
+            if len(candidates) < max_candidates:
+                candidates.append(text)
+            else:
+                overflowed.append(text)
+
+        # Include native PDF TOC bookmark titles first if present.
+        for item in (parsed.get("metadata") or {}).get("toc") or []:
+            if isinstance(item, dict) and item.get("title"):
+                add(str(item["title"]))
 
         for block in parsed.get("blocks") or []:
-            if len(candidates) >= _MAX_CANDIDATES:
-                break
             block_type = str(block.get("type") or "text").lower()
             if block_type == "heading":
                 add(block.get("text") or "")
@@ -230,7 +261,7 @@ class StructureService:
                 first_line = str(block.get("text") or "").strip().split("\n", 1)[0]
                 if is_heading_line(normalize_noise(first_line)):
                     add(first_line)
-        return candidates
+        return candidates, overflowed
 
     @staticmethod
     def _parse_confirmed(result_text: str, candidates: list[str]) -> dict[str, str] | None:

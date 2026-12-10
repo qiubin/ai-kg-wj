@@ -374,12 +374,15 @@ export function Documents() {
   async function handleParse(docId: string) {
     setLoading(true);
     try {
-      message.loading({ content: '正在解析文档...', key: 'parse' });
-      await parseDocument(docId);
-      message.success({ content: '解析完成！', key: 'parse' });
+      const res = await parseDocument(docId);
+      if (res?.status === 'parsing') {
+        message.info({ content: '已开始后台解析，完成后将自动刷新', key: `parse_${docId}` });
+      } else {
+        message.success({ content: '解析完成！', key: `parse_${docId}` });
+      }
       await refresh();
     } catch (error: any) {
-      message.error({ content: error?.response?.data?.detail || '解析失败', key: 'parse' });
+      message.error({ content: error?.response?.data?.detail || '解析失败', key: `parse_${docId}` });
       await refresh();
     } finally {
       setLoading(false);
@@ -571,6 +574,14 @@ export function Documents() {
             </Tooltip>
           );
         }
+        if (v === 'parsed' && record.parse_quality?.needs_review) {
+          const issues = record.parse_quality.issues || [];
+          return (
+            <Tooltip title={issues.map(i => `${i.page_no ? `第 ${i.page_no} 页：` : ''}${i.message}`).join('；')}>
+              <Tag color="warning">已解析·待复核</Tag>
+            </Tooltip>
+          );
+        }
         return <Tag color={statusColor[v] || 'default'}>{statusText[v] || v}</Tag>;
       } },
     { title: '分块数', dataIndex: 'chunk_count', width: 90, render: (v: number, record) => (
@@ -678,6 +689,15 @@ export function Documents() {
                   #{item.chunk_index} {item.section_title ? `｜${item.section_title}` : ''} {item.page_no ? `｜第 ${item.page_no} 页` : ''}
                 </Typography.Text>
                 <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginTop: 8 }}>{item.content}</Typography.Paragraph>
+                {Boolean(item.metadata.needs_review) && <Tag color="warning">结构待复核，请对照原文</Tag>}
+                {Array.isArray(item.metadata.table_recovery_candidate) && (
+                  <details style={{ marginTop: 8 }}>
+                    <summary>查看模型恢复候选（未替换原文，行列关系待复核）</summary>
+                    <Typography.Paragraph style={{ whiteSpace: 'pre-wrap' }}>
+                      {(item.metadata.table_recovery_candidate as string[][]).map(row => row.join('\t')).join('\n')}
+                    </Typography.Paragraph>
+                  </details>
+                )}
               </div>
             </List.Item>
           )}

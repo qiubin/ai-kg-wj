@@ -17,6 +17,7 @@ class DocumentOut(BaseModel):
     # 也到不了页面。声明在 Out 模型上，列表/详情才能透出。
     dropped_pages: list[int] | None = None
     source_page_count: int | None = None
+    parse_quality: dict | None = None
 
 
 class ChunkOut(BaseModel):
