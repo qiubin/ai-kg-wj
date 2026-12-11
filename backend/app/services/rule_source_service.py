@@ -185,7 +185,7 @@ class RuleSourceService:
         with self.db.connect() as conn:
             doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
             rows = conn.execute(
-                "SELECT content FROM chunks WHERE doc_id = ? ORDER BY chunk_index",
+                "SELECT content FROM extraction_chunks WHERE doc_id = ? ORDER BY chunk_index",
                 (doc_id,),
             ).fetchall()
         if not doc:

@@ -85,7 +85,7 @@ def propose_candidate(payload: ProposalIn, db: Database = Depends(get_db)):
         raise HTTPException(422, "请选择字典，并引用包含原词的文档原文")
     with db.connect() as conn:
         dict_candidates.ensure_tables(conn)
-        chunk = next((r for r in conn.execute("SELECT content,page_no,section_title FROM chunks WHERE doc_id=? "
+        chunk = next((r for r in conn.execute("SELECT content,page_no,section_title FROM extraction_chunks WHERE doc_id=? "
                                              "ORDER BY chunk_index", (payload.doc_id,))
                       if _norm(quote) in _norm(r["content"])), None)
         if not chunk:

@@ -271,14 +271,85 @@ class SubprocessParseRunner:
                 self._lock.release()
 
 
-_RUNNER_SINGLETON: SubprocessParseRunner | None = None
+class SubprocessParsePool:
+    """Pool of recyclable SubprocessParseRunner workers matching parser_max_concurrency."""
+
+    def __init__(self, size: int, max_tasks: int = 20):
+        self.size = max(1, int(size))
+        self.max_tasks = max(1, int(max_tasks))
+        self._workers = [SubprocessParseRunner(max_tasks=self.max_tasks) for _ in range(self.size)]
+        self._avail = threading.BoundedSemaphore(self.size)
+        self._pool_lock = threading.Lock()
+        self._idle = list(self._workers)
+
+    def shutdown(self) -> None:
+        for worker in self._workers:
+            worker.shutdown()
+
+    def warmup(self, ocr: bool = False, timeout_seconds: int = 60) -> bool:
+        # Warm one worker so startup cost stays bounded; remaining workers spawn on demand.
+        return self._workers[0].warmup(ocr=ocr, timeout_seconds=timeout_seconds)
+
+    def parse(
+        self,
+        settings: Any,
+        file_path: Path,
+        mime_type: str | None = None,
+        timeout_seconds: float | None = None,
+        *,
+        deadline: float | None = None,
+        cancelled: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        budget = float(timeout_seconds or getattr(settings, "parser_local_timeout_seconds", 300))
+        effective_deadline = min(deadline or float("inf"), time.monotonic() + budget)
+
+        def expired() -> bool:
+            return time.monotonic() >= effective_deadline or (cancelled is not None and cancelled.is_set())
+
+        acquired = False
+        worker: SubprocessParseRunner | None = None
+        try:
+            while not expired():
+                acquired = self._avail.acquire(timeout=min(0.1, max(0.0, effective_deadline - time.monotonic())))
+                if acquired:
+                    break
+            if not acquired or expired():
+                raise TimeoutError("解析排队超时，任务未提交到子进程")
+            with self._pool_lock:
+                worker = self._idle.pop(0)
+            return worker.parse(
+                settings,
+                file_path,
+                mime_type=mime_type,
+                timeout_seconds=max(0.001, effective_deadline - time.monotonic()),
+                deadline=effective_deadline,
+                cancelled=cancelled,
+            )
+        finally:
+            if worker is not None:
+                with self._pool_lock:
+                    self._idle.append(worker)
+            if acquired:
+                self._avail.release()
+
+
+_RUNNER_SINGLETON: SubprocessParseRunner | SubprocessParsePool | None = None
+_RUNNER_CONCURRENCY: int = 1
 _RUNNER_LOCK = threading.Lock()
 
 
-def get_subprocess_parse_runner(max_tasks: int = 20) -> SubprocessParseRunner:
-    global _RUNNER_SINGLETON
+def get_subprocess_parse_runner(
+    max_tasks: int = 20, concurrency: int = 1
+) -> SubprocessParseRunner | SubprocessParsePool:
+    global _RUNNER_SINGLETON, _RUNNER_CONCURRENCY
+    desired = max(1, int(concurrency))
     with _RUNNER_LOCK:
         if _RUNNER_SINGLETON is None:
-            _RUNNER_SINGLETON = SubprocessParseRunner(max_tasks=max_tasks)
+            _RUNNER_CONCURRENCY = desired
+            _RUNNER_SINGLETON = (
+                SubprocessParseRunner(max_tasks=max_tasks)
+                if desired == 1
+                else SubprocessParsePool(size=desired, max_tasks=max_tasks)
+            )
             atexit.register(_RUNNER_SINGLETON.shutdown)
         return _RUNNER_SINGLETON

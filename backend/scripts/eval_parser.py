@@ -65,6 +65,10 @@ def evaluate_file(file_path: Path, settings: Settings) -> dict[str, Any]:
         "pages": q.get("source_page_count"),
         "coverage": q.get("coverage_ratio"),
         "score": q.get("score"),
+        "score_kind": q.get("score_kind", "readability_not_accuracy"),
+        "extraction_blocked": q.get("extraction_blocked", False),
+        "blocking_reasons": q.get("blocking_reasons") or [],
+        "issues": q.get("issues") or [],
         "garbled_ratio": q.get("garbled_ratio"),
         "chars": q.get("char_count"),
         "headings": len(headings),
@@ -86,6 +90,7 @@ def main() -> int:
     parser.add_argument("targets", nargs="*", help="Files or directories to evaluate")
     parser.add_argument("--json", action="store_true", help="Output JSON report")
     parser.add_argument("--no-cache", action="store_true", help="Use isolated temp cache dir")
+    parser.add_argument("--require-extractable", action="store_true", help="Exit nonzero if source issues block extraction")
     args = parser.parse_args()
 
     targets = [Path(t) for t in args.targets] if args.targets else [BACKEND_DIR / "data" / "uploads"]
@@ -108,9 +113,13 @@ def main() -> int:
             settings.parsed_dir.mkdir(parents=True, exist_ok=True)
         reports = [evaluate_file(f, settings) for f in files]
 
+    passed = all(
+        r["ok"] and (not args.require_extractable or not r.get("extraction_blocked"))
+        for r in reports
+    )
     if args.json:
         print(json.dumps(reports, ensure_ascii=False, indent=2))
-        return 0
+        return 0 if passed else 1
 
     header = (
         f"{'File':<26} {'OK':<4} {'Engine':<10} {'Time':>6} {'Pages':>5} "
@@ -127,7 +136,9 @@ def main() -> int:
             f"{str(r['pages']):>5} {r['score']:>5.2f} {r['tables']:>4} {r['flat_tables']:>4} "
             f"{r['merged_tables']:>4} {r['stitched_paragraphs']:>4} {r['toc_entries']:>4} {r['chunks']:>6}"
         )
-    return 0 if all(r["ok"] for r in reports) else 1
+        if r.get("extraction_blocked"):
+            print("  暂不可抽取：" + "；".join(r["blocking_reasons"]))
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

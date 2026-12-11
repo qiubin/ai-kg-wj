@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.core.config import Settings
+from app.parsing.diagnostics import set_chunk_extraction_scope
+from app.parsing.markdown_tables import split_markdown_tables
 from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401  (re-exported for callers)
 
 # Bumped whenever the chunking algorithm changes materially; task_service
@@ -13,7 +15,8 @@ from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401 
 # v8: 长英文跑马页眉去重、写作组/专家组名单截断、网页打印噪音过滤、幂等数字归一。
 # v9: 参考文献后「附录/附表」恢复、超长表格按行组拆分并重复表头、层级路径 section_path、
 #     坐标溯源 bboxes 透传、Markdown 管道表结构化切块、page_no=None 安全防护。
-CHUNKER_VERSION = 10
+# v11: Refresh legacy chunks with source-conservation diagnostics and extraction gate.
+CHUNKER_VERSION = 14
 
 
 @dataclass
@@ -72,7 +75,6 @@ _APPENDIX_HEADING_RE = re.compile(
     r"^(?:#{1,6}\s*)?(?:附录|附表|附件|Appendix)(?:\s*[0-9一二三四五六七八九十A-Za-z]+)?(?:\s*[:：.\-、]?\s*\S*)?$",
     re.IGNORECASE,
 )
-_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
 # Committee/author-list chapters at the end of guidelines ("中国高血压
 # 防治指南(2024年修订版)修订委员会") — name+affiliation lists carry no
 # extraction value. "国家卫生健康委员会" style body mentions never match.
@@ -211,6 +213,28 @@ class ChunkService:
         doc_title: str,
         confirmed_headings: dict[str, str] | None = None,
     ) -> list[ChunkDraft]:
+        chunks = self._build_chunks(parsed, doc_title, confirmed_headings)
+        source = parsed.get("source_pdf") or {}
+        native = [b for page in source.get("pages", []) for b in page.get("reading_blocks", [])]
+        if native:
+            native_pages = {b["page_no"] for b in native}
+            # Existing table chunks remain authoritative. Rebuild prose from
+            # native source rows so font/layout mistakes are corrected upstream.
+            retained = []
+            for chunk in chunks:
+                pages = {chunk.page_no}
+                for box in chunk.metadata.get("bboxes", []):
+                    pages.add(box.get("page_no"))
+                if chunk.content_type == "table" or chunk.metadata.get("suspected_diagram") or not pages <= native_pages:
+                    retained.append(chunk)
+            prose = self._chunks_from_blocks(native, doc_title, parsed.get("metadata") or {})
+            chunks = sorted([*retained, *prose], key=lambda chunk: chunk.page_no or 0)
+        set_chunk_extraction_scope(parsed, chunks)
+        return chunks
+
+    def _build_chunks(
+        self, parsed: dict[str, Any], doc_title: str, confirmed_headings: dict[str, str] | None,
+    ) -> list[ChunkDraft]:
         blocks = parsed.get("blocks") or []
         if blocks:
             chunks = self._chunks_from_blocks(
@@ -318,75 +342,7 @@ class ChunkService:
             return False
         return bool(_APPENDIX_HEADING_RE.match(stripped))
 
-    @staticmethod
-    def _split_markdown_tables(block: dict[str, Any]) -> list[dict[str, Any]]:
-        """Split a plain text/markdown block if it embeds GFM pipe tables."""
-        raw_text = str(block.get("text") or "")
-        if "|" not in raw_text or "\n" not in raw_text:
-            return [block]
-        lines = raw_text.splitlines()
-        out: list[dict[str, Any]] = []
-        prose: list[str] = []
-        idx = 0
-        found_table = False
-
-        def flush_prose() -> None:
-            if not prose:
-                return
-            joined = "\n".join(prose).strip()
-            if joined:
-                out.append({**block, "type": block.get("type") or "text", "text": joined})
-            prose.clear()
-
-        def parse_row(line: str) -> list[str]:
-            stripped = line.strip()
-            if stripped.startswith("|"):
-                stripped = stripped[1:]
-            if stripped.endswith("|"):
-                stripped = stripped[:-1]
-            return [cell.strip() for cell in stripped.split("|")]
-
-        while idx < len(lines):
-            if (
-                idx + 1 < len(lines)
-                and "|" in lines[idx]
-                and _MD_TABLE_SEP_RE.match(lines[idx + 1])
-            ):
-                header_cells = parse_row(lines[idx])
-                if len(header_cells) >= 2:
-                    matrix = [header_cells]
-                    j = idx + 2
-                    while j < len(lines) and "|" in lines[j] and lines[j].strip():
-                        row_cells = parse_row(lines[j])
-                        if len(row_cells) < 2:
-                            break
-                        if len(row_cells) < len(header_cells):
-                            row_cells.extend([""] * (len(header_cells) - len(row_cells)))
-                        matrix.append(row_cells[: len(header_cells)])
-                        j += 1
-                    if len(matrix) >= 2:
-                        flush_prose()
-                        found_table = True
-                        out.append(
-                            {
-                                "id": f"{block.get('id') or 'block'}_mdtbl_{len(out) + 1}",
-                                "type": "table",
-                                "page_no": block.get("page_no") or 1,
-                                "section_title": block.get("section_title") or "",
-                                "text": "",
-                                "table": matrix,
-                                "metadata": {**(block.get("metadata") or {}), "content_type": "table"},
-                            }
-                        )
-                        idx = j
-                        continue
-            prose.append(lines[idx])
-            idx += 1
-
-        if not found_table:
-            return [block]
-        flush_prose()
-        return out
+    _split_markdown_tables = staticmethod(split_markdown_tables)
 
     @staticmethod
     def _extract_block_bboxes(block: dict[str, Any], page_no: int | None) -> list[dict[str, Any]]:
@@ -446,7 +402,8 @@ class ChunkService:
                 "chunker_version": CHUNKER_VERSION,
                 "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
             }
-            for key in ("needs_review", "review_reasons", "table_recovery", "table_recovery_candidate"):
+            for key in ("needs_review", "review_reasons", "table_recovery", "table_recovery_candidate",
+                        "cell_repairs", "cell_position_conflicts"):
                 if key in block_meta:
                     meta[key] = block_meta[key]
             if bboxes:

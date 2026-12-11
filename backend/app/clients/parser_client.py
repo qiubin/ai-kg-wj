@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 from app.core.config import Settings
 from app.parsing.base import ParseBlock
+from app.parsing.diagnostics import annotate_parse_issues, attach_source_evidence
 from app.parsing.quality import assess_quality, explain_low_quality
 from app.parsing.router import ParseRouter
 from app.parsing.worker import get_subprocess_parse_runner
@@ -102,6 +103,8 @@ class ParserClient:
         low_reasons = explain_low_quality(quality, self.settings.parser_quality_threshold)
         if low_reasons:
             raise RuntimeError(f"云端文档解析质量不达标：{'；'.join(low_reasons)}")
+        attach_source_evidence(normalized, file_path)
+        annotate_parse_issues(normalized)
         self.router.cache.put(cache_key, normalized)
         return normalized
 
@@ -131,7 +134,8 @@ class ParserClient:
                 if cached is not None:
                     return cached
                 runner = get_subprocess_parse_runner(
-                    max_tasks=self.settings.parser_worker_max_tasks
+                    max_tasks=self.settings.parser_worker_max_tasks,
+                    concurrency=self.settings.parser_max_concurrency,
                 )
                 acquired = False
                 try:

@@ -1025,10 +1025,12 @@ class KnowledgeExtractionMixin:
     def _retrieval_chunks(self, doc_id: str, fallback_text: str) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT content, page_no, section_title, chunk_index FROM chunks "
+                "SELECT content, page_no, section_title, chunk_index FROM extraction_chunks "
                 "WHERE doc_id = ? ORDER BY chunk_index",
                 (doc_id,),
             ).fetchall()
+            if not rows and conn.execute("SELECT 1 FROM chunks WHERE doc_id = ? LIMIT 1", (doc_id,)).fetchone():
+                raise ValueError("文档没有可用于抽取的切片")
         if rows:
             return [dict(row) for row in rows]
         # Direct service calls normally have chunks, but retain a safe fallback
@@ -1381,6 +1383,12 @@ class KnowledgeExtractionMixin:
             )
         return spans
 
+    def _partial_source_scope(self, conn, doc_id):
+        row = conn.execute("SELECT parse_quality_json FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        quality = self.db.json_loads(row[0], {}) if row and row[0] else {}
+        scope = quality.get("extraction_scope") or {}
+        return scope if scope.get("mode") == "partial" else None
+
     def _persist_knowledge(
         self, doc_id: str, title: str, knowledge_type: str, template_id: str,
         spec: dict[str, Any], parsed: dict[str, Any],
@@ -1422,8 +1430,22 @@ class KnowledgeExtractionMixin:
             return None, [], []
 
         with self.db.connect() as conn:
-            conn.execute("DELETE FROM knowledge_items WHERE doc_id = ?", (doc_id,))
+            scope = self._partial_source_scope(conn, doc_id)
             content_json = {"properties": clean_props, "catalog": catalog, "content": clean_content}
+            if scope:
+                # A partial rerun can supersede only its own partial snapshot.
+                # Keep previously extracted whole-document knowledge and other templates.
+                content_json["extraction_scope"] = scope
+                previous = conn.execute(
+                    "SELECT id FROM knowledge_items WHERE doc_id=? AND template_id=? "
+                    "AND json_extract(content_json, '$.extraction_scope.mode')='partial' "
+                    "AND json_extract(content_json, '$.item_key') IS NULL", (doc_id, template_id),
+                ).fetchall()
+                for item in previous:
+                    conn.execute("DELETE FROM knowledge_sections WHERE knowledge_id=?", (item["id"],))
+                    conn.execute("DELETE FROM knowledge_items WHERE id=?", (item["id"],))
+            else:
+                conn.execute("DELETE FROM knowledge_items WHERE doc_id = ?", (doc_id,))
             if parsed.get("document_meta"):
                 content_json["document_meta"] = parsed["document_meta"]
             evidence_spans = self._build_evidence_spans(doc_id, clean_props)
@@ -1480,6 +1502,7 @@ class KnowledgeExtractionMixin:
         min_quality_score = float(self._get_config("llm_min_quality_score", 0.6))
         span_aligner = self._build_evidence_aligner(doc_id)
         with self.db.connect() as conn:
+            scope = self._partial_source_scope(conn, doc_id)
             for item in items:
                 clean_props = item.get("properties") or {}
                 clean_content = item.get("content") or {}
@@ -1501,6 +1524,8 @@ class KnowledgeExtractionMixin:
                     "catalog": catalog,
                     "content": clean_content,
                 }
+                if scope:
+                    content_json["extraction_scope"] = scope
                 if item_key_value:
                     content_json["item_key"] = item_key_value
                 if document_meta:
@@ -1513,8 +1538,9 @@ class KnowledgeExtractionMixin:
                 if item_key_value:
                     existing = conn.execute(
                         "SELECT id FROM knowledge_items WHERE doc_id = ? "
-                        "AND json_extract(content_json, '$.item_key') = ?",
-                        (doc_id, item_key_value),
+                        "AND template_id = ? AND json_extract(content_json, '$.item_key') = ? "
+                        "AND coalesce(json_extract(content_json, '$.extraction_scope.mode'), 'full') = ?",
+                        (doc_id, template_id, item_key_value, "partial" if scope else "full"),
                     ).fetchone()
                 if existing:
                     knowledge_id = existing["id"]

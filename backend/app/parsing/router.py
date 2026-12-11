@@ -174,7 +174,7 @@ class ParseRouter:
                 #      窄边距表区裁剪、OCR 后残余少量纯图/空白页降级放行。
                 # v13: 电子 PDF 无框表矢量文字落格（零 OCR 误差）、PDF 原生 TOC 提取与
                 #      层级校准、跨页续表/跨页断句自动合并、同页回补块坐标排序修复。
-                "parse-router-v17",
+                "parse-router-v23",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",
@@ -539,6 +539,26 @@ class ParseRouter:
         stage = time.perf_counter()
         data = result.to_dict()
         attach_source_evidence(data, file_path)
+        repaired_blocks = [
+            b for b in data.get("blocks") or [] if (b.get("metadata") or {}).get("cell_repairs")
+        ]
+        if repaired_blocks:
+            rebuilt_blocks = [
+                ParseBlock(
+                    type=str(b.get("type") or "text"),
+                    text=str(b.get("text") or ""),
+                    page_no=int(b.get("page_no") or 1),
+                    section_title=str(b.get("section_title") or ""),
+                    level=int(b.get("level") or 0),
+                    order=int(b.get("order") or idx),
+                    table=b.get("table"),
+                    metadata=dict(b.get("metadata") or {}),
+                )
+                for idx, b in enumerate(data.get("blocks") or [], start=1)
+            ]
+            data["text"] = DoclingEngine._blocks_to_text(rebuilt_blocks)
+            data["markdown"] = DoclingEngine._blocks_to_markdown(rebuilt_blocks)
+            data["pages"] = DoclingEngine._build_pages(rebuilt_blocks, quality.get("source_page_count"))
         annotate_parse_issues(data)
         self.cache.put(file_hash, data)
         timings["cache_put"] = round(time.perf_counter() - stage, 3)

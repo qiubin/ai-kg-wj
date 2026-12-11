@@ -430,6 +430,10 @@ export function Documents() {
 
   // Graph extraction handling
   function openExtractModal(record: DocumentItem) {
+    if (record.parse_quality?.extraction_blocked) {
+      message.warning(record.parse_quality.blocking_reasons?.join('；') || '解析结果存在异常，请修复后再抽取');
+      return;
+    }
     setExtractDocs([record]);
     form.resetFields();
     void fetchTemplates();
@@ -441,6 +445,11 @@ export function Documents() {
     const selectedDocs = docs.filter((doc) => selectedRowKeys.includes(doc.id));
     if (selectedDocs.length === 0) {
       message.warning('请先勾选要做图谱抽取的文档');
+      return;
+    }
+    const blocked = selectedDocs.filter(doc => doc.parse_quality?.extraction_blocked);
+    if (blocked.length) {
+      message.warning(`以下文档解析结果需修复，请取消勾选后再提交：${blocked.map(doc => doc.filename).join('、')}`);
       return;
     }
     setExtractDocs(selectedDocs);
@@ -461,11 +470,20 @@ export function Documents() {
       }
       setLoading(true);
 
-      for (const doc of extractDocs) {
-        if (doc.status !== 'parsed' && doc.status !== 'indexed') {
+      const unparsedDocs = extractDocs.filter(doc => doc.status !== 'parsed' && doc.status !== 'indexed');
+      if (unparsedDocs.length > 0) {
+        for (const doc of unparsedDocs) {
           message.loading({ content: `正在自动解析文档：${doc.filename}`, key: 'extract_process' });
           await parseDocument(doc.id);
         }
+        message.info({
+          content: unparsedDocs.length > 1
+            ? `已启动 ${unparsedDocs.length} 份文档后台解析，请等待解析完成后再提交抽取`
+            : '已启动后台解析，请等待解析完成后再提交抽取',
+          key: 'extract_process',
+        });
+        await refresh();
+        return;
       }
 
       const docIds = extractDocs.map((doc) => doc.id);
@@ -567,10 +585,25 @@ export function Documents() {
             </Tooltip>
           );
         }
+        if (record.parse_quality?.extraction_blocked) {
+          return (
+            <Tooltip title={`${record.parse_quality.blocking_reasons?.join('；')}。请重新解析，或上传内容完整、结构清晰的文件后再抽取。`}>
+              <Tag color="error">已解析·需修复</Tag>
+            </Tooltip>
+          );
+        }
         if (record.dropped_pages?.length) {
           return (
             <Tooltip title={`解析时缺 ${record.dropped_pages.length} 页（第 ${record.dropped_pages.join('、')} 页），内容不完整，抽取结果可能缺失`}>
               <Tag color="warning">已解析·缺页 {record.dropped_pages.length}</Tag>
+            </Tooltip>
+          );
+        }
+        const scope = record.parse_quality?.extraction_scope;
+        if (v === 'parsed' && scope?.mode === 'partial') {
+          return (
+            <Tooltip title={`可抽取 ${scope.eligible_chunks} 个有原页依据的切片，已隔离 ${scope.excluded_chunks} 个。原文和全部切片仍可检索。`}>
+              <Tag color="gold">可部分抽取</Tag>
             </Tooltip>
           );
         }
@@ -630,6 +663,7 @@ export function Documents() {
                 type="primary"
                 style={{ background: '#722ed1', borderColor: '#722ed1' }}
                 icon={<BuildOutlined />}
+                disabled={record.parse_quality?.extraction_blocked}
                 onClick={() => openExtractModal(record)}
               >
                 ✨ 图谱抽取

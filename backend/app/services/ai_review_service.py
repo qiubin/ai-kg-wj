@@ -350,7 +350,7 @@ class AiReviewService:
                     dict(chunk)
                     for chunk in conn.execute(
                         "SELECT doc_id, chunk_index, content, page_no, section_title "
-                        "FROM chunks WHERE doc_id = ? ORDER BY chunk_index",
+                        "FROM extraction_chunks WHERE doc_id = ? ORDER BY chunk_index",
                         (did,),
                     )
                 )
@@ -760,7 +760,7 @@ class AiReviewService:
                         dict(c)
                         for c in conn.execute(
                             "SELECT doc_id, chunk_index, content, page_no, section_title "
-                            "FROM chunks WHERE doc_id = ? ORDER BY chunk_index",
+                            "FROM extraction_chunks WHERE doc_id = ? ORDER BY chunk_index",
                             (did,),
                         ).fetchall()
                     ]

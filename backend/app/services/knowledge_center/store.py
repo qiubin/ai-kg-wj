@@ -984,7 +984,7 @@ class StoreMixin:
         with self.db.connect() as conn:
             doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
             rows = conn.execute(
-                "SELECT content, chunk_index, metadata_json FROM chunks WHERE doc_id = ?",
+                "SELECT content, chunk_index, metadata_json FROM extraction_chunks WHERE doc_id = ?",
                 (doc_id,),
             ).fetchall()
         if not doc:
@@ -996,7 +996,8 @@ class StoreMixin:
         for r in rows:
             meta = self.db.json_loads(r["metadata_json"], {})
             priority = 0 if meta.get("content_type") == "table" else 1
-            typed.append((priority, r["chunk_index"], r["content"], meta.get("section_title") or ""))
+            section = "" if meta.get("matched_source_page") else meta.get("section_title") or ""
+            typed.append((priority, r["chunk_index"], r["content"], section))
         typed.sort(key=lambda x: (x[0], x[1]))
 
         parts: list[str] = []

@@ -68,7 +68,8 @@ def _warmup_docling() -> None:
                 from app.parsing.worker import get_subprocess_parse_runner
 
                 runner = get_subprocess_parse_runner(
-                    max_tasks=settings.parser_worker_max_tasks
+                    max_tasks=settings.parser_worker_max_tasks,
+                    concurrency=settings.parser_max_concurrency,
                 )
                 if runner.warmup(ocr=False):
                     logger.info("docling converter warmed up in parse worker subprocess")

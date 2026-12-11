@@ -33,6 +33,7 @@ from app.services.knowledge_center.normalization import normalize_focus_diseases
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.rule_generation_service import RuleGenerationService
 from app.services.sys_config_service import SysConfigService
+from app.parsing.diagnostics import require_extractable_document
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -232,6 +233,7 @@ class TaskService:
                     f"文档 {doc.get('filename') or doc_ref} 状态为 {doc_status}（需 parsed），"
                     "请先完成/修复解析再抽取"
                 )
+            require_extractable_document(doc)
         if knowledge_template_id:
             self.knowledge_center.get_template(knowledge_template_id)  # KeyError -> 404
         if graph_template_id:
@@ -337,6 +339,9 @@ class TaskService:
                 doc = self.document_service.get_document(doc_ref)
                 if self.document_service.needs_parse(doc):
                     await self.document_service.parse_document(doc_ref)
+                # Also covers retries, queued jobs and quality changed by reparse.
+                doc = self.document_service.get_document(doc_ref)
+                require_extractable_document(doc)
                 parse_progress = 5 + int(10 * (index + 1) / max(1, len(doc_ids)))
                 self._set_status(job_id, JOB_PARSING, f"parsing {index + 1}/{len(doc_ids)}", parse_progress)
 
@@ -366,6 +371,8 @@ class TaskService:
                     except KeyError:
                         pack_categories = None
                 async with self._extract_gate:
+                    document = self.document_service.get_document(doc_ref)
+                    require_extractable_document(document)
                     extract_kwargs: dict[str, Any] = {
                         "doc_id": doc_ref,
                         "knowledge_template_id": job["knowledge_template_id"],
@@ -379,7 +386,11 @@ class TaskService:
                         extract_kwargs["focus_diseases"] = focus_diseases
                     if len(doc_ids) > 1 and job["graph_template_id"]:
                         extract_kwargs["defer_conflict_resolve"] = True
-                    return await self.knowledge_center.extract_document(**extract_kwargs)
+                    outcome = await self.knowledge_center.extract_document(**extract_kwargs)
+                    scope = (document.get("parse_quality") or {}).get("extraction_scope") or {}
+                    if scope.get("mode") == "partial":
+                        outcome["extraction_scope"] = scope
+                    return outcome
 
             failures: list[str] = []
             successful_docs: list[str] = []
@@ -459,6 +470,10 @@ class TaskService:
                 )
             else:
                 success_message = "完成"
+            scopes = [o["extraction_scope"] for o in outcomes if o.get("extraction_scope")]
+            if scopes:
+                count = sum(scope["excluded_chunks"] for scope in scopes)
+                success_message += f"（{len(scopes)} 份按已核对片段抽取，已隔离 {count} 个切片）"
             if failures:
                 success_message += f"（{len(failures)} 份文档失败：{'；'.join(failures)}）"
             scoped = bool(focus_diseases)

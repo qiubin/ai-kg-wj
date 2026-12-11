@@ -286,6 +286,16 @@ def merge_cross_page_tables(blocks: list[ParseBlock]) -> tuple[list[ParseBlock],
                 # repeated but legitimate medication/dose row.
             merged_blk.table = prev_rows + nxt_rows[drop_rows:]
             meta = dict(merged_blk.metadata or {})
+            if drop_rows:
+                deduped = list(meta.get("deduped_headers") or [])
+                deduped.extend(nxt_rows[:drop_rows])
+                meta["deduped_headers"] = deduped
+            nxt_cap = (nxt.text or "").strip()
+            if nxt_cap and nxt_cap != "表格" and nxt_cap != (merged_blk.text or "").strip():
+                merged_caps = list(meta.get("merged_captions") or [])
+                if nxt_cap not in merged_caps:
+                    merged_caps.append(nxt_cap)
+                meta["merged_captions"] = merged_caps
             start_page = int(meta.get("start_page_no") or merged_blk.page_no)
             prev_pages = list(meta.get("merged_from_pages") or [start_page])
             if nxt.page_no not in prev_pages:

@@ -1,0 +1,286 @@
+"""Regression tests for automatic cell provenance and lossless pipe-table rows."""
+from copy import deepcopy
+
+import fitz
+
+from app.core.config import Settings
+from app.parsing.diagnostics import annotate_parse_issues, attach_source_evidence
+from app.parsing.router import ParseRouter
+from app.services.chunk_service import ChunkService
+
+
+def audit_table(tmp_path, source, matrix):
+    pdf = tmp_path / "table.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        for r, row in enumerate(source):
+            for c, value in enumerate(row):
+                page.insert_text((45 + c * 125, 50 + r * 22), value)
+        doc.save(pdf)
+    block = {"type": "table", "id": "table", "page_no": 1, "table": deepcopy(matrix),
+             "metadata": {"bbox": [30, 30, 440, 240]}}
+    parsed = {"blocks": [block]}
+    attach_source_evidence(parsed, pdf)
+    annotate_parse_issues(parsed)
+    return parsed, block, pdf
+
+
+def test_same_unit_swap_is_blocked_even_when_all_tokens_survive(tmp_path):
+    source = [["Item", "Dose"], ["Alpha", "10 mg"], ["Beta", "20 mg"]]
+    parsed, block, _ = audit_table(tmp_path, source, [source[0], ["Alpha", "20 mg"], ["Beta", "10 mg"]])
+    assert parsed["quality"]["extraction_blocked"]
+    assert [x["source"] for x in block["metadata"]["cell_position_conflicts"]] == ["10 mg", "20 mg"]
+    assert block["metadata"]["source_regions"][0]["page_no"] == 1
+
+
+def test_swapped_numeric_columns_within_row_are_detected(tmp_path):
+    source = [["Item", "Low", "High"], ["Alpha", "10", "30"], ["Beta", "20", "40"]]
+    parsed, block, _ = audit_table(tmp_path, source, [source[0], ["Alpha", "30", "10"], source[2]])
+    assert parsed["quality"]["extraction_blocked"]
+    assert [x["column"] for x in block["metadata"]["cell_position_conflicts"]] == [1, 2]
+
+
+def test_identifier_boundaries_are_significant(tmp_path):
+    source = [["Item", "Identifiers"], ["Alpha", "123 456"], ["Beta", "23 4567"]]
+    parsed, block, _ = audit_table(tmp_path, source, [source[0], ["Alpha", "12 3456"], source[2]])
+    assert parsed["quality"]["extraction_blocked"]
+    assert block["metadata"]["cell_position_conflicts"][0]["source"] == "123 456"
+
+
+def test_bracketed_blank_is_recovered_exactly_once(tmp_path):
+    import hashlib
+    source = [["Name", "Code"], ["Alpha", "123 456"], ["Beta", "234 567"], ["Gamma", "345 678"]]
+    parsed, block, path = audit_table(tmp_path, source, [*source[:2], ["Beta", ""], source[3]])
+    attach_source_evidence(parsed, path)
+    annotate_parse_issues(parsed)
+    assert block["table"] == source and not parsed["quality"]["extraction_blocked"]
+    repair, = block["metadata"]["cell_repairs"]
+    assert repair["previous"] == "" and repair["bbox"][0] > 100
+    assert parsed["source_pdf"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert any("234 567" in b["text"] for b in parsed["source_pdf"]["pages"][0]["text_blocks"])
+    chunks = ChunkService(Settings(parsed_dir=tmp_path)).build_chunks(parsed, "test")
+    assert any("Beta\t234 567" in c.content and c.metadata.get("cell_repairs") for c in chunks)
+
+
+def test_ambiguous_repeated_label_keeps_original_evidence(tmp_path):
+    source = [["Item", "ID"], ["Alpha", "123"], ["Alpha", "234"], ["Gamma", "345"]]
+    parsed, block, _ = audit_table(tmp_path, source, [*source[:2], ["Alpha", ""], source[3]])
+    assert block["table"][2][1] == "" and not block["metadata"].get("cell_repairs")
+    assert parsed["quality"]["extraction_blocked"]
+
+
+def test_ragged_markdown_survives_parse_gate_and_chunks(tmp_path):
+    path = tmp_path / "record.md"
+    path.write_text("Original source record.\n\n| Key | Value |\n| --- | --- |\n"
+                    "| Alpha | A\\|B | overflow-12345 |\n\nEnd of the source record.", "utf8")
+    settings = Settings(parsed_dir=tmp_path)
+    parsed = ParseRouter(settings).parse(path)
+    table, = [b for b in parsed["blocks"] if b["type"] == "table"]
+    assert table["table"][1] == ["Alpha", "A|B", "overflow-12345"]
+    assert parsed["quality"]["extraction_blocked"]
+    assert table["metadata"]["review_reasons"] == ["ragged_table"]
+    chunks = ChunkService(settings).build_chunks(parsed, "test")
+    assert any("Alpha\tA|B\toverflow-12345" in c.content for c in chunks)
+
+def test_overlapping_digit_boxes_follow_printed_order():
+    from app.parsing.table_rec import extract_pdf_vector_tokens
+    class Page:
+        def get_text(self, kind, clip):
+            spans = [{"text": char, "size": 8, "origin": [x, y],
+                      "bbox": [x, y - 11, x + 8, y + 8]}
+                     for y, value in [(20, "<120"), (40, ">=140"), (60, "100"), (80, "110")]
+                     for i, char in enumerate(value) for x in [20 + i * 4]]
+            return {"blocks": [{"type": 0, "lines": [{"spans": spans}]}]}
+    tokens = extract_pdf_vector_tokens(Page(), fitz.Rect(0, 0, 100, 100), 100, 100, 72)
+    assert [token[1] for token in tokens] == ["<120", ">=140", "100", "110"]
+
+
+def test_grid_must_account_for_every_token_under_its_header():
+    from app.parsing.cell_evidence import matches_native_grid
+    rows = [["Item", "Code"], ["Alpha", "120"], ["Beta", "140"]]
+    tokens = []
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row):
+            x, y = c * 70, r * 20
+            tokens.append(([(x,y),(x+32,y),(x+32,y+8),(x,y+8)], text, 1))
+    assert matches_native_grid(rows, tokens)
+    assert not matches_native_grid([rows[0], ["Alpha", "140"], ["Beta", "120"]], tokens)
+    assert not matches_native_grid(rows, tokens[:-1])
+
+
+def test_filtered_extraction_reads_only_whole_source_matched_passages(tmp_path):
+    import json
+    from io import BytesIO
+    from app.db.database import Database
+    from app.services.document_service import DocumentService
+    from app.services.knowledge_center_service import KnowledgeCenterService
+    from app.parsing.diagnostics import require_extractable_document, set_chunk_extraction_scope
+    from app.services.chunk_service import ChunkDraft
+
+    safe = "A complete statement records the original value as 120 units."
+    wrong = safe.replace("120", "102")
+    ref = "The applicable exceptions and limits are listed in Table 1."
+    parsed = {"source_pdf": {"sha256": "digest", "pages": [
+                {"page_no": 1, "text_blocks": [{"text": safe + " " + ref}]},
+                {"page_no": 2, "text_blocks": [{"text": "Unresolved values."}]}]},
+              "blocks": [{"id": "body", "type": "text", "page_no": 1},
+                         {"id": "t", "type": "table", "page_no": 2, "table": [["unresolved"]]}],
+              "quality": {"source_page_count": 2, "coverage_ratio": 1.0}}
+    annotate_parse_issues(parsed)
+    drafts = [ChunkDraft(content=txt, page_no=pg, section_title=None, content_type="text",
+                         metadata={"block_id":"body", "content_type":"text", **extra})
+              for txt, pg, extra in [(safe,1,{}),(wrong,1,{}),(ref,1,{}),(safe,1,{"page_range":[1,2]})]]
+    set_chunk_extraction_scope(parsed, drafts)
+    q = parsed["quality"]
+    assert [c.metadata["extraction_eligible"] for c in drafts] == [True, False, False, False]
+    require_extractable_document({"status":"parsed", "parse_quality":q})
+    settings = Settings(data_dir=tmp_path, parsed_dir=tmp_path/"parsed", upload_dir=tmp_path/"uploads",
+                        sqlite_path=tmp_path/"sample.db")
+    settings.ensure_dirs()
+    db = Database(settings.sqlite_path)
+    docs = DocumentService(db, settings)
+    doc_id = docs.create_document("extraction.txt","text/plain",BytesIO(safe.encode()))["id"]
+    docs.store_chunks(doc_id, "extraction", drafts, q)
+    with db.connect() as conn:
+        conn.execute("UPDATE documents SET status='parsed',parse_quality_json=? WHERE id=?", (json.dumps(q), doc_id))
+    kc = KnowledgeCenterService(db,settings)
+    assert kc._document_text(doc_id)[0] == safe
+    assert [row["content"] for row in kc._retrieval_chunks(doc_id, wrong)] == [safe]
+    assert len(docs.get_chunks(doc_id)) == 4
+    q["dropped_pages"] = [2]
+    import pytest
+    with pytest.raises(ValueError):
+        require_extractable_document({"status":"parsed","parse_quality":q})
+    with db.connect() as conn:
+        conn.execute("UPDATE chunks SET metadata_json='{}' WHERE doc_id=?", (doc_id,))
+    with pytest.raises(ValueError):
+        kc._retrieval_chunks(doc_id, wrong)
+
+def test_partial_rerun_preserves_full_knowledge_and_replaces_its_own_snapshot(tmp_path):
+    import json
+    from io import BytesIO
+    from unittest.mock import patch
+    from app.db.database import Database
+    from app.services.document_service import DocumentService
+    from app.services.knowledge_center_service import KnowledgeCenterService
+
+    settings = Settings(data_dir=tmp_path, parsed_dir=tmp_path/"parsed", upload_dir=tmp_path/"uploads",
+                        sqlite_path=tmp_path/"sample.db")
+    settings.ensure_dirs()
+    db = Database(settings.sqlite_path)
+    doc_id = DocumentService(db,settings).create_document("source.txt","text/plain",BytesIO(b"Original data"))["id"]
+    kc = KnowledgeCenterService(db,settings)
+    spec = {"catalog":[{"id":"summary","label":"Summary"}],"properties":[]}
+    full = {"content":{"summary":"Full document data."}}
+    partial = {"content":{"summary":"Source matched paragraph."}}
+    scope = {"mode":"partial","eligible_chunks":1,"excluded_chunks":2}
+    with patch.object(kc, "_knowledge_quality", return_value=(1.0, [])):
+        full_id = kc._persist_knowledge(doc_id, "Source", "1", "template", spec, full)[0]
+        with db.connect() as conn:
+            conn.execute("UPDATE documents SET parse_quality_json=? WHERE id=?",
+                         (json.dumps({"extraction_scope":scope}),doc_id))
+        old = kc._persist_knowledge(doc_id, "Source", "1", "template", spec, partial)[0]
+        current = kc._persist_knowledge(doc_id, "Source", "1", "template", spec, partial)[0]
+    with db.connect() as conn:
+        assert {r["id"] for r in conn.execute("SELECT id FROM knowledge_items")} == {full_id,current}
+        assert conn.execute("SELECT count(*) FROM knowledge_sections WHERE knowledge_id=?", (old,)).fetchone()[0] == 0
+        saved = conn.execute("SELECT content_json FROM knowledge_items WHERE id=?", (current,)).fetchone()[0]
+        assert json.loads(saved)["extraction_scope"] == scope
+
+
+def test_asymmetric_wide_left_column_still_detects_swapped_doses(tmp_path):
+    pdf = tmp_path / "asymmetric.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        # Narrow left-aligned header "Drug" with wide data rows; narrow right column "Dose".
+        page.insert_text((30, 50), "Drug")
+        page.insert_text((230, 50), "Dose")
+        page.insert_text((30, 72), "AtorvastatinCalciumTablet")
+        page.insert_text((230, 72), "20 mg")
+        page.insert_text((30, 94), "RosuvastatinCalciumTablet")
+        page.insert_text((230, 94), "10 mg")
+        doc.save(pdf)
+    block = {
+        "type": "table", "id": "t_asym", "page_no": 1,
+        "table": [
+            ["Drug", "Dose"],
+            ["AtorvastatinCalciumTablet", "10 mg"],
+            ["RosuvastatinCalciumTablet", "20 mg"],
+        ],
+        "metadata": {"bbox": [20, 30, 320, 120]},
+    }
+    parsed = {"blocks": [block]}
+    attach_source_evidence(parsed, pdf)
+    annotate_parse_issues(parsed)
+    assert parsed["quality"]["extraction_blocked"]
+    assert [x["source"] for x in block["metadata"]["cell_position_conflicts"]] == ["20 mg", "10 mg"]
+
+
+def test_matched_page_checks_subsequent_occurrences_on_same_page():
+    from app.parsing.diagnostics import _matched_page
+
+    sentence = "A complete clinical recommendation records the exact target threshold as 140 mmHg."
+    # First occurrence sits inside a clipped clause; second occurrence is a clean standalone sentence.
+    native = {1: f"Summary prefix {sentence} 但另有规定。{sentence}"}
+    assert _matched_page(sentence, {1}, native) == 1
+
+
+def test_subprocess_parse_pool_parses_pdfs_concurrently(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.parsing.worker import SubprocessParsePool
+
+    settings = Settings(parsed_dir=tmp_path / "parsed", parser_text_layer_min_chars_per_page=10)
+    paths = []
+    for idx in range(2):
+        p = tmp_path / f"pool_{idx}.pdf"
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 100), f"Section {idx + 1} clinical guideline text " * 12)
+        doc.save(str(p))
+        doc.close()
+        paths.append(p)
+
+    pool = SubprocessParsePool(size=2, max_tasks=4)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [ex.submit(pool.parse, settings, p, None, 30) for p in paths]
+            results = [f.result() for f in futs]
+        assert "Section 1" in results[0]["text"]
+        assert "Section 2" in results[1]["text"]
+    finally:
+        pool.shutdown()
+
+def test_native_prose_restores_two_column_order_and_excludes_table_and_image():
+    from app.parsing.native_prose import native_reading_blocks
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for row in range(6):
+            page.insert_text((30,100+row*20), f"Left column paragraph line {row}.")
+            page.insert_text((330,100+row*20), f"Right column paragraph line {row}.")
+        page.insert_text((30,300),"Table row must stay in its table.")
+        blocks = native_reading_blocks(page,[[20,280,280,310]])
+    lines = [b["text"] for b in blocks]
+    assert lines == [f"Left column paragraph line {r}." for r in range(6)] + [
+                    f"Right column paragraph line {r}." for r in range(6)]
+    assert len({b["id"] for b in blocks}) == 12
+
+
+def test_native_prose_fix_keeps_body_on_same_page_as_bad_table(tmp_path):
+    from app.parsing.diagnostics import annotate_parse_issues, set_chunk_extraction_scope
+    from app.services.chunk_service import ChunkDraft
+    body = "A complete original paragraph contains the correct value of 120 units."
+    native = {"id":"native_1_0","type":"text","page_no":1,"text":body,"metadata":{"native_prose":True}}
+    bad = {"id":"bad","type":"table","page_no":1,"table":[["unresolved"]],
+           "metadata":{"bbox":[20,500,280,650]}}
+    parsed={"blocks":[bad], "source_pdf":{"sha256":"digest","pages":[
+             {"page_no":1,"text_blocks":[{"text":body}],"reading_blocks":[native]}]},
+            "quality":{"source_page_count":1,"coverage_ratio":1.0}}
+    annotate_parse_issues(parsed)
+    chunks=[ChunkDraft(body,1,None,metadata={"block_id":"native_1_0","block_ids":["native_1_0"]})]
+    set_chunk_extraction_scope(parsed,chunks)
+    assert chunks[0].metadata["extraction_eligible"]
+    assert parsed["quality"]["extraction_scope"]["affected_pages"] == [1]
+    bad["metadata"]["suspected_diagram"]=True
+    annotate_parse_issues(parsed)
+    set_chunk_extraction_scope(parsed,chunks)
+    assert not chunks[0].metadata["extraction_eligible"]

@@ -113,6 +113,86 @@ class Database:
             if "parse_quality_json" not in doc_cols:
                 conn.execute("ALTER TABLE documents ADD COLUMN parse_quality_json TEXT")
 
+            # Backfill legacy parse_quality_json and extraction_blocked gate so direct
+            # SQL consumers of `extraction_chunks` enforce the same gate as DocumentService.
+            self._backfill_parse_quality_gates(conn)
+
+            # Recreate view after column migration so schema upgrades refresh its logic.
+            conn.executescript(
+                """
+                DROP VIEW IF EXISTS extraction_chunks;
+                CREATE VIEW extraction_chunks AS
+                    SELECT c.id, c.doc_id, c.doc_title, c.content, c.page_no, c.chunk_index,
+                           CASE WHEN json_extract(c.metadata_json, '$.matched_source_page') IS NULL
+                                THEN c.section_title ELSE '' END AS section_title,
+                           c.metadata_json, c.created_at
+                    FROM chunks AS c JOIN documents AS d ON d.id = c.doc_id
+                    WHERE CASE
+                        WHEN NOT json_valid(c.metadata_json) THEN 0
+                        WHEN d.parse_quality_json IS NOT NULL AND NOT json_valid(d.parse_quality_json) THEN 0
+                        WHEN json_extract(d.parse_quality_json, '$.extraction_blocked') = 1 THEN 0
+                        WHEN json_extract(d.parse_quality_json, '$.extraction_scope.mode') = 'partial'
+                            THEN coalesce(json_extract(c.metadata_json, '$.extraction_eligible'), 0)
+                        WHEN d.parse_quality_json IS NOT NULL
+                             AND json_extract(d.parse_quality_json, '$.extraction_blocked') IS NULL
+                             AND (
+                                 coalesce(json_extract(d.parse_quality_json, '$.flat_table_count'), 0) > 0
+                                 OR coalesce(json_array_length(d.parse_quality_json, '$.dropped_pages'), 0) > 0
+                                 OR coalesce(json_array_length(d.parse_quality_json, '$.failed_pages'), 0) > 0
+                                 OR (
+                                     json_extract(d.parse_quality_json, '$.coverage_ratio') IS NOT NULL
+                                     AND json_extract(d.parse_quality_json, '$.coverage_ratio') < 0.98
+                                 )
+                             ) THEN 0
+                        ELSE coalesce(json_extract(c.metadata_json, '$.extraction_eligible'), 1)
+                    END = 1;
+                """
+            )
+
+    @classmethod
+    def _backfill_parse_quality_gates(cls, conn: sqlite3.Connection) -> None:
+        from app.parsing.diagnostics import update_extraction_gate
+
+        # 1. Documents with parse_quality_json present but missing extraction_blocked.
+        rows = conn.execute(
+            """
+            SELECT id, parse_quality_json FROM documents
+            WHERE parse_quality_json IS NOT NULL
+              AND json_valid(parse_quality_json)
+              AND json_extract(parse_quality_json, '$.extraction_blocked') IS NULL
+            """
+        ).fetchall()
+        for row in rows:
+            quality = cls.json_loads(row["parse_quality_json"], {})
+            if isinstance(quality, dict) and quality:
+                update_extraction_gate(quality)
+                conn.execute(
+                    "UPDATE documents SET parse_quality_json = ? WHERE id = ?",
+                    (cls.json_dumps(quality), row["id"]),
+                )
+
+        # 2. Historical documents whose parse_quality lived only in chunk 0 metadata.
+        legacy_rows = conn.execute(
+            """
+            SELECT d.id, c.metadata_json
+            FROM documents d
+            JOIN chunks c ON c.doc_id = d.id
+            WHERE d.parse_quality_json IS NULL
+              AND c.chunk_index = (SELECT MIN(chunk_index) FROM chunks WHERE doc_id = d.id)
+              AND json_valid(c.metadata_json)
+              AND json_extract(c.metadata_json, '$.parse_quality') IS NOT NULL
+            """
+        ).fetchall()
+        for row in legacy_rows:
+            meta = cls.json_loads(row["metadata_json"], {})
+            quality = meta.get("parse_quality") if isinstance(meta, dict) else None
+            if isinstance(quality, dict) and quality:
+                update_extraction_gate(quality)
+                conn.execute(
+                    "UPDATE documents SET parse_quality_json = ? WHERE id = ?",
+                    (cls.json_dumps(quality), row["id"]),
+                )
+
     @staticmethod
     def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:

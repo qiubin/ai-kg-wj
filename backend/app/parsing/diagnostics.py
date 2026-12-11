@@ -3,8 +3,254 @@ from __future__ import annotations
 
 from typing import Any
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 import re
+
+from app.parsing.cell_evidence import matches_native_grid, reconcile_numeric_cells
+from app.parsing.cache import ParseCache
+from app.parsing.markdown_tables import split_markdown_tables
+from app.parsing.native_prose import native_reading_blocks
+
+
+# Sparse cells can be legitimate merged cells. The remaining conditions mean
+# source content or its relationships are known to be incomplete.
+BLOCKING_ISSUE_CODES = frozenset({
+    "missing_table_numbers", "missing_table_text", "missing_table_measurements",
+    "flat_table", "ragged_table", "suspected_diagram", "image_table", "cell_position_conflict",
+})
+
+
+def extraction_blockers(quality: dict[str, Any]) -> list[str]:
+    """Derive the gate from evidence, including legacy parse artifacts."""
+    reasons: list[str] = []
+    missing = sorted(set(quality.get("dropped_pages") or []) | set(quality.get("failed_pages") or []))
+    if missing:
+        reasons.append("缺失或未成功解析第 " + "、".join(map(str, missing)) + " 页")
+    elif quality.get("coverage_ratio") is not None and float(quality["coverage_ratio"]) < 0.98:
+        reasons.append("原文页覆盖率不足 98%")
+    for issue in quality.get("issues") or []:
+        if issue.get("code") in BLOCKING_ISSUE_CODES:
+            page = issue.get("page_no")
+            reasons.append((f"第 {page} 页：" if page else "") + str(issue.get("message") or issue["code"]))
+    # Historical artifacts may have counts but no detailed diagnostics.
+    if quality.get("flat_table_count") and not any(i.get("code") == "flat_table" for i in quality.get("issues") or []):
+        reasons.append("存在行列关系未恢复的压平表格")
+    return list(dict.fromkeys(reasons))
+
+
+_TABLE_REFERENCE = re.compile(
+    r"(?:图|表)\s*(?:[0-9０-９一二三四五六七八九十]+|中|所示)|(?:见|参照|上述|下列)[图表]"
+    r"|\b(?:table|fig(?:ure)?\.?)\s*\d", re.IGNORECASE,
+)
+
+
+def _source_key(text: str) -> str:
+    # Ignore line wrapping around CJK characters, but preserve a boundary
+    # between Latin words or two numbers (e.g. two adjacent identifiers).
+    text = re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"(?<![A-Za-z0-9]) | (?![A-Za-z0-9])", "", text)
+
+
+def _matched_page(text, origin, native_text):
+    key = _source_key(text)
+    if not key or len(key) < 30 or key[-1] not in "。！？.!?":
+        return None
+    for page in sorted(origin):
+        source = native_text[page]
+        start = 0
+        while True:
+            offset = source.find(key, start)
+            if offset < 0:
+                break
+            start = offset + 1
+            # Permit a sentence boundary or a numbered subsection immediately after
+            # one. An interior match in a clipped sentence is insufficient.
+            before = source[:offset]
+            following = source[offset + len(key):]
+            if ((before and not re.search(r"(?:^|[。！？.!?])(?:\d+(?:\.\d+){1,3})?$", before))
+                    or following.startswith(("但", "除外", "除非", "然而", "例外"))):
+                continue
+            return page
+    return None
+
+
+def set_chunk_extraction_scope(parsed, chunks) -> None:
+    """Authorize only independently located prose when table diagnostics are local."""
+    q = parsed.get("quality")
+    if not q:
+        return
+    q.pop("extraction_scope", None)
+    reasons = extraction_blockers(q)
+    if not reasons:
+        update_extraction_gate(q)
+        return
+    source = parsed.get("source_pdf") or {}
+    pages = {p["page_no"] for p in source.get("pages", [])}
+    native_blocks = [b for p in source.get("pages", []) for b in p.get("reading_blocks", [])]
+    blocks = {b.get("id"): b for b in [*(parsed.get("blocks") or []), *native_blocks]}
+    affected = set()
+    affected_ids = set()
+    unsafe_pages = set()
+    issues = [i for i in q.get("issues", []) if i.get("code") in BLOCKING_ISSUE_CODES]
+    localized = bool(source.get("sha256") and issues and q.get("coverage_ratio") == 1
+                     and not q.get("dropped_pages") and not q.get("failed_pages")
+                     and pages == set(range(1, (q.get("source_page_count") or 0) + 1)))
+    for issue in issues:
+        block = blocks.get(issue.get("block_id"))
+        if not block or block.get("type") != "table" or issue.get("page_no") not in pages:
+            localized = False
+            break
+        meta = block.get("metadata") or {}
+        affected_ids.add(issue["block_id"])
+        if issue["code"] == "suspected_diagram" or (not meta.get("bbox") and not meta.get("bboxes")):
+            unsafe_pages.add(issue["page_no"])
+        affected.add(issue["page_no"])
+        affected.update(box.get("page_no") for box in meta.get("bboxes", []))
+        if meta.get("page_range"):
+            start, end = meta["page_range"]
+            affected.update(range(start, end + 1))
+    if q.get("flat_table_count") and not any(i["code"] == "flat_table" for i in issues):
+        localized = False
+
+    native_text = {
+        p["page_no"]: _source_key("\n".join(b["text"] for b in p.get("text_blocks", [])))
+        for p in source.get("pages", [])
+    }
+    eligible = 0
+    partitioned = []
+    for chunk in chunks:
+        meta = chunk.metadata
+        ids = meta.get("block_ids") or [meta.get("block_id")]
+        origin = {chunk.page_no, *(box.get("page_no") for box in meta.get("bboxes", []))}
+        if meta.get("page_range"):
+            start, end = meta["page_range"]
+            origin.update(range(start, end + 1))
+        for bid in ids:
+            origin.add((blocks.get(bid) or {}).get("page_no"))
+        allowed = bool(localized and origin <= pages and not origin.intersection(unsafe_pages) and not set(ids).intersection(affected_ids)
+                       and chunk.content_type == "text" and not meta.get("needs_review")
+                       and not meta.get("heading_only") and not meta.get("suspected_diagram")
+                       and all((blocks.get(bid) or {}).get("type") in ("text", "heading", "list") for bid in ids)
+                       and not _TABLE_REFERENCE.search(chunk.content + " " + (chunk.section_title or "")))
+        table_block = blocks.get(meta.get("block_id")) or {}
+        table_meta = table_block.get("metadata") or {}
+        if (localized and chunk.content_type == "table" and origin <= pages
+                and not origin.intersection(unsafe_pages) and not set(ids).intersection(affected_ids) and table_meta.get("native_grid_verified")
+                and not table_meta.get("needs_review") and not meta.get("needs_review")
+                and chunk.content.startswith("[TABLE] ") and not table_meta.get("source_regions")
+                and not meta.get("table_parts_total") and not table_meta.get("table_recovery_candidate")):
+            meta["extraction_eligible"] = True
+            meta["matched_source_page"] = chunk.page_no
+            eligible += 1
+            partitioned.append(chunk)
+            continue
+        if allowed and all((blocks.get(bid, {}).get("metadata") or {}).get("native_prose") for bid in ids):
+            evidence = _source_key("\n".join(blocks[bid]["text"] for bid in ids))
+            if _source_key(chunk.content) in evidence:
+                meta["extraction_eligible"] = True
+                meta["matched_source_page"] = chunk.page_no
+                meta["native_prose"] = True
+                eligible += 1
+                partitioned.append(chunk)
+                continue
+        if allowed:
+            page = _matched_page(chunk.content, origin, native_text)
+            if page is not None:
+                meta["matched_source_page"] = page
+            else:
+                # A large search window may combine multiple paragraphs. Split
+                # only at a sentence ending followed by an actual paragraph break.
+                # Retain every character, including excluded passages.
+                parts = re.findall(r".*?[。！？.!?]\s*\n|.+$", chunk.content, flags=re.DOTALL)
+                matches = [_matched_page(part, origin, native_text) for part in parts]
+                if len(parts) > 1 and any(matches) and "".join(parts) == chunk.content:
+                    for part, match in zip(parts, matches):
+                        part_meta = dict(meta, extraction_eligible=match is not None)
+                        if match is not None:
+                            part_meta["matched_source_page"] = match
+                            eligible += 1
+                        partitioned.append(replace(chunk, content=part, metadata=part_meta))
+                    continue
+                allowed = False
+        meta["extraction_eligible"] = allowed
+        eligible += int(allowed)
+        partitioned.append(chunk)
+    chunks[:] = partitioned
+    q["extraction_scope"] = {"mode": "partial" if eligible else "blocked",
+                             "eligible_chunks": eligible, "excluded_chunks": len(chunks) - eligible,
+                             "affected_pages": sorted(p for p in affected if p in pages)}
+    update_extraction_gate(q)
+
+
+def _has_partial_scope(quality):
+    scope = quality.get("extraction_scope") or {}
+    return (scope.get("mode") == "partial" and scope.get("eligible_chunks", 0) > 0
+            and quality.get("coverage_ratio") == 1 and not quality.get("dropped_pages")
+            and not quality.get("failed_pages"))
+
+
+def update_extraction_gate(quality: dict[str, Any]) -> None:
+    reasons = extraction_blockers(quality)
+    quality["extraction_blocked"] = bool(reasons) and not _has_partial_scope(quality)
+    quality["blocking_reasons"] = reasons
+    quality["score_kind"] = "readability_not_accuracy"
+
+
+def require_extractable_document(doc: dict[str, Any]) -> None:
+    status = str(doc.get("status") or "").strip()
+    if status and status != "parsed":
+        raise ValueError(f"文档 {doc.get('filename') or doc.get('id')} 状态为 {status}（需 parsed），请先完成/修复解析再抽取")
+    quality = dict(doc.get("parse_quality") or {})
+    if doc.get("dropped_pages"):
+        quality["dropped_pages"] = doc["dropped_pages"]
+    reasons = extraction_blockers(quality)
+    if reasons and not _has_partial_scope(quality):
+        name = doc.get("filename") or doc.get("id") or "文档"
+        raise ValueError(
+            f"文档 {name} 解析结果暂不可用于抽取：{'；'.join(reasons)}。"
+            "请重新解析；若仍有异常，请上传内容完整、表格结构清晰的 PDF/DOCX 或结构化文本。"
+        )
+
+
+_MEASUREMENT_RE = re.compile(
+    r"(?<![\d.])(?:[≤≥<>±]|<=|>=)?\s*\d+(?:\.\d+)?\s*"
+    r"(?:mmol\s*/\s*L|mg\s*/\s*dL|mmHg|[µμu]g|mg|kg|mL|ml|g|L|%|°C|U\s*/\s*L)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+_ROMAN_CLASS_MAP = {
+    "I": "Ⅰ", "II": "Ⅱ", "III": "Ⅲ", "IV": "Ⅳ", "V": "Ⅴ",
+    "VI": "Ⅵ", "VII": "Ⅶ", "VIII": "Ⅷ", "IX": "Ⅸ", "X": "Ⅹ",
+}
+_ROMAN_CLASS_RE = re.compile(r"(?<![A-Za-z])([IVX](?:\s*[IVX]){0,3})\s*类")
+
+
+def _canonicalize_for_conservation(text: str) -> str:
+    """Normalize lossless display equivalents before source-conservation checks.
+
+    Keeps digits, operators, and units exact while neutralizing parser-induced
+    equivalences (ASCII 'I类' -> 'Ⅰ类', U+00B5 'µ' -> U+03BC 'μ', U+2212 '−' -> '-',
+    and fullwidth digits) so clean tables are never false-blocked.
+    """
+    normalized = str(text or "").translate(_FULLWIDTH_DIGITS)
+    normalized = normalized.replace("µ", "μ").replace("−", "-")
+    def _replace_roman(match: re.Match[str]) -> str:
+        roman = re.sub(r"\s+", "", match.group(1))
+        return (_ROMAN_CLASS_MAP[roman] + "类") if roman in _ROMAN_CLASS_MAP else match.group(0)
+    return _ROMAN_CLASS_RE.sub(_replace_roman, normalized)
+
+
+def _row_norm(row: list[Any]) -> list[str]:
+    return [re.sub(r"\s+", "", _canonicalize_for_conservation(str(c))).lower() for c in row]
+
+
+def _measurements(text: str) -> Counter:
+    # Preserve number/unit/operator associations, not just their character bag.
+    canonical = _canonicalize_for_conservation(text)
+    return Counter(re.sub(r"\s+", "", m).lower() for m in _MEASUREMENT_RE.findall(canonical))
 
 
 def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
@@ -18,11 +264,35 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
     import fitz
     from app.parsing.table_rec import extract_pdf_vector_tokens
     with fitz.open(file_path) as doc:
+        # Keep the native text before normalization, noise filtering or table
+        # replacement. Image-only regions remain addressable in the original PDF.
+        parsed["source_pdf"] = {
+            "sha256": ParseCache.content_hash(file_path),
+            "pages": [
+                {"page_no": page.number + 1,
+                 "text_blocks": [{"bbox": list(b[:4]), "text": b[4]}
+                                 for b in page.get_text("blocks") if b[6] == 0],
+                 "image_boxes": [list(info["bbox"]) for info in page.get_image_info()]}
+                for page in doc
+            ],
+        }
+        table_boxes = {}
+        for block in parsed.get("blocks") or []:
+            if block.get("type") != "table":
+                continue
+            meta = block.get("metadata") or {}
+            for box in meta.get("bboxes") or [{"page_no": block.get("page_no"), "bbox": meta.get("bbox")}]:
+                if box.get("bbox"):
+                    table_boxes.setdefault(box["page_no"], []).append(box["bbox"])
+        for page, source in zip(doc, parsed["source_pdf"]["pages"]):
+            source["reading_blocks"] = native_reading_blocks(page, table_boxes.get(page.number + 1, []))
         for block in parsed.get("blocks") or []:
             if block.get("type") != "table":
                 continue
             meta = block.setdefault("metadata", {})
-            for key in ("source_numbers_missing", "source_characters_missing", "source_regions", "contains_images", "suspected_diagram"):
+            meta.pop("cell_position_conflicts", None)
+            meta.pop("native_grid_verified", None)
+            for key in ("source_numbers_missing", "source_characters_missing", "source_measurements_missing", "source_regions", "contains_images", "suspected_diagram"):
                 meta.pop(key, None)
             boxes = meta.get("bboxes") or [{"page_no": block.get("page_no"), "bbox": meta.get("bbox")}]
             sources = []
@@ -45,24 +315,73 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
                         meta["suspected_diagram"] = True
                 if any((fitz.Rect(i["bbox"]) & region).get_area() > region.get_area() * 0.08 for i in page.get_image_info()):
                     meta["contains_images"] = True
+                if len(boxes) == 1 and not (meta.get("contains_images") or meta.get("suspected_diagram")):
+                    repaired, conflicts = reconcile_numeric_cells(
+                        block.get("table") or [], page.get_text("words", clip=region), page_no,
+                    )
+                    if repaired:
+                        meta.setdefault("cell_repairs", []).extend(repaired)
+                    if (meta.get("table_method") and meta.get("table_caption") and not conflicts
+                            and all(meta["table_caption"].count(a) == meta["table_caption"].count(b)
+                                    for a, b in (("(", ")"), ("（", "）")))
+                            and matches_native_grid(block.get("table") or [], tokens)):
+                        meta["native_grid_verified"] = True
+                    if conflicts:
+                        meta["cell_position_conflicts"] = conflicts
+            rows = block.get("table") or []
+            rendered_parts = []
+            block_caption = str(block.get("text") or "").strip()
+            if block_caption and block_caption != "表格":
+                rendered_parts.append(block_caption)
+            footnote = str(meta.get("table_footnote") or "").strip()
+            if footnote:
+                rendered_parts.append(footnote)
+            rendered_parts.extend(str(c) for r in rows for c in r)
+            # Cross-page continuation merges drop repeated headers (and continuation
+            # captions) from page N+1. Count at most one verified duplicate of the
+            # surviving header row per continuation page so conservation stays exact.
+            max_continuations = max(0, len(boxes) - 1)
+            if max_continuations and rows:
+                header_sig = _row_norm(rows[0])
+                verified_dups = [
+                    r for r in (meta.get("deduped_headers") or [])
+                    if isinstance(r, list) and _row_norm(r) == header_sig
+                ][:max_continuations]
+                for dup_row in verified_dups:
+                    rendered_parts.extend(str(c) for c in dup_row)
+                for cap in (meta.get("merged_captions") or [])[:max_continuations]:
+                    if str(cap).strip():
+                        rendered_parts.append(str(cap).strip())
+            rendered_text = _canonicalize_for_conservation("\n".join(rendered_parts))
             numbers = lambda text: Counter(re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])", text))
-            original = numbers("\n".join(s["comparison_text"] for s in sources))
-            cells = numbers("\n".join(str(c) for r in block.get("table") or [] for c in r))
+            original_comp = _canonicalize_for_conservation("\n".join(s["comparison_text"] for s in sources))
+            original = numbers(original_comp)
+            cells = numbers(rendered_text)
             missing = original - cells
-            glyphs = lambda text: Counter(re.findall(r"[\w√≤≥<>±%µμⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ+−-]", text.lower()))
-            original_text = "\n".join(s["text"] for s in sources)
-            rendered_text = str(block.get("text") or "") + "\n" + "\n".join(str(c) for r in block.get("table") or [] for c in r)
+            glyphs = lambda text: Counter(re.findall(r"[\w√≤≥<>±%μⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ+-]", text.lower()))
+            original_text = _canonicalize_for_conservation("\n".join(s["text"] for s in sources))
             missing_text = glyphs(original_text) - glyphs(rendered_text)
+            missing_measurements = _measurements(original_comp) - _measurements(rendered_text)
             if missing:
                 meta["source_numbers_missing"] = list(missing.elements())
             if missing_text:
                 meta["source_characters_missing"] = dict(missing_text)
-            if missing or missing_text:
+            if missing_measurements:
+                meta["source_measurements_missing"] = list(missing_measurements.elements())
+            if missing or missing_text or missing_measurements or meta.get("cell_position_conflicts") or meta.get("cell_repairs"):
                 meta["source_regions"] = sources
 
 
 def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
+    # Embedded Markdown tables need the same pre-extraction gate as native tables.
+    expanded = []
+    for block in parsed.get("blocks") or []:
+        if block.get("type") == "text":
+            expanded.extend(split_markdown_tables(block))
+        else:
+            expanded.append(block)
+    parsed["blocks"] = expanded
     for block in parsed.get("blocks") or []:
         if block.get("type") != "table":
             continue
@@ -70,6 +389,8 @@ def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
         width = max((len(r) for r in rows), default=0)
         reasons = []
         if meta := block.get("metadata"):
+            if meta.get("cell_position_conflicts"):
+                reasons.append(("cell_position_conflict", "表格数值与原页对应行列不一致，已保留原始位置"))
             if meta.get("suspected_diagram"):
                 reasons.append(("suspected_diagram", "疑似流程图局部，已保留文字，箭头及分支关系未恢复"))
             if meta.get("source_numbers_missing"):
@@ -78,6 +399,8 @@ def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
                 reasons.append(("missing_table_text", "表格文字与区域原文存在差异，已附原始区域文字供复核"))
             if meta.get("contains_images"):
                 reasons.append(("image_table", "表格包含图片，图像含义及文字需对照原页复核"))
+            if meta.get("source_measurements_missing"):
+                reasons.append(("missing_table_measurements", "表格中的数值、单位或比较符号与原文对应不一致，已保留原始区域文字"))
         if len(rows) == 1 and width == 1:
             reasons.append(("flat_table", "表格已压平，行列对应尚未恢复"))
         elif rows and width:
@@ -97,9 +420,14 @@ def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
     quality = parsed.setdefault("quality", {})
     tables = [b.get("table") or [] for b in parsed.get("blocks") or [] if b.get("type") == "table"]
     quality["table_count"] = len(tables)
+    quality["block_count"] = len(expanded)
+    quality["text_block_count"] = len(expanded) - len(tables)
+    quality["has_tables"] = bool(tables)
     quality["flat_table_count"] = sum(len(t) == 1 and len(t[0]) == 1 for t in tables)
+    quality.pop("extraction_scope", None)
     quality["issues"] = issues
     quality["needs_review"] = bool(issues or quality.get("dropped_pages"))
     quality["review_block_count"] = len({i["block_id"] for i in issues})
     quality["score_kind"] = "readability_not_accuracy"
+    update_extraction_gate(quality)
     return issues

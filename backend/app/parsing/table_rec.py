@@ -485,40 +485,28 @@ def extract_pdf_vector_tokens(
                 last.append(span)
                 continue
         visual_lines.append([span])
-    raw_spans = [s for line in visual_lines for s in sorted(line, key=lambda s: s[0])]
     merged: list[list[Any]] = []
-    for x0, y0, x1, y1, size, text in raw_spans:
-        yc = (y0 + y1) / 2.0
-        placed = False
-        for entry in reversed(merged[-6:]):
-            eyc = (entry[1] + entry[3]) / 2.0
-            min_h = max(1.0, min(entry[3] - entry[1], y1 - y0))
-            overlap_y = min(entry[3], y1) - max(entry[1], y0)
-            same_line = overlap_y / min_h >= 0.45 or abs(yc - eyc) <= 3.5
-            gap_x = x0 - entry[2]
-            max_gap = max(size * 0.6, 4.5)
-            if same_line and -2.0 <= gap_x <= max_gap:
-                entry[0] = min(entry[0], x0)
-                entry[1] = min(entry[1], y0)
-                entry[2] = max(entry[2], x1)
-                entry[3] = max(entry[3], y1)
-                entry[4] = max(entry[4], size)
-                # Preserve a space between ASCII words when there is a small gap.
-                if (
-                    gap_x > 1.5
-                    and entry[5]
-                    and entry[5][-1].isascii()
-                    and text[0].isascii()
-                    and not entry[5].endswith(" ")
-                    and not text.startswith(" ")
-                ):
-                    entry[5] += " " + text
-                else:
-                    entry[5] += text
-                placed = True
-                break
-        if not placed:
-            merged.append([x0, y0, x1, y1, size, text])
+    for line in visual_lines:
+        previous = None
+        previous_x = None
+        for x0, y0, x1, y1, size, text in sorted(line, key=lambda s: s[0]):
+            # Some subset fonts give every digit a full-em bounding box but
+            # advance it only half an em. A fixed -2pt overlap limit skipped
+            # the middle digit, then appended it after the rest of the number.
+            if previous is not None:
+                gap = x0 - previous[2]
+                if x0 > previous_x and -0.65 * size <= gap <= max(size * 0.6, 4.5):
+                    if gap > 1.5 and previous[5][-1].isascii() and text[0].isascii():
+                        previous[5] += " "
+                    previous[5] += text
+                    previous[1] = min(previous[1], y0)
+                    previous[2] = max(previous[2], x1)
+                    previous[3] = max(previous[3], y1)
+                    previous_x = x0
+                    continue
+            previous = [x0, y0, x1, y1, size, text]
+            previous_x = x0
+            merged.append(previous)
 
     pairs: list[list[Any]] = []
     max_w = float(img_width)
@@ -627,51 +615,39 @@ def extract_lineless_tables(
 def _visual_rows(page: Any) -> list[dict[str, Any]]:
     """Text lines merged into visual rows (kerned fragments re-joined)."""
     data = page.get_text("dict")
-    lines: list[tuple[float, float, float, float, str]] = []
+    spans = []
     for block in data.get("blocks", []):
-        if block.get("type") != 0:
-            continue
         for line in block.get("lines", []):
-            text = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
-            if not text:
-                continue
-            bbox = line.get("bbox") or (0, 0, 0, 0)
-            lines.append((bbox[0], bbox[1], bbox[2], bbox[3], text))
+            for span in line.get("spans", []):
+                text = span.get("text") or ""
+                if not text.strip():
+                    continue
+                x0, y0, x1, y1 = span["bbox"]
+                baseline = span.get("origin", (x0, y1))[1]
+                size = span.get("size") or (y1 - y0)
+                if y1 - y0 > size * 1.6:
+                    y0, y1 = baseline - size * .9, baseline + size * .2
+                spans.append((baseline, x0, y0, x1, y1, text, size))
 
-    # 同 baseline（y 重叠 ≥50%）且水平相邻的行合并为视觉行，x 排序拼接还原
-    # 被 kern 拆开的 caption；跨栏同高行是不同视觉行，不能按居中判定合并。
-    lines.sort(key=lambda l: (l[1], l[0]))
-    visual: list[dict[str, Any]] = []
-    for x0, y0, x1, y1, text in lines:
-        y_center = (y0 + y1) / 2
-        # 同 baseline 且水平相邻/重叠（x 间隙 < 12pt）的行合并：栏中线判定在
-        # caption 骑跨中线时失效（'证据等级' center 恰好过 mid），改为看
-        # 片段之间是否真的有空档 —— 双栏之间的空隙通常 > 20pt。
-        target = None
-        for row in reversed(visual[-4:]):
-            gap_x = max(row["x0"], x0) - min(row["x1"], x1)
-            if gap_x < 12:
-                target = row
-                break
-        if target is not None:
-            overlap = min(target["y1"], y1) - max(target["y0"], y0)
-            min_h = min(target["y1"] - target["y0"], y1 - y0)
-            target_y_center = (target["y0"] + target["y1"]) / 2
-            # y 重叠 ≥50% 或基线中心距 < 4pt（kern 抖动）都算同一视觉行。
-            if (
-                min_h > 0
-                and (overlap / min_h >= 0.5 or abs(y_center - target_y_center) < 4)
-            ):
-                target["x0"] = min(target["x0"], x0)
-                target["x1"] = max(target["x1"], x1)
-                target["y0"] = min(target["y0"], y0)
-                target["y1"] = max(target["y1"], y1)
-                target["parts"].append((x0, text))
-                continue
-        visual.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "parts": [(x0, text)]})
-    visual.sort(key=lambda r: (r["y0"], r["x0"]))
-    for row in visual:
-        row["parts"].sort()
+    # Group by actual writing baseline before sorting horizontally. Grouping
+    # by glyph-box tops can separate an entire unit from its caption.
+    bands = []
+    for span in sorted(spans):
+        if not bands or span[0] - bands[-1][0][0] > min(3.0, span[6] * .35):
+            bands.append([])
+        bands[-1].append(span)
+    visual = []
+    for band in bands:
+        row = None
+        for _, x0, y0, x1, y1, text, _ in sorted(band, key=lambda span: span[1]):
+            if row is None or x0 - row["x1"] >= 12:
+                row = {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "parts": []}
+                visual.append(row)
+            row["y0"] = min(row["y0"], y0)
+            row["x1"] = max(row["x1"], x1)
+            row["y1"] = max(row["y1"], y1)
+            row["parts"].append((x0, text))
+    visual.sort(key=lambda row: (row["y0"], row["x0"]))
     return visual
 
 

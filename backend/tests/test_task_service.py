@@ -250,6 +250,37 @@ class TaskServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kc.last_kwargs["job_id"], result["job_id"])
             self.assertEqual(kc.last_kwargs["knowledge_type"], "9999")
 
+    async def test_parse_issues_reject_before_creating_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, docs, kc, service = self.build(tmp)
+            docs.get_document = lambda doc_id: {"id": doc_id, "status": "parsed", "parse_quality": {"dropped_pages": [2]}}
+            with self.assertRaisesRegex(ValueError, "暂不可用于抽取"):
+                await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            self.assertEqual(service.list_jobs(), [])
+            self.assertEqual(kc.extract_calls, 0)
+
+    async def test_reparse_quality_failure_stops_job_and_retry_before_llm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, docs, kc, service = self.build(tmp)
+            quality = {}
+            docs.get_document = lambda doc_id: {"id": doc_id, "status": "parsed", "chunk_count": docs.chunk_count, "parse_quality": quality}
+
+            async def bad_parse(doc_id):
+                docs.chunk_count = 10
+                quality.update({"issues": [{"code": "missing_table_numbers", "message": "数值缺失"}]})
+
+            docs.parse_document = bad_parse
+            result = await service.submit_extraction("doc_1", "tpl_k", None, "9999")
+            await service._tasks[result["job_id"]]
+            job = service.get_job(result["job_id"])
+            self.assertEqual(job["status"], JOB_FAILED)
+            self.assertIn(f"[{ERR_PARSE}]", job["message"])
+            self.assertEqual(kc.extract_calls, 0)
+            retried = await service.retry_job(result["job_id"])
+            await service._tasks[retried["job_id"]]
+            self.assertEqual(service.get_job(result["job_id"])["status"], JOB_FAILED)
+            self.assertEqual(kc.extract_calls, 0)
+
     async def test_success_message_reports_counts(self):
         """成功消息必须带计数：只写「完成」会让「成功但 0 条」无法分辨。"""
         with tempfile.TemporaryDirectory() as tmp:

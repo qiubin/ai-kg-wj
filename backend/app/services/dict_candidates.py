@@ -254,7 +254,7 @@ def collect_document(
         tables = {r[0] for r in read_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         tables_ready = _tables_ready(read_conn, tables)
         chunks = [dict(r) for r in read_conn.execute(
-            "SELECT content,page_no,section_title FROM chunks WHERE doc_id=? ORDER BY chunk_index", (doc_id,),
+            "SELECT content,page_no,section_title FROM extraction_chunks WHERE doc_id=? ORDER BY chunk_index", (doc_id,),
         )]
         if not chunks:
             return 0

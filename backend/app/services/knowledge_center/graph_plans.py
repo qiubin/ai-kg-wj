@@ -563,9 +563,13 @@ class GraphPlanMixin:
     def _document_headings(self, doc_id: str) -> tuple[str, list[tuple[str, int]]]:
         """(文档标题, 解析结果里的标题块 [(文本, 层级)])；没有解析产物时返回空列表。"""
         with self.db.connect() as conn:
-            row = conn.execute("SELECT title, parsed_path FROM documents WHERE id = ?", (doc_id,)).fetchone()
+            row = conn.execute("SELECT title, parsed_path, parse_quality_json FROM documents WHERE id = ?", (doc_id,)).fetchone()
         if not row:
             return "", []
+        quality = self.db.json_loads(row["parse_quality_json"] or "{}", {})
+        if quality.get("extraction_scope"):
+            # Partial documents derive chapters exclusively from eligible chunks.
+            return str(row["title"] or ""), []
         headings: list[tuple[str, int]] = []
         try:
             with open(row["parsed_path"], encoding="utf-8") as handle:

@@ -16,6 +16,7 @@ from app.services.fts_search_service import FtsSearchService
 from app.services.structure_service import StructureService
 from app.services.table_recovery_service import TableRecoveryService
 from app.services.sys_config_service import SysConfigService
+from app.parsing.diagnostics import update_extraction_gate
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -122,6 +123,7 @@ class DocumentService:
     def _attach_quality_fields(self, doc: dict[str, Any], quality: dict[str, Any]) -> None:
         if not isinstance(quality, dict) or not quality:
             return
+        update_extraction_gate(quality)
         dropped = quality.get("dropped_pages") or []
         if dropped:
             doc["dropped_pages"] = dropped
@@ -258,7 +260,6 @@ class DocumentService:
                 parse_elapsed, quality,
             )
             parsed_path = self.settings.parsed_dir / f"{doc_id}.json"
-            save_parsed_json(parsed_path, parsed)
 
             # Optional LLM heading review (light model). Failures keep the
             # deterministic chunking — an enhancement must never fail a parse.
@@ -282,7 +283,12 @@ class DocumentService:
                 parsed, doc_title=doc["title"], confirmed_headings=confirmed_headings,
             )
             chunk_elapsed = time.perf_counter() - chunk_started
+            if not drafts:
+                raise ValueError("文档解析后没有可用切片，请检查正文是否为空或全部被识别为噪声")
 
+            # Re-read quality after build_chunks (set_chunk_extraction_scope updates it).
+            quality = parsed.get("quality") or {}
+            await asyncio.to_thread(save_parsed_json, parsed_path, parsed)
             db_started = time.perf_counter()
             chunk_count = await asyncio.to_thread(
                 self.store_chunks, doc_id, doc["title"], drafts, quality

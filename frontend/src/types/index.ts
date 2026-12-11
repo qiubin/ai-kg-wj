@@ -14,6 +14,10 @@ export interface DocumentItem {
   dropped_pages?: number[];
   source_page_count?: number | null;
   parse_quality?: {
+    extraction_blocked?: boolean;
+    extraction_scope?: { mode: "partial" | "blocked"; eligible_chunks: number; excluded_chunks: number; affected_pages: number[] };
+    blocking_reasons?: string[];
+    score_kind?: string;
     needs_review?: boolean;
     issues?: { code: string; message: string; page_no?: number | null; block_id?: string }[];
   } | null;

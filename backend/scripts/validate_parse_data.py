@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 from collections import Counter
 from dataclasses import asdict
 import json
@@ -24,7 +25,6 @@ from app.clients.llm_client import LLMClient
 from app.core.config import Settings
 from app.db.database import Database
 from app.parsing.base import normalize_noise
-from app.parsing.diagnostics import attach_source_evidence, annotate_parse_issues
 from app.services.chunk_service import ChunkService
 from app.services.structure_service import StructureService
 from app.services.sys_config_service import SysConfigService
@@ -74,12 +74,27 @@ def audit(parsed, chunks, path):
                 absent.append({"id": b["id"], "page": b["page_no"], "text": b["text"][:160],
                                "missing_windows": len(missing)})
     source = []
+    archive = parsed.get("source_pdf") or {}
+    archived_pages = archive.get("pages") or []
+    archive_errors = []
+    with path.open("rb") as stream:
+        if archive.get("sha256") != hashlib.file_digest(stream, "sha256").hexdigest():
+            archive_errors.append("file digest mismatch")
     with fitz.open(path) as doc:
+        if len(archived_pages) != len(doc):
+            archive_errors.append("page count mismatch")
         for p in doc:
+            original_blocks = [{"text": b[4], "bbox": list(b[:4])} for b in p.get_text("blocks") if b[6] == 0]
+            original_images = [list(image["bbox"]) for image in p.get_image_info()]
+            expected = {"page_no": p.number + 1, "text_blocks": original_blocks, "image_boxes": original_images}
+            if p.number >= len(archived_pages) or any(archived_pages[p.number].get(key) != value for key, value in expected.items()):
+                archive_errors.append(f"page {p.number + 1} source evidence mismatch")
             source.extend(line for line in p.get_text().splitlines() if len(compact(line)) >= 12)
     parsed_text = compact(parsed.get("text") or "")
     missing_lines = [s for s in source if compact(s) not in parsed_text]
     return {"quality": parsed.get("quality"), "postprocess": parsed.get("metadata", {}).get("postprocess"),
+            "source_archive_errors": archive_errors,
+            "cell_repairs": [item for b in tables for item in b.get("metadata", {}).get("cell_repairs", [])],
             "chunk_count": len(chunks), "table_chunks": sum(c.content_type == "table" for c in chunks),
             "chunk_lengths": {"min": min((len(c.content) for c in chunks), default=0),
                               "max": max((len(c.content) for c in chunks), default=0)},
@@ -94,7 +109,7 @@ def audit(parsed, chunks, path):
 
 
 async def main(args):
-    root = BACKEND / ".tmp" / "parse-validation" / "after"
+    root = args.output_dir or BACKEND / ".tmp" / "parse-validation" / "after"
     root.mkdir(parents=True, exist_ok=True)
     original = Settings()
     settings = original.model_copy(update={"parsed_dir": root / "parsed"})
@@ -107,8 +122,6 @@ async def main(args):
         print("START", path.name, flush=True)
         try:
             parsed = await asyncio.wait_for(ParserClient(settings).parse(path), settings.parser_local_timeout_seconds)
-            attach_source_evidence(parsed, path)
-            annotate_parse_issues(parsed)
             headings = None
             if llm:
                 await TableRecoveryService(settings, llm).recover(parsed)
@@ -127,11 +140,14 @@ async def main(args):
             print("FAILED", path.name, str(exc), flush=True)
         results.append(report)
         (root / "report.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    return 1 if any(r.get("error") or r.get("table_rows_missing_from_chunks") or r.get("duplicate_block_ids") or r.get("source_evidence_missing_from_chunks") for r in results) else 0
+    failures = ("error", "source_archive_errors", "table_rows_missing_from_chunks",
+                "duplicate_block_ids", "source_evidence_missing_from_chunks")
+    return int(not results or any(r.get(key) for r in results for key in failures))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--llm", action="store_true")
     parser.add_argument("--only", nargs="*")
+    parser.add_argument("--output-dir", type=Path)
     raise SystemExit(asyncio.run(main(parser.parse_args())))
