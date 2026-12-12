@@ -196,6 +196,10 @@ def _can_merge_tables(prev: ParseBlock, nxt: ParseBlock) -> bool:
     """Decide whether `nxt` on page N+1 is a continuation of `prev` on page N."""
     if prev.type != BLOCK_TABLE or nxt.type != BLOCK_TABLE:
         return False
+    # Each vector grid has its own page-local cell coordinates and review
+    # status. Concatenating rows would detach them from that evidence.
+    if any((b.metadata or {}).get("native_matrix") for b in (prev, nxt)):
+        return False
     if not prev.table or not nxt.table:
         return False
     prev_end_page = int((prev.metadata or {}).get("end_page_no") or prev.page_no or 0)

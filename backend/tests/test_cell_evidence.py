@@ -25,26 +25,29 @@ def audit_table(tmp_path, source, matrix):
     return parsed, block, pdf
 
 
-def test_same_unit_swap_is_blocked_even_when_all_tokens_survive(tmp_path):
+def test_same_unit_swap_is_repaired_from_its_source_row(tmp_path):
     source = [["Item", "Dose"], ["Alpha", "10 mg"], ["Beta", "20 mg"]]
     parsed, block, _ = audit_table(tmp_path, source, [source[0], ["Alpha", "20 mg"], ["Beta", "10 mg"]])
-    assert parsed["quality"]["extraction_blocked"]
-    assert [x["source"] for x in block["metadata"]["cell_position_conflicts"]] == ["10 mg", "20 mg"]
-    assert block["metadata"]["source_regions"][0]["page_no"] == 1
+    assert not parsed["quality"]["extraction_blocked"]
+    assert block["table"] == source
+    assert block["metadata"]["original_table"][1][1] == "20 mg"
+    assert {cell["page_no"] for cell in block["metadata"]["native_matrix"]["cells"]} == {1}
 
 
 def test_swapped_numeric_columns_within_row_are_detected(tmp_path):
     source = [["Item", "Low", "High"], ["Alpha", "10", "30"], ["Beta", "20", "40"]]
     parsed, block, _ = audit_table(tmp_path, source, [source[0], ["Alpha", "30", "10"], source[2]])
-    assert parsed["quality"]["extraction_blocked"]
-    assert [x["column"] for x in block["metadata"]["cell_position_conflicts"]] == [1, 2]
+    assert not parsed["quality"]["extraction_blocked"]
+    assert block["table"] == source
+    assert block["metadata"]["original_table"][1] == ["Alpha", "30", "10"]
 
 
 def test_identifier_boundaries_are_significant(tmp_path):
     source = [["Item", "Identifiers"], ["Alpha", "123 456"], ["Beta", "23 4567"]]
     parsed, block, _ = audit_table(tmp_path, source, [source[0], ["Alpha", "12 3456"], source[2]])
-    assert parsed["quality"]["extraction_blocked"]
-    assert block["metadata"]["cell_position_conflicts"][0]["source"] == "123 456"
+    assert not parsed["quality"]["extraction_blocked"]
+    assert block["table"] == source
+    assert block["metadata"]["original_table"][1][1] == "12 3456"
 
 
 def test_bracketed_blank_is_recovered_exactly_once(tmp_path):
@@ -54,12 +57,13 @@ def test_bracketed_blank_is_recovered_exactly_once(tmp_path):
     attach_source_evidence(parsed, path)
     annotate_parse_issues(parsed)
     assert block["table"] == source and not parsed["quality"]["extraction_blocked"]
-    repair, = block["metadata"]["cell_repairs"]
-    assert repair["previous"] == "" and repair["bbox"][0] > 100
+    repair = next(cell for cell in block["metadata"]["native_matrix"]["cells"]
+                  if cell["row"] == 2 and cell["column"] == 1)
+    assert block["metadata"]["original_table"][2][1] == "" and repair["bbox"][0] > 100
     assert parsed["source_pdf"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert any("234 567" in b["text"] for b in parsed["source_pdf"]["pages"][0]["text_blocks"])
     chunks = ChunkService(Settings(parsed_dir=tmp_path)).build_chunks(parsed, "test")
-    assert any("Beta\t234 567" in c.content and c.metadata.get("cell_repairs") for c in chunks)
+    assert any("Beta\t234 567" in c.content and c.metadata.get("native_matrix") for c in chunks)
 
 
 def test_ambiguous_repeated_label_keeps_original_evidence(tmp_path):
@@ -212,8 +216,9 @@ def test_asymmetric_wide_left_column_still_detects_swapped_doses(tmp_path):
     parsed = {"blocks": [block]}
     attach_source_evidence(parsed, pdf)
     annotate_parse_issues(parsed)
-    assert parsed["quality"]["extraction_blocked"]
-    assert [x["source"] for x in block["metadata"]["cell_position_conflicts"]] == ["20 mg", "10 mg"]
+    assert not parsed["quality"]["extraction_blocked"]
+    assert [row[1] for row in block["table"][1:]] == ["20 mg", "10 mg"]
+    assert block["metadata"]["original_table"][1][1] == "10 mg"
 
 
 def test_matched_page_checks_subsequent_occurrences_on_same_page():
@@ -284,3 +289,51 @@ def test_native_prose_fix_keeps_body_on_same_page_as_bad_table(tmp_path):
     annotate_parse_issues(parsed)
     set_chunk_extraction_scope(parsed,chunks)
     assert not chunks[0].metadata["extraction_eligible"]
+
+def test_flat_boolean_table_is_recovered_without_filling_blank_marks(tmp_path):
+    source=[["Capability","Center A","Center B"],["Diagnosis","X","X"],["Imaging","X",""]]
+    # Use actual tick glyphs embedded in a CJK font, including a clipped note.
+    path=tmp_path/"boolean.pdf"
+    with fitz.open() as pdf:
+        page=pdf.new_page()
+        for ri,row in enumerate(source):
+            for ci,value in enumerate(row):
+                if value:
+                    page.insert_text((40+ci*160,60+ri*22),value.replace("X","√"),fontname="china-s",fontsize=10)
+        pdf.save(path)
+    parsed={"blocks":[{"id":"b","type":"table","page_no":1,"text":"Table 1",
+                      "table":[["Capability Center A Center B Diagnosis √ √ Imaging √"]],
+                      "metadata":{"bbox":[30,40,550,115]}}]}
+    attach_source_evidence(parsed,path)
+    annotate_parse_issues(parsed)
+    b=parsed["blocks"][0]
+    assert len(b["table"])==3 and len(b["table"][0])==3
+    assert b["table"][2][-1]==""
+    assert b["metadata"]["native_matrix"]["method"]=="native_boolean_grid"
+    assert b["metadata"]["native_grid_verified"]
+    assert not parsed["quality"]["extraction_blocked"]
+
+
+def test_wrapped_dose_cells_are_grouped_under_source_drug_rows(tmp_path):
+    path=tmp_path/"doses.pdf"
+    with fitz.open() as pdf:
+        page=pdf.new_page()
+        for x,text in [(40,"Drug"),(180,"Dose"),(400,"Effect")]:
+            page.insert_text((x,50),text)
+        for x,y,text in [(40,80,"Alpha"),(180,80,"5mg"),(400,80,"Slow"),
+                         (180,100,"then10mg"),(400,100,"thenfast"),
+                         (40,130,"Beta"),(180,130,"20mg"),(400,130,"Instant")]:
+            page.insert_text((x,y),text)
+        pdf.save(path)
+    old=[["Drug","Dose","Effect"],["Alpha","wrong","Slow"],["","then10mg","thenfast"],
+         ["Beta","20mg","Instant"]]
+    parsed={"blocks":[{"id":"dose","type":"table","page_no":1,"text":"Table 1",
+                      "table":old,"metadata":{"bbox":[30,30,520,150]}}]}
+    attach_source_evidence(parsed,path)
+    annotate_parse_issues(parsed)
+    b=parsed["blocks"][0]
+    assert b["table"]==[["Drug","Dose","Effect"],["Alpha","5mg\nthen10mg","Slow\nthenfast"],
+                        ["Beta","20mg","Instant"]]
+    assert b["metadata"]["original_table"]==old
+    assert b["metadata"]["native_matrix"]["method"]=="native_wrapped_rows"
+    assert not parsed["quality"]["extraction_blocked"]

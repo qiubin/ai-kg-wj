@@ -756,6 +756,20 @@ def find_caption_lines(
                 x1 = max(x1, nxt["x1"])
                 y1 = max(y1, nxt["y1"])
                 idx += 1
+        elif idx + 1 < len(visual) and hasattr(page, "get_drawings"):
+            # A centered second title line can touch the table's top rule.
+            # Only join text entirely above that rule in the same column.
+            nxt = next((r for r in visual[idx+1:] if r["x1"] > x0 and r["x0"] < x1), None)
+            if (nxt and 0 <= nxt["y0"] - y1 <= 5
+                    and abs(nxt["x0"] + nxt["x1"] - x0 - x1) <= 4
+                    and not _caption_text(nxt)):
+                tail = _compact_caption(_row_text(nxt))
+                if (tail and len(tail) + len(caption) <= _CAPTION_MAX_LEN
+                        and not any(p in tail for p in _CAPTION_SENTENCE_PUNCT)
+                        and any(r[0] <= min(x0, nxt["x0"]) and r[2] >= max(x1, nxt["x1"])
+                                and 0 <= r[1] - nxt["y1"] <= 6 for r in _rule_lines(page))):
+                    caption = _compact_caption(caption + " " + tail)
+                    x0, x1, y1 = min(x0, nxt["x0"]), max(x1, nxt["x1"]), nxt["y1"]
         out.append((x0, y0, x1, y1, caption))
         idx += 1
     return out

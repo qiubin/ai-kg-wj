@@ -7,10 +7,16 @@ from dataclasses import replace
 from pathlib import Path
 import re
 
-from app.parsing.cell_evidence import matches_native_grid, reconcile_numeric_cells
+from app.parsing.cell_evidence import (matches_native_grid, reconcile_numeric_cells,
+                                      positioned_words, recover_native_matrix, recover_wrapped_matrix)
 from app.parsing.cache import ParseCache
 from app.parsing.markdown_tables import split_markdown_tables
 from app.parsing.native_prose import native_reading_blocks
+from app.parsing.table_regions import add_diagram_evidence, separate_framed_figures
+from app.parsing.image_tables import recover_image_table
+from app.parsing.multirow import recover_multirow
+from app.parsing.striped_tables import recover_striped_tables
+from app.parsing.three_rule_tables import recover_three_rule_matrix
 
 
 # Sparse cells can be legitimate merged cells. The remaining conditions mean
@@ -18,6 +24,7 @@ from app.parsing.native_prose import native_reading_blocks
 BLOCKING_ISSUE_CODES = frozenset({
     "missing_table_numbers", "missing_table_text", "missing_table_measurements",
     "flat_table", "ragged_table", "suspected_diagram", "image_table", "cell_position_conflict",
+    "ambiguous_cell_layout",
 })
 
 
@@ -82,7 +89,18 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
         return
     q.pop("extraction_scope", None)
     reasons = extraction_blockers(q)
-    if not reasons:
+    # Resolving the last local issue must not implicitly release every
+    # unrelated unverified chunk in this document.
+    resolved = set()
+    diagram_pages = set()
+    for block in parsed.get("blocks") or []:
+        meta = block.get("metadata") or {}
+        if meta.get("isolated_diagram"):
+            diagram_pages.add(block.get("page_no"))
+        if (meta.get("isolated_diagram") or meta.get("raster_matrix")
+                or any(cell.get("composition") for cell in (meta.get("native_matrix") or {}).get("cells", []))):
+            resolved.add(block.get("id"))
+    if not reasons and not resolved:
         update_extraction_gate(q)
         return
     source = parsed.get("source_pdf") or {}
@@ -93,16 +111,25 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
     affected_ids = set()
     unsafe_pages = set()
     issues = [i for i in q.get("issues", []) if i.get("code") in BLOCKING_ISSUE_CODES]
-    localized = bool(source.get("sha256") and issues and q.get("coverage_ratio") == 1
+    localized = bool(source.get("sha256") and (issues or resolved) and q.get("coverage_ratio") == 1
                      and not q.get("dropped_pages") and not q.get("failed_pages")
                      and pages == set(range(1, (q.get("source_page_count") or 0) + 1)))
     for issue in issues:
         block = blocks.get(issue.get("block_id"))
-        if not block or block.get("type") != "table" or issue.get("page_no") not in pages:
+        if not block or issue.get("page_no") not in pages:
             localized = False
             break
         meta = block.get("metadata") or {}
         affected_ids.add(issue["block_id"])
+        if issue["code"] == "suspected_diagram" and meta.get("isolated_diagram") and meta.get("bbox"):
+            # Native prose is clipped against the complete figure frame. Raw
+            # text-layer matches alone cannot distinguish branches from prose.
+            diagram_pages.add(issue["page_no"])
+            affected.add(issue["page_no"])
+            continue
+        if block.get("type") != "table":
+            localized = False
+            break
         if issue["code"] == "suspected_diagram" or (not meta.get("bbox") and not meta.get("bboxes")):
             unsafe_pages.add(issue["page_no"])
         affected.add(issue["page_no"])
@@ -135,11 +162,23 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
                        and not _TABLE_REFERENCE.search(chunk.content + " " + (chunk.section_title or "")))
         table_block = blocks.get(meta.get("block_id")) or {}
         table_meta = table_block.get("metadata") or {}
-        if (localized and chunk.content_type == "table" and origin <= pages
-                and not origin.intersection(unsafe_pages) and not set(ids).intersection(affected_ids) and table_meta.get("native_grid_verified")
-                and not table_meta.get("needs_review") and not meta.get("needs_review")
+        evidence_ok = (localized and origin <= pages and not origin.intersection(unsafe_pages)
+                       and not set(ids).intersection(affected_ids)
+                       and not table_meta.get("needs_review") and not meta.get("needs_review"))
+        graph = table_meta.get("diagram_evidence") or {}
+        if (evidence_ok and table_meta.get("isolated_diagram") and graph.get("relationships_verified")
+                and graph.get("edges") and meta.get("diagram_evidence") == graph
+                and chunk.content.startswith("[流程图] ")):
+            meta["extraction_eligible"] = True
+            meta["matched_source_page"] = chunk.page_no
+            eligible += 1
+            partitioned.append(chunk)
+            continue
+        if (evidence_ok and chunk.content_type == "table"
+                and (table_meta.get("native_grid_verified")
+                     or (table_meta.get("raster_matrix") or {}).get("text_consistent"))
                 and chunk.content.startswith("[TABLE] ") and not table_meta.get("source_regions")
-                and not meta.get("table_parts_total") and not table_meta.get("table_recovery_candidate")):
+                and not table_meta.get("table_recovery_candidate")):
             meta["extraction_eligible"] = True
             meta["matched_source_page"] = chunk.page_no
             eligible += 1
@@ -154,6 +193,8 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
                 eligible += 1
                 partitioned.append(chunk)
                 continue
+        if origin.intersection(diagram_pages):
+            allowed = False
         if allowed:
             page = _matched_page(chunk.content, origin, native_text)
             if page is not None:
@@ -276,16 +317,8 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
                 for page in doc
             ],
         }
-        table_boxes = {}
-        for block in parsed.get("blocks") or []:
-            if block.get("type") != "table":
-                continue
-            meta = block.get("metadata") or {}
-            for box in meta.get("bboxes") or [{"page_no": block.get("page_no"), "bbox": meta.get("bbox")}]:
-                if box.get("bbox"):
-                    table_boxes.setdefault(box["page_no"], []).append(box["bbox"])
-        for page, source in zip(doc, parsed["source_pdf"]["pages"]):
-            source["reading_blocks"] = native_reading_blocks(page, table_boxes.get(page.number + 1, []))
+        striped = recover_striped_tables(parsed, doc)
+        separate_framed_figures(parsed, doc)
         for block in parsed.get("blocks") or []:
             if block.get("type") != "table":
                 continue
@@ -302,6 +335,25 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
                     continue
                 page = doc[page_no - 1]
                 region = fitz.Rect(bbox)
+                rows = block.get("table") or []
+                if len(boxes) == 1 and len(rows) == 1 and len(rows[0]) == 1:
+                    # A layout box can cut through the first line of a footnote.
+                    # Extend only an explicit note already touching this box.
+                    from app.parsing.table_rec import _visual_rows, _row_text
+                    visual = _visual_rows(page)
+                    notes = [row for row in visual if _row_text(row).startswith(("注：", "注:", "Note:"))
+                             and region.y1 - 2 <= row["y0"] <= region.y1
+                             and row["x0"] >= region.x0 - 2 and row["x1"] <= region.x1 + 2]
+                    if len(notes) == 1:
+                        first = notes[0]
+                        tail = [row for row in visual if first["y0"] <= row["y0"] <= first["y0"] + 14
+                                and row["x0"] >= region.x0 - 2 and row["x1"] <= region.x1 + 2]
+                        if tail and len(tail) <= 2:
+                            meta.setdefault("original_bbox", list(bbox))
+                            meta["table_footnote"] = "\n".join(_row_text(row) for row in tail)
+                            region.y1 = max(row["y1"] for row in tail) + 1
+                            bbox = [region.x0, region.y0, region.x1, region.y1]
+                            meta["bbox"] = bbox
                 text = page.get_text("text", clip=region)
                 # PDF text often stores "1995" as four separate lines. Use
                 # geometry to reconstruct tokens before comparing numbers;
@@ -315,16 +367,64 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
                         meta["suspected_diagram"] = True
                 if any((fitz.Rect(i["bbox"]) & region).get_area() > region.get_area() * 0.08 for i in page.get_image_info()):
                     meta["contains_images"] = True
+                if (len(boxes) == 1 and meta.get("contains_images") and not meta.get("suspected_diagram")
+                        and len(rows) == 1 and len(rows[0]) == 1):
+                    raster = recover_image_table(page, region)
+                    if raster:
+                        meta.setdefault("original_table", rows)
+                        block["table"] = raster.pop("table")
+                        meta["raster_matrix"] = raster
+                if block.get("id") in striped:
+                    # Numeric spans can be split at every decimal point. The
+                    # ruled grid restores their order directly from glyphs.
+                    sources[-1]["comparison_text"] = striped[block["id"]]
+                    if not meta["native_matrix"].get("uncertain_cells"):
+                        meta["native_grid_verified"] = True
+                    continue
                 if len(boxes) == 1 and not (meta.get("contains_images") or meta.get("suspected_diagram")):
-                    repaired, conflicts = reconcile_numeric_cells(
-                        block.get("table") or [], page.get_text("words", clip=region), page_no,
-                    )
+                    offset = (region.x0, region.y0)
+                    if meta.get("table_method") == "native_parallel_grid":
+                        recovered = recover_three_rule_matrix(block, page, region)
+                    else:
+                        recovered = recover_native_matrix(block, tokens, page_no, offset)
+                    if recovered is None:
+                        recovered = recover_wrapped_matrix(block, page, region, tokens)
+                    if recovered is None and meta.get("table_method") == "local-model":
+                        recovered = recover_three_rule_matrix(block, page, region)
+                        if recovered is None:
+                            recovered = recover_multirow(block, page, region)
+                            if recovered and "bbox" in recovered:
+                                meta.setdefault("original_bbox", meta["bbox"])
+                                meta["bbox"] = recovered["bbox"]
+                                sources[-1].update(bbox=meta["bbox"], text=page.get_text(
+                                    "text", clip=fitz.Rect(meta["bbox"])))
+                            if recovered and recovered.get("footnote"):
+                                meta.setdefault("original_footnote", meta.get("table_footnote", ""))
+                                meta["table_footnote"] = recovered["footnote"]
+                    if recovered is not None and recovered.get("source_text"):
+                        sources[-1]["unstructured_comparison_text"] = sources[-1]["comparison_text"]
+                        sources[-1]["comparison_text"] = recovered["source_text"]
+                        sources[-1]["comparison_method"] = recovered["method"]
+                    if recovered is not None:
+                        if recovered["table"] != block.get("table"):
+                            meta.setdefault("original_table", block.get("table"))
+                            block["table"] = recovered["table"]
+                        meta["native_matrix"] = {key:value for key,value in recovered.items() if key != "table"}
+                    corrected_words = positioned_words(tokens, offset) if tokens else page.get_text("words", clip=region)
+                    repaired, conflicts = [], []
+                    if recovered is None or recovered["method"] not in {
+                        "native_wrapped_rows", "native_column_lists", "native_three_rule", "native_parallel_grid",
+                        "native_shared_values", "native_wrapped_records", "native_group_headers", "native_note_rows",
+                    }:
+                        repaired, conflicts = reconcile_numeric_cells(
+                            block.get("table") or [], corrected_words, page_no,
+                        )
                     if repaired:
                         meta.setdefault("cell_repairs", []).extend(repaired)
-                    if (meta.get("table_method") and meta.get("table_caption") and not conflicts
-                            and all(meta["table_caption"].count(a) == meta["table_caption"].count(b)
+                    if ((recovered is not None or (meta.get("table_method") and meta.get("table_caption"))) and not conflicts
+                            and all(str(block.get("text") or "").count(a) == str(block.get("text") or "").count(b)
                                     for a, b in (("(", ")"), ("（", "）")))
-                            and matches_native_grid(block.get("table") or [], tokens)):
+                            and (matches_native_grid(block.get("table") or [], tokens) or recovered is not None)):
                         meta["native_grid_verified"] = True
                     if conflicts:
                         meta["cell_position_conflicts"] = conflicts
@@ -336,7 +436,17 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
             footnote = str(meta.get("table_footnote") or "").strip()
             if footnote:
                 rendered_parts.append(footnote)
-            rendered_parts.extend(str(c) for r in rows for c in r)
+            # Reverse only compositions proven by this grid's source glyphs,
+            # and only for comparison. A different or missing cell must still fail.
+            original_cells = {}
+            if block.get("id") in striped:
+                for cell in meta["native_matrix"]["cells"]:
+                    if repair := cell.get("composition"):
+                        original_cells[cell["row"], cell["column"]] = (cell["text"], repair["original"])
+            for ri, row in enumerate(rows):
+                for ci, value in enumerate(row):
+                    pair = original_cells.get((ri, ci))
+                    rendered_parts.append(pair[1] if pair and pair[0] == value else str(value))
             # Cross-page continuation merges drop repeated headers (and continuation
             # captions) from page N+1. Count at most one verified duplicate of the
             # surviving header row per continuation page so conservation stays exact.
@@ -371,13 +481,38 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
             if missing or missing_text or missing_measurements or meta.get("cell_position_conflicts") or meta.get("cell_repairs"):
                 meta["source_regions"] = sources
 
+        add_diagram_evidence(parsed, doc)
+        table_boxes = {}
+        for block in parsed.get("blocks") or []:
+            if block.get("type") != "table" and not (block.get("metadata") or {}).get("isolated_diagram"):
+                continue
+            meta = block.get("metadata") or {}
+            for box in meta.get("bboxes") or [{"page_no": block.get("page_no"), "bbox": meta.get("bbox")}]:
+                if box.get("bbox"):
+                    table_boxes.setdefault(box["page_no"], []).append(box["bbox"])
+        for page, source in zip(doc, parsed["source_pdf"]["pages"]):
+            source["reading_blocks"] = native_reading_blocks(page, table_boxes.get(page.number + 1, []))
+
 
 def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
     # Embedded Markdown tables need the same pre-extraction gate as native tables.
     expanded = []
     for block in parsed.get("blocks") or []:
-        if block.get("type") == "text":
+        if (block.get("metadata") or {}).get("isolated_diagram"):
+            meta = block["metadata"]
+            graph = meta.get("diagram_evidence") or {}
+            if graph.get("relationships_verified") and graph.get("edges"):
+                meta.update(needs_review=False, review_reasons=[])
+                meta.pop("suspected_diagram", None)
+                expanded.append(block)
+                continue
+            meta["needs_review"] = True
+            meta["review_reasons"] = ["suspected_diagram"]
+            issues.append({"code": "suspected_diagram", "message": "已分离流程图文字，箭头及分支关系需对照原页复核",
+                           "block_id": block["id"], "page_no": block["page_no"], "bbox": meta["bbox"]})
+            expanded.append(block)
+        elif block.get("type") == "text":
             expanded.extend(split_markdown_tables(block))
         else:
             expanded.append(block)
@@ -389,6 +524,8 @@ def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
         width = max((len(r) for r in rows), default=0)
         reasons = []
         if meta := block.get("metadata"):
+            if (meta.get("native_matrix") or {}).get("uncertain_cells"):
+                reasons.append(("ambiguous_cell_layout", "单元格存在叠字或基线歧义，请按单元格坐标核对原页"))
             if meta.get("cell_position_conflicts"):
                 reasons.append(("cell_position_conflict", "表格数值与原页对应行列不一致，已保留原始位置"))
             if meta.get("suspected_diagram"):
@@ -397,7 +534,7 @@ def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
                 reasons.append(("missing_table_numbers", "表格数值与文字层存在差异，已附原始区域文字，请对照原页复核"))
             elif meta.get("source_characters_missing"):
                 reasons.append(("missing_table_text", "表格文字与区域原文存在差异，已附原始区域文字供复核"))
-            if meta.get("contains_images"):
+            if meta.get("contains_images") and not (meta.get("raster_matrix") or {}).get("text_consistent"):
                 reasons.append(("image_table", "表格包含图片，图像含义及文字需对照原页复核"))
             if meta.get("source_measurements_missing"):
                 reasons.append(("missing_table_measurements", "表格中的数值、单位或比较符号与原文对应不一致，已保留原始区域文字"))

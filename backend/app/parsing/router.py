@@ -33,6 +33,8 @@ from app.parsing.cache import ParseCache
 from app.parsing.docx_engine import DocxEngine
 from app.parsing.docling_engine import DoclingEngine
 from app.parsing.fitz_engine import FitzEngine, FitzUnsuitableError
+from app.parsing.striped_tables import detect_striped_tables
+from app.parsing.three_rule_tables import detect_parallel_tables
 from app.parsing.table_rec import (
     LinelessRecognizer,
     bind_caption,
@@ -174,7 +176,7 @@ class ParseRouter:
                 #      窄边距表区裁剪、OCR 后残余少量纯图/空白页降级放行。
                 # v13: 电子 PDF 无框表矢量文字落格（零 OCR 误差）、PDF 原生 TOC 提取与
                 #      层级校准、跨页续表/跨页断句自动合并、同页回补块坐标排序修复。
-                "parse-router-v23",
+                "parse-router-v30",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",
@@ -540,7 +542,9 @@ class ParseRouter:
         data = result.to_dict()
         attach_source_evidence(data, file_path)
         repaired_blocks = [
-            b for b in data.get("blocks") or [] if (b.get("metadata") or {}).get("cell_repairs")
+            b for b in data.get("blocks") or []
+            if any((b.get("metadata") or {}).get(key) for key in
+                   ("cell_repairs", "native_matrix", "raster_matrix", "isolated_diagram"))
         ]
         if repaired_blocks:
             rebuilt_blocks = [
@@ -733,10 +737,15 @@ class ParseRouter:
     ) -> list[dict[str, Any]]:
         """Detect + recognise every table on one page (bbox, caption, matrix)."""
         captions = find_caption_lines(page)
-        found: list[dict[str, Any]] = []
+        # Resolve complete page-local grids before partial line detections
+        # can displace them. Disjoint tables still use the other engines.
+        native = detect_striped_tables(page)
+        native.extend(detect_parallel_tables(page, captions))
+        found = list(native)
         ruled = extract_ruled_tables(file_path, page_no)
         for bbox, matrix in ruled:
-            found.append({"rect": bbox, "matrix": matrix, "method": "ruled"})
+            if not any(_rect_overlap(bbox, g["rect"]) for g in native):
+                found.append({"rect": bbox, "matrix": matrix, "method": "ruled"})
         if recognizer is None:
             regions = []
         else:
@@ -749,6 +758,8 @@ class ParseRouter:
                     regions.append(band)
 
         for clip in regions:
+            if any(_rect_overlap(clip, g["rect"]) for g in native):
+                continue
             overlapping = [
                 entry for entry in found
                 if entry["method"] == "ruled" and _rect_overlap(clip, entry["rect"]) > 0
@@ -825,8 +836,12 @@ class ParseRouter:
 
         for entry in found:
             rect = entry["rect"]
-            caption = bind_caption(captions, rect)
-            footnote = find_table_footnote(page, rect)
+            # The native rectangle already includes its caption. Its bottom
+            # padding is for glyph descent, not the start of a footnote.
+            caption = None if "title" in entry else bind_caption(captions, rect)
+            title = entry.get("title") or (caption[4] if caption else "")
+            note_rect = entry.get("body_rect", rect)
+            footnote = find_table_footnote(page, note_rect)
             entry["caption"] = caption
             entry["footnote"] = footnote
             drop = [rect]
@@ -851,15 +866,16 @@ class ParseRouter:
             entry["drop"] = drop
             entry["block"] = ParseBlock(
                 type=BLOCK_TABLE,
-                text=(caption[4] if caption else "表格"),
+                text=title or "表格",
                 page_no=page_no,
                 order=0,
                 table=entry["matrix"],
                 metadata={
                     "content_type": "table",
                     "table_method": entry["method"],
-                    "bbox": [round(float(v), 2) for v in rect],
-                    "table_caption": caption[4] if caption else "",
+                    "bbox": list(rect) if "native_matrix" in entry else [round(float(v), 2) for v in rect],
+                    "table_caption": title,
+                    **({"native_matrix": entry["native_matrix"]} if "native_matrix" in entry else {}),
                     "table_footnote": footnote[4] if footnote else "",
                 },
             )

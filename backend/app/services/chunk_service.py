@@ -16,7 +16,7 @@ from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401 
 # v9: 参考文献后「附录/附表」恢复、超长表格按行组拆分并重复表头、层级路径 section_path、
 #     坐标溯源 bboxes 透传、Markdown 管道表结构化切块、page_no=None 安全防护。
 # v11: Refresh legacy chunks with source-conservation diagnostics and extraction gate.
-CHUNKER_VERSION = 14
+CHUNKER_VERSION = 20
 
 
 @dataclass
@@ -213,7 +213,12 @@ class ChunkService:
         doc_title: str,
         confirmed_headings: dict[str, str] | None = None,
     ) -> list[ChunkDraft]:
-        chunks = self._build_chunks(parsed, doc_title, confirmed_headings)
+        blocks = parsed.get("blocks") or []
+        diagrams = [b for b in blocks if (b.get("metadata") or {}).get("isolated_diagram")]
+        body = parsed
+        if diagrams:
+            body = {**parsed, "blocks": [b for b in blocks if not (b.get("metadata") or {}).get("isolated_diagram")]}
+        chunks = self._build_chunks(body, doc_title, confirmed_headings)
         source = parsed.get("source_pdf") or {}
         native = [b for page in source.get("pages", []) for b in page.get("reading_blocks", [])]
         if native:
@@ -227,8 +232,48 @@ class ChunkService:
                     pages.add(box.get("page_no"))
                 if chunk.content_type == "table" or chunk.metadata.get("suspected_diagram") or not pages <= native_pages:
                     retained.append(chunk)
+            # Native prose can repeat a caption already bound to a table.
+            # Exclude only exact, same-page matches immediately above its box.
+            captions = {}
+            for chunk in retained:
+                title = chunk.metadata.get("table_caption")
+                if chunk.content_type == "table" and title and chunk.content.startswith("[TABLE] "):
+                    captions[chunk.page_no, heading_key(title)] = chunk.metadata.get("bboxes", [])
+
+            def duplicate_caption(block):
+                box = block.get("metadata", {}).get("bbox")
+                if not box:
+                    return False
+                boxes = captions.get((block.get("page_no"), heading_key(block["text"])), [])
+                return any(item.get("page_no") == block.get("page_no")
+                           and (table := item.get("bbox")) and 0 <= table[1] - box[3] <= 16
+                           and table[0] <= box[0] < box[2] <= table[2] for item in boxes)
+
+            native = [b for b in native if not duplicate_caption(b)]
             prose = self._chunks_from_blocks(native, doc_title, parsed.get("metadata") or {})
             chunks = sorted([*retained, *prose], key=lambda chunk: chunk.page_no or 0)
+        for diagram in diagrams:
+            graph = diagram["metadata"].get("diagram_evidence") or {}
+            content = "[流程图文字：箭头及分支关系待复核]\n" + diagram["text"]
+            if graph.get("relationships_verified") and graph.get("edges"):
+                lines = ["[流程图] " + graph["caption"].replace("\n", " ")]
+                for i, node in enumerate(graph["nodes"]):
+                    lines.append(f"N{i+1} " + node["text"].replace("\n", " "))
+                for edge in graph["edges"]:
+                    label = f" [{edge['label']}]" if edge.get("label") else ""
+                    lines.append(f"N{edge['source']+1}{label} → N{edge['target']+1}")
+                if graph.get("notes"):
+                    lines.append(graph["notes"].replace("\n", " "))
+                content = "\n".join(lines)
+            chunks.append(ChunkDraft(
+                content,
+                diagram["page_no"], diagram.get("section_title"),
+                metadata={**diagram["metadata"], "block_id": diagram["id"], "doc_title": doc_title,
+                          "chunker_version": CHUNKER_VERSION, "content_type": "text",
+                          "bboxes": self._extract_block_bboxes(diagram, diagram["page_no"])},
+            ))
+        if diagrams:
+            chunks.sort(key=lambda chunk: chunk.page_no or 0)
         set_chunk_extraction_scope(parsed, chunks)
         return chunks
 
@@ -369,6 +414,23 @@ class ChunkService:
     ) -> list[ChunkDraft]:
         """Build one or more table chunks; split oversized tables repeating caption+header+footnote."""
         table = block.get("table")
+        shared = ((block.get("metadata") or {}).get("native_matrix") or {}).get("shared_rows")
+        if shared:
+            table = [list(row) for row in table]
+            for item in shared:
+                table[item["row"]][1] = " / ".join(item["labels"])
+        if ((block.get("metadata") or {}).get("native_matrix") or {}).get("column_group"):
+            # Separate lines of a grouped cell are distinct source entries.
+            # Keep boundaries visible even between two Chinese characters.
+            table = [[cell.replace("\n", " ") for cell in row] for row in table]
+        raster = (block.get("metadata") or {}).get("raster_matrix") or {}
+        if raster.get("text_consistent"):
+            # Carry vertical spans into the plain-text view only. Do not
+            # infer any visual finding from a placeholder.
+            table = [list(row) for row in table]
+            for cell in raster["cells"]:
+                for row in range(cell["row"]+1, cell["row"]+cell["rowspan"]):
+                    table[row][cell["column"]] = cell["text"]
         rendered = self._render_table(table)
         if not rendered.strip():
             return []
@@ -377,6 +439,8 @@ class ChunkService:
         block_meta = block.get("metadata") or {}
         caption = (block.get("text") or "").strip()
         base_header = "[TABLE]" if not caption or caption == "表格" else f"[TABLE] {caption}"
+        if raster.get("text_consistent"):
+            base_header += "（仅文字列，图像内容未解读）"
         footnote = str(block_meta.get("table_footnote") or "").strip()
         bboxes = self._extract_block_bboxes(block, page_no)
         page_range = block_meta.get("page_range")
@@ -403,7 +467,7 @@ class ChunkService:
                 "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
             }
             for key in ("needs_review", "review_reasons", "table_recovery", "table_recovery_candidate",
-                        "cell_repairs", "cell_position_conflicts"):
+                        "cell_repairs", "cell_position_conflicts", "native_matrix", "raster_matrix"):
                 if key in block_meta:
                     meta[key] = block_meta[key]
             if bboxes:
@@ -452,11 +516,11 @@ class ChunkService:
             return [make_chunk(full_content)]
 
         # Split oversized matrix by row groups while preserving header row + caption + footnote.
-        header_row = "\t".join(str(cell) for cell in table[0])
+        header_row = self._render_row(table[0])
         # Keep merged/blank-label row groups intact without inventing labels.
         row_groups: list[list[str]] = []
         for row in table[1:]:
-            line = "\t".join(str(cell) for cell in row)
+            line = self._render_row(row)
             if row_groups and row and not str(row[0]).strip():
                 row_groups[-1].append(line)
             else:
@@ -984,6 +1048,16 @@ class ChunkService:
         return chunks
 
     @staticmethod
+    def _render_row(row: list[Any]) -> str:
+        # Only physical rows may contain TSV delimiters. Keep the original
+        # line breaks in the source matrix and its positional evidence.
+        def cell_text(value: Any) -> str:
+            text = re.sub(r"(?<=[\u3400-\u9fff])[ \t]*[\r\n]+[ \t]*(?=[\u3400-\u9fff])", "", str(value))
+            return re.sub(r"[\r\n\t]+", " ", text)
+
+        return "\t".join(cell_text(cell) for cell in row)
+
+    @staticmethod
     def _render_table(table: Any) -> str:
         """Cell matrix -> tab-separated lines for the LLM.
 
@@ -993,7 +1067,7 @@ class ChunkService:
         制表符在单元格文本里不存在，列位置因此是唯一可信的对齐依据。
         """
         if isinstance(table, list) and table and isinstance(table[0], list):
-            return "\n".join("\t".join(str(cell) for cell in row) for row in table)
+            return "\n".join(ChunkService._render_row(row) for row in table)
         if isinstance(table, list) and table and isinstance(table[0], dict):
             keys = list(table[0].keys())
             lines = ["\t".join(keys)]
@@ -1107,7 +1181,14 @@ class ChunkService:
             if draft.metadata.get("heading_only") and idx + 1 < len(chunks):
                 nxt = chunks[idx + 1]
                 if draft.section_title == nxt.section_title:
-                    if not heading_key(nxt.content).startswith(heading_key(draft.content)):
+                    same_caption = (nxt.content_type == "table" and nxt.metadata.get("block_id")
+                                    and draft.page_no == nxt.page_no
+                                    and heading_key(nxt.metadata.get("table_caption") or "") == heading_key(draft.content))
+                    if same_caption:
+                        # The table marker must stay at the start. Keep both
+                        # sources when the layout model repeated the caption.
+                        nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
+                    elif not heading_key(nxt.content).startswith(heading_key(draft.content)):
                         nxt.content = draft.content.rstrip() + "\n" + nxt.content.lstrip()
                     self._merge_provenance(nxt, draft)
                     continue
