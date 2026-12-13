@@ -1206,6 +1206,11 @@ export function GraphData() {
                     {outdatedSync > 0 ? `（${outdatedSync} 条变更待重推）` : ''}
                   </span>
                 </span>
+                {reconcileSummary && (
+                  <Tooltip title={`全库已入图关系中有 ${reconcileSummary.relationships.evidence_blocked ?? 0} 条因证据待核未计入，其中 ${reconcileSummary.relationships.blocked_synced ?? 0} 条已有历史同步记录。`}>
+                    <span>全库关系待同步 {reconcileSummary.relationships.pending_sync}</span>
+                  </Tooltip>
+                )}
                 {codedRate != null && (
                   <Tooltip
                     title={`已挂标准码 ${reconcileSummary?.dict_coverage.coded_nodes} / ${reconcileSummary?.dict_coverage.active_nodes}`}

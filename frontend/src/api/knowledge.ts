@@ -294,6 +294,13 @@ export interface KgRelationshipOtherNode {
 }
 
 export interface KgNodeRelationshipItem {
+  screen_reason?: string;
+  support_status?: 'SUPPORTED' | 'PARTIALLY_SUPPORTED' | 'INSUFFICIENT' | 'UNVERIFIED' | 'CONFLICTED' | 'LEGACY';
+  usable?: boolean;
+  review_token?: string;
+  citation_group?: number;
+  citation_position?: number;
+  citation_count?: number;
   id: string;
   doc_id?: string | null;
   doc_title?: string;
@@ -316,6 +323,10 @@ export interface KgNodeRelationshipItem {
 }
 
 export interface KgNodeRelationshipsPage {
+  literal_total?: number;
+  usable_total?: number;
+  unsupported_total?: number;
+  citation_total?: number | null;
   items: KgNodeRelationshipItem[];
   total: number;
   total_all: number;
@@ -625,7 +636,7 @@ export async function listKgNodeRelationships(
   params: {
     page?: number;
     page_size?: number;
-    scope?: 'all' | 'issues';
+    scope?: 'all' | 'issues' | 'literal' | 'evidence' | 'usable' | 'unsupported';
     relation_type?: string;
     direction?: 'outbound' | 'inbound';
     relation_id?: string;
@@ -788,6 +799,8 @@ export async function updateKgRelationship(
     properties?: Record<string, any>;
     status?: string;
     clear_review_flags?: boolean;
+    confirm_claim?: number;
+    review_token?: string;
   },
 ) {
   const { data } = await api.put('/knowledge/kg/relationships/' + relId, payload);
@@ -861,6 +874,8 @@ export interface SyncReconcileEntityStats {
   pending_sync: number;
   outdated_sync: number;
   orphan_mappings: number;
+  evidence_blocked?: number;
+  blocked_synced?: number;
 }
 
 export interface SyncReconcileSummary {

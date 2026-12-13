@@ -7,6 +7,7 @@ import { SeqTable } from '../../../components/SeqTable';
 import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import {
   createKgRelationship,
+  updateKgRelationship,
   listKgNodeRelationships,
   listKgNodesPage,
   type KgNodeRelationshipItem,
@@ -19,12 +20,14 @@ import {
   DEFAULT_LABEL_MAP,
   errorText,
   extractIssueTags,
+  GRAPH_QUALITY_FLAG_LABELS,
   RelationPropertyFields,
   relationPropertyValues,
   type GraphRelationDefinition,
   type MergeNodeRow,
 } from './constants';
 
+import { confirmStatement, readClaims, reviewScopes, SUPPORT_LABELS, type SourceDetails } from './relationReview';
 import { useReviewViewState } from './reviewViewState';
 
 export interface RelationsAiTriggerOptions {
@@ -34,6 +37,11 @@ export interface RelationsAiTriggerOptions {
 }
 
 const REL_PROP_SHORT: Record<string, string> = {
+  condition: '条件',
+  population: '人群',
+  usage_note: '说明',
+  recommendation_class: '推荐类别',
+  evidence_level: '证据等级',
   direction: '方向',
   polarity: '极性',
   role: '角色',
@@ -42,15 +50,46 @@ const REL_PROP_SHORT: Record<string, string> = {
   source_name: '章节',
 };
 
-function parseRelEvidence(raw?: string | null): { quote: string; page?: number; section?: string; chunkIndex?: number } | null {
+const REVIEW_LABELS: Record<string, string> = {
+  SUPPORTED: '支持', PARTIAL: '部分支持', CONFLICT: '冲突', UNKNOWN: '未确认',
+};
+
+function EvidenceReview({ source }: { source?: SourceDetails }) {
+  const review = source?.verification;
+  return (
+    <>
+      {source?.doc_title && <Typography.Text type="secondary">来源文档 · {source.doc_title}</Typography.Text>}
+      {source?.scope_heading && <Typography.Text type="secondary">来源章节 · {source.scope_heading}</Typography.Text>}
+      {source?.source_row && <div style={{ whiteSpace: 'pre-wrap' }}>原表行 · {source.source_row}</div>}
+      {source?.source_prefix && <div>引句前文 · {source.source_prefix}</div>}
+      {source?.source_suffix && <div>引句后文 · {source.source_suffix}</div>}
+      {review && (
+        <div>
+          <Tag color={review.verdict === 'SUPPORTED' ? 'green' : 'orange'}>
+            模型复核 · {REVIEW_LABELS[review.verdict] || '未确认'}
+          </Tag>
+          {review.reason} <Typography.Text type="secondary">（{review.model}）</Typography.Text>
+        </div>
+      )}
+    </>
+  );
+}
+
+type QuotePart = { quote: string; page?: number; section?: string; chunkIndex?: number };
+
+function parseRelEvidence(raw?: string | null): (QuotePart & { fragments?: QuotePart[] }) | null {
   if (!raw) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const doc = parsed as { quote?: unknown; page_no?: unknown; section_title?: unknown; section?: unknown; chunk_index?: unknown };
+      const doc = parsed as { quote?: unknown; page_no?: unknown; section_title?: unknown; section?: unknown; chunk_index?: unknown; fragments?: unknown };
       if (typeof doc.quote === 'string' && doc.quote.trim()) {
         return {
           quote: doc.quote.trim(),
+          fragments: Array.isArray(doc.fragments) ? doc.fragments.flatMap(part => {
+            if (!part || typeof part.quote !== 'string' || !part.quote.trim()) return [];
+            return [{ quote: part.quote, page: part.page_no, section: part.section_title, chunkIndex: part.chunk_index }];
+          }) : undefined,
           page: typeof doc.page_no === 'number' ? doc.page_no : undefined,
           section: typeof doc.section_title === 'string' ? doc.section_title : (typeof doc.section === 'string' ? doc.section : undefined),
           chunkIndex: typeof doc.chunk_index === 'number' ? doc.chunk_index : undefined,
@@ -294,7 +333,7 @@ export function RelationsTab({
   const viewKey = `${selectedNode.id}:relations`;
   const [page, setPage] = useReviewViewState(`${viewKey}:page`, 1);
   const [pageSize, setPageSize] = useReviewViewState(`${viewKey}:size`, DEFAULT_TABLE_PAGE_SIZE);
-  const [scope, setScope] = useReviewViewState<'all' | 'issues'>(`${viewKey}:scope`, 'all');
+  const [scope, setScope] = useReviewViewState<'all' | 'issues' | 'literal' | 'evidence' | 'usable' | 'unsupported'>(`${viewKey}:scope`, 'all');
   const [relTypeFilter, setRelTypeFilter] = useReviewViewState<string | undefined>(`${viewKey}:type`, undefined);
   const [direction, setDirection] = useReviewViewState<KgNodeRelationshipItem['direction'] | undefined>(`${viewKey}:direction`, undefined);
   const [status, setStatus] = useReviewViewState<'active' | 'pending' | undefined>(`${viewKey}:status`, undefined);
@@ -365,7 +404,7 @@ export function RelationsTab({
     () => [
       {
         title: '起点 → 关系 → 终点',
-        render: (_, relation) => {
+        render: (_, relation, index) => {
           const outbound = relation.direction === 'outbound';
           const other = relation.other_node;
           const otherName = other?.name || (outbound ? relation.end_node_name : relation.start_node_name) || '—';
@@ -376,6 +415,11 @@ export function RelationsTab({
           return (
             <div>
               <Space size={6} wrap>
+                {relation.citation_group != null && (
+                  <Tag color="blue" bordered={false}>
+                    第 {relation.citation_group} 组 · {relation.citation_position}/{relation.citation_count}
+                  </Tag>
+                )}
                 {outbound ? current : otherNode}
                 <span aria-hidden>→</span>
                 <Tooltip title={relation.relation_type}>
@@ -384,6 +428,12 @@ export function RelationsTab({
                 <span aria-hidden>→</span>
                 {outbound ? otherNode : current}
               </Space>
+              {relation.citation_group != null && (index === 0 || pageItems[index - 1]?.citation_group !== relation.citation_group) && (
+                <Typography.Paragraph type="secondary" ellipsis={{ rows: 2, expandable: true, symbol: '展开' }}
+                  style={{ margin: '6px 0', fontSize: 12 }}>
+                  {parseRelEvidence(relation.evidence_json)?.quote || '无可展示引文'}
+                </Typography.Paragraph>
+              )}
               {other?.label && (
                 <Space size={6} wrap style={{ display: 'flex', marginTop: 4 }}>
                   <CatPill value={other.label} labelMap={labelToNameMap} />
@@ -428,8 +478,18 @@ export function RelationsTab({
           return (
             <Space size={[4, 4]} wrap>
               <Tag bordered={false} color={r.status === 'pending' ? 'gold' : 'green'}>
-                {r.status === 'pending' ? '待确认' : '已确认'}
+                {r.status === 'pending' ? '待确认' : '已入图'}
               </Tag>
+              {r.support_status && r.support_status !== 'LEGACY' && (
+                <Tag bordered={false} color={r.support_status === 'SUPPORTED' ? 'cyan' : r.support_status === 'CONFLICTED' ? 'red' : 'orange'}>
+                  {SUPPORT_LABELS[r.support_status]}
+                </Tag>
+              )}
+              {r.status === 'active' && r.screen_reason && (
+                <Tooltip title={r.screen_reason}>
+                  <Tag bordered={false}>未入初筛</Tag>
+                </Tooltip>
+              )}
               {tags.length > 0 ? (
                 tags.slice(0, 2).map((tag) => (
                   <Tooltip key={tag.key} title={tag.desc}>
@@ -458,13 +518,14 @@ export function RelationsTab({
         render: (_, r) => {
           const ev = parseRelEvidence(r.evidence_json);
           if (!ev || !r.doc_id) return <span style={{ color: '#cbd5e1', fontSize: 12 }}>—</span>;
+          const first = ev.fragments?.[0] ?? ev;
           return (
             <Tooltip title={`${r.doc_title ? `《${r.doc_title}》` : ''}${ev.page ? `第${ev.page}页：` : ''}${ev.quote.slice(0, 80)}`}>
               <Button
                 type="text"
                 size="small"
                 icon={<FileTextOutlined style={{ color: '#0E7490' }} />}
-                onClick={() => openSourceView(r.doc_id || '', ev.chunkIndex, ev.quote, ev.page, ev.section)}
+                onClick={() => openSourceView(r.doc_id || '', first.chunkIndex, first.quote, first.page, first.section)}
               />
             </Tooltip>
           );
@@ -497,24 +558,41 @@ export function RelationsTab({
         ),
       },
     ],
-    [labelToNameMap, onAiReviewSingleRelation, onDeleteRelationship, onReviewNode, onEditRelation, openSourceView, selectedNode.name],
+    [pageItems, labelToNameMap, onAiReviewSingleRelation, onDeleteRelationship, onReviewNode, onEditRelation, openSourceView, selectedNode.name],
   );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {scope === 'evidence' && loaded?.key === requestKey && (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          当前筛选共 {data?.total} 条关系，分为 {data?.citation_total} 组。同一文档同一位置的引文排在一起，无法定位的关系单列。每条关系仍需独立核对。
+        </Typography.Text>
+      )}
+      {scope === 'unsupported' && (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          这些关系暂不进入同步。展开后核对原文、人群、条件及等级。多条陈述只可选一条同步，其余保留在本地审核记录中。
+        </Typography.Text>
+      )}
+      {scope === 'usable' && (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          仅列出两端已入图、证据检查通过或已逐条人工确认的关系。历史未分级数据不在此列。
+        </Typography.Text>
+      )}
+      {scope === 'literal' && (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          仅列出两端已入图、引文精确对齐且同时提及两端名称或节点别名的关系。部分限定语按原文匹配，改写可能遗漏，仍需核对适用范围与方向。
+        </Typography.Text>
+      )}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
         <Space size={8} wrap>
           <Segmented
             size="small"
             value={scope}
             onChange={(val) => {
-              setScope(val as 'all' | 'issues');
+              setScope(val as 'all' | 'issues' | 'literal' | 'evidence' | 'usable' | 'unsupported');
               setPage(1);
             }}
-            options={[
-              { value: 'all', label: `全部 (${data?.total_all ?? 0})` },
-              { value: 'issues', label: `待核对 (${data?.issue_total ?? 0})` },
-            ]}
+            options={reviewScopes(data)}
           />
           {relTypeOptions.length > 0 && (
             <Select
@@ -601,7 +679,7 @@ export function RelationsTab({
         dataSource={pageItems}
         expandable={{
           rowExpandable: (r) =>
-            Boolean(parseRelEvidence(r.evidence_json)?.quote || Object.keys(r.properties || {}).length > 0),
+            Boolean(parseRelEvidence(r.evidence_json)?.quote || readClaims(r.evidence_json).claims.length || Object.keys(r.properties || {}).length > 0),
           expandedRowRender: (r) => {
             const ev = parseRelEvidence(r.evidence_json);
             const otherLabel = r.other_node?.label || '';
@@ -611,9 +689,29 @@ export function RelationsTab({
             const fieldDefs = buildEditableRelationFields(r, def?.properties || []);
             const propNameMap = new Map(fieldDefs.map((f) => [f.code, f.name]));
             const propEntries = Object.entries(r.properties || {});
+            const { claims, source } = readClaims(r.evidence_json);
+            const confirmButton = (index: number) => (
+              <Popconfirm
+                title="已逐项核对来源和适用范围？"
+                description="确认后，仅此条陈述可用于该关系。其他陈述仍可在本地查看和重新选择。"
+                okText="确认该陈述"
+                cancelText="取消"
+                onConfirm={async () => {
+                  try {
+                    await confirmStatement(r, index, updateKgRelationship, onRelationshipCreated);
+                    message.success('已确认该陈述');
+                  } catch (err) {
+                    message.error(errorText(err));
+                  }
+                }}
+              >
+                <Button size="small">确认{index ? '备选陈述 ' + index : '当前陈述'}</Button>
+              </Popconfirm>
+            );
 
             return (
               <div style={{ padding: '4px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <EvidenceReview source={source} />
                 {propEntries.length > 0 && (
                   <Descriptions size="small" column={2}>
                     {propEntries.map(([code, value]) => (
@@ -629,26 +727,55 @@ export function RelationsTab({
                     ))}
                   </Descriptions>
                 )}
-                {ev?.quote && (
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, fontSize: 12.5 }}>
+                {ev?.quote && (ev.fragments?.length ? ev.fragments : [ev]).map((part, idx) => (
+                  <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, fontSize: 12.5 }}>
                     <div style={{ color: '#475569', lineHeight: 1.65 }}>
                       <span style={{ fontWeight: 600, color: '#64748B' }}>
-                        依据{r.doc_title ? `（《${r.doc_title}》${ev.page ? ` · 第${ev.page}页` : ''}）` : ev.page ? `（第${ev.page}页）` : ''}：
+                        依据{ev.fragments?.length ? ` ${idx + 1}/${ev.fragments.length}` : ''}{r.doc_title ? `（《${r.doc_title}》${part.page ? ` · 第${part.page}页` : ''}）` : part.page ? `（第${part.page}页）` : ''}：
                       </span>
-                      {ev.quote}
+                      {part.quote}
                     </div>
                     {r.doc_id && (
                       <Button
                         type="link"
                         size="small"
                         style={{ padding: 0, flexShrink: 0 }}
-                        onClick={() => openSourceView(r.doc_id || '', ev.chunkIndex, ev.quote, ev.page, ev.section)}
+                        onClick={() => openSourceView(r.doc_id || '', part.chunkIndex, part.quote, part.page, part.section)}
                       >
                         定位原文
                       </Button>
                     )}
                   </div>
+                ))}
+                {ev?.quote && r.support_status && !['SUPPORTED', 'LEGACY'].includes(r.support_status) && (
+                  <div>{confirmButton(0)}</div>
                 )}
+                {claims.map((claim, i) => (
+                  <div key={i} style={{ borderTop: '1px solid #e2e8f0', paddingTop: 8 }}>
+                    <Space wrap>
+                      <Tag color="gold">备选陈述 {i + 1}</Tag>
+                      {claim.support_status && <Tag>{SUPPORT_LABELS[claim.support_status]}</Tag>}
+                      {Object.entries(claim.properties || {}).filter(([key]) => key !== 'evidence_text').map(([key, val]) =>
+                        <span key={key}>{REL_PROP_SHORT[key] || key} · {String(val)}</span>)}
+                    </Space>
+                    <div><EvidenceReview source={claim.span} /></div>
+                    {Array.isArray(claim.flags) && claim.flags.length > 0 && (
+                      <Typography.Text type="warning">
+                        {claim.flags.map(flag => GRAPH_QUALITY_FLAG_LABELS[flag] || flag).join('、')}
+                      </Typography.Text>
+                    )}
+                    <p>{claim.quote}</p>
+                    <Space>
+                      {claim.quote && confirmButton(i + 1)}
+                      {claim.quote && (claim.span?.doc_id || r.doc_id) && (
+                        <Button type="link" size="small" onClick={() =>
+                          openSourceView(claim.span?.doc_id || r.doc_id || '', claim.span?.chunk_index, claim.quote || '', claim.span?.page_no)}>
+                          定位原文
+                        </Button>
+                      )}
+                    </Space>
+                  </div>
+                ))}
               </div>
             );
           },

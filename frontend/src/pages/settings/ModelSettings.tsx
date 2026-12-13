@@ -12,6 +12,7 @@ import {
 // 角色模型（同一份通用连接上的模型选型）
 const ROLE_FIELDS: { key: string; label: string; extra: string }[] = [
   { key: 'llm_model', label: '抽取模型', extra: '文档结构化抽取与图谱生成使用的主模型' },
+  { key: 'graph_claim_review_model', label: '治疗关系复核模型（可选）', extra: '抽取后独立核对引文、适用范围与推荐等级。启用会增加模型调用，复核失败的陈述转人工。留空关闭。' },
   { key: 'llm_model_light', label: '轻量增强模型（可选）', extra: '标题结构复核、查询词扩写与图谱实体识别；留空则跳过这些增强步骤' },
 ];
 
