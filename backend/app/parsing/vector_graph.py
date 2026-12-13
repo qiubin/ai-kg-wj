@@ -217,7 +217,13 @@ def bind_labels(page, area, nodes, edges):
             assigned[matches.pop()].append((rect.y0, rect.x0, text, list(rect)))
     for i, pieces in assigned.items():
         pieces.sort()
-        if any(abs(x[1]-y[1]) > 1 or y[0]-x[0] > 1.5*(x[3][3]-x[0])
+        def _aligned(a, b):
+            if abs(a[1] - b[1]) <= 1.5:
+                return True
+            ca = (a[3][0] + a[3][2]) / 2
+            cb = (b[3][0] + b[3][2]) / 2
+            return abs(ca - cb) <= 2.5
+        if any(not _aligned(x, y) or y[0]-x[0] > 1.5*(x[3][3]-x[0])
                for x, y in zip(pieces, pieces[1:])):
             return False
         edges[i].update(label="".join(p[2] for p in pieces), label_boxes=[p[3] for p in pieces])

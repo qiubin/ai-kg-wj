@@ -612,7 +612,7 @@ def extract_lineless_tables(
         return []
 
 
-def _visual_rows(page: Any) -> list[dict[str, Any]]:
+def _visual_rows(page: Any, *, retain_part_ends: bool = False) -> list[dict[str, Any]]:
     """Text lines merged into visual rows (kerned fragments re-joined)."""
     data = page.get_text("dict")
     spans = []
@@ -647,6 +647,8 @@ def _visual_rows(page: Any) -> list[dict[str, Any]]:
             row["x1"] = max(row["x1"], x1)
             row["y1"] = max(row["y1"], y1)
             row["parts"].append((x0, text))
+            if retain_part_ends:
+                row.setdefault("part_ends", []).append(x1)
     visual.sort(key=lambda row: (row["y0"], row["x0"]))
     return visual
 

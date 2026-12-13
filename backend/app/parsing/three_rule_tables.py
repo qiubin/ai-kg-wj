@@ -48,7 +48,8 @@ def _glyphs(page, region):
     import fitz
 
     chars = []
-    raw = page.get_text("rawdict", flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)
+    clip = region + (-2, -2, 2, 2)
+    raw = page.get_text("rawdict", clip=clip, flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)
     for block in raw["blocks"]:
         for line in block.get("lines", []):
             for span in line["spans"]:

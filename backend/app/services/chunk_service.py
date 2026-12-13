@@ -16,7 +16,7 @@ from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401 
 # v9: 参考文献后「附录/附表」恢复、超长表格按行组拆分并重复表头、层级路径 section_path、
 #     坐标溯源 bboxes 透传、Markdown 管道表结构化切块、page_no=None 安全防护。
 # v11: Refresh legacy chunks with source-conservation diagnostics and extraction gate.
-CHUNKER_VERSION = 20
+CHUNKER_VERSION = 22
 
 
 @dataclass
@@ -262,6 +262,13 @@ class ChunkService:
                 for edge in graph["edges"]:
                     label = f" [{edge['label']}]" if edge.get("label") else ""
                     lines.append(f"N{edge['source']+1}{label} → N{edge['target']+1}")
+                # Keep each verified edge together with its own source, label
+                # and target. Never infer reachability through another branch.
+                for edge in graph["edges"]:
+                    left = graph["nodes"][edge["source"]]["text"].replace("\n", " ")
+                    right = graph["nodes"][edge["target"]]["text"].replace("\n", " ")
+                    branch = f" [{edge['label']}]" if edge.get("label") else ""
+                    lines.append(f"[连接] {left}{branch} → {right}")
                 if graph.get("notes"):
                     lines.append(graph["notes"].replace("\n", " "))
                 content = "\n".join(lines)
@@ -1188,6 +1195,23 @@ class ChunkService:
                         # The table marker must stay at the start. Keep both
                         # sources when the layout model repeated the caption.
                         nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
+                    elif nxt.content_type == "table" and nxt.content.startswith("[TABLE]\n"):
+                        # Keep [TABLE] at position 0 and promote the section
+                        # heading onto the table header line for captionless tables.
+                        if nxt.metadata.get("block_id"):
+                            nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
+                        heading_text = draft.content.strip()
+                        nxt.content = f"[TABLE] {heading_text}\n" + nxt.content[len("[TABLE]\n"):]
+                        if not nxt.metadata.get("table_caption") or nxt.metadata.get("table_caption") == "表格":
+                            nxt.metadata["table_caption"] = heading_text
+                    elif nxt.content_type == "table" and nxt.content.startswith("[TABLE] "):
+                        # Keep [TABLE] at position 0 when attaching a distinct
+                        # section heading ahead of a captioned table.
+                        if nxt.metadata.get("block_id"):
+                            nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
+                        first_line, sep, rest = nxt.content.partition("\n")
+                        if not heading_key(first_line).endswith(heading_key(draft.content)):
+                            nxt.content = f"{first_line}\n{draft.content.rstrip()}{sep}{rest}"
                     elif not heading_key(nxt.content).startswith(heading_key(draft.content)):
                         nxt.content = draft.content.rstrip() + "\n" + nxt.content.lstrip()
                     self._merge_provenance(nxt, draft)

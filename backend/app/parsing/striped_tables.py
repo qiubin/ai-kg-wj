@@ -159,23 +159,70 @@ def _continuous_seams(seams, cells, xs):
     return all(cut in crossed for _, cut in seams)
 
 
+def _extract_caption(caption_chars, top_y, step):
+    """Extract a 1-line or 2-line table caption immediately above `top_y`, ignoring earlier prose."""
+    ink = [c for c in caption_chars if c[2].strip()]
+    if not ink:
+        return None
+    size = median(c[3] for c in ink)
+    tolerance = size * .35
+    lines = []
+    for glyph in sorted(ink, key=lambda c: c[1]):
+        if not lines or glyph[1] - lines[-1][0][1] > tolerance:
+            lines.append([])
+        lines[-1].append(glyph)
+    for glyph in caption_chars:
+        if not glyph[2].strip():
+            min(lines, key=lambda line: abs(line[0][1] - glyph[1])).append(glyph)
+    line_texts = [" ".join("".join(c[2] for c in sorted(line)).split()) for line in lines]
+    line_ys = [median(c[1] for c in line if c[2].strip()) for line in lines]
+    if top_y - line_ys[-1] > max(20, step):
+        return None
+    caption_re = re.compile(r"^(?:续?表|Table)\s*\d+", re.I)
+    if caption_re.match(line_texts[-1]):
+        start_idx = len(lines) - 1
+    elif (len(lines) >= 2 and caption_re.match(line_texts[-2])
+          and .65 * size <= line_ys[-1] - line_ys[-2] <= 2.2 * size):
+        start_idx = len(lines) - 2
+    else:
+        return None
+    selected = lines[start_idx:]
+    sel_ys = line_ys[start_idx:]
+    if any(b - a < .65 * size for a, b in zip(sel_ys, sel_ys[1:])):
+        return None
+    joined = "\n".join(line_texts[start_idx:])
+    if any(joined.count(a) != joined.count(b) for a, b in (("(", ")"), ("（", "）"), ("[", "]"))):
+        return None
+    title = re.sub(r"(?<=[\u3400-\u9fff])\n(?=[\u3400-\u9fff])", "", joined)
+    title = re.sub(r"\n+", " ", title).strip()
+    title = re.sub(r"^(续?表)\s+(?=\d)", r"\1", title)
+    cap_top = min(c[1] for line in selected for c in line if c[2].strip()) - size * 1.1
+    if start_idx > 0:
+        cap_top = max(cap_top, line_ys[start_idx - 1] + size * .35)
+    else:
+        cap_top = min(cap_top, top_y - max(20, step))
+    return title, cap_top
+
+
 def _read_grid(page, xs, ys, seams, group):
     import fitz
 
     step = ys[1] - ys[0] if group else ys[2] - ys[1]
-    area = fitz.Rect(xs[0] - 2.1, ys[0] - max(20, step), xs[-1] + 2.1, ys[-1] + min(6, step * .4))
-    if any(area.intersects(fitz.Rect(i["bbox"])) for i in page.get_image_info()):
+    scan_area = fitz.Rect(xs[0] - 2.1, ys[0] - max(36, step * 1.8), xs[-1] + 2.1, ys[-1] + min(6, step * .4))
+    body_area = fitz.Rect(xs[0] - 2.1, ys[0], xs[-1] + 2.1, ys[-1] + min(6, step * .4))
+    if any(body_area.intersects(fitz.Rect(i["bbox"])) for i in page.get_image_info()):
         return None
     cells = defaultdict(list)
     shared = []
     caption = []
-    raw = page.get_text("rawdict", flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)
+    raw = page.get_text("rawdict", clip=scan_area + (-2, -2, 2, 2),
+                        flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)
     for block in raw["blocks"]:
         for line in block.get("lines", []):
             for span in line["spans"]:
                 for char in span["chars"]:
                     x, y = char["origin"]
-                    if not area.contains(fitz.Point(x, y)):
+                    if not scan_area.contains(fitz.Point(x, y)):
                         continue
                     c = char["c"]
                     if line["dir"] != (1., 0.) or c == "\ufffd":
@@ -196,10 +243,13 @@ def _read_grid(page, xs, ys, seams, group):
                             continue
                         return None
                     cells[row, col].append((x, y, c, span["size"]))
-    title, uncertain = _cell(caption, header=False)
-    if uncertain or not re.match(r"^(?:续?表|Table)\s*\d+", title, re.I):
+    cap_info = _extract_caption(caption, ys[0], step)
+    if not cap_info:
         return None
-    title = re.sub(r"^(续?表)\s+(?=\d)", r"\1", title)
+    title, cap_top = cap_info
+    area = fitz.Rect(xs[0] - 2.1, cap_top, xs[-1] + 2.1, ys[-1] + min(6, step * .4))
+    if any(area.intersects(fitz.Rect(i["bbox"])) for i in page.get_image_info()):
+        return None
     if not _continuous_seams(seams, cells, xs):
         return None
     if group:

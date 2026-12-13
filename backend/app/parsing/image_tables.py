@@ -4,8 +4,21 @@ from __future__ import annotations
 import logging
 import re
 from statistics import mean
+import threading
 
 logger = logging.getLogger(__name__)
+_OCR_LOCK = threading.Lock()
+_OCR_INSTANCE = None
+
+
+def _get_ocr():
+    global _OCR_INSTANCE
+    if _OCR_INSTANCE is None:
+        with _OCR_LOCK:
+            if _OCR_INSTANCE is None:
+                from rapidocr import RapidOCR
+                _OCR_INSTANCE = RapidOCR()
+    return _OCR_INSTANCE
 
 
 def _axes(mask, dim):
@@ -72,8 +85,7 @@ def recover_image_table(page, region, ocr=None):
     try:
         first_scale = min(2.1, 1800 / max(area.width, area.height))
         if ocr is None:
-            from rapidocr import RapidOCR
-            ocr = RapidOCR()
+            ocr = _get_ocr()
         result = _read(page, area, first_scale, ocr)
         if not result:
             return None

@@ -176,7 +176,7 @@ class ParseRouter:
                 #      窄边距表区裁剪、OCR 后残余少量纯图/空白页降级放行。
                 # v13: 电子 PDF 无框表矢量文字落格（零 OCR 误差）、PDF 原生 TOC 提取与
                 #      层级校准、跨页续表/跨页断句自动合并、同页回补块坐标排序修复。
-                "parse-router-v30",
+                "parse-router-v33",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",

@@ -1,11 +1,29 @@
 """Cross-check single-line numeric cells against native PDF word positions."""
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import re
 
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+_ROMAN_CLASS_MAP = {
+    "I": "Ⅰ", "II": "Ⅱ", "III": "Ⅲ", "IV": "Ⅳ", "V": "Ⅴ",
+    "VI": "Ⅵ", "VII": "Ⅶ", "VIII": "Ⅷ", "IX": "Ⅸ", "X": "Ⅹ",
+}
+_ROMAN_CLASS_RE = re.compile(r"(?<![A-Za-z])([IVX](?:\s*[IVX]){0,3})\s*类")
+_MATH_AMBIGUOUS_RE = re.compile(r"[×=^∑∫]")
+
 
 def _key(value):
     return "".join(str(value).split())
+
+
+def _canonical_cell_key(value):
+    text = str(value or "").translate(_FULLWIDTH_DIGITS).replace("µ", "μ").replace("−", "-")
+    text = _ROMAN_CLASS_RE.sub(
+        lambda m: (_ROMAN_CLASS_MAP[r] + "类") if (r := re.sub(r"\s+", "", m.group(1))) in _ROMAN_CLASS_MAP else m.group(0),
+        text,
+    )
+    return re.sub(r"\s+", "", text).lower()
 
 
 @dataclass
@@ -509,3 +527,213 @@ def recover_wrapped_matrix(block, page, region, tokens):
     return {"table":candidate,"cells":evidence,"column_boundaries":boundaries,
             "method":"native_wrapped_rows",
             "source_text":"\n".join("\n".join(row) for row in candidate)}
+
+
+def _snap_coords(values, tol=1.5):
+    clusters = []
+    for v in sorted(values):
+        if not clusters or v - clusters[-1][-1] > tol:
+            clusters.append([v])
+        else:
+            clusters[-1].append(v)
+    return [sum(group) / len(group) for group in clusters]
+
+
+def _ruled_grid_axes(page, region, expected_rows, expected_cols):
+    """Extract snapped vector grid axes from cell rectangles and horizontal/vertical strokes."""
+    import fitz
+
+    pad = region + (-2, -2, 2, 2)
+    raw_xs = [region.x0, region.x1]
+    raw_ys = [region.y0, region.y1]
+    drawing_xs, drawing_ys = [], []
+    for drawing in page.get_drawings():
+        if not pad.intersects(drawing["rect"]):
+            continue
+        for item in drawing.get("items") or ():
+            kind = item[0]
+            if kind == "re":
+                rect = fitz.Rect(item[1])
+                if pad.contains(rect) and rect.width > 4 and rect.height > 4:
+                    drawing_xs.extend((rect.x0, rect.x1))
+                    drawing_ys.extend((rect.y0, rect.y1))
+            elif kind == "l":
+                p0, p1 = item[1], item[2]
+                rect = fitz.Rect(min(p0.x, p1.x), min(p0.y, p1.y), max(p0.x, p1.x), max(p0.y, p1.y))
+                if not pad.contains(rect):
+                    continue
+                if abs(p0.y - p1.y) <= 1.2 and abs(p0.x - p1.x) > 8:
+                    drawing_xs.extend((rect.x0, rect.x1))
+                    drawing_ys.append((p0.y + p1.y) / 2)
+                elif abs(p0.x - p1.x) <= 1.2 and abs(p0.y - p1.y) > 8:
+                    drawing_xs.append((p0.x + p1.x) / 2)
+                    drawing_ys.extend((rect.y0, rect.y1))
+    if not drawing_xs or not drawing_ys:
+        return None
+    xs = _snap_coords(raw_xs + drawing_xs)
+    ys = _snap_coords(raw_ys + drawing_ys)
+    if len(xs) != expected_cols + 1 or len(ys) != expected_rows + 1:
+        return None
+    # Require actual vector evidence for interior column and row dividers.
+    if (not any(xs[0] + 2 < x < xs[-1] - 2 for x in drawing_xs)
+            or not any(ys[0] + 2 < y < ys[-1] - 2 for y in drawing_ys)):
+        return None
+    return xs, ys
+
+
+def _format_cell_lines(line_entries):
+    """Join native PDF line runs inside one ruled cell, checking for non-overlapping spans."""
+    if not line_entries:
+        return "", True
+    # Group spans into visual baselines within the cell while preserving intra-line order.
+    ordered = sorted(line_entries, key=lambda entry: (entry[0], entry[1]))
+    lines = []
+    linear_ok = True
+    for y_ref, x0, x1, text in ordered:
+        if not lines or abs(y_ref - lines[-1][0]) > 2.5:
+            lines.append([y_ref, [(x0, x1, text)]])
+        else:
+            lines[-1][1].append((x0, x1, text))
+    rendered_lines = []
+    for _, spans in lines:
+        spans.sort(key=lambda s: s[0])
+        for (prev_x0, prev_x1, _), (cur_x0, cur_x1, _) in zip(spans, spans[1:]):
+            overlap = prev_x1 - cur_x0
+            if overlap > 0 and overlap > min(prev_x1 - prev_x0, cur_x1 - cur_x0) * 0.5:
+                linear_ok = False
+        line_text = "".join(t for _, _, t in spans).strip()
+        if line_text:
+            rendered_lines.append(line_text)
+    joined = "\n".join(rendered_lines)
+    # Rejoin CJK soft line-wraps cleanly while keeping spaces around Latin/digits.
+    compact = re.sub(r"(?<=[\u3400-\u9fff])\n(?=[\u3400-\u9fff])", "", joined)
+    compact = re.sub(r"\n+", " ", compact).strip()
+    return compact, linear_ok
+
+
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+
+def recover_ruled_matrix(block, page, region):
+    """Prove a multi-line ruled table cell-by-cell against PDF vector cell bounds.
+
+    Works for any rectangular table (with or without caption) whose vector lines
+    or cell rectangles define the exact (rows+1) x (cols+1) grid. Also repairs
+    reduced-size sub/superscript line-displacement bugs (e.g. pdfplumber moving
+    a subscript onto the next line) only when every normal-size character stays
+    in exact source order and the cell's character multiset is 100% conserved.
+    """
+    import fitz
+    from statistics import median
+
+    rows = block.get("table") or []
+    if len(rows) < 2 or len(rows[0]) < 2 or any(len(row) != len(rows[0]) for row in rows):
+        return None
+    if any(region.intersects(fitz.Rect(info["bbox"])) for info in page.get_image_info()):
+        return None
+    n_rows, n_cols = len(rows), len(rows[0])
+    axes = _ruled_grid_axes(page, region, n_rows, n_cols)
+    if not axes:
+        return None
+    xs, ys = axes
+    pad = region + (-2, -2, 2, 2)
+    cell_lines = [[[] for _ in range(n_cols)] for _ in range(n_rows)]
+    cell_chars = [[[] for _ in range(n_cols)] for _ in range(n_rows)]
+    raw = page.get_text("rawdict", clip=pad, flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)
+    for raw_block in raw.get("blocks") or []:
+        for line in raw_block.get("lines") or []:
+            if line.get("dir") != (1.0, 0.0):
+                return None
+            # Group contiguous characters within each native PDF line by target cell.
+            line_cells = defaultdict(list)
+            for span in line.get("spans") or []:
+                span_size = float(span.get("size") or 0.0)
+                for char in span.get("chars") or []:
+                    ch = char["c"]
+                    if ch in "\ufffd\u0000":
+                        return None
+                    bx0, by0, bx1, by1 = char["bbox"]
+                    oy = char["origin"][1]
+                    cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
+                    if not pad.contains(fitz.Point(cx, cy)):
+                        continue
+                    if not ch.strip():
+                        ci = bisect_right(xs, cx) - 1
+                        ri = bisect_right(ys, cy) - 1
+                        if 0 <= ri < n_rows and 0 <= ci < n_cols:
+                            line_cells[ri, ci].append((bx0, bx1, oy, ch, span_size))
+                        continue
+                    ci = bisect_right(xs, cx) - 1
+                    ri = bisect_right(ys, cy) - 1
+                    if not (0 <= ri < n_rows and 0 <= ci < n_cols):
+                        return None
+                    # Reject characters straddling an interior grid divider.
+                    if (ci > 0 and bx0 < xs[ci] - 1.5) or (ci < n_cols - 1 and bx1 > xs[ci + 1] + 1.5):
+                        return None
+                    if (ri > 0 and by0 < ys[ri] - 1.5) or (ri < n_rows - 1 and by1 > ys[ri + 1] + 1.5):
+                        return None
+                    cell_chars[ri][ci].append((ch, span_size))
+                    line_cells[ri, ci].append((bx0, bx1, oy, ch, span_size))
+            for (ri, ci), pieces in line_cells.items():
+                ink = [p for p in pieces if p[3].strip()]
+                if not ink:
+                    continue
+                y_ref = sum(p[2] for p in ink) / len(ink)
+                x0 = min(p[0] for p in ink)
+                x1 = max(p[1] for p in ink)
+                text = "".join(p[3] for p in pieces)
+                cell_lines[ri][ci].append((y_ref, x0, x1, text))
+
+    candidate = []
+    evidence = []
+    page_no = page.number + 1
+    for ri, row in enumerate(rows):
+        out_row = []
+        for ci, existing in enumerate(row):
+            existing_str = str(existing or "")
+            glyphs = cell_chars[ri][ci]
+            native_raw = "".join(ch for ch, _ in glyphs)
+            native_key = _canonical_cell_key(native_raw)
+            existing_key = _canonical_cell_key(existing_str)
+            repaired_from = None
+            if native_key == existing_key:
+                final_val = existing_str
+            else:
+                sizes = [s for _, s in glyphs if s > 0]
+                normal_size = median(sizes) if sizes else 0.0
+                has_small = any(0 < s < normal_size * 0.85 for _, s in glyphs)
+                normal_only_key = _canonical_cell_key("".join(
+                    ch for ch, s in glyphs if s <= 0 or s >= normal_size * 0.85
+                ))
+                native_text, linear_ok = _format_cell_lines(cell_lines[ri][ci])
+                native_fmt_key = _canonical_cell_key(native_text)
+                if (has_small and linear_ok
+                        and Counter(native_fmt_key) == Counter(existing_key)
+                        and _is_subsequence(normal_only_key, existing_key)
+                        and not _MATH_AMBIGUOUS_RE.search(existing_str)
+                        and not _MATH_AMBIGUOUS_RE.search(native_text)):
+                    final_val = native_text
+                    repaired_from = existing_str
+                else:
+                    return None
+            out_row.append(final_val)
+            if final_val.strip():
+                entry = {
+                    "row": ri, "column": ci, "text": final_val, "page_no": page_no,
+                    "bbox": [round(xs[ci], 2), round(ys[ri], 2), round(xs[ci + 1], 2), round(ys[ri + 1], 2)],
+                }
+                if repaired_from is not None:
+                    entry["repaired_from"] = repaired_from
+                evidence.append(entry)
+        candidate.append(out_row)
+
+    return {
+        "method": "native_ruled_grid",
+        "table": candidate,
+        "cells": evidence,
+        "column_boundaries": [round(x, 2) for x in xs[1:-1]],
+        "row_boundaries": [round(y, 2) for y in ys[1:-1]],
+        "source_text": "\n".join(cell["text"] for cell in evidence),
+    }

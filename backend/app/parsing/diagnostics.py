@@ -8,7 +8,8 @@ from pathlib import Path
 import re
 
 from app.parsing.cell_evidence import (matches_native_grid, reconcile_numeric_cells,
-                                      positioned_words, recover_native_matrix, recover_wrapped_matrix)
+                                      positioned_words, recover_native_matrix,
+                                      recover_ruled_matrix, recover_wrapped_matrix)
 from app.parsing.cache import ParseCache
 from app.parsing.markdown_tables import split_markdown_tables
 from app.parsing.native_prose import native_reading_blocks
@@ -80,6 +81,49 @@ def _matched_page(text, origin, native_text):
                 continue
             return page
     return None
+
+
+def _native_ranges(text, ids, blocks):
+    """Map a verified slice back to pages without guessing where a line wrapped."""
+    runs = []
+    cursor = 0
+    for bid in ids:
+        block = blocks[bid]
+        end = cursor + len(re.sub(r"\s", "", block["text"]))
+        runs.append((cursor, end, block["page_no"]))
+        cursor = end
+    raw = re.sub(r"\s", "", "".join(blocks[bid]["text"] for bid in ids))
+    key = re.sub(r"\s", "", text)
+    start = raw.find(key)
+    if not key or start < 0 or start != raw.rfind(key):
+        return []
+    offsets = [m.start() for m in re.finditer(r"\S", text)]
+    pages = []
+    for a,b,page in runs:
+        if a >= start+len(key) or b <= start:
+            continue
+        if not pages or pages[-1][1] != page:
+            pages.append([offsets[max(0, a-start)], page])
+    return pages
+
+
+def _reference_parts(text):
+    """Only separate complete native paragraphs from a reference-bearing passage."""
+    # Do not split a clause or detach a following exception. Treat everything
+    # after the first figure/table reference as unsafe (possible diagram text).
+    ref = _TABLE_REFERENCE.search(text)
+    if not ref:
+        return None
+    ends = list(re.finditer(r"[。！？][ \t]*\n+", text[:ref.start()]))
+    if not ends:
+        return None
+    end = ends[-1].end()
+    prefix, suffix = text[:end], text[end:]
+    if (len(prefix.strip()) < 35 or re.match(r"\s*(?:但|然而|除|若|如|例外|仅|否则|注意|禁忌|不适用|上述|其中)", suffix)
+            or any(prefix.count(a) != prefix.count(b) for a,b in (("(",")"), ("（","）"), ("[","]")))
+            or re.search(r"[☑□☐\t]|(?:^|\n)\s*(?:图|表)\s*\d", prefix)):
+        return None
+    return prefix, suffix
 
 
 def set_chunk_extraction_scope(parsed, chunks) -> None:
@@ -159,7 +203,7 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
                        and chunk.content_type == "text" and not meta.get("needs_review")
                        and not meta.get("heading_only") and not meta.get("suspected_diagram")
                        and all((blocks.get(bid) or {}).get("type") in ("text", "heading", "list") for bid in ids)
-                       and not _TABLE_REFERENCE.search(chunk.content + " " + (chunk.section_title or "")))
+                       and not _TABLE_REFERENCE.search(chunk.section_title or ""))
         table_block = blocks.get(meta.get("block_id")) or {}
         table_meta = table_block.get("metadata") or {}
         evidence_ok = (localized and origin <= pages and not origin.intersection(unsafe_pages)
@@ -177,7 +221,7 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
         if (evidence_ok and chunk.content_type == "table"
                 and (table_meta.get("native_grid_verified")
                      or (table_meta.get("raster_matrix") or {}).get("text_consistent"))
-                and chunk.content.startswith("[TABLE] ") and not table_meta.get("source_regions")
+                and chunk.content.startswith(("[TABLE] ", "[TABLE]\n")) and not table_meta.get("source_regions")
                 and not table_meta.get("table_recovery_candidate")):
             meta["extraction_eligible"] = True
             meta["matched_source_page"] = chunk.page_no
@@ -187,12 +231,22 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
         if allowed and all((blocks.get(bid, {}).get("metadata") or {}).get("native_prose") for bid in ids):
             evidence = _source_key("\n".join(blocks[bid]["text"] for bid in ids))
             if _source_key(chunk.content) in evidence:
-                meta["extraction_eligible"] = True
-                meta["matched_source_page"] = chunk.page_no
-                meta["native_prose"] = True
-                eligible += 1
-                partitioned.append(chunk)
-                continue
+                parts = _reference_parts(chunk.content)
+                if parts or not _TABLE_REFERENCE.search(chunk.content):
+                    for i, part in enumerate(parts or (chunk.content,)):
+                        piece = replace(chunk, content=part, metadata=dict(meta)) if parts else chunk
+                        mapping = _native_ranges(part, ids, blocks) if len(origin) > 1 else []
+                        if mapping:
+                            piece.metadata["source_page_offsets"] = mapping
+                            piece.page_no = piece.metadata["page_no"] = mapping[0][1]
+                        piece.metadata["extraction_eligible"] = i == 0
+                        if i == 0:
+                            piece.metadata.update(matched_source_page=piece.page_no, native_prose=True)
+                            eligible += 1
+                        partitioned.append(piece)
+                    continue
+        if _TABLE_REFERENCE.search(chunk.content):
+            allowed = False
         if origin.intersection(diagram_pages):
             allowed = False
         if allowed:
@@ -389,6 +443,8 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
                         recovered = recover_native_matrix(block, tokens, page_no, offset)
                     if recovered is None:
                         recovered = recover_wrapped_matrix(block, page, region, tokens)
+                    if recovered is None and meta.get("table_method") == "ruled":
+                        recovered = recover_ruled_matrix(block, page, region)
                     if recovered is None and meta.get("table_method") == "local-model":
                         recovered = recover_three_rule_matrix(block, page, region)
                         if recovered is None:
@@ -413,8 +469,9 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
                     corrected_words = positioned_words(tokens, offset) if tokens else page.get_text("words", clip=region)
                     repaired, conflicts = [], []
                     if recovered is None or recovered["method"] not in {
-                        "native_wrapped_rows", "native_column_lists", "native_three_rule", "native_parallel_grid",
-                        "native_shared_values", "native_wrapped_records", "native_group_headers", "native_note_rows",
+                        "native_wrapped_rows", "native_ruled_grid", "native_column_lists", "native_three_rule",
+                        "native_parallel_grid", "native_shared_values", "native_wrapped_records",
+                        "native_group_headers", "native_note_rows",
                     }:
                         repaired, conflicts = reconcile_numeric_cells(
                             block.get("table") or [], corrected_words, page_no,
