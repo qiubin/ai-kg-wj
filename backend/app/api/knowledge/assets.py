@@ -334,6 +334,8 @@ def update_kg_relationship(
             properties=payload.properties,
             status=payload.status,
             clear_review_flags=payload.clear_review_flags,
+            confirm_claim=payload.confirm_claim,
+            review_token=payload.review_token,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

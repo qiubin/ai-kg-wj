@@ -305,7 +305,7 @@ class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
             {"CTN": 1, "CTNI": 1, "CTNT": 1, "ST": 2},
         )
         # 「任一」已经落成分组，不再算意图不一致
-        self.assertEqual(rule["quality_flags"], [])
+        self.assertEqual(rule["quality_flags"], ["rule_complex_logic_review"])
         self.assertIn(" 或 ", rule["condition_text"])
 
     async def test_single_indicator_alternatives_is_not_a_combination(self):
@@ -340,9 +340,35 @@ class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._rule(service)["blocking_reasons"], [])
         self.assertEqual(self._auto_confirm(), {"confirmed": 0, "blocked": 0, "revoked": 0})
 
-    async def test_gate_checks_upstream_edges_and_records_auto_lineage(self):
+    async def test_separate_claims_cannot_be_auto_confirmed_even_with_model_reason(self):
         _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白")
         _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence="肌红蛋白超过3倍正常上限")
+        llm = _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"必须同时满足两项"}]}'])
+        service = RuleGenerationService(self.db, llm)
+        await service.generate_all()
+        item = self._rule(service)
+        self.assertIn("rule_combination_unverified", item["quality_flags"])
+        self.assertEqual(self._auto_confirm()["blocked"], 1)
+        self.assertTrue(service.approve_rule(item["id"])["ok"])
+        self.assertEqual(self._auto_confirm()["revoked"], 0)
+
+    async def test_live_standard_provenance_can_revoke_auto_confirmation(self):
+        quote = "测试判据必须同时符合甲项升高和乙项升高。"
+        for name in ("甲项", "乙项"):
+            _seed_basis_edge(self.db, rel_id=name, lab_name=name, lab_code=name, evidence=quote)
+        service = RuleGenerationService(self.db, _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2}]}']))
+        await service.generate_all()
+        self.assertEqual(self._auto_confirm()["confirmed"], 1)
+        with self.db.connect() as conn:
+            conn.execute("UPDATE basis_standards SET doc_id='doc2' WHERE edge_id='乙项'")
+        self.assertEqual(self._auto_confirm()["revoked"], 1)
+        self.assertIn("rule_mixed_documents", self._rule(service)["quality_flags"])
+
+    async def test_gate_checks_upstream_edges_and_records_auto_lineage(self):
+        # 合成对照需要明确的共同引句，才能单独测试上游状态变化。
+        quote = "测试判据必须同时满足肌钙蛋白升高和肌红蛋白升高。"
+        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白", evidence=quote)
+        _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence=quote)
         llm = _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"两种心肌标志物同时升高"}]}'])
         service = RuleGenerationService(self.db, llm)
         await service.generate_all()
@@ -393,8 +419,10 @@ class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_system_confirmed_rule_is_revoked_when_gate_fails_later(self):
         """系统自动通过的规则，上游依据边后来不再是诊断依据：自动退回待审；人工批过的不会被撤回。"""
-        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白")
-        _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence="肌红蛋白超过3倍正常上限")
+        # 合成对照需要明确的共同引句，才能单独测试上游状态变化。
+        quote = "测试判据必须同时满足肌钙蛋白升高和肌红蛋白升高。"
+        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白", evidence=quote)
+        _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence=quote)
         service = RuleGenerationService(
             self.db, _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"组合"}]}']),
         )

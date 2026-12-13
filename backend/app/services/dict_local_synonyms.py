@@ -597,6 +597,20 @@ def _find_mirror_candidates(
     return None, candidates
 
 
+def synonym_scope_conflict(source: str, target: str) -> bool:
+    """Prevent a suggestion from adding or removing clinical qualifiers."""
+    def qualifiers(text: str) -> set[str]:
+        text = normalize_synonym(text)
+        return set(re.findall(
+            r"\d+(?:导联|小时|分钟|天|周|个月)|非梗阻性|梗阻性|病理性|高敏|弓背向上|"
+            r"经皮|经食管|经胸|经导管|平扫|增强|常规|首份|全血|血液|估算|深部|全身|"
+            r"注射液|胶囊|缓释|肠溶|口服|静脉|片剂|体外|同步|双腔|单腔|儿童|成人|"
+            r"三维|二维|经心尖|运动负荷|激发|床旁|心动图|植入|实时|内膜|部分切除|dr胸部", text
+        ))
+
+    return qualifiers(source) != qualifiers(target)
+
+
 async def _llm_align_candidates(
     llm_client: Any,
     category_label: str,
@@ -637,7 +651,10 @@ async def _llm_align_candidates(
             continue
         code = str(item.get("code") or "").strip()
         if idx in valid_maps and code in valid_maps[idx]:
-            aligned[idx] = (code, valid_maps[idx][code])
+            term = valid_maps[idx][code]
+            source = next(entry["name"] for entry in pending_align if int(entry["idx"]) == idx)
+            if not synonym_scope_conflict(source, term):
+                aligned[idx] = (code, term)
     return aligned
 
 

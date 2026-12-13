@@ -506,7 +506,7 @@ class BasisStandardService:
                     conn.execute(
                         "UPDATE basis_standards SET disease_code = ?, disease_name = ?, "
                         "item_code = ?, item_name = ?, judgment_json = ?, reference_range = ?, "
-                        "evidence_text = ?, source_name = ?, status = ?, content_hash = ?, "
+                        "evidence_text = ?, source_name = ?, doc_id = ?, status = ?, content_hash = ?, "
                         "source_hash = ?, human_locked = 0, quality_flags = ?, "
                         "reviewed_by = CASE WHEN ? = 'stale' THEN '' ELSE reviewed_by END, "
                         "updated_at = ? WHERE edge_id = ?",
@@ -519,6 +519,7 @@ class BasisStandardService:
                             ref_range or old_ref,
                             quote,
                             e.get("source_name") or "",
+                            e["doc_id"],
                             next_status,
                             content, src_hash, flags_json, next_status, now, e["edge_id"],
                         ),
@@ -563,7 +564,7 @@ class BasisStandardService:
             "FROM kg_relationships r "
             "JOIN kg_nodes s ON s.id = r.start_node_id "
             "JOIN kg_nodes e ON e.id = r.end_node_id "
-            "WHERE r.status = 'active' "
+            "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) "
             "AND r.relation_type IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS')"
         )
         params: list[Any] = []
@@ -588,14 +589,18 @@ class BasisStandardService:
                 rel = dict(r)
                 if (local_only or edge_ids is not None) and doc_id and has_rel_sources:
                     source = conn.execute(
-                        "SELECT properties_json FROM kg_rel_sources WHERE rel_id = ? AND doc_id = ?",
+                        "SELECT properties_json, status, kg_supported(evidence_json, '') AS supported FROM kg_rel_sources WHERE rel_id = ? AND doc_id = ?",
                         (rel["edge_id"], doc_id),
                     ).fetchone()
                     if source is not None:
+                        if source["status"] != "active" or not source["supported"]:
+                            continue
                         rel.update(dict(source), doc_id=doc_id)
                     elif rel["doc_id"] != doc_id:
                         continue
                 props = json.loads(rel.get("properties_json") or "{}")
+                if str(props.get("role") or "").upper() == "MONITOR":
+                    continue
                 direction = str(
                     props.get("direction" if rel["relation_type"].endswith("LAB_BASIS") else "polarity") or ""
                 ).strip().upper()

@@ -81,6 +81,7 @@ _DRUG_BOUNDARY_SUFFIX_DENY: dict[str, tuple[str, ...]] = {
 
 # 按字典类别拦截明显非推荐药物辅料/溶剂/常规生化物质与明显错类词（值均为 _norm 后形式）
 _SCAN_CATEGORY_STOPWORDS: dict[str, frozenset[str]] = {
+    "disease": frozenset({"发病", "其他"}),
     "drug": frozenset({
         "注射用水", "灭菌注射用水", "纯化水",
         "无水酒精", "无水乙醇", "酒精", "乙醇", "医用酒精",
@@ -97,6 +98,7 @@ _SCAN_CATEGORY_STOPWORDS: dict[str, frozenset[str]] = {
         "维生素k", "维生素k1", "脱氧核糖核酸", "核糖核酸",
     }),
     "lab_subitem": frozenset({
+        "其他",
         "新鲜冰冻血浆", "冰冻血浆", "冷沉淀", "浓缩红细胞", "悬浮红细胞", "血小板悬液",
         "脱氧核糖核酸", "核糖核酸",
     }),

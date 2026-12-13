@@ -97,18 +97,41 @@ def add_candidate(conn, category, kind, raw, evidence, *, options=(), scope="", 
 
 
 def _find_source(chunks, raw, preferred=""):
+    from app.services.evidence_aligner import EvidenceAligner
+
+    def locate(chunk, quote):
+        if "_source_index" not in chunk:
+            chunk["_source_index"] = EvidenceAligner([dict(chunk)])
+        match = chunk["_source_index"].locate(quote)
+        if not match or match.status == "fuzzy":
+            return None
+        if raw.isascii() and re.fullmatch(r"[A-Za-z0-9]+", raw):
+            if not re.search(r"(?<![A-Za-z0-9])" + re.escape(raw) + r"(?![A-Za-z0-9])", match.quote, re.I):
+                return None
+        return dict(page_no=match.page_no, section_title=chunk.get("section_title", "")), match.quote
+
     sought = _norm(raw)
     preferred_key = _norm(preferred)
     if len(sought) < 2:
         return None
+    if preferred_key and sought in preferred_key:
+        for chunk in chunks:
+            if "_search_text" not in chunk:
+                chunk["_search_text"] = _norm(chunk["content"])
+            if preferred_key in chunk["_search_text"]:
+                found = locate(chunk, preferred)
+                if found:
+                    return found
     for chunk in chunks:
-        content = chunk["content"]
-        if preferred_key and sought in preferred_key and preferred_key in _norm(content):
-            return chunk, preferred
-    for chunk in chunks:
+        if "_search_text" not in chunk:
+            chunk["_search_text"] = _norm(chunk["content"])
+        if sought not in chunk["_search_text"]:
+            continue
         for sentence in re.split(r"(?<=[。！？；])|\n", chunk["content"]):
             if sought in _norm(sentence):
-                return chunk, sentence.strip()[:1200]
+                found = locate(chunk, sentence.strip()[:1200])
+                if found and sought in _norm(found[1]):
+                    return found
     return None
 
 
@@ -254,8 +277,10 @@ def collect_document(
         tables = {r[0] for r in read_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         tables_ready = _tables_ready(read_conn, tables)
         chunks = [dict(r) for r in read_conn.execute(
-            "SELECT content,page_no,section_title FROM extraction_chunks WHERE doc_id=? ORDER BY chunk_index", (doc_id,),
+            "SELECT * FROM extraction_chunks WHERE doc_id=? ORDER BY chunk_index", (doc_id,),
         )]
+        for chunk in chunks:
+            chunk["metadata"] = json.loads(chunk.get("metadata_json") or "{}")
         if not chunks:
             return 0
         rows = list(nodes)

@@ -14,6 +14,8 @@ from app.api.knowledge.assets import router as assets_router
 from app.api.knowledge.providers import get_knowledge_center_service
 from app.core.config import Settings
 from app.db.database import Database, utc_now
+from app.services.graph_evidence_screen import screen_relation
+from app.services.knowledge_center.graph_consolidation import reduce_rel, upsert_rel_source
 from app.services.knowledge_center_service import KnowledgeCenterService
 
 
@@ -94,6 +96,98 @@ def _seed_sample_graph(db: Database) -> None:
 
 
 class GraphPaginatedQueriesTests(unittest.TestCase):
+    def test_evidence_groups_keep_spans_and_pagination_separate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = _make_service(tmp)
+            _seed_sample_graph(db)
+            ev = {"quote": "公共引文", "page_no": 1, "chunk_index": 0, "start": 0, "end": 4, "status": "exact"}
+            with db.connect() as conn:
+                conn.execute("UPDATE kg_relationships SET evidence_json=?", (json.dumps(ev),))
+                conn.execute("UPDATE kg_relationships SET evidence_json=? WHERE id='r3'",
+                             (json.dumps(dict(ev, start=8, end=12)),))
+                conn.execute("UPDATE kg_relationships SET doc_id='other' WHERE id='r4'")
+            first = service.list_kg_node_relationships("d1", scope="evidence", page_size=1)
+            second = service.list_kg_node_relationships("d1", scope="evidence", page_size=1, page=2)
+            self.assertEqual((first["citation_total"], first["total"]), (3, 4))
+            self.assertEqual(first["items"][0]["citation_count"], 2)
+            self.assertEqual(second["items"][0]["citation_position"], 2)
+            self.assertEqual(second["items"][0]["citation_group"], 1)
+            active = service.list_kg_node_relationships("d1", scope="evidence", status="active")
+            self.assertEqual((active["citation_total"], active["total"]), (3, 3))
+            with db.connect() as conn:
+                conn.execute("UPDATE kg_relationships SET evidence_json='bad'")
+            unmatched = service.list_kg_node_relationships("d1", scope="evidence")
+            self.assertEqual((unmatched["citation_total"], unmatched["literal_total"]), (4, 0))
+
+    def test_literal_scope_and_direction_with_mixed_edges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, db = _make_service(tmp)
+            _seed_sample_graph(db)
+            with db.connect() as conn:
+                conn.execute("UPDATE kg_nodes SET properties_json=? WHERE id='d1'",
+                             (json.dumps({"aliases": ["STEMI"]}),))
+                conn.execute("UPDATE kg_relationships SET start_node_id='dr1', end_node_id='d1', "
+                             "evidence_json=? WHERE id='r4'",
+                             (json.dumps({"quote": "阿司匹林与STEMI相关", "status": "exact_ws"}),))
+            page = service.list_kg_node_relationships("d1", scope="literal", page_size=1)
+            self.assertEqual((page["total"], page["literal_total"], page["total_all"]), (1, 1, 4))
+            self.assertEqual(page["items"][0]["id"], "r4")
+            self.assertEqual(service.list_kg_node_relationships("d1", direction="inbound")["total"], 1)
+            self.assertEqual(service.list_kg_node_relationships("d1", direction="outbound")["total"], 3)
+            self.assertEqual(service.list_kg_node_relationships("d1", scope="literal", direction="outbound")["total"], 0)
+            self.assertEqual(service.list_kg_node_relationships("dr1", scope="literal")["total"], 1)
+
+    def test_literal_screen_custom_template(self) -> None:
+        edge = {"status": "active", "doc_id": "one", "relation_type": "CUSTOM"}
+        start = {"status": "active", "label": "Device", "name": "仪器"}
+        end = {"status": "active", "label": "Component", "name": "模块"}
+        ev = {"quote": "仪器在温度≥ 20℃时使用模块", "status": "exact"}
+        self.assertEqual(screen_relation(edge, start, end, ev, {"condition": "温度≥20℃"}), "")
+        for invalid in (None, [], {}, dict(ev, status="fuzzy"), dict(ev, doc_id="two"),
+                        dict(ev, unreviewed_claims=[{}]), dict(ev, quote="仅模块")):
+            self.assertTrue(screen_relation(edge, start, end, invalid, {}))
+        self.assertTrue(screen_relation(edge, start, end, ev, {"condition": "温度≤20℃"}))
+        self.assertTrue(screen_relation(edge, start, end, ev, {"condition": "0℃"}))
+        self.assertTrue(screen_relation(edge, start, dict(end, status="pending"), ev, {}))
+        self.assertTrue(screen_relation(edge, start, dict(end, label="LabBasis"), ev, {}))
+        self.assertTrue(screen_relation(edge, start, dict(end, name="ABC"),
+                                        dict(ev, quote="仪器XABC"), {}))
+
+    def test_multi_document_claim_keeps_attributes_and_evidence_together(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, db = _make_service(tmp)
+            _seed_sample_graph(db)
+            with db.connect() as conn:
+                def row():
+                    reduce_rel(conn, "r4")
+                    return dict(conn.execute("SELECT * FROM kg_relationships WHERE id='r4'").fetchone())
+
+                upsert_rel_source(conn, rel_id="r4", doc_id="doc1", properties={"value": 0, "enabled": False},
+                                  quality_score=0.7, confidence=0.6, doc_year=2021)
+                upsert_rel_source(conn, rel_id="r4", doc_id="doc2", status="pending", doc_year=2025,
+                                  properties={"condition": "乙", "recommendation_class": "IIa"},
+                                  evidence={"quote": "仅乙"}, source_section="乙章节", confidence=0.99)
+                first = row()
+                self.assertEqual(json.loads(first["properties_json"]), {"value": 0, "enabled": False})
+                self.assertEqual(first["doc_id"], "doc1")
+                self.assertEqual(first["source_section"], "")
+                self.assertEqual((first["quality_score"], first["confidence"]), (0.7, 0.6))
+                self.assertNotIn("quote", json.loads(first["evidence_json"]))
+                self.assertEqual(json.loads(first["evidence_json"])["sources"][0]["source_status"], "pending")
+                conn.execute("UPDATE kg_rel_sources SET status='active' WHERE rel_id='r4' AND doc_id='doc2'")
+                second = row()
+                self.assertEqual(second["doc_id"], "doc2")
+                self.assertEqual(json.loads(second["evidence_json"])["quote"], "仅乙")
+                self.assertNotIn("value", json.loads(second["properties_json"]))
+                conn.execute("UPDATE kg_relationships SET reviewed_by='human' WHERE id='r4'")
+                upsert_rel_source(conn, rel_id="r4", doc_id="doc1", doc_year=2026,
+                                  properties={"condition": "甲"}, evidence={"quote": "仅甲"})
+                locked = row()
+                self.assertEqual(locked["doc_id"], "doc2")
+                self.assertEqual(locked["properties_json"], second["properties_json"])
+                self.assertEqual(json.loads(locked["evidence_json"])["quote"], "仅乙")
+                self.assertEqual(len(json.loads(locked["evidence_json"])["sources"]), 2)
+
     def test_manual_relationship_review_preserves_name_and_unresolved_issues(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             service, db = _make_service(tmp)

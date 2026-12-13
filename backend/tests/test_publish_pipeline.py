@@ -249,3 +249,34 @@ def test_ami_dual_disease_publish_retry_verify_and_shared_node_safe_rollback(pub
     assert "dis_ami" in invalidated_calls[0]
     assert "dis_stemi" in invalidated_calls[0]
     assert pub.get_batch(batch["id"])["status"] == "rolled_back"
+
+
+def test_partial_evidence_excluded_across_downstream_stages(pub_env):
+    db, standards = pub_env["db"], pub_env["bstd"]
+    _seed_ami_clean(db)
+    assert standards.generate_from_edges("doc_ami")["created"] == 4
+    with db.connect() as conn:
+        conn.execute("UPDATE basis_standards SET status='active'")
+        conn.execute("UPDATE kg_relationships SET evidence_json=? WHERE id='rel_ami_ctn'",
+                     (json.dumps({"quote": "原文", "support_status": "PARTIALLY_SUPPORTED"}),))
+        conn.execute(
+            "INSERT INTO generated_rules(id, doc_id, disease_code, disease_name, rule_type, condition_json, "
+            "min_hit, dedup_key, source_edge_ids, evidence_texts, status, content_hash, created_at, updated_at) "
+            "VALUES ('rule1','doc_ami','I21.900','病种','AND','{}',1,'test',?,'[]','active','hash','1','1')",
+            (json.dumps(["rel_ami_ctn"]),))
+    edges = pub_env["rgen"]._load_basis_edges()
+    assert "rel_ami_ctn" not in {r["edge_id"] for r in edges}
+    assert "rel_ami_st" in {r["edge_id"] for r in edges}
+    sync = pub_env["sync"]
+    assert {r["edge_id"] for r in sync._load_active_standards()} == {
+        "rel_stemi_ctn", "rel_stemi_st", "rel_ami_st"}
+    pre = pub_env["pub"].precheck(["I21.900"], include_dry_run=False)
+    assert not pre["passed"]
+    codes = {b["code"] for b in pre["blockers"]}
+    assert {"unsupported_standard_edge", "unsupported_rule_edge"} <= codes
+    assert not {"dangling_standard_edge", "dangling_rule_edge"} & codes
+    assert pre["counts"]["pending_relationships"] == 0
+    assert pre["counts"]["evidence_blocked_relationships"] == 1
+    assert "unsupported_relationships_excluded" in {w["code"] for w in pre["warnings"]}
+    assert "rel_ami_ctn" not in pre["scope_ids"]["rel_ids"]
+    assert "rel_ami_st" in pre["scope_ids"]["rel_ids"]

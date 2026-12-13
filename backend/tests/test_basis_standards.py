@@ -243,8 +243,10 @@ class StandardQualityGateTest(unittest.TestCase):
 
     def test_system_confirmed_items_are_revoked_when_gate_fails_later(self):
         """系统自动通过的标准和规则，后来过不了闸就自动退回待审。"""
-        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白")
-        _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence="肌红蛋白超过3倍正常上限")
+        # 合成对照需要明确的共同引句，才能单独测试上游状态变化。
+        quote = "测试判据必须同时满足肌钙蛋白升高和肌红蛋白升高。"
+        _seed_basis_edge(self.db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白", evidence=quote)
+        _seed_basis_edge(self.db, rel_id="r2", lab_code="MYO", lab_name="肌红蛋白", evidence=quote)
         self.svc.generate_from_edges()
         rules = RuleGenerationService(
             self.db, _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"reason":"组合"}]}']),

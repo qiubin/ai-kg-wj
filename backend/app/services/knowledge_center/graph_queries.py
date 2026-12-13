@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.clinical_support import review_token, support_status
+from app.services.graph_evidence_screen import citation_key, screen_relation
 from app.services.knowledge_center.graph_consolidation import ensure_source_tables_exist
 
 DEFAULT_GRAPH_PAGE_SIZE = 10
@@ -897,9 +899,16 @@ class GraphQueryMixin:
         rel_type_norm = (relation_type or "").strip()
         kw_norm = (keyword or "").strip().lower()
 
+        def read_json(raw: Any) -> Any:
+            try:
+                return self.db.json_loads(raw, None)
+            except (ValueError, TypeError):
+                return None
+
         with self.db.connect() as conn:
             exists = conn.execute(
-                "SELECT 1 FROM kg_nodes WHERE id = ? AND status IN ('active', 'pending')",
+                "SELECT id, name, label, status, dict_term_code, properties_json "
+                "FROM kg_nodes WHERE id = ? AND status IN ('active', 'pending')",
                 (node_id,),
             ).fetchone()
             if exists is None:
@@ -909,14 +918,65 @@ class GraphQueryMixin:
             doc_titles = self._load_doc_title_map(conn)
             rel_name_map = self._load_relation_name_map(conn)
 
-            raw_rels = [
-                dict(rr)
-                for rr in conn.execute(
+            # Ordinary tabs page over a compact SQL projection. Only the page
+            # needs full evidence, aliases, review tokens and literal screening.
+            # Grouping, full-text search and literal matching need the full set.
+            paged = not (all_rows or kw_norm or scope_norm in {"evidence", "literal"})
+            if paged:
+                conn.create_function("review_state", 2, support_status)
+                conn.create_function("review_issue", 2, lambda state, flags:
+                                     _classify_rel_issues(state, _parse_flags(self.db, flags))[0])
+                conn.create_function("review_name", 2, lambda code, stored:
+                                     _resolve_relation_display_name(code, stored, rel_name_map))
+                conn.execute("""
+                    CREATE TEMP TABLE relation_index AS
+                    SELECT r.id, r.status, r.relation_type, review_name(r.relation_type,r.relation_name) AS display,
+                           review_issue(r.status,r.quality_flags) AS issue,
+                           review_state(r.evidence_json,r.relation_type) AS support,
+                           CASE WHEN r.start_node_id=:node THEN 'outbound' ELSE 'inbound' END AS direction,
+                           COALESCE(NULLIF(n.name,''), CASE WHEN r.start_node_id=:node THEN r.end_node_name ELSE r.start_node_name END, '') AS other_name,
+                           (n.status='active' AND :active AND r.status='active') AS ready
+                    FROM kg_relationships r
+                    LEFT JOIN kg_nodes n ON n.id=CASE WHEN r.start_node_id=:node
+                        THEN r.end_node_id ELSE r.start_node_id END AND n.status IN ('active','pending')
+                    WHERE r.status IN ('active','pending') AND (r.start_node_id=:node OR r.end_node_id=:node)
+                """, {"node": node_id, "active": exists["status"] == "active"})
+                usable = "support='SUPPORTED' AND ready"
+                unsupported = "support NOT IN ('SUPPORTED','LEGACY')"
+                stats = dict(conn.execute(
+                    f"SELECT COUNT(*) total_all, COUNT(*) FILTER(WHERE issue) issue_total, "
+                    f"COUNT(*) FILTER(WHERE {usable}) usable_total, "
+                    f"COUNT(*) FILTER(WHERE {unsupported}) unsupported_total FROM relation_index"
+                ).fetchone())
+                totals = []
+                for code, display, count in conn.execute(
+                    "SELECT relation_type,MIN(display),COUNT(*) FROM relation_index "
+                    "WHERE relation_type!='' GROUP BY relation_type ORDER BY COUNT(*) DESC, relation_type"
+                ):
+                    name = _resolve_relation_display_name(code, "", rel_name_map)
+                    totals.append({"code": code, "name": display if name == code else name, "count": count})
+                conditions = [{"issues": "issue", "usable": usable, "unsupported": unsupported}.get(scope_norm, "1")]
+                params = []
+                for field, value in (("id", relation_id), ("relation_type", rel_type_norm),
+                                     ("status", status), ("direction", direction)):
+                    if value:
+                        conditions.append(field + "=?")
+                        params.append(value)
+                where = " AND ".join(conditions)
+                stats["total"] = conn.execute("SELECT COUNT(*) FROM relation_index WHERE " + where, params).fetchone()[0]
+                stats["relation_type_counts"] = totals
+                raw_rels = [dict(r) for r in conn.execute(
+                    f"SELECT r.* FROM (SELECT id FROM relation_index WHERE {where} "
+                    "ORDER BY issue DESC, display, other_name, id LIMIT ? OFFSET ?) page "
+                    "JOIN kg_relationships r ON r.id=page.id",
+                    [*params, safe_size, (safe_page - 1) * safe_size],
+                )]
+            else:
+                raw_rels = [dict(r) for r in conn.execute(
                     "SELECT * FROM kg_relationships "
                     "WHERE status IN ('active', 'pending') AND (start_node_id = ? OR end_node_id = ?)",
                     (node_id, node_id),
-                ).fetchall()
-            ]
+                )]
 
             endpoint_ids: set[str] = set()
             for r in raw_rels:
@@ -924,7 +984,10 @@ class GraphQueryMixin:
                     if eid and eid != node_id:
                         endpoint_ids.add(eid)
 
-            endpoint_map: dict[str, dict[str, Any]] = {}
+            current = dict(exists)
+            endpoint_map: dict[str, dict[str, Any]] = {node_id: current}
+            current_props = read_json(current.get("properties_json"))
+            aliases = {node_id: current_props.get("aliases") if isinstance(current_props, dict) else None}
             if endpoint_ids:
                 ph = ",".join("?" * len(endpoint_ids))
                 for nr in conn.execute(
@@ -933,11 +996,12 @@ class GraphQueryMixin:
                     tuple(endpoint_ids),
                 ).fetchall():
                     nd = dict(nr)
-                    props = self.db.json_loads(nd.get("properties_json"), {})
+                    props = read_json(nd.get("properties_json"))
                     if not isinstance(props, dict):
                         props = {}
                     std_code, from_dict = _extract_node_code(nd, props)
                     nid = str(nd["id"])
+                    aliases[nid] = props.get("aliases")
                     endpoint_map[nid] = {
                         "id": nid,
                         "name": str(nd.get("name") or ""),
@@ -950,6 +1014,7 @@ class GraphQueryMixin:
                     }
 
         items_all: list[dict[str, Any]] = []
+        citation_keys: dict[str, tuple] = {}
         seen_ids: set[str] = set()
         type_counter: dict[str, tuple[str, int]] = {}
         issue_total = 0
@@ -960,7 +1025,6 @@ class GraphQueryMixin:
                 continue
             seen_ids.add(rid)
             is_out = str(r.get("start_node_id") or "") == node_id
-            direction = "outbound" if is_out else "inbound"
             other_id = str(r.get("end_node_id") if is_out else r.get("start_node_id") or "")
             other_node = endpoint_map.get(other_id)
 
@@ -968,9 +1032,9 @@ class GraphQueryMixin:
             display_name = _resolve_relation_display_name(
                 rel_type, str(r.get("relation_name") or ""), rel_name_map
             )
-            props = self.db.json_loads(r.pop("properties_json", "{}"), {})
-            if not isinstance(props, dict):
-                props = {}
+            r["_raw_review"] = (r.get("properties_json"), r.get("quality_flags"))
+            raw_props = read_json(r.pop("properties_json", "{}"))
+            props = raw_props if isinstance(raw_props, dict) else {}
             r_flags = _parse_flags(self.db, r.get("quality_flags"))
             has_issue, issue_flags = _classify_rel_issues(str(r.get("status") or ""), r_flags)
             did = str(r.get("doc_id") or "")
@@ -984,7 +1048,7 @@ class GraphQueryMixin:
             if has_issue:
                 issue_total += 1
 
-            r["direction"] = direction
+            r["direction"] = "outbound" if is_out else "inbound"
             r["relation_display_name"] = display_name
             r["properties"] = props
             r["quality_flags"] = r_flags
@@ -994,12 +1058,32 @@ class GraphQueryMixin:
             r["is_synced"] = rid in rel_sync
             r["synced_at"] = rel_sync.get(rid)
             r["other_node"] = other_node
+            start_id, end_id = r["start_node_id"], r["end_node_id"]
+            evidence = read_json(r.get("evidence_json"))
+            r["support_status"] = support_status(evidence, rel_type)
+            r["usable"] = (r["support_status"] == "SUPPORTED" and r.get("status") == "active"
+                           and all(endpoint_map.get(nid, {}).get("status") == "active" for nid in (start_id, end_id)))
+            if scope_norm == "evidence":
+                citation_keys[rid] = citation_key(r, evidence)
+            r["screen_reason"] = screen_relation(
+                r, endpoint_map.get(start_id), endpoint_map.get(end_id),
+                evidence, raw_props,
+                aliases.get(start_id), aliases.get(end_id),
+            )
             items_all.append(r)
 
         total_all = len(items_all)
 
         filtered = []
         for item in items_all:
+            if scope_norm == "usable" and not item["usable"]:
+                continue
+            if scope_norm == "unsupported" and item["support_status"] not in (
+                "PARTIALLY_SUPPORTED", "INSUFFICIENT", "UNVERIFIED", "CONFLICTED",
+            ):
+                continue
+            if scope_norm == "literal" and item["screen_reason"]:
+                continue
             if relation_id and item["id"] != relation_id:
                 continue
             if direction and item["direction"] != direction:
@@ -1031,14 +1115,35 @@ class GraphQueryMixin:
             key=lambda it: (
                 0 if it["has_issue"] else 1,
                 str(it.get("relation_display_name") or ""),
-                str((it.get("other_node") or {}).get("name") or it.get("end_node_name") or ""),
+                str((it.get("other_node") or {}).get("name") or (it.get("end_node_name") if it.get("direction") == "outbound" else it.get("start_node_name")) or ""),
                 str(it["id"]),
             )
         )
 
+        group_total = None
+        if scope_norm == "evidence":
+            # Group after filtering but before pagination. The group containing
+            # the highest-priority issue stays first. Each page still has a cap.
+            grouped: dict[tuple, list[dict[str, Any]]] = {}
+            for item in filtered:
+                grouped.setdefault(citation_keys[item["id"]], []).append(item)
+            group_total = len(grouped)
+            filtered = []
+            for number, group in enumerate(grouped.values(), 1):
+                for index, item in enumerate(group, 1):
+                    item["citation_group"] = number
+                    item["citation_position"] = index
+                    item["citation_count"] = len(group)
+                    filtered.append(item)
+
         total = len(filtered)
         offset = (safe_page - 1) * safe_size
-        page_items = filtered if all_rows else filtered[offset : offset + safe_size]
+        page_items = filtered if all_rows or paged else filtered[offset : offset + safe_size]
+        for item in page_items:
+            properties_json, quality_flags = item.pop("_raw_review")
+            item["review_token"] = review_token({**item, "properties_json": properties_json, "quality_flags": quality_flags})
+        if paged:
+            return {**stats, "items": page_items, "page": safe_page, "page_size": safe_size, "citation_total": None}
 
         relation_type_counts = [
             {"code": code, "name": name, "count": cnt}
@@ -1050,6 +1155,10 @@ class GraphQueryMixin:
             "items": page_items,
             "total": total,
             "total_all": total_all,
+            "citation_total": group_total,
+            "usable_total": sum(item["usable"] for item in items_all),
+            "unsupported_total": sum(item["support_status"] not in ("SUPPORTED", "LEGACY") for item in items_all),
+            "literal_total": sum(not item["screen_reason"] for item in items_all),
             "issue_total": issue_total,
             "relation_type_counts": relation_type_counts,
             "page": safe_page,

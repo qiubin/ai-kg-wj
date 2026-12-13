@@ -902,6 +902,89 @@ def reduce_node(
     return "updated"
 
 
+def _review_sources(rel, evidence, props, sources, doc_meta, locked, now):
+    """Keep independent claims atomic, including when the preferred source changes."""
+    from app.services.clinical_support import scope_details, support_status, therapeutic
+
+    kind = rel["relation_type"]
+    if not therapeutic(kind) and kind not in {"RECOMMEND_CHECK", "RECOMMEND_LAB_CHECK"}:
+        return False
+    if not isinstance(props, dict):
+        evidence["support_status"] = "UNVERIFIED"
+        return True
+    owner = rel["doc_id"] if locked else sources[0]["doc_id"]
+    evidence.setdefault("doc_id", owner)
+
+    def identity(quote, fields):
+        content = {k: v for k, v in fields.items() if k not in {"evidence_text", "source_name"}}
+        return str(quote or "").strip(), json.dumps(content, sort_keys=True, ensure_ascii=False)
+
+    original = identity(evidence.get("quote"), props)
+    live_docs = {s["doc_id"] for s in sources}
+    known = {original}
+    choices = []
+    # Rebuild alternatives from live snapshots. Retain the previous decision
+    # only for claims that are unchanged and still come from the same document.
+    reviewed = set()
+    for claim in evidence.get("other_statements") or []:
+        did = (claim.get("span") or {}).get("doc_id") or owner
+        reviewed.add((did, identity(claim.get("quote"), claim.get("properties") or {})))
+    pending = False
+    match = None
+    for src in sources:
+        did = src["doc_id"]
+        ev = _json_loads(src["evidence_json"], {})
+        fields = _json_loads(src["properties_json"], {})
+        if not isinstance(ev, dict) or not isinstance(fields, dict):
+            continue
+        if (locked and therapeutic(kind) and did == owner and rel["status"] == src["status"] == "active"
+                and "support_status" not in evidence and evidence.get("quote") == ev.get("quote")
+                and evidence.get("doc_id") == did and fields == props and ev.get("status") == "exact"
+                and ev.get("doc_id", did) == did and support_status(ev, kind) == "SUPPORTED"
+                and all(isinstance(ev.get(k), int) for k in ("chunk_index", "start", "end"))
+                and 0 <= ev["start"] < ev["end"]
+                and not _json_loads(src["quality_flags"], []) and not _json_loads(rel["quality_flags"], [])
+                and all(evidence.get(k) is None or evidence[k] == ev.get(k)
+                        for k in ("page_no", "chunk_index", "start", "end", "section_title"))):
+            match = ev
+
+        def collect(span, properties, flags, status):
+            nonlocal pending
+            key = identity(span.get("quote"), properties)
+            if key in known:
+                return
+            known.add(key)
+            pending |= (did, key) not in reviewed
+            details = {k: v for k, v in span.items()
+                       if k not in ("review_history", "unreviewed_claims", "other_statements", "sources")}
+            details.update(doc_id=did, doc_title=(doc_meta.get(did) or {}).get("title") or did)
+            choices.append({"quote": span.get("quote"), "properties": properties, "span": details,
+                            "scope": scope_details(properties), "flags": flags, "support_status": status})
+
+        collect(ev, fields, _json_loads(src["quality_flags"], []), support_status(ev, kind))
+        for claim in ev.get("unreviewed_claims") or []:
+            collect(claim.get("span") or {"quote": claim.get("quote")}, claim.get("properties") or {},
+                    claim.get("flags") or [], claim.get("support_status") or "UNVERIFIED")
+
+    evidence.pop("other_statements", None)
+    evidence.pop("unreviewed_claims", None)
+    if choices:
+        evidence["unreviewed_claims" if pending else "other_statements"] = choices
+    if pending and choices:
+        if evidence.get("support_status") not in ("CONFLICTED", "INSUFFICIENT"):
+            evidence["support_status"] = "PARTIALLY_SUPPORTED"
+        return True
+    if locked and owner not in live_docs:
+        evidence["support_status"] = "UNVERIFIED"
+    if match and len(sources) == 1 and not pending and not choices:
+        # Identical locked legacy statement, freshly checked at the same location.
+        # Never replace the human's payload or approval; retain the original evidence.
+        previous = {k: v for k, v in evidence.items() if k != "sources"}
+        evidence.update(match)
+        evidence["legacy_recheck"] = {"at": now, "doc_id": owner, "previous": previous}
+    return False
+
+
 def reduce_rel(
     conn: Any,
     rel_id: str,
@@ -949,16 +1032,15 @@ def reduce_rel(
             source_doc_ids.append(did)
     source_count = len(source_doc_ids)
 
-    merged_props: dict[str, Any] = {}
-    for s in sources:
-        props = _json_loads(s.get("properties_json"), {})
-        if not isinstance(props, dict):
-            continue
-        for k, v in props.items():
-            if str(v or "").strip() and not str(merged_props.get(k) or "").strip():
-                merged_props[k] = v
+    # A claim is atomic. Mixing conditions, grades or thresholds across
+    # documents can manufacture a claim supported by none of the citations.
+    primary_props = _json_loads(primary.get("properties_json"), {})
+    if not isinstance(primary_props, dict):
+        primary_props = {}
 
-    primary_ev: dict[str, Any] = {}
+    primary_ev = _json_loads(primary.get("evidence_json"), {})
+    if not isinstance(primary_ev, dict):
+        primary_ev = {}
     ev_sources: list[dict[str, Any]] = []
     for s in sources:
         did = str(s.get("doc_id") or "")
@@ -971,34 +1053,42 @@ def reduce_rel(
                 "page_no": ev.get("page_no"),
                 "section_title": ev.get("section_title") or "",
                 "chunk_index": ev.get("chunk_index"),
+                "source_status": s.get("status"),
+                "status": ev.get("status"),
             }
             ev_sources.append(item)
-            if not primary_ev:
+            if s is primary:
                 primary_ev = dict(ev)
                 primary_ev["doc_id"] = did
     if ev_sources:
         primary_ev["sources"] = ev_sources
 
-    best_score = max(float(s.get("quality_score") or 0.0) for s in sources)
+    primary_score = float(primary.get("quality_score") or 0.0)
     flags = _json_loads(primary.get("quality_flags"), [])
     if not isinstance(flags, list):
         flags = []
-    confidence = max(float(s.get("confidence") or 0.0) for s in sources)
-    new_status = "active" if any(s.get("status") == "active" for s in sources) else "pending"
+    confidence = float(primary.get("confidence") or 0.0)
+    new_status = primary["status"]
 
     locked = (
         str(rel.get("reviewed_by") or "").strip().lower() == "human"
         or _is_published(conn, "kg_relationship", rel_id)
     )
     if locked:
+        # Preserve the provenance of the reviewed claim, including its quote.
+        reviewed_ev = _json_loads(rel.get("evidence_json"), {})
+        if not isinstance(reviewed_ev, dict):
+            reviewed_ev = {}
+        reviewed_ev["sources"] = ev_sources
+        _review_sources(rel, reviewed_ev, _json_loads(rel["properties_json"], {}),
+                        sources, doc_meta, True, now)
         conn.execute(
-            "UPDATE kg_relationships SET doc_id = ?, source_doc_ids_json = ?, source_count = ?, "
+            "UPDATE kg_relationships SET source_doc_ids_json = ?, source_count = ?, "
             "evidence_json = ?, updated_at = ? WHERE id = ?",
             (
-                primary["doc_id"],
                 _json_dumps(source_doc_ids),
                 source_count,
-                _json_dumps(primary_ev) if primary_ev else "",
+                _json_dumps(reviewed_ev),
                 now,
                 rel_id,
             ),
@@ -1011,10 +1101,11 @@ def reduce_rel(
         if clear_ai_review
         else ""
     )
-    resolved_section = next(
-        (str(s.get("source_section") or "").strip() for s in sources if str(s.get("source_section") or "").strip()),
-        str(primary_ev.get("section_title") or "").strip(),
-    )
+    if _review_sources(rel, primary_ev, primary_props, sources, doc_meta, False, now):
+        new_status = "pending"
+        if "multiple_claims" not in flags:
+            flags.append("multiple_claims")
+    resolved_section = str(primary.get("source_section") or primary_ev.get("section_title") or "").strip()
     conn.execute(
         f"UPDATE kg_relationships SET doc_id = ?, relation_name = ?, properties_json = ?, "
         f"evidence_json = ?, status = ?, quality_score = ?, quality_flags = ?, confidence = ?, "
@@ -1023,10 +1114,10 @@ def reduce_rel(
         (
             primary["doc_id"],
             str(primary.get("relation_name") or rel.get("relation_name") or ""),
-            _json_dumps(merged_props),
+            _json_dumps(primary_props),
             _json_dumps(primary_ev) if primary_ev else "",
             new_status,
-            best_score,
+            primary_score,
             _json_dumps(flags),
             confidence,
             resolved_section,

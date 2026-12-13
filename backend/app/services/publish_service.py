@@ -22,13 +22,13 @@ from app.core.config import Settings
 from app.db.database import Database, utc_now
 from app.db.schema import ensure_once
 from app.services.business_sync_service import BusinessSyncService
+from app.services.clinical_support import support_status
 from app.services.dict_bindings import load_bindings
+from app.services.graph_evidence_screen import REQUIRED_CODED_LABELS
 from app.services.sys_config_service import SysConfigService
 
 logger = logging.getLogger("zoe-cdss")
 
-# 参与 CDSS 患者数据匹配的强契约节点类（无码必阻断）
-REQUIRED_CODED_LABELS: set[str] = {"Disease", "LabBasis", "ExamBasis"}
 _DEFAULT_SAMPLE_PATH = (
     Path(__file__).resolve().parents[3]
     / "docs"
@@ -161,7 +161,7 @@ class PublishService:
                 rels = [
                     dict(r)
                     for r in conn.execute(
-                        f"SELECT * FROM kg_relationships WHERE start_node_id IN ({dph}) "
+                        f"SELECT *, kg_supported(evidence_json,relation_type) AS supported FROM kg_relationships WHERE start_node_id IN ({dph}) "
                         f"AND status != 'rejected'{rel_doc_clause}",
                         [*disease_node_ids, *rel_doc_param],
                     ).fetchall()
@@ -220,6 +220,7 @@ class PublishService:
                 rph = ",".join("?" * len(rlist))
                 for row in conn.execute(
                     "SELECT r.id, r.doc_id, r.status, r.relation_type, r.start_node_id, r.end_node_id, "
+                    "       r.evidence_json, kg_supported(r.evidence_json,r.relation_type) AS supported, "
                     "       s.dict_term_code AS start_dict_code, s.code AS start_code, s.name AS start_name, "
                     "       e.dict_term_code AS end_dict_code, e.code AS end_code, e.name AS end_name, "
                     "       e.label AS end_label, e.status AS end_status "
@@ -275,7 +276,17 @@ class PublishService:
 
         active_nodes = [n for n in scope["nodes"] if str(n.get("status") or "") == "active"]
         pending_nodes = [n for n in scope["nodes"] if str(n.get("status") or "") != "active"]
-        active_rels = [r for r in scope["relationships"] if str(r.get("status") or "") == "active"]
+        active_rels = [r for r in scope["relationships"] if r["status"] == "active" and r["supported"]]
+        blocked_rels = [r for r in scope["relationships"] if r["status"] == "active" and not r["supported"]]
+        if blocked_rels:
+            warnings.append({
+                "code": "unsupported_relationships_excluded",
+                "message": f"{len(blocked_rels)} 条已入图关系未通过证据检查，已排除，请核对来源与适用范围",
+                "detail": {"relationships": [
+                    {"id": r["id"], "support_status": support_status(r["evidence_json"], r["relation_type"])}
+                    for r in blocked_rels
+                ]},
+            })
         pending_rels = [r for r in scope["relationships"] if str(r.get("status") or "") != "active"]
         active_stds = [s for s in scope["standards"] if str(s.get("status") or "") == "active"]
         pending_stds = [s for s in scope["standards"] if str(s.get("status") or "") != "active"]
@@ -308,10 +319,25 @@ class PublishService:
         ref_edges = scope["ref_edges"]
         ref_standards = scope["ref_standards"]
 
+        def evidence_blocked(edge, owner, kind):
+            if not edge or edge["status"] != "active" or edge["supported"]:
+                return False
+            state = support_status(edge["evidence_json"], edge["relation_type"])
+            label = "标准" if kind == "standard" else "组合规则"
+            blockers.append({
+                "code": f"unsupported_{kind}_edge",
+                "entity_type": "basis_standard" if kind == "standard" else "generated_rule",
+                "local_id": owner["id"], "edge_id": edge["id"], "support_status": state,
+                "message": f"{label} {owner['id']} 引用的已入图关系 {edge['id']} 未通过证据检查（{state}）",
+            })
+            return True
+
         # ── 校验 1：引用链完整性 ──
         for std in active_stds:
             eid = str(std.get("edge_id") or "")
             edge = ref_edges.get(eid)
+            if evidence_blocked(edge, std, "standard"):
+                continue
             if not edge or str(edge.get("status") or "") != "active":
                 blockers.append({
                     "code": "dangling_standard_edge",
@@ -353,6 +379,8 @@ class PublishService:
             src_edges = [str(e) for e in (self.db.json_loads(rule.get("source_edge_ids"), []) or []) if str(e or "").strip()]
             for eid in src_edges:
                 edge = ref_edges.get(eid)
+                if evidence_blocked(edge, rule, "rule"):
+                    continue
                 if not edge or str(edge.get("status") or "") != "active":
                     blockers.append({
                         "code": "dangling_rule_edge",
@@ -472,6 +500,7 @@ class PublishService:
                 "active_rules": len(active_rules),
                 "pending_nodes": len(pending_nodes),
                 "pending_relationships": len(pending_rels),
+                "evidence_blocked_relationships": len(blocked_rels),
                 "pending_standards": len(pending_stds),
                 "pending_rules": len(pending_rules),
             },
@@ -518,7 +547,7 @@ class PublishService:
         batch_name = str(name or "").strip() or f"专病发布 ({', '.join(pre['disease_codes'])})"
 
         active_nodes = [n for n in scope["nodes"] if str(n.get("status") or "") == "active"]
-        active_rels = [r for r in scope["relationships"] if str(r.get("status") or "") == "active"]
+        active_rels = [r for r in scope["relationships"] if r["status"] == "active" and r["supported"]]
         active_stds = [s for s in scope["standards"] if str(s.get("status") or "") == "active"]
         active_rules = [r for r in scope["rules"] if str(r.get("status") or "") == "active"]
 

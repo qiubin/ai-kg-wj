@@ -1405,8 +1405,14 @@ class AssetsMixin:
         properties: dict[str, Any] | None = None,
         status: str | None = None,
         clear_review_flags: bool = False,
+        confirm_claim: int | None = None,
+        review_token: str | None = None,
     ) -> dict[str, Any]:
+        from app.services.clinical_support import review_token as current_token, scope_details
+        from app.services.recommendation_evidence import RELATION_REVIEW_FLAGS
+
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM kg_relationships WHERE id = ?", (rel_id,)).fetchone()
             if not row:
                 raise KeyError(f"KG relationship not found: {rel_id}")
@@ -1431,6 +1437,76 @@ class AssetsMixin:
             if not isinstance(curr_flags, list):
                 curr_flags = []
             resolved_flags: set[str] = set()
+            selected_doc = row["doc_id"]
+            selected_section = row["source_section"]
+            raw_evidence = row["evidence_json"]
+            snapshot = self.db.json_loads(raw_evidence, {}) or {}
+            if confirm_claim is not None:
+                if not review_token or review_token != current_token(row):
+                    raise ValueError("关系已变化，请刷新并重新核对")
+                if (properties is not None or new_type != row["relation_type"] or row["status"] == "rejected"
+                        or not isinstance(snapshot, dict) or status != "active"):
+                    raise ValueError("请先保存修改，再单独确认来源和陈述")
+                claims = snapshot.get("unreviewed_claims") or snapshot.get("other_statements") or []
+                if not 0 <= confirm_claim <= len(claims):
+                    raise ValueError("陈述不存在")
+                selected = snapshot
+                if confirm_claim:
+                    claim = claims[confirm_claim - 1]
+                    selected = claim.get("span") or {"quote": claim.get("quote")}
+                    selected_doc = selected.get("doc_id") or row["doc_id"]
+                    selected_section = str(selected.get("section_title") or selected.get("scope_heading") or "")
+                    if selected_doc != row["doc_id"] and not conn.execute(
+                            "SELECT 1 FROM kg_rel_sources WHERE rel_id=? AND doc_id=? AND status IN ('active','pending')",
+                            (rel_id, selected_doc)).fetchone():
+                        raise ValueError("陈述来源已变化，请刷新并重新核对")
+                    curr_props = dict(claim.get("properties") or {})
+                    self._validate_relationship_properties(
+                        conn, new_type, row["start_node_id"], row["end_node_id"], curr_props,
+                    )
+                if not str(selected.get("quote") or "").strip():
+                    raise ValueError("缺少原文引句，不能确认")
+                # One business relationship can carry only one condition/grade pair.
+                # Preserve all other claims locally and never send them as attributes.
+                previous = {key: value for key, value in snapshot.items()
+                            if key not in ("sources", "review_history", "unreviewed_claims", "other_statements")}
+                previous.setdefault("doc_id", row["doc_id"])
+                history = list(snapshot.get("review_history") or [])
+                history.append({"at": utc_now(), "selected": confirm_claim, "previous": previous,
+                                "properties": self.db.json_loads(row["properties_json"], {}),
+                                "alternatives": claims, "flags": curr_flags})
+                snapshot = {**selected, "support_status": "SUPPORTED", "review_history": history,
+                            "doc_id": selected_doc, "sources": snapshot.get("sources", [])}
+                snapshot.pop("unreviewed_claims", None)
+                remaining = list(claims)
+                if confirm_claim:
+                    remaining[confirm_claim - 1] = {
+                        "quote": previous.get("quote"), "span": previous,
+                        "properties": self.db.json_loads(row["properties_json"], {}),
+                        "scope": previous.get("scope"), "flags": curr_flags,
+                        "support_status": previous.get("support_status", "UNVERIFIED"),
+                    }
+                if remaining:
+                    snapshot["other_statements"] = remaining
+                snapshot["scope"] = scope_details(curr_props)
+                raw_evidence = self.db.json_dumps(snapshot)
+                resolved_flags.update(RELATION_REVIEW_FLAGS)
+                new_reviewed_by = "human"
+            elif isinstance(snapshot, dict) and (
+                    new_type != row["relation_type"] or curr_props != self.db.json_loads(row["properties_json"], {})):
+                if new_type != row["relation_type"]:
+                    old_claims = snapshot.pop("other_statements", []) or snapshot.pop("unreviewed_claims", [])
+                    if old_claims:
+                        snapshot.setdefault("review_history", []).append({
+                            "at": utc_now(), "relation_type": row["relation_type"], "alternatives": old_claims,
+                        })
+                if snapshot:
+                    snapshot.pop("verification", None)
+                    snapshot["scope"] = scope_details(curr_props)
+                    raw_evidence = self.db.json_dumps(snapshot)
+                if snapshot.get("support_status") == "SUPPORTED":
+                    snapshot["support_status"] = "UNVERIFIED"
+                    raw_evidence = self.db.json_dumps(snapshot)
             if clear_review_flags and new_status == "active":
                 resolved_flags.update({
                     "basis_evidence_mismatch",
@@ -1456,9 +1532,9 @@ class AssetsMixin:
             now = utc_now()
             conn.execute(
                 "UPDATE kg_relationships SET relation_name = ?, relation_type = ?, properties_json = ?, "
-                "quality_flags = ?, status = ?, reviewed_by = ?, updated_at = ? WHERE id = ?",
+                "quality_flags = ?, status = ?, reviewed_by = ?, updated_at = ?, evidence_json = ?, doc_id = ?, source_section = ? WHERE id = ?",
                 (new_name, new_type, self.db.json_dumps(curr_props), self.db.json_dumps(new_flags),
-                 new_status, new_reviewed_by, now, rel_id),
+                 new_status, new_reviewed_by, now, raw_evidence, selected_doc, selected_section, rel_id),
             )
             if new_status != row["status"] and row["doc_id"]:
                 # 关系启停会改变连通性：重算该文件节点的入图资格
@@ -1543,12 +1619,12 @@ class AssetsMixin:
                     SELECT r.*, r.end_node_id AS related_id, r.start_node_name AS disease_name,
                            'outbound' AS direction
                     FROM kg_relationships r JOIN disease_ids d ON d.id = r.start_node_id
-                    WHERE r.status = 'active'
+                    WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type)
                     UNION ALL
                     SELECT r.*, r.start_node_id AS related_id, r.end_node_name AS disease_name,
                            'inbound' AS direction
                     FROM kg_relationships r JOIN disease_ids d ON d.id = r.end_node_id
-                    WHERE r.status = 'active' AND r.start_node_id NOT IN (SELECT id FROM disease_ids)
+                    WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) AND r.start_node_id NOT IN (SELECT id FROM disease_ids)
                 )
                 SELECT links.id, links.doc_id, links.disease_name, links.direction,
                        links.relation_type, links.relation_name, links.evidence_json,
@@ -1579,7 +1655,8 @@ class AssetsMixin:
             knowledge_items = [dict(row) for row in conn.execute(f"SELECT * FROM knowledge_items ORDER BY {self.ITEM_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             sections = [dict(row) for row in conn.execute("SELECT * FROM knowledge_sections ORDER BY sort_no LIMIT ? OFFSET ?", (page_size * 3, offset)).fetchall()]
             active_nodes = [dict(row) for row in conn.execute(f"SELECT * FROM kg_nodes WHERE {status_clause} ORDER BY {self.NODE_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
-            active_rels = [dict(row) for row in conn.execute(f"SELECT * FROM kg_relationships WHERE {status_clause} ORDER BY {self.REL_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
+            rel_clause = status_clause if include_pending else status_clause + " AND kg_supported(evidence_json, relation_type)"
+            active_rels = [dict(row) for row in conn.execute(f"SELECT * FROM kg_relationships WHERE {rel_clause} ORDER BY {self.REL_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             
             try:
                 conn.execute(

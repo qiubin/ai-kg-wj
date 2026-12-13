@@ -227,6 +227,7 @@ class Settings(BaseSettings):
     # 自带标准编码的词条清单，再让 LLM 逐条判断是否为本文档的知识点；只有模板里
     # 没有绑定字典的类仍走 LLM 自由识别。"llm" 保留旧的全量 LLM 识别。
     graph_identify_strategy: str = "dictionary"
+    graph_claim_review_model: str = ""
     # 字典先行：每次相关性判断送入 LLM 的词条数。
     graph_identify_judge_batch: int = 40
     # NOTE: the deprecated llm_graph_max_entities knob was removed — the

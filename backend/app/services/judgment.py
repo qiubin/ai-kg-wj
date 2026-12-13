@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from typing import Any
@@ -188,7 +189,9 @@ def judge_from_quote(
     m = hits[0] if hits else None
     if m and not named:
         distinct = {(h.group(1), h.group(2), (h.group(3) or "").strip()) for h in hits}
-        if len(distinct) > 1:
+        # A different ratio or analyte may own the only threshold in a
+        # compound sentence. Do not assign it to an absent indicator.
+        if len(distinct) > 1 or (item_name and re.search(r"[A-Za-z]+/[A-Za-z]+\s*$", scope[:m.start()])):
             m = None
     if m:
         op = m.group(1)
@@ -346,6 +349,20 @@ def evaluate_judgment(judgment: dict[str, Any], finding: dict[str, Any] | None) 
     if not finding or finding.get("available") is False:
         return {"matched": None, "detail": "未出报告/待核实"}
     kind = str(judgment.get("kind") or "")
+    if kind == "absolute":
+        def unit(value):
+            return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")))
+        expected, actual_unit = unit(judgment.get("unit")), unit(finding.get("unit"))
+        if expected and actual_unit and expected != actual_unit:
+            return {"matched": None, "detail": "实测单位与规则不一致，需核实换算"}
+    for value in (finding.get("value") if kind != "direction" else None,
+                  judgment.get("value") if kind == "absolute" else None):
+        if value is not None:
+            try:
+                if isinstance(value, bool) or not math.isfinite(float(value)):
+                    return {"matched": None, "detail": "数值无效"}
+            except (TypeError, ValueError, OverflowError):
+                return {"matched": None, "detail": "缺少定量实测值"}
     if kind == "direction":
         target = str(judgment.get("direction") or "").upper()
         # 回归：direction+lab 且带回参考区间时按数值判定（与前端试算沙盒语义一致），
@@ -385,7 +402,9 @@ def evaluate_judgment(judgment: dict[str, Any], finding: dict[str, Any] | None) 
         return {"matched": val > cutoff, "detail": f"{val:g} ({val / ref_u:.1f}×) vs {mult}×上限({cutoff:g})"}
     if kind == "absolute":
         op = str(judgment.get("operator") or ">")
-        thr = float(judgment.get("value") or 0)
+        if judgment.get("value") is None or judgment.get("operator") not in {">", ">=", "<", "<="}:
+            return {"matched": None, "detail": "阈值或比较符缺失"}
+        thr = float(judgment["value"])
         ops = {">": val > thr, ">=": val >= thr, "<": val < thr, "<=": val <= thr}
         return {"matched": bool(ops.get(op, False)), "detail": f"{val:g} {op} {thr:g}"}
     return {"matched": False, "detail": "未知判定口径"}

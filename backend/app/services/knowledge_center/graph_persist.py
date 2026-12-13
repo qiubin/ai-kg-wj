@@ -3,9 +3,18 @@
 import logging
 import re
 import uuid
+from functools import lru_cache
 from typing import Any
 
 from app.db.database import utc_now
+from app.services.clinical_support import (
+    assessment, canonical_claims, check_source_scope, disjoint_conditions, intervention_mentioned, scope_details, source_heading, therapeutic,
+)
+from app.services.clinical_verifier import verifier_flag
+from app.services.recommendation_evidence import (
+    plan_population_unverified,
+    RELATION_REVIEW_FLAGS, other_disease_section, relation_support_flags, table_quote_body,
+)
 from app.services.knowledge_center.graph_consolidation import (
     ensure_source_tables_exist,
     find_canonical_node,
@@ -176,6 +185,8 @@ class GraphPersistMixin:
         # 而下面字典锚定（dict_text）和缩写别名合并都依赖它 —— 不在这里保回来，
         # 字典锚定等于拿空正文跑，has_code 恒 false、同码节点也不会合并。
         _doc_text = str((parsed or {}).get("_document_text") or "")
+        standalone = bool((parsed or {}).get("_standalone_template") and node_classes and not relation_templates)
+        template_labels = {c.get("classCode") or c.get("code") or c.get("label") for c in node_classes or []}
         parsed = normalize_graph_output(node_classes or [], relation_templates or [], parsed)
         if _doc_text:
             parsed["_document_text"] = _doc_text
@@ -193,7 +204,7 @@ class GraphPersistMixin:
             exam_canonicalized = self._canonicalize_exam_basis_names(parsed, doc_id)
             if exam_canonicalized:
                 logger.info("exam basis names -> canonical: %d node(s)", exam_canonicalized)
-            relabeled = self._normalize_basis_labels(parsed)
+            relabeled = self._normalize_basis_labels(parsed, allowed_labels=template_labels)
             if relabeled:
                 logger.info("basis label guard: relabeled %d node(s)", relabeled)
             repointed = self._repoint_basis_start(parsed)
@@ -405,7 +416,7 @@ class GraphPersistMixin:
         # (type legality, direction) is evaluated here.
         rel_counts: dict[str, int] = {}
         rel_evaluated: list[dict[str, Any]] = []
-        for r in parsed.get("relationships") or []:
+        for r in canonical_claims(parsed.get("relationships") or []):
             start_name = str(r.get("start", "")).strip()
             end_name = str(r.get("end", "")).strip()
             rel_type = str(r.get("type", "")).strip()
@@ -461,12 +472,23 @@ class GraphPersistMixin:
                 "section_title": match.section_title,
                 "start": match.start,
                 "end": match.end,
-                "quote": match.quote[:200],
+                "quote": match.quote,
                 "score": match.score,
                 "status": match.status,
             }
             _span_cache[cleaned] = entry
             return dict(entry)
+
+        @lru_cache(maxsize=512)
+        def _graded_evidence(text: str) -> dict[str, Any] | None:
+            entry = _evidence_entry(text)
+            if entry is None or span_aligner is None:
+                return None
+            return span_aligner.complete_recommendation(entry)
+
+        @lru_cache(maxsize=256)
+        def _continuation(text: str) -> dict[str, Any] | None:
+            return span_aligner.locate_continuation(text) if span_aligner is not None else None
 
         def _expand_to_sentence(entry: dict[str, Any] | None) -> dict[str, Any] | None:
             """Extend a short span to its surrounding sentence(s) in the chunk.
@@ -501,7 +523,8 @@ class GraphPersistMixin:
             expanded = text[s:e].strip()
             if not expanded or len(expanded) > 300:
                 return entry
-            return {**entry, "start": s, "end": e, "quote": expanded[:200]}
+            s += len(text[s:e]) - len(text[s:e].lstrip())
+            return {**entry, "start": s, "end": s+len(expanded), "quote": expanded}
 
         # 关系级证据反哺索引：许多节点在关系抽取阶段才出现（或归名后 entity_info 未带原文），
         # 导致有效节点被误标 no_evidence/source_section=''。提前收集结构合法关系的原文引句，
@@ -596,6 +619,7 @@ class GraphPersistMixin:
                 n_info = entity_info.get((n_label, n_name)) or entity_info.get(
                     (n_label, re.sub(r"\s+", "", n_name))
                 ) or {}
+                _evidence_entry(n_name)
                 m_quote = str(n_info.get("evidence") or "").strip()[:200]
                 if m_quote:
                     _evidence_entry(m_quote)
@@ -848,16 +872,25 @@ class GraphPersistMixin:
                 if dm is not None and getattr(dm, "suggestions", None):
                     evidence_payload["dictionary_suggestions"] = dm.suggestions
                 mention_section = str(info.get("section") or backfilled_section or "").strip()[:100]
-                if mention_quote:
+                raw_mention = _evidence_entry(mention_quote)
+                # A fresh name lookup can locate an entity after reflow.
+                # Never use it as evidence for an attribute or a relation.
+                if span_aligner is not None and (not raw_mention or raw_mention["status"] == "fuzzy"):
+                    literal = _evidence_entry(name)
+                    if literal and literal["status"] in {"exact", "exact_ws"}:
+                        raw_mention = dict(literal, status="name_only")
+                if mention_quote or raw_mention:
                     evidence_payload["mention"] = {
                         "quote": mention_quote,
                         "section": mention_section,
                     }
                     if mention_derived_from:
                         evidence_payload["mention"]["derived_from"] = mention_derived_from
-                    mention_span = _expand_to_sentence(_evidence_entry(mention_quote))
+                    mention_span = _expand_to_sentence(raw_mention)
                     if mention_span is not None:
-                        evidence_payload["mention"]["page_no"] = mention_span["page_no"]
+                        evidence_payload["mention"].update(mention_span)
+                        if mention_span["status"] == "name_only" and mention_quote:
+                            evidence_payload["mention"]["submitted_quote"] = mention_quote
                         evidence_payload["mention"]["chunk_index"] = mention_span["chunk_index"]
                         # 扩句后的完整句覆盖残句（展示与高亮同步受益）
                         evidence_payload["mention"]["quote"] = mention_span["quote"]
@@ -1055,6 +1088,39 @@ class GraphPersistMixin:
                     len(relabeled_names),
                 )
 
+            def check_statement(rel_type, start_name, end_name, rel_props, rel_span, rel_evidence_payload):
+                citation = rel_evidence_payload.get("quote") or ""
+                heading = ""
+                if span_aligner and rel_span and "chunk_index" in rel_span and therapeutic(rel_type):
+                    heading = source_heading(span_aligner.chunk_at(rel_span["chunk_index"]), rel_span)
+                    if heading:
+                        rel_evidence_payload["scope_heading"] = heading
+                checks = relation_support_flags(
+                    rel_type, str(rel_evidence_payload.get("quote") or citation), start_name, end_name, rel_props,
+                    grade_marker=rel_evidence_payload.get("grade_marker"), heading=heading,
+                    aliases=(node_props_by_name.get(end_name) or {}).get("aliases"),
+                )
+                if therapeutic(rel_type):
+                    checks.extend(check_source_scope(span_aligner, rel_span, rel_props, rel_evidence_payload))
+                flag = verifier_flag(rel_evidence_payload.get("verification"))
+                if flag:
+                    checks.append(flag)
+                if (rel_span and therapeutic(rel_type)
+                        and name_label.get(end_name) in {"Drug", "Operation", "Treatment"}):
+                    aliases = (node_props_by_name.get(end_name) or {}).get("aliases") or []
+                    if not intervention_mentioned(end_name, aliases, rel_span["quote"]):
+                        checks.append("intervention_unverified")
+                    elif ("CONTRAINDICATED" not in rel_type and not re.search(
+                        r"推荐|建议|首选|一线|二线|考虑|应当|应予|应使用|可用|可(?:以)?(?:选|使|给|行|采|应|作|联|加|接)|"
+                        r"适用于|适应证|选用|给予|应用|治疗选择|必要时|有益|有效|获益|选择|宜用|主张",
+                        re.sub(r"\s+", "", rel_span["quote"]),
+                    )):
+                        checks.append("recommendation_uncertain")
+                if plan_population_unverified(rel_type, start_name, end_name, node_props_by_name,
+                                              heading + "。" + citation, rel_props):
+                    checks.append("plan_population_unverified")
+                return checks
+
             # Pass 2: relations with real quality scoring (previously these
             # rows silently kept the column default quality_score=1.0).
             for item in rel_evaluated:
@@ -1079,6 +1145,9 @@ class GraphPersistMixin:
                 # `_rel_properties` 读的是**边属性**。不提升就会出现"节点有
                 # polarity=POS、边上什么都没有"，CDSS 按 direction 过滤时全丢。
                 raw_properties = r.get("properties")
+                if (span_aligner is not None and not rel_evidence
+                        and not (isinstance(raw_properties, dict) and raw_properties.get("evidence_text"))):
+                    rel_evidence = span_aligner.structured_relation(start_name, rel_type, end_name)
                 rel_props = dict(raw_properties) if isinstance(raw_properties, dict) else {}
                 fields = relation_fields_for_edge(
                     property_schemas, str(rel_type), name_label.get(start_name, ""), name_label.get(end_name, ""),
@@ -1201,8 +1270,9 @@ class GraphPersistMixin:
                                         names.add(str(alias).strip())
                             ctx_compact = re.sub(r"\s+", "", context).lower()
                             if not any(
-                                n and re.sub(r"\s+", "", n).lower() in ctx_compact
-                                for n in names
+                                re.search(r"(?<![a-z0-9])" + re.escape(n.lower()) + r"(?![a-z])", ctx_compact)
+                                if n.isascii() else re.sub(r"\s+", "", n).lower() in ctx_compact
+                                for n in names if n
                             ):
                                 gate_flags.append("basis_evidence_mismatch")
                             # 否定/干扰判定只看**模型引用的那一句**，不能看整段：
@@ -1299,14 +1369,109 @@ class GraphPersistMixin:
                     if "endpoint_missing" not in rel_flags:
                         rel_flags.append("endpoint_missing")
                     rel_status = "rejected"
+                citation = str(rel_evidence or rel_props.get("evidence_text") or "").strip()
+                submitted = citation
+                rel_span = _evidence_entry(citation) if citation else None
+                if rel_status == "active" and citation and span_aligner is not None:
+                    extended = None
+                    if not rel_span or rel_span["status"] == "fuzzy":
+                        # A flattened table may contain a model-rendered inline
+                        # marker. Both submitted cells must match the actual row.
+                        rendered_marker = table_quote_body(citation)
+                        if rendered_marker:
+                            body, grade, level = rendered_marker
+                            candidate = _graded_evidence(body)
+                            marker = candidate["grade_marker"] if candidate else {}
+                            if (marker.get("kind") == "table" and marker["recommendation_class"] == grade
+                                    and marker["evidence_level"] == level):
+                                extended = candidate
+                    elif rel_props.get("recommendation_class") or rel_props.get("evidence_level"):
+                        extended = _graded_evidence(citation)
+                    if extended:
+                        rel_span = extended
+                        citation = extended["quote"]
+                        if "evidence_text" in rel_props:
+                            rel_props["evidence_text"] = citation
+                if (rel_status == "active" and citation and span_aligner is not None
+                        and (not rel_span or rel_span["status"] == "fuzzy")):
+                    rel_span = _continuation(citation) or rel_span
                 rel_evidence_payload: dict[str, Any] = {}
-                if rel_evidence:
-                    rel_evidence_payload["quote"] = rel_evidence[:200]
-                    rel_span = _evidence_entry(rel_evidence)
+                if r.get("_verification"):
+                    rel_evidence_payload["verification"] = r["_verification"]
+                if r.get("other_claims"):
+                    alternatives = []
+                    for claim in r["other_claims"]:
+                        if not isinstance(claim, dict):
+                            continue
+                        props = dict(claim.get("properties") or {})
+                        quote = str(claim.get("quote") or props.get("evidence_text") or "")
+                        aligned = _evidence_entry(quote)
+                        if aligned and (props.get("recommendation_class") or props.get("evidence_level")):
+                            aligned = _graded_evidence(quote) or aligned
+                        evidence = dict(aligned or {"quote": quote, "status": "unaligned"})
+                        if "evidence_text" in props:
+                            props["evidence_text"] = evidence["quote"]
+                        if claim.get("_verification"):
+                            evidence["verification"] = claim["_verification"]
+                        flags = check_statement(rel_type, start_name, end_name, props, aligned, evidence)
+                        if not aligned:
+                            flags.append("relation_source_missing")
+                        elif aligned["status"] == "fuzzy":
+                            flags.append("relation_source_fuzzy")
+                        alternatives.append({
+                            "quote": evidence["quote"], "properties": props, "flags": flags,
+                            "span": evidence, "support_status": assessment(flags, evidence),
+                            "scope": scope_details(props),
+                        })
+                    rel_evidence_payload["unreviewed_claims"] = alternatives
+                if citation:
                     if rel_span is not None:
-                        rel_evidence_payload["page_no"] = rel_span["page_no"]
-                        rel_evidence_payload["section_title"] = rel_span["section_title"]
-                        rel_evidence_payload["chunk_index"] = rel_span["chunk_index"]
+                        rel_evidence_payload.update(rel_span)
+                        if span_aligner is not None:
+                            parts = span_aligner.page_fragments(rel_span)
+                            if parts:
+                                rel_evidence_payload["fragments"] = parts
+                        if rel_span["quote"] != submitted:
+                            rel_evidence_payload["submitted_quote"] = submitted
+                    else:
+                        rel_evidence_payload.update(quote=citation, status="unaligned")
+                if rel_status == "active":
+                    checks = check_statement(rel_type, start_name, end_name, rel_props, rel_span, rel_evidence_payload)
+                    if span_aligner is not None:
+                        if not rel_span:
+                            checks.append("relation_source_missing")
+                        elif rel_span["status"] == "split":
+                            checks.append("relation_source_split")
+                        elif rel_span["status"] == "fuzzy":
+                            checks.append("relation_source_fuzzy")
+                        elif rel_type in {"HAS_SYMPTOM", "DISEASE_HAS_DANGER_SYMPTOM",
+                                          "DISEASE_HAS_COMPLICATION", "DISEASE_HAS_IMAGEOLOGY",
+                                          "DISEASE_HAS_EXAM_BASIS", "DISEASE_HAS_LAB_BASIS",
+                                          "RECOMMEND_CHECK", "RECOMMEND_LAB_CHECK"}:
+                            chunk = span_aligner.chunk_at(rel_span["chunk_index"]) or {}
+                            aliases = (node_props_by_name.get(start_name) or {}).get("aliases") or []
+                            if other_disease_section(chunk.get("content", ""), rel_span["start"],
+                                                     start_name, aliases if isinstance(aliases, list) else []):
+                                checks.append("other_disease_section")
+                            if rel_type in basis_edge_prop:
+                                raw_text = chunk.get("content") or ""
+                                # A row in a multi-condition table is scoped to
+                                # its first column. The current rule format has
+                                # no predicate representing this prerequisite.
+                                if ("[TABLE]" in raw_text and "\t" in raw_text
+                                        and re.search(r"[≥≤<>＞＜]\s*\d", citation)
+                                        and re.search(r"人群|条件|情形|类型|分型|场景|难点|亚组|适用", raw_text[:180])):
+                                    checks.append("table_condition_requires_review")
+                                prefix = re.sub(r"\s+", "", chunk.get("content", "")[:rel_span["start"]])[-110:]
+                                if re.search(r"治疗成功标准|血管再通标准|术后疗效|(?:术|治疗|梗死|发病|感染|[A-Z])后[^，。]{1,12}的诊断标准",
+                                             prefix + re.sub(r"\s+", "", citation)):
+                                    checks.append("basis_secondary_condition")
+                    if rel_evidence_payload.get("unreviewed_claims"):
+                        checks.append("multiple_claims")
+                    if checks:
+                        rel_status = "pending"
+                        rel_flags.extend(flag for flag in checks if flag not in rel_flags)
+                        rel_q = min(.6, rel_q)
                 if lab_samples and rel_type == "DISEASE_HAS_LAB_BASIS":
                     quote = str(rel_props.get("evidence_text") or rel_evidence or "")
                     span = _evidence_entry(quote)
@@ -1314,13 +1479,23 @@ class GraphPersistMixin:
                         sample = sample_for_quote(lab_samples, quote)
                         if sample:
                             rel_evidence_payload["lab_sample"] = sample
+                verification_flag = verifier_flag(rel_evidence_payload.get("verification"))
+                if verification_flag and verification_flag not in rel_flags:
+                    rel_flags.append(verification_flag)
+                if rel_evidence_payload or therapeutic(rel_type):
+                    if therapeutic(rel_type):
+                        rel_evidence_payload["scope"] = scope_details(rel_props)
+                    support_flags = [f for f in rel_flags if f in RELATION_REVIEW_FLAGS]
+                    if rel_status != "active" and not support_flags:
+                        support_flags.append("review_required")
+                    rel_evidence_payload["support_status"] = assessment(support_flags, rel_evidence_payload)
                 rel_evidence_json = self.db.json_dumps(rel_evidence_payload) if rel_evidence_payload else ""
                 rel_confidence = float(r.get("confidence") or 0)
                 if has_source_tables and start_id and end_id:
                     existing_rel = find_canonical_rel(conn, start_id, rel_type, end_id)
                 else:
                     existing_row = conn.execute(
-                        "SELECT id, properties_json FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
+                        "SELECT id, doc_id, status, properties_json, evidence_json FROM kg_relationships WHERE doc_id = ? AND start_node_name = ? "
                         "AND relation_type = ? AND end_node_name = ?",
                         (doc_id, start_name, rel_type, end_name),
                     ).fetchone()
@@ -1339,12 +1514,28 @@ class GraphPersistMixin:
                         canon_end_name = str(erow["name"])
 
                 if existing_rel:
-                    previous = self.db.json_loads(existing_rel["properties_json"], {})
-                    if isinstance(previous, dict):
-                        for code, schema in fields.items():
-                            if code not in rel_props and valid_relation_property(previous.get(code), schema):
-                                rel_props[code] = previous[code]
                     rid = existing_rel["id"]
+                    # Retry of the same claim may omit template fields. Only
+                    # reuse the original document snapshot at the same span,
+                    # never an aggregate or an unrelated pending source.
+                    if (fields and citation and not rel_props and rel_status == "active"
+                            and not rel_evidence_payload.get("verification")):
+                        prior = existing_rel
+                        if has_source_tables:
+                            prior = conn.execute(
+                                "SELECT doc_id, status, properties_json, evidence_json FROM kg_rel_sources "
+                                "WHERE rel_id = ? AND doc_id = ?", (rid, doc_id),
+                            ).fetchone()
+                        if prior and prior["doc_id"] == doc_id and prior["status"] == "active":
+                            old_ev = self.db.json_loads(prior["evidence_json"], {})
+                            old_props = self.db.json_loads(prior["properties_json"], {})
+                            if (isinstance(old_ev, dict) and isinstance(old_props, dict)
+                                    and all(old_ev.get(k) == rel_evidence_payload.get(k) for k in
+                                            ("quote", "page_no", "chunk_index", "start", "end", "status"))):
+                                rel_props.update({
+                                    code: old_props[code] for code, schema in fields.items()
+                                    if code in old_props and valid_relation_property(old_props[code], schema)
+                                })
                     if has_source_tables:
                         if rel_status == "rejected":
                             conn.execute(
@@ -1413,6 +1604,7 @@ class GraphPersistMixin:
                     "end_node_id": end_id, "end_node_name": canon_end_name,
                     "relation_type": rel_type, "relation_name": rel_cn_name, "properties": rel_props,
                     "status": rel_status, "quality_score": rel_q, "quality_flags": rel_flags,
+                    "support_status": rel_evidence_payload.get("support_status"),
                 })
 
             # Pass 3: 入图资格（status）在关系全部落库后统一结算：
@@ -1442,14 +1634,11 @@ class GraphPersistMixin:
                 if n["status"] != "rejected":
                     n["status"] = "active" if n["id"] in attached else "pending"
 
-            _COUNTER_EVIDENCE_KEEP_FLAGS = (
-                "quote_not_sentence", "drug_edge_negated_in_quote", "polarity_reversed_in_quote",
-            )
             counter_evidence_node_ids = {
                 str(nid)
                 for r in relationships
                 if r.get("status") == "pending"
-                and any(flag in (r.get("quality_flags") or []) for flag in _COUNTER_EVIDENCE_KEEP_FLAGS)
+                and any(flag in (r.get("quality_flags") or []) for flag in RELATION_REVIEW_FLAGS)
                 for nid in (r.get("start_node_id"), r.get("end_node_id"))
                 if nid
             }
@@ -1458,6 +1647,7 @@ class GraphPersistMixin:
             detached_nodes = [
                 n for n in nodes
                 if n["status"] == "pending"
+                and not (standalone and n.get("evidence"))
                 and "basis_no_dict_code" not in (n.get("quality_flags") or [])
                 and str(n["id"]) not in counter_evidence_node_ids
             ]
@@ -1611,7 +1801,7 @@ class GraphPersistMixin:
                         logger.info("graph relation dedup: dropped %d redundant HAS_DRUG edge(s)", deduped_has_drug)
 
                 # 2) 极性冲突硬闸：同 (Disease, Drug/Operation/Treatment/Check) 同时存在正向推荐与禁忌边时：
-                #    - 若双方均携带明确且互不相同的适用前提条件（condition，例如"非梗阻性HCM合并房颤" vs "梗阻性HCM禁用"），
+                #    - 若双方携带明确且可判定互斥的适用前提条件（condition，例如"非梗阻性HCM合并房颤" vs "梗阻性HCM禁用"），
                 #      属于指南明确的分亚型条件决策，保留 active 并打 conditional_polarity 提示标；
                 #    - 若缺条件或条件相同，属于未消解极性冲突，双方降为 pending 并打 polarity_conflict 交人工/AI 复核。
                 _POLARITY_CONFLICT_PAIRS = (
@@ -1620,6 +1810,7 @@ class GraphPersistMixin:
                     ("RECOMMEND_TREATMENT", "DISEASE_HAS_CONTRAINDICATED_TREATMENT"),
                     ("RECOMMEND_CHECK", "DISEASE_HAS_CONTRAINDICATED_CHECK"),
                 )
+                touched_rel_ids = {r["id"] for r in relationships}
                 conflict_rel_ids: set[str] = set()
                 conditional_rel_ids: set[str] = set()
                 for pos_type, neg_type in _POLARITY_CONFLICT_PAIRS:
@@ -1642,11 +1833,13 @@ class GraphPersistMixin:
                         if pair not in pos_by_pair:
                             continue
                         pr = pos_by_pair[pair]
+                        if not touched_rel_ids.intersection((pr["id"], nr["id"])):
+                            continue
                         p_props = self.db.json_loads(pr["properties_json"], {}) or {}
                         n_props = self.db.json_loads(nr["properties_json"], {}) or {}
                         p_cond = str(p_props.get("condition") or p_props.get("usage_note") or "").strip()
                         n_cond = str(n_props.get("condition") or n_props.get("usage_note") or "").strip()
-                        if p_cond and n_cond and p_cond != n_cond:
+                        if disjoint_conditions(p_cond, n_cond):
                             conditional_rel_ids.add(str(pr["id"]))
                             conditional_rel_ids.add(str(nr["id"]))
                         else:
@@ -1680,18 +1873,22 @@ class GraphPersistMixin:
                         if "polarity_conflict" not in cflags:
                             cflags.append("polarity_conflict")
                         conn.execute(
-                            "UPDATE kg_relationships SET status = 'pending', quality_flags = ?, updated_at = ? WHERE id = ?",
+                            "UPDATE kg_relationships SET status = 'pending', quality_flags = ?, updated_at = ?, "
+                            "evidence_json = json_set(CASE WHEN json_valid(evidence_json) THEN evidence_json "
+                            "ELSE '{}' END, '$.support_status', 'CONFLICTED') WHERE id = ?",
                             (self.db.json_dumps(cflags), now, cid),
                         )
                         if has_source_tables:
                             conn.execute(
-                                "UPDATE kg_rel_sources SET status = 'pending', quality_flags = ?, updated_at = ? "
-                                "WHERE rel_id = ? AND status = 'active'",
+                                "UPDATE kg_rel_sources SET status = 'pending', quality_flags = ?, updated_at = ?, "
+                                "evidence_json = json_set(CASE WHEN json_valid(evidence_json) THEN evidence_json "
+                                "ELSE '{}' END, '$.support_status', 'CONFLICTED') WHERE rel_id = ?",
                                 (self.db.json_dumps(cflags), now, cid),
                             )
                         for mem_r in relationships:
                             if str(mem_r.get("id")) == cid:
                                 mem_r["status"] = "pending"
+                                mem_r["support_status"] = "CONFLICTED"
                                 if "polarity_conflict" not in mem_r["quality_flags"]:
                                     mem_r["quality_flags"].append("polarity_conflict")
                     logger.info("graph polarity conflict gate: downgraded %d conflicting edge(s) to pending", len(conflict_rel_ids))

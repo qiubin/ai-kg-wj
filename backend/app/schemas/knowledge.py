@@ -178,6 +178,8 @@ class KgRelationshipUpdate(BaseModel):
     properties: dict[str, Any] | None = None
     status: str | None = None
     clear_review_flags: bool = False
+    confirm_claim: int | None = Field(default=None, ge=0)
+    review_token: str | None = None
 
 
 class NodeRelationsAiReviewRequest(BaseModel):

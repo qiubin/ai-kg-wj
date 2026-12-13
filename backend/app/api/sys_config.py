@@ -82,6 +82,7 @@ _LLM_KEYS = [
     "graph_identify_strategy",
     "graph_identify_judge_batch",
     "graph_semantic_model",
+    "graph_claim_review_model",
     "graph_semantic_max_concurrency",
     "graph_semantic_bundle_chars",
 ]

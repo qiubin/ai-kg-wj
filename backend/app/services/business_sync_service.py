@@ -40,6 +40,7 @@ from app.db.oracle import config_from_mapping, connect as oracle_connect
 from app.db.schema import ensure_once
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.sys_config_service import SysConfigService
+from app.services.recommendation_evidence import RELATION_REVIEW_FLAGS
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -1450,6 +1451,7 @@ class BusinessSyncService:
         """本地 SQLite ↔ business_sync_log 同步对账摘要 + 字典挂码率统计。
 
         纯本地只读查询（不依赖 Oracle 在线），用于图谱资产页实时提示：
+        - 关系只计入证据门禁允许的 active，证据隔离和已有映射另列。
         - pending_sync：本地 active 但尚未同步到业务库；
         - outdated_sync：本地 active 且已同步，但本地 updated_at 晚于 synced_at；
         - orphan_mappings：同步日志里仍记录着映射，但本地节点/关系已删除或已非 active；
@@ -1467,7 +1469,7 @@ class BusinessSyncService:
                 return {
                     "doc_id": doc_id,
                     "nodes": dict(empty),
-                    "relationships": dict(empty),
+                    "relationships": dict(empty, evidence_blocked=0, blocked_synced=0),
                     "dict_coverage": {"active_nodes": 0, "coded_nodes": 0, "uncoded_nodes": 0, "coded_rate": None},
                     "codable_coverage": {"codable_nodes": 0, "coded_nodes": 0, "uncoded_nodes": 0, "coded_rate": None},
                 }
@@ -1482,7 +1484,15 @@ class BusinessSyncService:
             def _summarize(table: str, entity_type: str) -> tuple[dict[str, int], int, int, int]:
                 where = "WHERE doc_id = ?" if doc_id else ""
                 params = [doc_id] if doc_id else []
-                extra_cols = ", label, dict_term_code" if table == "kg_nodes" else ""
+                is_node = table == "kg_nodes"
+                extra_cols = (", label, dict_term_code" if is_node else
+                              ", kg_supported(evidence_json, relation_type) AS supported")
+                if doc_id:
+                    sources, key = ("kg_node_sources", "node_id") if is_node else ("kg_rel_sources", "rel_id")
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (sources,)).fetchone():
+                        where += f" OR EXISTS (SELECT 1 FROM {sources} s WHERE s.{key}={table}.id AND s.doc_id=?)"
+                        params.append(doc_id)
+                blocked_ids: set[str] = set()
                 rows = conn.execute(
                     f"SELECT id, status, updated_at{extra_cols} FROM {table} {where}",
                     params,
@@ -1503,6 +1513,9 @@ class BusinessSyncService:
                     rid = str(r["id"])
                     status = str(r["status"] or "")
                     if status == "active":
+                        if not is_node and not r["supported"]:
+                            blocked_ids.add(rid)
+                            continue
                         active_ids.add(rid)
                         if table == "kg_nodes":
                             has_code = bool(str(r["dict_term_code"] or "").strip())
@@ -1532,10 +1545,14 @@ class BusinessSyncService:
                     # 全库视角：所有在 sync_log 里但本地非 active（含已物理删除）的映射
                     orphan_mappings = sum(
                         1 for (etype, rid) in sync_map
-                        if etype == entity_type and rid not in active_ids
+                        if etype == entity_type and rid not in active_ids and rid not in blocked_ids
                     )
 
                 return {
+                    **({} if is_node else {
+                        "evidence_blocked": len(blocked_ids),
+                        "blocked_synced": sum((entity_type, rid) in sync_map for rid in blocked_ids),
+                    }),
                     "active": len(active_ids),
                     "synced": synced,
                     "pending_sync": pending_sync,
@@ -1696,21 +1713,25 @@ class BusinessSyncService:
         status_cond = "status IN ('active', 'pending')" if include_pending else "status = 'active'"
         n_status_cond = "n.status IN ('active', 'pending')" if include_pending else "n.status = 'active'"
         r_status_cond = "r.status IN ('active', 'pending')" if include_pending else "r.status = 'active'"
-        # 结构性反证闸拦下的边（引句是裸标题/勾选框、被"而不是"否定、禁忌人群
-        # 边引句是推荐语气）不参与"同步即确认"：否则一点按钮它们就会以
-        # reviewed_by='human' 的身份进业务库，闸等于没做。必须有人在审核界面
-        # 真正处理过（改对或删除）才会被同步。active 边不受此限——已确认过的照常。
+        # Approval and evidence support are independent, including sync-with-approval.
         def _rel_cond(prefix: str) -> str:
             """边的可见条件：状态 + 排除带结构性反证标记的 pending 边。"""
             col = f"{prefix}status"
-            base = f"{col} IN ('active', 'pending')" if include_pending else f"{col} = 'active'"
+            support = f"kg_supported({prefix}evidence_json, {prefix}relation_type)"
+            if not include_pending:
+                return f"({col} = 'active' AND {support})"
             flags = f"{prefix}quality_flags"
+            # The same set is used at extraction. Never promote a contested
+            # relationship merely because the user selected its parent node.
+            # Non-drug targets can also be rejected as detached at extraction.
+            exclusions = RELATION_REVIEW_FLAGS | {"drug_edge_non_drug_target"}
+            blocked = ", ".join(f"'{flag}'" for flag in sorted(exclusions))
             return (
-                f"({base}) AND NOT ({col} = 'pending' AND ("
-                f"{flags} LIKE '%quote_not_sentence%' "
-                f"OR {flags} LIKE '%drug_edge_negated_in_quote%' "
-                f"OR {flags} LIKE '%polarity_reversed_in_quote%' "
-                f"OR {flags} LIKE '%drug_edge_non_drug_target%'))"
+                f"({support} AND ({col} = 'active' OR ({col} = 'pending' AND "
+                f"CASE WHEN COALESCE({flags}, '') = '' THEN 1 "
+                f"WHEN json_valid({flags}) THEN NOT EXISTS ("
+                f"SELECT 1 FROM json_each({flags}) f WHERE f.value IN ({blocked})) "
+                "ELSE 0 END)))"
             )
 
         rel_cond = _rel_cond("")
@@ -2526,7 +2547,11 @@ class BusinessSyncService:
         disease_code: str | None = None,
     ) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
-            sql = "SELECT * FROM basis_standards WHERE status = 'active'"
+            sql = (
+                "SELECT * FROM basis_standards WHERE status = 'active' AND NOT EXISTS "
+                "(SELECT 1 FROM kg_relationships r WHERE r.id=basis_standards.edge_id "
+                "AND (r.status!='active' OR NOT kg_supported(r.evidence_json, r.relation_type)))"
+            )
             params: list[Any] = []
             if standard_ids:
                 sql += f" AND id IN ({','.join('?' * len(standard_ids))})"
@@ -2574,8 +2599,23 @@ class BusinessSyncService:
                     f"SELECT * FROM basis_standards WHERE id IN ({placeholders})", list(std_ids)
                 ).fetchall():
                     std_rows[r["id"]] = dict(r)
+            referenced = set()
+            for row in rows:
+                ids = set(json.loads(row.get("source_edge_ids") or "[]"))
+                for leaf in row["condition"].get("leaves", []):
+                    ids.add(leaf.get("edge_id"))
+                    ids.add(std_rows.get(leaf.get("standard_id"), {}).get("edge_id"))
+                row["_edges"] = ids - {None, ""}
+                referenced.update(row["_edges"])
+            blocked_edges = {r[0] for r in conn.execute(
+                "SELECT id FROM kg_relationships WHERE id IN (SELECT value FROM json_each(?)) "
+                "AND (status!='active' OR NOT kg_supported(evidence_json, relation_type))",
+                (json.dumps(list(referenced)),),
+            )}
         valid_rows: list[dict[str, Any]] = []
         for row in rows:
+            if row.pop("_edges") & blocked_edges:
+                continue
             leaves = row["condition"].get("leaves", [])
             # 安全门禁：若叶子引用的本地标准存在但已非 active（如被改口径退回待审或被拒绝），拦截该规则外发
             blocked = False

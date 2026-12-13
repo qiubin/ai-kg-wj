@@ -1025,14 +1025,26 @@ class KnowledgeExtractionMixin:
     def _retrieval_chunks(self, doc_id: str, fallback_text: str) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT content, page_no, section_title, chunk_index FROM extraction_chunks "
+                "SELECT content, page_no, section_title, chunk_index, "
+                "CASE WHEN substr(content,1,7) = '[TABLE]' THEN "
+                "json_extract(metadata_json, '$.section_title') END AS table_section, "
+                "json_extract(metadata_json, '$.source_page_offsets') AS source_page_offsets FROM extraction_chunks "
                 "WHERE doc_id = ? ORDER BY chunk_index",
                 (doc_id,),
             ).fetchall()
             if not rows and conn.execute("SELECT 1 FROM chunks WHERE doc_id = ? LIMIT 1", (doc_id,)).fetchone():
                 raise ValueError("文档没有可用于抽取的切片")
         if rows:
-            return [dict(row) for row in rows]
+            chunks = []
+            for row in rows:
+                chunk = dict(row)
+                if not chunk.get("table_section"):
+                    chunk.pop("table_section", None)
+                offsets = chunk.pop("source_page_offsets", None)
+                if offsets:
+                    chunk["source_page_offsets"] = json.loads(offsets)
+                chunks.append(chunk)
+            return chunks
         # Direct service calls normally have chunks, but retain a safe fallback
         # that is still retrieval-based rather than sending the whole text.
         return [
@@ -1331,7 +1343,7 @@ class KnowledgeExtractionMixin:
             return None
         try:
             chunks = self._retrieval_chunks(doc_id, "")
-            if not chunks:
+            if not any(str(c.get("content") or "").strip() for c in chunks):
                 return None
             return EvidenceAligner(
                 chunks, threshold=float(self.settings.llm_evidence_span_threshold)

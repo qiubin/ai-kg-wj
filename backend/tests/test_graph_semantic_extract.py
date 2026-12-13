@@ -278,7 +278,7 @@ class SemanticFactExtractionTest(unittest.TestCase):
             db = Database(settings.sqlite_path)
             svc = KnowledgeCenterService(db, settings)
             now = utc_now()
-            text = "无左心室流出道梗阻的HCM合并房颤时可考虑地高辛片。梗阻性肥厚型心肌病禁用地高辛片。"
+            text = "无左心室流出道梗阻的HCM合并房颤时可考虑地高辛片（Ⅱa，C）。梗阻性肥厚型心肌病禁用地高辛片（Ⅲ，C）。"
             with db.connect() as conn:
                 conn.execute(
                     "INSERT INTO documents(id, filename, title, file_path, status, created_at, updated_at) "
@@ -298,12 +298,12 @@ class SemanticFactExtractionTest(unittest.TestCase):
                 "relationships": [
                     {
                         "start": "肥厚型心肌病", "type": "DISEASE_HAS_INDICATED_DRUG", "end": "地高辛片",
-                        "evidence": "无左心室流出道梗阻的HCM合并房颤时可考虑地高辛片",
+                        "evidence": "无左心室流出道梗阻的HCM合并房颤时可考虑地高辛片（Ⅱa，C）",
                         "properties": {"condition": "无左心室流出道梗阻合并房颤", "recommendation_class": "Ⅱa", "evidence_level": "C"},
                     },
                     {
                         "start": "肥厚型心肌病", "type": "DISEASE_HAS_CONTRAINDICATED_DRUG", "end": "地高辛片",
-                        "evidence": "梗阻性肥厚型心肌病禁用地高辛片",
+                        "evidence": "梗阻性肥厚型心肌病禁用地高辛片（Ⅲ，C）",
                         "properties": {"condition": "梗阻性HCM禁忌", "recommendation_class": "Ⅲ", "evidence_level": "C"},
                     },
                 ],

@@ -7,6 +7,7 @@ import logging
 import re
 import unicodedata
 from contextvars import ContextVar
+from copy import deepcopy
 from functools import partial
 from dataclasses import asdict
 from typing import Any, Callable
@@ -207,6 +208,66 @@ def filter_non_body_chunks(
 
 
 class GraphExtractionMixin:
+    async def _extract_template_bundles(self, chunks, payload, classes, relations, model, focus, progress):
+        """Direct schema extraction for non-disease and custom templates."""
+        from app.services.knowledge_center.graph_semantic_extract import build_clinical_bundles
+        from app.services.evidence_aligner import EvidenceAligner
+
+        labels = {c.get("classCode") or c.get("class_code") or c.get("code") or c.get("label")
+                  for c in classes}
+        triples = {(r.get("sourceClassCode") or r.get("source_class_code"),
+                    r.get("relationCode") or r.get("relation_code") or r.get("code"),
+                    r.get("targetClassCode") or r.get("target_class_code")) for r in relations}
+        budget = max(1400, int(self._get_config("graph_semantic_bundle_chars", 4200) or 4200))
+        limit = max(1, min(int(self._get_config("llm_extract_max_concurrency", 4) or 4), 4))
+        bundles = build_clinical_bundles(chunks, max_chars=budget)
+        focus_text = "仅提取与下列对象直接相关的内容：" + "、".join(focus) if focus else ""
+        completed = 0
+
+        async def extract(bundle):
+            nonlocal completed
+            async with self._llm_gate:
+                result = await self._llm_graph_segment(
+                    f"{focus_text}\n仅使用模板声明的类型，实体名称和关系引文必须直接来自正文。\n{bundle.text}",
+                    payload, classes, relations, model,
+                )
+            completed += 1
+            if progress:
+                progress(f"template extraction ({completed}/{len(bundles)})", 20 + 58 * completed // len(bundles))
+            aligner = EvidenceAligner([{"content": part.split("】\n", 1)[-1]}
+                                       for part in bundle.text.split("\n\n【章节：")])
+            nodes, names = [], {}
+            for node in result.get("nodes") or []:
+                label, name = node.get("label"), str(node.get("name") or "").strip()
+                if label not in labels or not name:
+                    continue
+                m = aligner.locate(name)
+                if m and m.status in {"exact", "exact_ws"}:
+                    nodes.append({**node, "name": name})
+                    names.setdefault(name, set()).add(label)
+            edges = []
+            for rel in result.get("relationships") or []:
+                left, right = names.get(rel.get("start")), names.get(rel.get("end"))
+                if not left or not right or len(left) != 1 or len(right) != 1:
+                    continue
+                if (next(iter(left)), rel.get("type"), next(iter(right))) not in triples:
+                    continue
+                match = aligner.locate(str(rel.get("evidence") or ""))
+                if match and match.status in {"exact", "exact_ws", "citation"}:
+                    edges.append({**rel, "evidence": match.quote})
+            return {"nodes": nodes, "relationships": edges}
+
+        parts = await self._gather_bounded([extract(b) for b in bundles], limit)
+        for part in parts:
+            if isinstance(part, BaseException):
+                raise part
+        merged = self._merge_graph(parts)
+        merged["_standalone_template"] = not relations
+        merged["_entity_info_cache"] = {
+            n["label"] + "\0" + n["name"]: {"evidence": n["name"]} for n in merged["nodes"]
+        }
+        return merged
+
     def _graph_cache_strategy(
         self,
         payload: dict[str, Any],
@@ -219,7 +280,8 @@ class GraphExtractionMixin:
         g-v6: 关系属性参与抽取与校验。
         """
         base = (
-            f"g-v9:tpl={self._payload_fingerprint(payload)}:"
+            f"g-v12:tpl={self._payload_fingerprint(payload)}:"
+            f"bundle={self._get_config('graph_semantic_bundle_chars', 4200)}:"
             f"merge={1 if self._get_config('graph_auto_merge_enabled', True) else 0}:"
             f"minq={self._get_config('graph_min_node_quality', 0.6)}:"
             f"rej={self._get_config('graph_reject_node_quality', 0.3)}:"
@@ -276,7 +338,24 @@ class GraphExtractionMixin:
         # _graph_entity_info 会被后续文档覆盖），未命中走实时识别结果。
         # 回归 2026-11：缓存对象是类级缓存的同一引用，直接 pop 会就地
         # 污染缓存——同进程二次重抽时 _entity_info_cache 已被拿走，识别
-        # 证据全部丢失。先浅拷贝再取，缓存原样保留。
+        # 证据全部丢失。深拷贝后再处理，缓存原样保留。
+        # Persistence canonicalizes nested objects in-place. Never leak a
+        # verification decision into an extraction cache or another run.
+        parsed = deepcopy(parsed)
+        verifier = str(self._get_config("graph_claim_review_model", "") or "").strip()
+        for edge in parsed.get("relationships") or []:
+            if not isinstance(edge, dict):
+                continue
+            for claim in (edge, *(edge.get("other_claims") or [])):
+                if isinstance(claim, dict):
+                    claim.pop("_verification", None)
+        if verifier and parsed.get("relationships"):
+            from app.services.clinical_verifier import verify_claims
+
+            if progress:
+                progress("verifying clinical claims", 86)
+            chunks = await asyncio.to_thread(self._retrieval_chunks, doc_id, text)
+            await verify_claims(self, parsed, chunks, verifier)
         cached_info = parsed.get("_entity_info_cache")
         entity_info: dict[tuple[str, str], dict[str, Any]] = {}
         if isinstance(cached_info, dict):
@@ -372,6 +451,16 @@ class GraphExtractionMixin:
         if strategy == "semantic":
             from app.services.knowledge_center.graph_semantic_extract import extract_graph_semantic_facts
 
+            # The clinical IR has a Disease root and a fixed relationship
+            # vocabulary. Other schemas must use their own fields and prompts.
+            if node_classes and (not relation_templates or payload.get("prompt_config") or not any(
+                (r.get("sourceClassCode") == "Disease" and
+                 (str(r.get("relationCode") or "").startswith(("DISEASE_HAS_", "RECOMMEND_"))
+                  or r.get("relationCode") in {"HAS_SYMPTOM", "ALIAS_IS"})) for r in relation_templates
+            )):
+                return await self._extract_template_bundles(
+                    chunks, payload, node_classes, relation_templates, model, clean_focus, progress,
+                )
             return await extract_graph_semantic_facts(
                 self,
                 doc_id=doc_id,
@@ -2382,6 +2471,8 @@ class GraphExtractionMixin:
         in without overwriting existing values. Relationships dedup by
         (start, type, end).
         """
+        from app.services.clinical_support import preserve_claims
+
         node_map: dict[tuple[str, str], dict[str, Any]] = {}
         rels: list[dict[str, Any]] = []
         rel_index: dict[tuple[str, str, str], int] = {}
@@ -2416,6 +2507,8 @@ class GraphExtractionMixin:
                     continue
                 # 同一条关系重复出现：保留带原文引句的那条（证据优先于顺序）
                 existing = rels[rel_index[key]]
+                if preserve_claims(existing, rel):
+                    continue
                 preferred, other = existing, rel
                 if not str(existing.get("evidence") or "").strip() and str(
                     rel.get("evidence") or ""

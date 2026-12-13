@@ -193,6 +193,7 @@ class CounterEvidenceGateTest(unittest.TestCase):
             {"start": "急性ST段抬高型心肌梗死", "type": "DISEASE_HAS_INDICATED_DRUG", "end": "氨甲环酸",
              "evidence": "当冷沉淀存在禁忌证或不能及时获得时，建议使用抗纤维蛋白溶解药氨甲环酸作为替代治疗。"},
             {"start": "急性ST段抬高型心肌梗死", "type": "DISEASE_HAS_INDICATED_DRUG", "end": "阿司匹林",
+             "properties": {"condition": "无禁忌证"},
              "evidence": "所有AMI患者只要无禁忌证均应立即口服阿司匹林150-300mg。"},
         ]
         _, relationships = self._persist("doc_other_neg", nodes, rels)
@@ -333,6 +334,7 @@ class CounterEvidenceGateTest(unittest.TestCase):
         ]
         rels = [
             {"start": "肥厚型心肌病", "type": "DISEASE_HAS_INDICATED_DRUG", "end": "盐酸维拉帕米片",
+             "properties": {"condition": "β受体阻滞剂无效或不耐受"},
              "evidence": "β受体阻滞剂无效或不耐受的患者，可选用非二氢吡啶钙拮抗剂如维拉帕米。"},
             {"start": "肥厚型心肌病", "type": "DISEASE_HAS_COMPLICATION", "end": "心房颤动",
              "evidence": "HCM 患者合并心房颤动时脑卒中风险增加。"},
@@ -478,8 +480,19 @@ class CounterEvidenceGateTest(unittest.TestCase):
              "end": "HCM合并房颤", "evidence": "对于 HCM 合并房颤的患者，应尽早给予普罗帕酮控制心律。"},
             # 干净边
             {"start": "肥厚型心肌病", "type": "DISEASE_HAS_INDICATED_DRUG", "end": "盐酸维拉帕米片",
+             "properties": {"condition": "β受体阻滞剂无效或不耐受"},
              "evidence": "β受体阻滞剂无效或不耐受的患者，可选用维拉帕米。"},
         ]
+        # Sync now also requires a verifiable source for therapeutic claims.
+        now = utc_now()
+        with self.db.connect() as conn:
+            conn.execute(
+                "INSERT INTO documents(id,filename,title,file_path,status,created_at,updated_at) "
+                "VALUES ('doc_sync','sync.txt','sync','sync.txt','parsed',?,?)", (now, now))
+            conn.execute(
+                "INSERT INTO chunks(id,doc_id,doc_title,content,chunk_index,metadata_json,created_at) "
+                "VALUES ('sync_chunk','doc_sync','sync',?,0,'{}',?)",
+                ("".join(r["evidence"] for r in rels), now))
         self._persist("doc_sync", nodes, rels)
         sync = self._sync_service()
         # 全量同步路径

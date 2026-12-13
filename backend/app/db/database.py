@@ -21,7 +21,10 @@ class Database:
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, timeout=30)
+        from app.services.clinical_support import eligible
+
         conn.row_factory = sqlite3.Row
+        conn.create_function("kg_supported", 2, eligible, deterministic=True)
         try:
             # Match connect(timeout=30): wait up to 30s for concurrent writers
             # instead of clamping back down to 5s.

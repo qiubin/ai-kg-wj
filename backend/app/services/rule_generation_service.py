@@ -38,6 +38,7 @@ from typing import Any
 from app.clients.llm_client import LLMClient
 from app.db.database import Database
 from app.db.schema import ensure_once
+from app.services.rule_evidence import EVIDENCE_LABELS, rule_evidence_flag
 from app.services.rule_category_config_service import (
     EVIDENCE_SOURCES,
     RuleCategoryConfigService,
@@ -95,11 +96,13 @@ FLAG_LEAF_STANDARD_REJECTED = "leaf_standard_rejected"
 FLAG_LEAF_STANDARD_BLOCKED = "leaf_standard_blocked"
 FLAG_MUST_RULE_OUT_REVIEW = "must_rule_out_requires_human_review"
 RULE_GATE_FLAGS = {
+    *EVIDENCE_LABELS,
     FLAG_OR_INTENT_MISMATCH, FLAG_UPSTREAM_EDGE_MISSING, FLAG_UPSTREAM_EDGE_INACTIVE,
     FLAG_UPSTREAM_EDGE_NOT_DIAGNOSTIC, FLAG_LEAF_STANDARD_MISSING, FLAG_LEAF_STANDARD_REJECTED,
     FLAG_LEAF_STANDARD_BLOCKED, FLAG_MUST_RULE_OUT_REVIEW,
 }
 RULE_FLAG_LABELS = {
+    **EVIDENCE_LABELS,
     FLAG_OR_INTENT_MISMATCH: "说明写的是任一满足，规则却是全部满足",
     FLAG_UPSTREAM_EDGE_MISSING: "依据边已删除",
     FLAG_UPSTREAM_EDGE_INACTIVE: "依据边未入图",
@@ -243,7 +246,7 @@ def _content_hash(
     payload: dict[str, Any] = {
         "leaves": sorted(
             json.dumps(
-                {k: v for k, v in leaf.items() if k not in ("edge_id", "evidence_text", "standard_status", "judgment_text")},
+                {k: v for k, v in leaf.items() if k not in ("edge_id", "source_doc_id", "evidence_text", "standard_status", "judgment_text")},
                 ensure_ascii=False,
                 sort_keys=True,
             )
@@ -436,8 +439,8 @@ class RuleGenerationService:
                 ).fetchone()
             )
             source_sql = (
-                "SELECT properties_json, evidence_json FROM kg_rel_sources "
-                "WHERE rel_id = ? AND doc_id = ? AND status = 'active'"
+                "SELECT properties_json, evidence_json, status, kg_supported(evidence_json, '') AS supported FROM kg_rel_sources "
+                "WHERE rel_id = ? AND doc_id = ?"
             )
             if basis_rel_types:
                 rel_ph = ",".join("?" * len(basis_rel_types))
@@ -447,14 +450,14 @@ class RuleGenerationService:
                     "       s.properties_json AS sprops, "
                     "       e.name AS lab_name, e.code AS lab_code, e.dict_term_code AS lab_dict_code, "
                     "       e.properties_json AS eprops, "
-                    "       b.id AS standard_id, b.item_kind AS item_kind, b.status AS standard_status, "
+                    "       b.id AS standard_id, b.doc_id AS standard_doc_id, b.item_kind AS item_kind, b.status AS standard_status, "
                     "       b.judgment_json AS standard_judgment, "
                     "       b.evidence_text AS standard_evidence, b.source_name AS standard_source "
                     "FROM kg_relationships r "
                     "JOIN kg_nodes s ON s.id = r.start_node_id "
                     "JOIN kg_nodes e ON e.id = r.end_node_id "
                     f"JOIN basis_standards b ON b.edge_id = r.id AND b.status IN {statuses} "
-                    "WHERE r.status = 'active' "
+                    "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) "
                     f"AND r.relation_type IN ({rel_ph})"
                 )
                 params: list[Any] = list(basis_rel_types)
@@ -476,6 +479,8 @@ class RuleGenerationService:
                     if local_only and has_rel_sources:
                         source = conn.execute(source_sql, (rel["edge_id"], doc_id)).fetchone()
                         if source is not None:
+                            if source["status"] != "active" or not source["supported"]:
+                                continue
                             rel.update(dict(source))
                         elif rel["doc_id"] != doc_id:
                             continue
@@ -527,7 +532,7 @@ class RuleGenerationService:
                     rows.append(
                         {
                             "edge_id": rel["edge_id"],
-                            "doc_id": doc_id if local_only else rel["doc_id"],
+                            "doc_id": doc_id if local_only else (rel.get("standard_doc_id") or rel["doc_id"]),
                             "disease_code": disease_code,
                             "disease_name": str(rel.get("disease_name") or disease_code),
                             "item_kind": item_kind,
@@ -555,7 +560,7 @@ class RuleGenerationService:
                     "FROM kg_relationships r "
                     "JOIN kg_nodes s ON s.id = r.start_node_id "
                     "JOIN kg_nodes e ON e.id = r.end_node_id "
-                    "WHERE r.status = 'active' AND UPPER(r.relation_type) = 'HAS_SYMPTOM'"
+                    "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) AND UPPER(r.relation_type) = 'HAS_SYMPTOM'"
                 )
                 sym_params: list[Any] = []
                 if doc_id:
@@ -574,6 +579,8 @@ class RuleGenerationService:
                     if local_only and has_rel_sources:
                         source = conn.execute(source_sql, (srel["edge_id"], doc_id)).fetchone()
                         if source is not None:
+                            if source["status"] != "active" or not source["supported"]:
+                                continue
                             srel.update(dict(source))
                         elif srel["doc_id"] != doc_id:
                             continue
@@ -640,12 +647,15 @@ class RuleGenerationService:
     ) -> tuple[str, str]:
         kind_tag = {"lab": "检验", "exam": "检查", "symptom": "症状"}
         lines = []
+        documents: dict[str, int] = {}
         for i, e in enumerate(edges, start=1):
+            doc = str(e.get("doc_id") or "")
+            source = documents.setdefault(doc, len(documents) + 1) if doc else "未知"
             quote = (e["evidence_text"] or "（无引句）")[:120]
             tag = kind_tag.get(str(e.get("item_kind") or "lab"), "依据")
             fam_hint = f" 同族={e['concept_family']}" if e.get("concept_family") else ""
             lines.append(
-                f"{i}. [{tag}] code={e['lab_code']}（{e['lab_name']}）"
+                f"{i}. [文档{source}][{tag}] code={e['lab_code']}（{e['lab_name']}）"
                 f"判定口径={judgment_text(e.get('judgment') or {})} "
                 f"strength={e['strength']}{fam_hint} 引句：{quote}"
             )
@@ -657,11 +667,12 @@ class RuleGenerationService:
         user = (
             f"疾病：{disease_name}（{disease_code}）\n"
             f"可用依据项：\n" + "\n".join(lines) + "\n\n"
-            "请挑选临床上适合组合才构成强诊断信号或早期疑似信号的 2-4 条依据组成候选规则。\n"
+            "仅在同一文档原句明确给出组合判定时选取 2-4 条依据。不得拼接不同文档或不同人群。\n"
+            "共现、并列描述、分别支持单项都不能推导组合。原句没有明确组合要求时返回空数组。\n"
             "要求：\n"
             "- 叶子只能从上面列表选（序号即为叶子，判定口径已确定，不要改写）\n"
-            "- 可跨模态组合（如 核心症状+心电图检查，或 心肌标志物检验+心电图检查）；"
-            "若同类可替代指标可放入同一组号 groups（组间 AND、组内 OR）；"
+            "- min_hit、分组及可替代关系必须与原句一致，保留全部必要条件；"
+            "仅在原文明示替代关系时使用相同组号 groups（组间 AND、组内 OR）；"
             "若没有任何两条适合组合，返回空数组\n"
             "返回格式：\n"
             '{"candidates":[{"leaf_indexes":[1,2],"groups":[1,2],"tier":"confirm","min_hit":2,"reason":"一句话临床理由"}]}\n'
@@ -765,6 +776,8 @@ class RuleGenerationService:
                     "lab_name": e["lab_name"],
                     "edge_id": e["edge_id"],
                     "standard_id": e.get("standard_id"),
+                    "evidence_text": e.get("evidence_text") or "",
+                    "source_doc_id": e.get("doc_id"),
                     "group_no": parsed_groups[pos],
                     "judgment": judgment,
                 }
@@ -785,6 +798,19 @@ class RuleGenerationService:
         if distinct_groups < 2:
             return None  # 叶子全是同一项指标的替代表述：这是单项判断，不是组合规则
         logic_mode = "all_groups" if distinct_groups < len(leaves) else "k_of_n"
+        if require_objective:
+            symptom_groups = {lf["group_no"] for lf in leaves if lf["item_kind"] == "symptom"}
+            if logic_mode == "all_groups" and len(symptom_groups) == distinct_groups:
+                return None
+            if logic_mode == "k_of_n" and len(symptom_groups) >= mh:
+                # A count alone can be reached by symptoms only. Encode the
+                # exact two-group case, otherwise leave it for redrafting.
+                if mh != 2 or len(leaves) - len(symptom_groups) != 1:
+                    return None
+                for lf in leaves:
+                    lf["group_no"] = 2 if lf["item_kind"] == "symptom" else 1
+                distinct_groups = 2
+                logic_mode = "all_groups"
         min_hit_final = distinct_groups if logic_mode == "all_groups" else mh
         norm_tier = "early" if str(tier or "").lower() == "early" else "confirm"
         non_symptom_pairs = [
@@ -943,7 +969,8 @@ class RuleGenerationService:
                 existing = conn.execute(
                     "SELECT * FROM generated_rules "
                     "WHERE COALESCE(NULLIF(rule_category, ''), 'suspected') = 'differential' "
-                    "AND disease_code = ? AND (target_disease_code = ? OR target_disease_name = ?) "
+                    "AND disease_code = ? AND (target_disease_code = NULLIF(?, '') "
+                    "OR (COALESCE(target_disease_code, '') = '' AND target_disease_name = NULLIF(?, ''))) "
                     "AND status != 'rejected' "
                     "ORDER BY human_locked DESC, updated_at DESC LIMIT 1",
                     (rule["disease_code"], target_code, target_name),
@@ -955,21 +982,31 @@ class RuleGenerationService:
                     "pending",
                     "active",
                 ):
-                    if (existing["quality_flags"] or "[]") != flags_json:
+                    # The fingerprint intentionally ignores citations. Refresh them
+                    # on replay so a stale quote cannot justify a new decision.
+                    if ((existing["quality_flags"] or "[]") != flags_json
+                            or _json_object(existing["condition_json"]) != condition
+                            or _json_list(existing["source_edge_ids"]) != rule["source_edge_ids"]
+                            or _json_list(existing["evidence_texts"]) != rule["evidence_texts"]
+                            or existing["llm_reason"] != rule["llm_reason"]):
                         conn.execute(
-                            "UPDATE generated_rules SET quality_flags = ? WHERE id = ?",
-                            (flags_json, existing["id"]),
+                            "UPDATE generated_rules SET quality_flags = ?, doc_id = ?, condition_json = ?, "
+                            "source_edge_ids = ?, evidence_texts = ?, llm_reason = ?, updated_at = ? WHERE id = ?",
+                            (flags_json, rule.get("doc_id"), json.dumps(condition, ensure_ascii=False),
+                             json.dumps(rule["source_edge_ids"]), json.dumps(rule["evidence_texts"], ensure_ascii=False),
+                             rule["llm_reason"], now, existing["id"]),
                         )
                     return "skipped"
                 next_status = "pending" if existing["status"] == "pending" else "stale"
                 conn.execute(
-                    "UPDATE generated_rules SET condition_json = ?, min_hit = ?, dedup_key = ?, "
+                    "UPDATE generated_rules SET doc_id = ?, condition_json = ?, min_hit = ?, dedup_key = ?, "
                     "rule_category = ?, target_disease_code = ?, target_disease_name = ?, "
                     "priority = ?, diff_summary = ?, "
                     "evidence_texts = ?, llm_reason = ?, test_case_json = ?, "
                     "source_edge_ids = ?, status = ?, content_hash = ?, quality_flags = ?, "
                     "reviewed_by = '', updated_at = ? WHERE id = ?",
                     (
+                        rule["doc_id"],
                         json.dumps(condition, ensure_ascii=False),
                         rule["min_hit"],
                         dedup,
@@ -1082,7 +1119,7 @@ class RuleGenerationService:
                 "       s.dict_term_code AS disease_dict_code, s.properties_json AS sprops "
                 "FROM kg_relationships r "
                 "JOIN kg_nodes s ON s.id = r.start_node_id "
-                "WHERE r.status = 'active' "
+                "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) "
                 "AND UPPER(r.relation_type) IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS', 'HAS_SYMPTOM', 'DISEASE_HAS_DIFFERENTIAL') "
                 f"AND {rel_filter}",
                 params,
@@ -1377,7 +1414,7 @@ class RuleGenerationService:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "kg_relationships" in tables and "kg_nodes" in tables:
                 rows = conn.execute(
-                    "SELECT r.status, r.properties_json, "
+                    "SELECT CASE WHEN kg_supported(r.evidence_json,r.relation_type) THEN r.status ELSE 'pending' END AS status, r.properties_json, "
                     "       s.name AS s_name, s.code AS s_code, s.dict_term_code AS s_dict, s.properties_json AS sprops, "
                     "       t.name AS t_name, t.code AS t_code, t.dict_term_code AS t_dict, t.properties_json AS tprops "
                     "FROM kg_relationships r "
@@ -1431,7 +1468,7 @@ class RuleGenerationService:
                 "       s.properties_json AS sprops "
                 "FROM kg_relationships r "
                 "JOIN kg_nodes s ON s.id = r.start_node_id "
-                "WHERE r.status = 'active' AND r.relation_type = 'DISEASE_HAS_DIFFERENTIAL'"
+                "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) AND r.relation_type = 'DISEASE_HAS_DIFFERENTIAL'"
             ).fetchall()
         for r in rows:
             sp = json.loads(r["sprops"] or "{}")
@@ -2293,7 +2330,7 @@ class RuleGenerationService:
                     edge_rows = {
                         str(r["id"]): str(r["status"] or "")
                         for r in conn.execute(
-                            f"SELECT id, status FROM kg_relationships WHERE id IN ({ph})", src_edges
+                            f"SELECT id, CASE WHEN kg_supported(evidence_json,relation_type) THEN status ELSE 'pending' END AS status FROM kg_relationships WHERE id IN ({ph})", src_edges
                         ).fetchall()
                     }
                     bad_edges = [eid for eid in src_edges if edge_rows.get(eid) != "active"]
@@ -2363,6 +2400,10 @@ class RuleGenerationService:
         if requires_all and _OR_INTENT.search(str(rule.get("llm_reason") or "")):
             if FLAG_OR_INTENT_MISMATCH not in flags:
                 flags.append(FLAG_OR_INTENT_MISMATCH)
+        if not rule.get("human_locked") and FLAG_OR_INTENT_MISMATCH not in flags:
+            proof = rule_evidence_flag(cond, rule_cat)
+            if proof and proof not in flags:
+                flags.append(proof)
         return flags
 
     @classmethod
@@ -2393,14 +2434,16 @@ class RuleGenerationService:
                     require_human = bool(c_obj.get("require_human_review_for_must_rule_out", True))
             if require_human and FLAG_MUST_RULE_OUT_REVIEW not in reasons:
                 reasons.append(FLAG_MUST_RULE_OUT_REVIEW)
+        current_docs: dict[str, str] = {}
         if edge_ids and "kg_relationships" in tables:
             ph = ",".join("?" * len(edge_ids))
             edges = {
                 str(r["id"]): r for r in conn.execute(
-                    f"SELECT id, status, relation_type, properties_json FROM kg_relationships WHERE id IN ({ph})",
+                    f"SELECT id, doc_id, CASE WHEN kg_supported(evidence_json,relation_type) THEN status ELSE 'pending' END AS status, relation_type, properties_json FROM kg_relationships WHERE id IN ({ph})",
                     edge_ids,
                 )
             }
+            current_docs = {eid: edge["doc_id"] for eid, edge in edges.items()}
             for eid in edge_ids:
                 edge = edges.get(eid)
                 if edge is None:
@@ -2411,6 +2454,7 @@ class RuleGenerationService:
                     props = _json_object(edge["properties_json"])
                     if str(props.get("role") or "").strip().upper() != _REQUIRED_ROLE:
                         reasons.append(FLAG_UPSTREAM_EDGE_NOT_DIAGNOSTIC)
+        found = {}
         if std_ids and "basis_standards" in tables:
             from app.services.basis_standard_service import BasisStandardService
 
@@ -2428,6 +2472,21 @@ class RuleGenerationService:
                     reasons.append(FLAG_LEAF_STANDARD_REJECTED)
                 elif BasisStandardService.blocking_reasons(dict(standard)):
                     reasons.append(FLAG_LEAF_STANDARD_BLOCKED)
+        # Recheck against today's upstream evidence without per-leaf queries.
+        # In particular, an earlier auto-confirmation cannot outlive its proof.
+        if not reasons and not rule.get("human_locked"):
+            live = []
+            for leaf in cond.get("leaves") or []:
+                leaf = dict(leaf)
+                standard = found.get(str(leaf.get("standard_id") or ""))
+                if standard is not None:
+                    leaf.update(source_doc_id=standard["doc_id"], evidence_text=standard["evidence_text"])
+                elif not leaf.get("source_doc_id"):
+                    leaf["source_doc_id"] = current_docs.get(str(leaf.get("edge_id") or ""))
+                live.append(leaf)
+            proof = rule_evidence_flag({**cond, "leaves": live}, rule_cat)
+            if proof:
+                reasons.append(proof)
         return list(dict.fromkeys(reasons))
 
     def blocking_reasons(self, rule: dict[str, Any]) -> list[str]:

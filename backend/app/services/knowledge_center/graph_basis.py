@@ -733,7 +733,7 @@ class GraphBasisMixin:
                     rel[endpoint] = renamed[target]
         return len(renamed)
 
-    def _normalize_basis_labels(self, data: dict[str, Any]) -> int:
+    def _normalize_basis_labels(self, data: dict[str, Any], *, allowed_labels: set | None = None) -> int:
         """按名称形态把依据节点归到 LabBasis / ExamBasis，并对齐关系类型。
 
         触发场景（实测）：`cTn` 同时被标成 LabCheck+LabBasis、`ST段抬高` 同时被
@@ -752,10 +752,19 @@ class GraphBasisMixin:
             if "心肌梗死" in name:  # 疾病名里的 ST 段字样，不是所见
                 continue
             if self._EXAM_BASIS_NAME_RE.search(name):
+                # 项目名也可包含导联等字样。保留检查标签，避免在所见校验时误删。
+                if (
+                    label in {"Check", "Imageology"}
+                    and self._EXAM_BASIS_DEVICE_ONLY_RE.search(name)
+                    and not self._EXAM_BASIS_FINDING_CUE_RE.search(name)
+                ):
+                    continue
                 target = "ExamBasis"
             elif self._LAB_BASIS_NAME_RE.search(name):
                 target = "LabBasis"
             else:
+                continue
+            if allowed_labels and target not in allowed_labels:
                 continue
             if label != target:
                 relabeled[name] = target

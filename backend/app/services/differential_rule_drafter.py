@@ -785,6 +785,27 @@ def _target_unique_basis_leaves(
     return out
 
 
+def _local_finding_quote(content: str, anchor: str, target: str, finding: str) -> str:
+    """Recover a nearby finding without borrowing from a neighboring condition."""
+    from app.services.evidence_aligner import align_in_text
+
+    if not anchor or not finding or not target or _norm_code(target) not in _norm_code(anchor):
+        return ""
+    if _norm_code(target) not in _norm_code(content):
+        return ""
+    match = align_in_text(content, anchor)
+    if not match or match[3] == "fuzzy":
+        return ""
+    start, end = match[:2]
+    tail = content[end:end + 480]
+    tail = re.split(r"(?:[（(]\d+[）)]|\n\s*\d+(?:\.\d+)+\s+|\n\s*\n)", tail)[0]
+    for sentence in re.split(r"(?<=[。！？；])", tail):
+        end += len(sentence)
+        if _norm_code(finding) in _norm_code(sentence):
+            return content[start:end].strip()
+    return ""
+
+
 async def generate_differential_drafts(
     service: Any,
     *,
@@ -823,7 +844,7 @@ async def generate_differential_drafts(
             "FROM kg_relationships r "
             "JOIN kg_nodes s ON s.id = r.start_node_id "
             "JOIN kg_nodes t ON t.id = r.end_node_id "
-            "WHERE r.status = 'active' AND UPPER(r.relation_type) = 'DISEASE_HAS_DIFFERENTIAL' "
+            "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) AND UPPER(r.relation_type) = 'DISEASE_HAS_DIFFERENTIAL' "
             "AND s.status != 'rejected' AND t.status != 'rejected'"
         )
         params: list[Any] = []
@@ -841,7 +862,7 @@ async def generate_differential_drafts(
         if not raw_rows:
             return stats
         source_sql = (
-            "SELECT properties_json, evidence_json, status FROM kg_rel_sources "
+            "SELECT properties_json, evidence_json, status, kg_supported(evidence_json, '') AS supported FROM kg_rel_sources "
             "WHERE rel_id = ? AND doc_id = ?"
         )
         vocab = _load_vocabularies(conn)
@@ -853,7 +874,7 @@ async def generate_differential_drafts(
             if local_only and doc_id and has_rel_sources:
                 source = conn.execute(source_sql, (r["edge_id"], doc_id)).fetchone()
                 if source is not None:
-                    if str(source["status"] or "") != "active":
+                    if str(source["status"] or "") != "active" or not source["supported"]:
                         continue
                     rel_props_raw = source["properties_json"] if source["properties_json"] is not None else rel_props_raw
                     rel_ev_raw = source["evidence_json"] if source["evidence_json"] is not None else rel_ev_raw
@@ -920,6 +941,14 @@ async def generate_differential_drafts(
                 bucket["source_names"].append(src_name)
 
         target_basis_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        source_texts: dict[str, list[str]] = {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='extraction_chunks'").fetchone():
+            for entry in grouped.values():
+                did = entry["doc_id"]
+                if did and did not in source_texts:
+                    source_texts[did] = [row[0] for row in conn.execute(
+                        "SELECT content FROM extraction_chunks WHERE doc_id=? ORDER BY chunk_index", (did,)
+                    )]
         for pair_key in grouped:
             anchor_c, target_c = pair_key
             target_basis_cache[pair_key] = _target_unique_basis_leaves(conn, anchor_c, target_c)
@@ -998,6 +1027,14 @@ async def generate_differential_drafts(
             if _norm_code(name) == _norm_code(bucket["target_disease_name"]):
                 return None
             judgment = raw_leaf.get("judgment") or {"kind": "direction", "direction": "POS"}
+            evidence = str(raw_leaf.get("evidence_text") or merged_ev)
+            texts = source_texts.get(bucket["doc_id"])
+            if texts and not raw_leaf.get("standard_id") and _norm_code(name) not in _norm_code(evidence):
+                evidence = next((quote for text in texts if (quote := _local_finding_quote(
+                    text, evidence, bucket["target_disease_name"], name
+                ))), "")
+                if not evidence:
+                    return None
             return {
                 "item_kind": kind,
                 "lab_code": code,
@@ -1006,7 +1043,7 @@ async def generate_differential_drafts(
                 "standard_id": raw_leaf.get("standard_id"),
                 "leaf_role": role,
                 "judgment": judgment,
-                "evidence_text": str(raw_leaf.get("evidence_text") or merged_ev),
+                "evidence_text": evidence,
                 "source_name": str(raw_leaf.get("source_name") or src_name),
                 "judgment_text": judgment_text(judgment),
             }
@@ -1071,7 +1108,9 @@ async def generate_differential_drafts(
             "leaves": combined_leaves,
             "min_hit": 1,
             "source_edge_ids": bucket["edge_ids"],
-            "evidence_texts": bucket["evidence_texts"],
+            "evidence_texts": list(dict.fromkeys(bucket["evidence_texts"] + [
+                lf["evidence_text"] for lf in combined_leaves if lf.get("evidence_text")
+            ])),
             "llm_reason": f"围绕「{bucket['disease_name']}」鉴别「{bucket['target_disease_name']}」",
             "quality_flags": quality_flags,
             "test_case": service._build_test_case(

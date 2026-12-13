@@ -335,16 +335,18 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
                         flags, status, now, now,
                     ),
                 )
+            # 合成同步用例，明确两项条件的组合依据。
+            shared_quote = "测试判据必须同时满足肌钙蛋白高于参考上限第99百分位和ST段抬高(弓背向上)阳性。"
             # 关系：三条 pending 依据边（含指向未挂码 LabBasis 的边，均不拦截直接确认同步）
             for rid, end_id, end_name, rtype, props, flags in [
                 (
                     "r-ctn", "n-ctn", "肌钙蛋白", "DISEASE_HAS_LAB_BASIS",
-                    {"direction": "HIGH", "evidence_text": "肌钙蛋白高于参考上限第99百分位"},
+                    {"direction": "HIGH", "evidence_text": shared_quote},
                     '["basis_evidence_mismatch"]',
                 ),
                 (
                     "r-st", "n-st", "ST段抬高(弓背向上)", "DISEASE_HAS_EXAM_BASIS",
-                    {"polarity": "POS", "evidence_text": "至少2个相邻导联出现ST段弓背向上抬高"},
+                    {"polarity": "POS", "evidence_text": shared_quote},
                     '["basis_endpoint_no_code"]',
                 ),
                 (
@@ -364,9 +366,9 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
             # 规则叶子引用的两条单项标准（待审；规则能否自动通过要看它们有没有被质量闸拦下）
             for sid, edge, kind, code, name, judgment, evidence in (
                 ("bstd_r-ctn", "r-ctn", "lab", "S100423", "肌钙蛋白",
-                 {"kind": "percentile", "percentile": 99}, "肌钙蛋白高于参考上限第99百分位"),
+                 {"kind": "percentile", "percentile": 99}, shared_quote),
                 ("bstd_r-st", "r-st", "exam", "ST段抬高(弓背向上)", "ST段抬高(弓背向上)",
-                 {"kind": "direction", "direction": "POS"}, "至少2个相邻导联出现ST段弓背向上抬高"),
+                 {"kind": "direction", "direction": "POS"}, shared_quote),
             ):
                 conn.execute(
                     "INSERT INTO basis_standards(id, edge_id, doc_id, disease_code, disease_name, "
@@ -390,6 +392,7 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
                             "lab_code": "S100423",
                             "lab_name": "肌钙蛋白",
                             "edge_id": "r-ctn",
+                            "evidence_text": shared_quote,
                             "standard_id": "bstd_r-ctn",
                             "item_kind": "lab",
                             "judgment": {"kind": "percentile", "percentile": 99},
@@ -398,6 +401,7 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
                             "lab_code": "ST段抬高(弓背向上)",
                             "lab_name": "ST段抬高(弓背向上)",
                             "edge_id": "r-st",
+                            "evidence_text": shared_quote,
                             "standard_id": "bstd_r-st",
                             "item_kind": "exam",
                             "judgment": {"kind": "direction", "direction": "POS"},
@@ -430,6 +434,25 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
             )
 
         return db, service
+
+    def test_pending_scope_conflicts_are_not_confirmed_by_parent_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self._setup_fixture(tmp)
+            with db.connect() as conn:
+                conn.execute("UPDATE kg_relationships SET quality_flags=? WHERE id='r-st'",
+                             (json.dumps(["plan_strategy_mismatch"]),))
+                conn.execute("UPDATE kg_relationships SET quality_flags=? WHERE id='r-ctn'",
+                             (json.dumps(["grade_not_in_quote"]),))
+            for nodes, doc in [(["n-stemi"], None), (None, "doc-1"), (None, None)]:
+                _, rels = service._load_graph_data(nodes, doc, include_pending=True)
+                ids = {rel["id"] for rel in rels}
+                self.assertNotIn("r-st", ids)
+                self.assertNotIn("r-ctn", ids)
+                self.assertIn("r-uncoded-lab", ids)
+            with db.connect() as conn:
+                conn.execute("UPDATE kg_relationships SET status='active' WHERE id='r-st'")
+            _, rels = service._load_graph_data(["n-stemi"], None, include_pending=True)
+            self.assertIn("r-st", {rel["id"] for rel in rels})
 
     def test_sync_graph_auto_confirms_pending_and_bundles_standards_and_rules(self):
         with tempfile.TemporaryDirectory() as tmp:

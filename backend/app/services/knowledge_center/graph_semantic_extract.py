@@ -28,6 +28,8 @@ from app.services.knowledge_center.graph_extract import (
     _clean_guideline_title,
     classify_chunk_roles,
 )
+from app.services.clinical_support import preserve_claims
+from app.services.recommendation_evidence import recommendation_markers
 from app.templating import SchemaValidator
 
 logger = logging.getLogger("zoe-cdss")
@@ -99,11 +101,8 @@ _CANONICAL_SYNONYMS: dict[str, dict[str, str]] = {
         "心尖部室壁瘤": "左心室心尖室壁瘤",
     },
     "Check": {
-        "常规心电图": "12导联心电图",
         "常规12导联心电图": "12导联心电图",
-        "动态心电图监测": "24~48小时动态心电图",
-        "动态心电图": "24~48小时动态心电图",
-        "48h动态心电图": "24~48小时动态心电图",
+        "48h动态心电图": "48小时动态心电图",
         "CMR": "心脏磁共振成像",
         "心脏磁共振": "心脏磁共振成像",
         "TTE": "经胸超声心动图",
@@ -312,6 +311,38 @@ def _clean_entity_name(label: str, raw: str) -> str:
     return s.strip()
 
 
+def _alias_definition(disease: str, alias: str, chunks: list[dict[str, Any]]) -> str:
+    """Only trust an explicit local definition. A title alone cannot prove an alias."""
+    if not alias or _norm_key(alias) == _norm_key(disease):
+        return ""
+    def literal(term: str) -> str:
+        return r"\s*".join(re.escape(c) for c in term if not c.isspace())
+
+    # The English expansion may wrap across lines. One interleaved layout
+    # line is tolerated only before a standalone uppercase abbreviation.
+    gap = r"(?:[^\n]{1,64}\n\s*)?" if re.fullmatch(r"[A-Z][A-Z0-9-]{1,12}", alias) else ""
+    pattern = re.compile(
+        literal(disease) + r"\s*(?:[（(]\s*(?:[a-zA-Z0-9\- \n]{3,100}[，,]\s*"
+        + gap + r")?|(?:又称|简称|亦称|别称为|别名)\s*[:：]?\s*)" + literal(alias) + r"(?=[ \t]*(?:[）)、，,。；;]|$))"
+    )
+    for chunk in chunks:
+        match = pattern.search(str(chunk.get("content") or ""))
+        if match:
+            return match.string[match.start():match.end()+1]
+    return ""
+
+
+def _safe_name_merge(label: str, old: str, canonical: str) -> bool:
+    """Uncoded proposals must preserve quantities, technique and population."""
+    def identity(text: str) -> str:
+        text = _norm_key(text).replace("心室率控制", "室率控制")
+        if label == "Check":
+            text = text.removesuffix("检查")
+        return text
+
+    return identity(old) == identity(canonical)
+
+
 def _salvage_truncated_fact_json(raw: str) -> dict[str, Any]:
     """多键 JSON 截断抢救器：即使极长临床片段发生尾部截断，也能完整抢救每个顶层数组里已闭合的对象。"""
     text = str(raw or "").strip()
@@ -321,7 +352,9 @@ def _salvage_truncated_fact_json(raw: str) -> dict[str, Any]:
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
-    decoder = json.JSONDecoder()
+    # Some providers emit literal newlines inside quotation fields. Decode
+    # the complete envelope before looking at any nested JSON objects.
+    decoder = json.JSONDecoder(strict=False)
     # 先尝试直接解析
     start = text.find("{")
     if start < 0:
@@ -412,8 +445,39 @@ def build_clinical_bundles(
         else:
             role = "general"
 
-        block = f"【章节：{breadcrumb}】\n{content}"
-        tagged.append((idx, role, breadcrumb, block))
+        # A single long paragraph or table can itself exceed the budget.
+        # Prefer complete rows/sentences and keep the original chunk index.
+        heading = f"【章节：{breadcrumb}】\n"[:max(0, max_chars // 3)]
+        room = max(1, max_chars - len(heading))
+        if content.startswith("[TABLE]") and len(content) > room:
+            lines = content.splitlines(keepends=True)
+            if (len(lines) > 2 and "\t" in lines[1] and len(lines[0] + lines[1]) < room // 2
+                    and re.search(r"推荐|人群|条件|分型|证据|项目|名称|类别", lines[1])):
+                header = lines[0] + lines[1]
+                part = header
+                for row in lines[2:]:
+                    if len(part) + len(row) > room and part != header:
+                        tagged.append((idx, role, breadcrumb, heading + part))
+                        part = header
+                    if len(row) > room - len(header):
+                        # Keep the original chunk for review. Never send a detached
+                        # fragment with neither a header nor a population column.
+                        logger.warning("Table row exceeds semantic budget in chunk %s", idx)
+                        continue
+                    else:
+                        part += row
+                if part != header:
+                    tagged.append((idx, role, breadcrumb, heading + part))
+                continue
+        start = 0
+        while start < len(content):
+            end = min(len(content), start + room)
+            if end < len(content):
+                boundary = max(content.rfind(sep, start + room // 2, end) for sep in ("\n", "。", "；", "！", "？"))
+                if boundary >= start:
+                    end = boundary + 1
+            tagged.append((idx, role, breadcrumb, heading + content[start:end]))
+            start = end
 
     bundles: list[ClinicalBundle] = []
     cur_role = ""
@@ -442,7 +506,9 @@ def build_clinical_bundles(
         cur_len = 0
 
     for idx, role, breadcrumb, block in tagged:
-        if cur_parts and (role != cur_role or cur_len + len(block) > max_chars):
+        sibling = (cur_parts and role == "treatment" and breadcrumb != cur_sections[-1]
+                   and not breadcrumb.startswith(cur_sections[-1] + " > "))
+        if cur_parts and (role != cur_role or sibling or cur_len + len(block) > max_chars):
             flush()
         cur_role = role
         cur_idxs.append(idx)
@@ -457,6 +523,8 @@ def build_clinical_bundles(
         for b in bundles:
             if (
                 coalesced
+                and ("treatment" not in (b.role, coalesced[-1].role)
+                     or b.section_path == coalesced[-1].section_path)
                 and b.role != "differential"
                 and coalesced[-1].role != "differential"
                 and (len(b.text) < 800 or len(coalesced[-1].text) < 800)
@@ -495,6 +563,7 @@ _SYS_BASE = (
     "1. 严格忠实于给定指南原文，绝不编造原文没有的数值、阈值、推荐等级或药物；\n"
     "2. 每条抽取事实的 evidence_text 必须直接逐字摘录原文核心支撑句（15~80字，简明精准），严禁改写拼接；\n"
     "3. 宁缺毋滥：背景闲聊、流行病学顺带提及、参考文献引述一律不抽；\n"
+    "表格逐行读取，首列人群或条件必须保留，禁止跨行借用。流程图只读明确连接并保留分支前提。\n"
     "4. 仅输出合法 JSON 对象，不要 markdown 代码块，不要任何额外解释文字。"
 )
 
@@ -565,6 +634,13 @@ def _build_bundle_prompt(
         '  "differentials": [{"target_disease": "若正文显式提到需鉴别疾病才填", "priority": "COMMON", "overlap_points": "", "diff_points": "", "key_tests": "", "evidence_text": ""}],\n'
     )
 
+    header += (
+        "同一治疗在不同人群、阶段、时长区间或推荐等级下分别输出，每条只绑定本条件对应的等级。"
+        "保留若、仅限、除非、无禁忌、阈值、单位与例外。引文必须包含适用前提和干预原句。"
+        "方案名只引用本节明确列出的方案，不能从邻节借用。未明确归属时留空。"
+        "仅提及、疗效不确定、慎用、避免与证据不足均不得转成正向推荐或明确禁忌。"
+        "人群和条件尽量逐字摘录，不要拼接多条结论。\n"
+    )
     treat_fields = (
         '  "treatment_plans": [\n'
         '    {"name": "清晰的临床分场景方案短名(4~14字，如梗阻性HCM药物治疗/合并心衰的治疗/合并房颤的抗凝与室率控制/室间隔减容治疗/心脏性猝死预防/终末期治疗/妊娠期管理)", '
@@ -573,7 +649,7 @@ def _build_bundle_prompt(
         '  "drug_decisions": [\n'
         '    {"drug_name": "优先具体药品通用名(如美托洛尔/比索洛尔/普萘洛尔/维拉帕米/地尔硫卓/丙吡胺/胺碘酮/索他洛尔/美西律/华法林/地高辛/硝苯地平/硝酸甘油/多巴胺/多巴酚丁胺/螺内酯/达格列净/恩格列净/玛伐凯泰)；无具体药名才填药类(如β受体阻滞剂/直接口服抗凝剂/襻利尿剂/ACEI/ARB)；严禁抽无水酒精和亚硝酸异戊酯", '
         '"pharm_class": "药理分类", '
-        '"polarity": "INDICATED(推荐/可用) 或 CONTRAINDICATED(禁用/禁忌/慎用/避免/Ⅲ类有害；务必抽全梗阻性HCM禁忌药如硝苯地平/硝酸甘油/地高辛/多巴胺/多巴酚丁胺/ACEI/ARB)", '
+        '"polarity": "INDICATED(推荐/可用) 或 CONTRAINDICATED(原文明确禁用或禁忌)", '
         '"recommendation_class": "Ⅰ/Ⅱa/Ⅱb/Ⅲ(原文有才填)", "evidence_level": "A/B/C(原文有才填)", '
         '"applicable_condition": "必填！写清临床适用或禁忌前提条件(如：有症状梗阻性HCM一线；无梗阻合并房颤控制室率；梗阻性HCM可能有害禁用)", '
         '"population_stratum": "简短人群/亚型标签(如梗阻性HCM/非梗阻性HCM/合并房颤/LVEF<50%心衰/妊娠女性/儿童，通用留空)", '
@@ -585,7 +661,7 @@ def _build_bundle_prompt(
         '    {"name": "标准术式或器械治疗名(严禁抽麻醉/产前检查/羊水穿刺)", '
         '"kind": "Operation(外科/介入手术，如室间隔心肌切除术/经皮室间隔心肌消融术/导管消融术/心脏移植术) 或 Treatment(器械/电治疗，如植入型心律转复除颤器/双腔起搏器/左心室辅助装置/心脏电复律术)", '
         '"polarity": "INDICATED或CONTRAINDICATED", "recommendation_class": "", "evidence_level": "", '
-        '"indication": "具体适应证", "contraindication": "禁忌证(有才填)", '
+        '"population_stratum": "原文适用人群", "indication": "具体适应证", "contraindication": "禁忌证(有才填)", '
         '"post_complications": ["仅填该手术/介入操作自身并发症如心肌梗死/Ⅲ度房室传导阻滞"], '
         '"plan_name": "对应方案名", "evidence_text": "原文逐字句"}\n'
         '  ],\n'
@@ -770,19 +846,36 @@ def project_clinical_facts_to_graph(
             return
         rkey = (start_ref[0], start_ref[1], rel_type, end_ref[0], end_ref[1])
         clean_p = _non_empty_dict(props or {})
+        if (rel_type in {"RECOMMEND_CHECK", "RECOMMEND_LAB_CHECK", "RECOMMEND_OPERATION",
+                          "RECOMMEND_TREATMENT", "DISEASE_HAS_INDICATED_DRUG"}
+                and not clean_p.get("recommendation_class") and not clean_p.get("evidence_level")):
+            # A single terminal marker in the quoted clause, with a literal
+            # target. Never borrow a grade from the following recommendation.
+            markers = list(recommendation_markers(evidence))
+            if len(markers) == 1:
+                mark = markers[0]
+                clause = re.split(r"[；;。！？]", evidence[:mark["start"]])[-1]
+                target = nodes_by_key[end_ref]["name"]
+                if (not evidence[mark["end"]:].strip("。；; \n\t.")
+                        and re.sub(r"\s+", "", target) in re.sub(r"\s+", "", clause)
+                        and not re.search(r"不推荐|禁用|不应|避免", clause)):
+                    clean_p.update(recommendation_class=mark["recommendation_class"],
+                                   evidence_level=mark["evidence_level"])
         if rkey not in rels_by_key:
             rels_by_key[rkey] = {
                 "start_ref": start_ref,
                 "end_ref": end_ref,
                 "type": rel_type,
-                "evidence": str(evidence or "")[:220],
+                "evidence": str(evidence or ""),
                 "properties": dict(clean_p),
                 "confidence": confidence,
             }
         else:
             existing = rels_by_key[rkey]
+            if preserve_claims(existing, {"evidence": evidence, "properties": clean_p}):
+                return
             if not existing["evidence"] and evidence:
-                existing["evidence"] = str(evidence)[:220]
+                existing["evidence"] = str(evidence)
             ep = existing["properties"]
             for pk, pv in clean_p.items():
                 if pk not in ep or not str(ep[pk]).strip():
@@ -821,11 +914,13 @@ def project_clinical_facts_to_graph(
         ensure_rel(root_ref, "DISEASE_HAS_CLINICAL_GUIDELINES", guide_ref, evidence=head_ev, confidence=0.95)
 
     # 2) 遍历所有 Bundle 抽取出的临床事实 IR，按单一归口投影
-    plan_refs_by_norm: dict[str, tuple[str, str]] = {}
 
+    definitions: dict[str, str] = {}
     for bundle, data in bundle_outputs:
         if not isinstance(data, dict):
             continue
+        # A plan name may recur under unrelated subgroups in another section.
+        plan_refs_by_norm: dict[str, tuple[str, str]] = {}
         sec = bundle.section_path.split(" / ")[0] if bundle.section_path else ""
 
         # 2.1 疾病档案与别名
@@ -840,8 +935,16 @@ def project_clinical_facts_to_graph(
             for al in profile.get("aliases") or []:
                 al_name = str(al or "").strip()
                 if al_name and _norm_key(al_name) != _norm_key(focus_disease_name) and len(al_name) <= 24:
-                    al_ref = ensure_node("Alias", al_name, {"name": al_name}, evidence=head_ev, section=sec)
-                    ensure_rel(root_ref, "ALIAS_IS", al_ref, evidence=head_ev, confidence=0.9)
+                    if al_name not in definitions:
+                        definitions[al_name] = _alias_definition(focus_disease_name, al_name, chunks)
+                    definition = definitions[al_name]
+                    if not definition:
+                        continue
+                    aliases = nodes_by_key[root_ref]["properties"].setdefault("aliases", [])
+                    if al_name not in aliases:
+                        aliases.append(al_name)
+                    al_ref = ensure_node("Alias", al_name, {"name": al_name}, evidence=definition, section=sec)
+                    ensure_rel(root_ref, "ALIAS_IS", al_ref, evidence=definition, confidence=0.9)
 
         # 2.2 症状（严格净闸，排除疾病/心律失常/猝死/泛词）
         for item in data.get("symptoms") or []:
@@ -958,9 +1061,9 @@ def project_clinical_facts_to_graph(
             if not nm or _EXAM_DEVICE_NOT_BASIS_RE.match(nm):
                 continue
             ev = str(item.get("evidence_text") or "").strip()
-            pol = str(item.get("polarity") or "POS").strip().upper()
+            pol = str(item.get("polarity") or "").strip().upper()
             if pol not in {"POS", "NEG"}:
-                pol = "POS"
+                pol = ""  # Leave unknown polarity for the basis review gate.
             role = str(item.get("role") or "SUPPORT").strip().upper()
             if role not in {"DIAGNOSTIC", "SUPPORT", "MONITOR"}:
                 role = "SUPPORT"
@@ -1033,10 +1136,14 @@ def project_clinical_facts_to_graph(
             raw_nm = nm_clean
             direction = str(item.get("direction") or "").strip().upper()
             if direction not in {"HIGH", "LOW"}:
-                if re.search(r"升高|增高|高于|上升", ev):
-                    direction = "HIGH"
-                elif re.search(r"降低|减低|低于|下降", ev):
-                    direction = "LOW"
+                direction = ""
+                # A nearby finding may have the opposite direction. Only
+                # infer a single unnegated predicate tied to this analyte.
+                subject = re.sub(r"\s+", "", raw_nm)
+                predicates = re.findall(re.escape(subject) + r"(?:水平)?(?:明显|显著)?(升高|增高|高于|上升|降低|减低|低于|下降)",
+                                        re.sub(r"\s+", "", ev))
+                if len(predicates) == 1 and not re.search(r"不|未|无|否认", ev):
+                    direction = "HIGH" if predicates[0] in {"升高","增高","高于","上升"} else "LOW"
             role = str(item.get("role") or "SUPPORT").strip().upper()
             if role not in {"DIAGNOSTIC", "SUPPORT", "MONITOR"}:
                 role = "SUPPORT"
@@ -1136,9 +1243,7 @@ def project_clinical_facts_to_graph(
             if not dname or _norm_key(dname) in _INVALID_DRUG_EXACT:
                 continue
             ev = str(item.get("evidence_text") or "").strip()
-            pol = str(item.get("polarity") or "INDICATED").strip().upper()
-            if pol not in {"INDICATED", "CONTRAINDICATED"}:
-                pol = "INDICATED"
+            pol = str(item.get("polarity") or "").strip().upper()
             rec_cls = str(item.get("recommendation_class") or "").strip()
             ev_lvl = str(item.get("evidence_level") or "").strip()
             cond = str(item.get("applicable_condition") or "").strip()
@@ -1148,8 +1253,7 @@ def project_clinical_facts_to_graph(
                 "pharmClass": str(item.get("pharm_class") or "").strip(),
                 "route": str((dosage or {}).get("route") or "").strip(),
                 "doseUnit": str((dosage or {}).get("dose_unit") or "").strip(),
-                "indication": cond if pol == "INDICATED" else "",
-                "clinicalManifestation": cond if pol == "CONTRAINDICATED" else "",
+                # Indications belong only to scoped edges, never the shared drug node.
             })
             d_ref = ensure_node("Drug", dname, d_props, evidence=ev, section=sec)
             if not d_ref:
@@ -1164,7 +1268,8 @@ def project_clinical_facts_to_graph(
                 "evidence_text": ev,
             })
             rel_t = "DISEASE_HAS_CONTRAINDICATED_DRUG" if pol == "CONTRAINDICATED" else "DISEASE_HAS_INDICATED_DRUG"
-            ensure_rel(root_ref, rel_t, d_ref, evidence=ev, props=edge_props)
+            if pol in {"INDICATED", "CONTRAINDICATED"}:
+                ensure_rel(root_ref, rel_t, d_ref, evidence=ev, props=edge_props)
 
             # 仅正向推荐且存在对应方案时挂入 TREATMENT_PALN_HAS_DRUG（禁忌药绝不挂入正向方案！）
             pname = _clean_entity_name("TREATMENT_PALN", str(item.get("plan_name") or ""))
@@ -1180,7 +1285,7 @@ def project_clinical_facts_to_graph(
                     ensure_rel(d_ref, "DRUG_CONTRAINDICATED_FOR_POPULATION_STRATUM", pop_ref, evidence=ev, props=edge_props)
 
             # 结构化剂量方案：只有明确含剂量数值/频次/用法的才建 DosageRegimen，彻底杜绝空壳裸药名！
-            if dosage:
+            if dosage and pol == "INDICATED":
                 dose_min = str(dosage.get("single_dose_min") or "").strip()
                 dose_def = str(dosage.get("single_dose_default") or "").strip()
                 dose_max = str(dosage.get("single_dose_max") or "").strip()
@@ -1235,7 +1340,7 @@ def project_clinical_facts_to_graph(
             if not nm or _norm_key(nm) in _PERIPHERAL_TREATMENT_EXACT:
                 continue
             ev = str(item.get("evidence_text") or "").strip()
-            pol = str(item.get("polarity") or "INDICATED").strip().upper()
+            pol = str(item.get("polarity") or "").strip().upper()
             rec_cls = str(item.get("recommendation_class") or "").strip()
             ev_lvl = str(item.get("evidence_level") or "").strip()
             ind = str(item.get("indication") or "").strip()
@@ -1247,7 +1352,6 @@ def project_clinical_facts_to_graph(
             ]
             if kind == "Operation":
                 pt_props = _non_empty_dict({
-                    "indication": ind,
                     "commonComplication": "、".join(dict.fromkeys(post_comps)) if post_comps else "",
                     "opClass": "心血管外科/介入手术",
                 })
@@ -1255,8 +1359,6 @@ def project_clinical_facts_to_graph(
                 plan_rel_t = "TREATMENT_PALN_HAS_OPERATION"
             else:
                 pt_props = _non_empty_dict({
-                    "indication": ind,
-                    "contraindication": contra,
                     "treatmentClass": "器械与非药物治疗",
                 })
                 rel_t = "DISEASE_HAS_CONTRAINDICATED_TREATMENT" if pol == "CONTRAINDICATED" else "RECOMMEND_TREATMENT"
@@ -1265,13 +1367,15 @@ def project_clinical_facts_to_graph(
             edge_props = _non_empty_dict({
                 "recommendation_class": rec_cls,
                 "evidence_level": ev_lvl,
+                "population": str(item.get("population_stratum") or "").strip(),
                 "condition": ind if pol != "CONTRAINDICATED" else (contra or ind),
                 "evidence_text": ev,
             })
-            ensure_rel(root_ref, rel_t, pt_ref, evidence=ev, props=edge_props)
+            if pol in {"INDICATED", "CONTRAINDICATED"}:
+                ensure_rel(root_ref, rel_t, pt_ref, evidence=ev, props=edge_props)
             pname = _clean_entity_name("TREATMENT_PALN", str(item.get("plan_name") or ""))
             p_ref = plan_refs_by_norm.get(_norm_key(pname)) if pname else None
-            if pol != "CONTRAINDICATED" and p_ref:
+            if pol == "INDICATED" and p_ref:
                 ensure_rel(p_ref, plan_rel_t, pt_ref, evidence=ev, props=edge_props)
             # 手术自身并发症挂到 Operation -[OPERATION_POST_COMPLICATION]-> Complication，绝不误挂主病种！
             if kind == "Operation" and pt_ref:
@@ -1413,7 +1517,7 @@ def project_clinical_facts_to_graph(
     # 4) 组装最终 {"nodes": [...], "relationships": [...]}
     final_nodes: list[dict[str, Any]] = list(nodes_by_key.values())
     final_rels: list[dict[str, Any]] = []
-    seen_triples: set[tuple[str, str, str]] = set()
+    seen_triples: dict[tuple[str, str, str], dict] = {}
 
     for rel in rels_by_key.values():
         s_ref = ref_redirect.get(rel["start_ref"], rel["start_ref"])
@@ -1424,16 +1528,18 @@ def project_clinical_facts_to_graph(
         e_name = nodes_by_key[e_ref]["name"]
         triple = (s_name, rel["type"], e_name)
         if triple in seen_triples:
+            preserve_claims(seen_triples[triple], rel)
             continue
-        seen_triples.add(triple)
         final_rels.append({
             "start": s_name,
             "type": rel["type"],
             "end": e_name,
             "evidence": rel["evidence"],
+            **({"other_claims": rel["other_claims"]} if rel.get("other_claims") else {}),
             "properties": rel["properties"] or None,
             "confidence": rel["confidence"],
         })
+        seen_triples[triple] = final_rels[-1]
 
     return {
         "nodes": final_nodes,
@@ -1528,15 +1634,9 @@ async def extract_graph_semantic_facts(
                             service._llm_gate.on_failure()
                             raise
                     service._llm_gate.on_success()
-                    try:
+                    parsed = _salvage_truncated_fact_json(raw) if raw.lstrip().startswith(("{", "```")) else {}
+                    if not parsed:
                         parsed = SchemaValidator.parse_llm_json(raw)
-                    except ValueError:
-                        parsed = _salvage_truncated_fact_json(raw)
-                        if parsed:
-                            logger.info(
-                                "semantic bundle #%d (%s) salvaged truncated JSON keys=%s",
-                                bundle.bundle_id, bundle.role, sorted(parsed.keys()),
-                            )
                     return bundle, (parsed if isinstance(parsed, dict) else {})
                 except LLMTransientError as exc:
                     if attempt < 2:
@@ -1721,6 +1821,8 @@ async def consolidate_semantic_graph_llm(
             # 红线：不同非空标准码绝不合并
             if canon_code and old_code and canon_code != old_code:
                 continue
+            if not (canon_code and canon_code == old_code) and not _safe_name_merge(lbl, old, canon):
+                continue
             rename_map[(lbl, old)] = canon
 
     if not rename_map:
@@ -1795,6 +1897,8 @@ async def consolidate_semantic_graph_llm(
             merged_rels[tkey] = {**r, "start": s, "end": e, "properties": dict(r.get("properties") or {}) or None}
         else:
             existing = merged_rels[tkey]
+            if preserve_claims(existing, r):
+                continue
             ep = dict(existing.get("properties") or {})
             for pk, pv in (r.get("properties") or {}).items():
                 if not pv:

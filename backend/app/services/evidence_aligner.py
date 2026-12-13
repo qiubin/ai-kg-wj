@@ -9,7 +9,7 @@ reviewers can see where each fact came from and weak alignments are flagged
 Tiers
 -----
 1. ``exact``    — verbatim substring of the chunk text.
-2. ``exact_ws`` — substring after collapsing all whitespace (PDF line breaks
+2. ``exact_ws`` — substring after normalizing width, Roman grades and whitespace (PDF line breaks
    split sentences mid-word; the LLM quote usually has none).
 3. ``fuzzy``    — sliding token-window scan. A Counter-intersection pre-screen
    discards windows that cannot reach the acceptance threshold before the
@@ -25,8 +25,9 @@ from __future__ import annotations
 import difflib
 import re
 import time
+import unicodedata
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 # CJK ideographs (incl. ext-A) individually + latin/digit runs.
@@ -54,7 +55,7 @@ class SpanMatch:
     start: int  # char offset into chunk content (inclusive)
     end: int    # exclusive
     score: float  # fraction of quote tokens matched (1.0 for exact tiers)
-    status: str   # exact | exact_ws | fuzzy
+    status: str   # exact | exact_ws | citation | fuzzy | name_only
     quote: str = ""  # source[start:end] verbatim
 
 
@@ -63,15 +64,110 @@ def _tokenize(text: str) -> list[tuple[str, int]]:
     return [(m.group(0).lower(), m.start()) for m in _TOKEN_RE.finditer(text or "")]
 
 
+def _fold(ch: str) -> str:
+    # Avoid unrestricted NFKC: superscripts, circled digits and fractions
+    # carry information in numeric results and footnotes.
+    if "\uff01" <= ch <= "\uff5e" or "\u2160" <= ch <= "\u217f":
+        ch = unicodedata.normalize("NFKC", ch)
+    return ch.lower()
+
+
 def _compact_with_map(text: str) -> tuple[str, list[int]]:
-    """Whitespace-collapsed lowercase text plus compact->original index map."""
-    chars: list[str] = []
-    mapping: list[int] = []
-    for index, ch in enumerate(text or ""):
-        if not ch.isspace():
-            chars.append(ch.lower())
-            mapping.append(index)
+    chars, mapping = [], []
+    for index, ch in enumerate(text):
+        if ch.isspace():
+            continue
+        normalized = _fold(ch)
+        chars.append(normalized)
+        mapping.extend([index] * len(normalized))
     return "".join(chars), mapping
+
+
+_CITATION = re.compile(r"(?<=[\u3400-\u9fffA-Za-z)）])\[\d{1,3}(?:[-,～~]\d{1,3})*\](?=[。,;:、)（(！？])")
+
+
+def _without_references(compact):
+    text, offsets = compact
+    if "[" not in text:
+        return None
+    pieces, mapping = [], []
+    start = 0
+    for match in _CITATION.finditer(text):
+        pieces.append(text[start:match.start()])
+        mapping.extend(offsets[start:match.start()])
+        start = match.end()
+    if not start:
+        return None
+    pieces.append(text[start:])
+    mapping.extend(offsets[start:])
+    return "".join(pieces), mapping
+
+
+def _bounds_ok(text, start, end):
+    if start and text[start].isascii() and text[start].isalpha():
+        if text[start-1].isascii() and text[start-1].isalpha():
+            return False
+        if text[start-1] == "非":
+            return False
+    if end < len(text) and text[end-1].isascii() and text[end-1].isalpha():
+        if text[end].isascii() and text[end].isalpha():
+            return False
+    # 5 mg inside 25 mg or 0.5 mg is never evidence for 5 mg.
+    if start and text[start].isdigit() and (text[start-1].isdigit()
+            or (start >= 2 and text[start-1] in ".．" and text[start-2].isdigit())):
+        return False
+    if end < len(text) and text[end-1].isdigit() and (text[end].isdigit()
+            or (text[end] in ".．" and end+1 < len(text) and text[end+1].isdigit())):
+        return False
+    if start and text[start-1] in "不未无非禁" and text[start:end].startswith(
+            ("推荐", "建议", "适用", "可用", "支持", "确诊", "阳性", "宜", "应当")):
+        return False
+    return True
+
+
+def _same_digit_groups(source: str, supplied: str) -> bool:
+    """Numeric whitespace is meaningful. Never convert 4 000 into 4000 or 40 00."""
+    if not re.search(r"\d[ \t]+\d", source) and not re.search(r"\d[ \t]+\d", supplied):
+        return True
+    if "\t" in source or "\t" in supplied:
+        return False
+    groups = r"\d+(?: +\d+)+"
+    return re.findall(groups, source) == re.findall(groups, supplied)
+
+
+def _exact_span(text, value, compact, key):
+    pos = text.find(value)
+    while pos != -1:
+        end = pos + len(value)
+        if _bounds_ok(text, pos, end):
+            return pos, end, 1., "exact"
+        pos = text.find(value, pos+1)
+    folded, offsets = compact
+    pos = folded.find(key) if key else -1
+    while pos != -1:
+        last = pos+len(key)-1
+        start, end = offsets[pos], offsets[last]+1
+        if ((not pos or offsets[pos-1] != start)
+                and (last+1 == len(offsets) or offsets[last+1] != end-1)
+                and _bounds_ok(text, start, end)
+                and _same_digit_groups(text[start:end], value)):
+            return start, end, 1., "exact_ws"
+        pos = folded.find(key, pos+1)
+    return None
+
+
+# Fuzzy spans are suggestions only. Guard polarity, quantities and units
+# even when SequenceMatcher finds all the remaining words in order.
+_CRITICAL = re.compile(r"[<>≤≥=±%+−~～/\-]|[0-9]+(?:\.[0-9]+)?|[a-zμµ]+|[不禁无未否非勿忌]|阴性|阳性|升高|降低|增加|减少")
+
+
+def _fuzzy_ok(text, quote, start, end):
+    if not _bounds_ok(text, start, end) or re.search(r"\d[ 	]+\d", text[start:end]):
+        return False
+    def signature(s):
+        folded, _ = _compact_with_map(s)
+        return _CRITICAL.findall(folded.replace("μ", "µ"))
+    return signature(text[start:end]) == signature(quote)
 
 
 def _best_fuzzy_window(
@@ -113,6 +209,10 @@ def _best_fuzzy_window(
         # fixed q_counts: sum over tokens of min(counts[t], q_counts[t]).
         overlap = sum(min(c, q_counts.get(t, 0)) for t, c in counts.items())
         for start in range(n_s - size + 1):
+            if start % 256 == 0 and time.perf_counter() >= deadline:
+                if not best_size or best_score < threshold:
+                    return None
+                return best_start, best_size, round(best_score, 3)
             if start > 0:
                 old = src_tokens[start - 1][0]
                 if counts[old] <= q_counts.get(old, 0):
@@ -137,7 +237,7 @@ def _best_fuzzy_window(
                 if ratio >= 0.999:
                     return best_start, best_size, round(best_score, 3)
             if time.perf_counter() >= deadline:
-                if best_size == 0:
+                if best_size == 0 or best_score < threshold:
                     return None
                 return best_start, best_size, round(best_score, 3)
     if best_size == 0 or best_score < threshold:
@@ -152,21 +252,9 @@ def align_in_text(
     if not source or not quote:
         return None
 
-    index = source.find(quote)
-    if index != -1:
-        return index, index + len(quote), 1.0, "exact"
-
-    compact_src, src_map = _compact_with_map(source)
-    compact_quote, _ = _compact_with_map(quote)
-    if compact_quote:
-        pos = compact_src.find(compact_quote)
-        if pos != -1:
-            return (
-                src_map[pos],
-                src_map[pos + len(compact_quote) - 1] + 1,
-                1.0,
-                "exact_ws",
-            )
+    match = _exact_span(source, quote, _compact_with_map(source), _compact_with_map(quote)[0])
+    if match:
+        return match
 
     src_tokens = _tokenize(source)
     q_tokens = [tok for tok, _ in _tokenize(quote)]
@@ -176,7 +264,10 @@ def align_in_text(
     start_token, size, ratio = found
     char_start = src_tokens[start_token][1]
     end_token = src_tokens[start_token + size - 1]
-    return char_start, end_token[1] + len(end_token[0]), ratio, "fuzzy"
+    end = end_token[1] + len(end_token[0])
+    if not _fuzzy_ok(source, quote, char_start, end):
+        return None
+    return char_start, end, ratio, "fuzzy"
 
 
 class EvidenceAligner:
@@ -198,57 +289,64 @@ class EvidenceAligner:
         self._chunks = [
             chunk for chunk in chunks if str(chunk.get("content") or "").strip()
         ]
+        self._by_index = {}
+        self._previous_table = {}
+        previous = None
+        for pos, chunk in enumerate(self._chunks):
+            index = int(chunk["chunk_index"] if chunk.get("chunk_index") is not None else pos)
+            self._by_index.setdefault(index, chunk)
+            if str(chunk.get("content") or "").startswith("[TABLE]"):
+                self._previous_table[index] = previous
+                previous = chunk
         self._compact: list[tuple[str, list[int]]] = [
             _compact_with_map(str(chunk.get("content") or "")) for chunk in self._chunks
         ]
+        self._references = [_without_references(c) for c in self._compact]
         self._tokens: list[list[tuple[str, int]]] = [
             _tokenize(str(chunk.get("content") or "")) for chunk in self._chunks
         ]
 
     def _match(
         self, chunk_pos: int, value: str, deadline: float | None = None,
-        fuzzy: bool = True,
+        fuzzy: bool = True, key: str | None = None, skip_refs: bool = False,
     ) -> SpanMatch | None:
         chunk = self._chunks[chunk_pos]
         content = str(chunk.get("content") or "")
         if not content:
             return None
 
-        index = content.find(value)
-        if index != -1:
-            start, end, score, status = index, index + len(value), 1.0, "exact"
-        else:
-            compact_src, src_map = self._compact[chunk_pos]
-            compact_value, _ = _compact_with_map(value)
-            pos_ws = (
-                compact_src.find(compact_value)
-                if compact_value and len(compact_src) >= len(compact_value)
-                else -1
+        folded = self._references[chunk_pos] if skip_refs else self._compact[chunk_pos]
+        if not folded:
+            return None
+        exact = _exact_span(content, value, folded, key or _compact_with_map(value)[0])
+        if exact:
+            start, end, score, status = exact
+            if skip_refs:
+                status = "citation"
+        elif fuzzy:
+            found = _best_fuzzy_window(
+                self._tokens[chunk_pos], [tok for tok, _ in _tokenize(value)],
+                self.threshold, deadline=deadline,
             )
-            if pos_ws != -1:
-                start = src_map[pos_ws]
-                end = src_map[pos_ws + len(compact_value) - 1] + 1
-                score, status = 1.0, "exact_ws"
-            elif fuzzy:
-                found = _best_fuzzy_window(
-                    self._tokens[chunk_pos],
-                    [tok for tok, _ in _tokenize(value)],
-                    self.threshold,
-                    deadline=deadline,
-                )
-                if found is None:
-                    return None
-                start_token, size, ratio = found
-                start = self._tokens[chunk_pos][start_token][1]
-                end_token = self._tokens[chunk_pos][start_token + size - 1]
-                end = end_token[1] + len(end_token[0])
-                score, status = ratio, "fuzzy"
-            else:
+            if found is None:
                 return None
-
+            start_token, size, score = found
+            start = self._tokens[chunk_pos][start_token][1]
+            end_token = self._tokens[chunk_pos][start_token + size - 1]
+            end = end_token[1]+len(end_token[0])
+            if not _fuzzy_ok(content, value, start, end):
+                return None
+            status = "fuzzy"
+        else:
+            return None
+        page = int(chunk.get("page_no") or 0)
+        for offset, page_no in (chunk.get("source_page_offsets")
+                                or (chunk.get("metadata") or {}).get("source_page_offsets") or []):
+            if offset <= start:
+                page = int(page_no)
         return SpanMatch(
-            chunk_index=int(chunk.get("chunk_index") or chunk_pos),
-            page_no=int(chunk.get("page_no") or 0),
+            chunk_index=int(chunk["chunk_index"] if chunk.get("chunk_index") is not None else chunk_pos),
+            page_no=page,
             section_title=str(chunk.get("section_title") or "").strip(),
             start=start,
             end=end,
@@ -270,14 +368,24 @@ class EvidenceAligner:
             return None
 
         # Phase 1: exact / whitespace-exact across all chunks.
+        key = _compact_with_map(cleaned)[0]
         for pos in range(len(self._chunks)):
-            match = self._match(pos, cleaned, fuzzy=False)
+            match = self._match(pos, cleaned, fuzzy=False, key=key)
             if match is not None:
                 return match
 
+        # Keep bibliographic numbers in the returned source span. An omitted
+        # reference is distinct from changing a quantity or a recommendation.
+        if len(key) >= 12 and "[" not in key:
+            for pos, folded in enumerate(self._references):
+                if folded and key in folded[0]:
+                    match = self._match(pos, cleaned, fuzzy=False, key=key, skip_refs=True)
+                    if match:
+                        return match
+
         # Phase 2: fuzzy over the highest-overlap candidates only.
         value_tokens = [tok for tok, _ in _tokenize(cleaned)]
-        if len(value_tokens) < 3:
+        if len(value_tokens) < 3 or len(value_tokens) > _MAX_FUZZY_VALUE_TOKENS:
             return None
         value_counts = Counter(value_tokens)
         overlaps: list[tuple[int, int]] = []
@@ -302,9 +410,179 @@ class EvidenceAligner:
                 best = match
         return best
 
+    def ambiguous_context(self, quote: str) -> bool:
+        """Ignore overlapping copies within one scope, but detect differing qualifiers."""
+        key = _compact_with_map(quote)[0]
+        if not key:
+            return False
+        contexts = set()
+        for chunk, (folded, offsets) in zip(self._chunks, self._compact):
+            pos = folded.find(key)
+            while pos >= 0:
+                content = chunk["content"]
+                prefix = content[max(0, offsets[pos]-100):offsets[pos]]
+                clause = re.split(r"[。；！？\n]", prefix)[-1]
+                contexts.add((chunk.get("section_title") or "", _compact_with_map(clause)[0]))
+                if len(contexts) > 1:
+                    return True
+                pos = folded.find(key, pos + len(key))
+        return False
+
+    def page_fragments(self, span: dict[str, Any]) -> list[dict[str, Any]]:
+        """Give each page of a continuous chunk its own link, without changing match confidence."""
+        if span.get("status") not in {"exact", "exact_ws", "citation"}:
+            return []
+        chunk = self.chunk_at(span["chunk_index"]) or {}
+        offsets = chunk.get("source_page_offsets") or (chunk.get("metadata") or {}).get("source_page_offsets")
+        if not offsets:
+            return []
+        start, end = span["start"], span["end"]
+        breaks = [(start, span["page_no"])]
+        for off, page in offsets:
+            if start < off < end and page != breaks[-1][1]:
+                if off <= breaks[-1][0]:
+                    return []
+                breaks.append((off, page))
+        if len(breaks) == 1:
+            return []
+        parts = []
+        for i, (lo, page) in enumerate(breaks):
+            hi = breaks[i+1][0] if i+1 < len(breaks) else end
+            parts.append(dict(chunk_index=span["chunk_index"], page_no=page,
+                              section_title=span.get("section_title", ""), start=lo, end=hi,
+                              quote=span["quote"][lo-start:hi-start]))
+        return parts
+
+    def locate_continuation(self, value: str) -> dict[str, Any] | None:
+        """Find one uninterrupted sentence across consecutive eligible text chunks.
+
+        A split proof is for review only. Each fragment has its own page and
+        local offsets. Never manufacture a contiguous single-page source span.
+        """
+        if not 16 <= len(value) <= 768:
+            return None
+        key = _compact_with_map(value)[0]
+        if len(key) < 16 or "\t" in value:
+            return None
+        result = None
+        for pos in range(len(self._chunks) - 1):
+            if key not in self._compact[pos][0][-len(key):] + self._compact[pos+1][0][:len(key)]:
+                continue
+            left, right = self._chunks[pos:pos + 2]
+            index = left.get("chunk_index")
+            if index is None or right.get("chunk_index") != index + 1:
+                continue
+            if not left.get("page_no") or (int(right.get("page_no") or 0) - int(left["page_no"])) not in (0, 1):
+                continue
+            if (left.get("section_title") or "") != (right.get("section_title") or ""):
+                continue
+            if any(c["content"].lstrip().startswith("[TABLE]") for c in (left, right)):
+                continue
+            a, b = left["content"].rstrip(), right["content"].lstrip()
+            if (a[-1] in "。；;.!！?？:：" or b[0] in "【#•" or
+                    re.match(r"(?:第[一二三四五六七八九十\d]+[章节]|\d+(?:\.\d+)*[、.．\s])", b)):
+                continue
+            if a[-1].isdigit() and (b[0].isdigit() or b[0] in ".．"):
+                continue
+            left_tail = a[-len(value) - 32:]
+            right_head = b[:len(value) + 32]
+            combined = left_tail + right_head
+            folded = _compact_with_map(combined)
+            if key not in folded[0]:
+                continue
+            match = _exact_span(combined, value, folded, key)
+            if not match:
+                continue
+            lo, hi, _, _ = match
+            split = len(left_tail)
+            if not (lo + 5 <= split <= hi - 5) or "\t" in combined[lo:hi]:
+                continue
+            if result is not None:
+                return None
+            parts = []
+            for chunk, start, end in (
+                (left, len(a) - split + lo, len(a)),
+                (right, len(right["content"]) - len(b), len(right["content"]) - len(b) + hi - split),
+            ):
+                page = chunk["page_no"]
+                offsets = chunk.get("source_page_offsets") or (chunk.get("metadata") or {}).get("source_page_offsets") or []
+                for offset, number in offsets:
+                    if start < offset < end:
+                        return None
+                    if offset <= start:
+                        page = number
+                parts.append(dict(chunk_index=chunk["chunk_index"], page_no=page,
+                                  section_title=chunk.get("section_title") or "", start=start, end=end,
+                                  quote=chunk["content"][start:end]))
+            if parts[1]["page_no"] - parts[0]["page_no"] not in (0, 1):
+                return None
+            result = dict(status="split", fragments=parts, quote=combined[lo:hi],
+                          page_no=parts[0]["page_no"], chunk_index=index, section_title=left.get("section_title") or "")
+        return result
+
+    def structured_relation(self, start: str, kind: str, end: str) -> str:
+        """Return an explicit contiguous key/value record, never infer from proximity."""
+        labels = {
+            "HAS_SYMPTOM": {"症状", "临床症状"},
+            "RECOMMEND_DRUG": {"推荐药品", "推荐用药", "推荐药物"},
+            "RECOMMEND_CHECK": {"推荐检查", "推荐检查项目"},
+            "RECOMMEND_LAB_CHECK": {"推荐检验", "推荐检验项目"},
+        }
+        if kind not in labels or not start or not end:
+            return ""
+        matches = []
+        for chunk in self._chunks:
+            text = str(chunk.get("content") or "")
+            if start not in text or end not in text:
+                continue
+            record = []
+            for line in text.splitlines(keepends=True):
+                field = re.fullmatch(r"([^：:\s]{1,14})[：:]\s*(.+)", line.strip())
+                if not field:
+                    record.clear()
+                    continue
+                key, value = field.groups()
+                if key in {"疾病", "疾病名称", "病种"}:
+                    record = [line] if value == start else []
+                elif record and key in labels[kind]:
+                    if end in [v.strip() for v in re.split(r"[、,，;；]", value)]:
+                        matches.append("".join([*record, line]).strip())
+                    record.clear()
+                elif record and key in set().union(*labels.values()):
+                    record.append(line)
+                else:
+                    record.clear()
+        return matches[0] if len(matches) == 1 else ""
+
+    def locate_mention(self, name: str, quote: str) -> SpanMatch | None:
+        """A literal mention can locate a node, never substantiate its attributes."""
+        original = self.locate(quote)
+        if original and original.status != "fuzzy":
+            return original
+        literal = self.locate(name)
+        if literal and literal.status in {"exact", "exact_ws"}:
+            return replace(literal, status="name_only")
+        return original
+
     def chunk_at(self, chunk_index: int) -> dict[str, Any] | None:
         """The raw chunk dict for a located span (sentence expansion use)."""
-        for pos, chunk in enumerate(self._chunks):
-            if int(chunk.get("chunk_index") or pos) == chunk_index:
-                return chunk
-        return None
+        return self._by_index.get(chunk_index)
+
+    def complete_recommendation(self, span: dict[str, Any]) -> dict[str, Any] | None:
+        """Attach an adjacent grade only to a unique, aligned source location."""
+        from app.services.recommendation_evidence import complete_grade_span
+
+        index = span["chunk_index"]
+        chunk = self.chunk_at(index)
+        if not chunk:
+            return None
+        extended = complete_grade_span(chunk, span, self._previous_table.get(index))
+        if extended is None:
+            return None
+        key = _compact_with_map(span["quote"])[0]
+        found = 0
+        for text, _ in self._compact:
+            found += text.count(key)
+            if found > 1:
+                return None
+        return extended if found == 1 else None

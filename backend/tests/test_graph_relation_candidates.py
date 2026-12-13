@@ -149,6 +149,13 @@ class RelationCandidateVerifyTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(bindings[2])["usage_note"], "人工确认")
             self.assertEqual(json.loads(bindings[2])["weight"], 0)
 
+            _, changed = service._persist_graph(
+                "doc_edge_props", {"nodes": nodes, "relationships": [
+                    {**verified[0], "evidence": "方案甲也包含药品乙，适用条件不同", "properties": {}},
+                ]}, classes, [relation],
+            )
+            self.assertEqual(changed[0]["properties"], {})
+
     async def test_verify_confirms_and_retypes_within_allowed_codes(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = build_service(tmp)

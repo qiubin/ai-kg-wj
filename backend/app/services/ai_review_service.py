@@ -1054,11 +1054,22 @@ class AiReviewService:
                         if str(props.get("evidence_text") or "").strip():
                             resolved.update({"basis_no_evidence", "no_relation_evidence"})
                         new_flags = [flag for flag in flags if flag not in resolved] if isinstance(flags, list) else []
+                        # Approval is distinct from evidence verification. A changed
+                        # predicate cannot inherit verification of the previous one.
+                        raw_evidence = row["evidence_json"]
+                        snapshot = self.db.json_loads(raw_evidence, {})
+                        if (action == "update" and isinstance(snapshot, dict)
+                                and snapshot.get("support_status") == "SUPPORTED"
+                                and props != self.db.json_loads(row["properties_json"], {})):
+                            snapshot["support_status"] = "UNVERIFIED"
+                            snapshot.pop("scope", None)
+                            raw_evidence = self.db.json_dumps(snapshot)
                         conn.execute(
                             "UPDATE kg_relationships SET properties_json = ?, quality_flags = ?, status = 'active', "
+                            "evidence_json = ?, "
                             "reviewed_by = 'ai', ai_verdict = 'approve', ai_reason = ?, ai_reviewed_at = ?, "
                             "updated_at = ? WHERE id = ?",
-                            (self.db.json_dumps(props), self.db.json_dumps(new_flags), reason, now, now, rel_id),
+                            (self.db.json_dumps(props), self.db.json_dumps(new_flags), raw_evidence, reason, now, now, rel_id),
                         )
                         result["confirmed"] += 1
                         result["applied"].append({"rel_id": rel_id, "action": action})
