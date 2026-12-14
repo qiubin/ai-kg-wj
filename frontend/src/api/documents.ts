@@ -32,6 +32,15 @@ export async function listDocuments(): Promise<DocumentItem[]> {
   return data;
 }
 
+export async function getDocument(docId: string): Promise<DocumentItem> {
+  const { data } = await api.get(`/documents/${docId}`);
+  return data;
+}
+
+export function documentSourceUrl(docId: string, page?: number | null) {
+  return `${api.defaults.baseURL}/documents/${encodeURIComponent(docId)}/source${page ? `#page=${page}` : ''}`;
+}
+
 export async function parseDocument(docId: string) {
   const { data } = await api.post(`/documents/${docId}/parse`);
   return data;

@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 from app.api.deps import get_document_service
 from app.api.knowledge import get_knowledge_center_service
@@ -117,6 +118,24 @@ def get_document_chunks(doc_id: str, service: DocumentService = Depends(get_docu
         return service.get_chunks(doc_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/{doc_id}/source")
+def get_document_source(doc_id: str, service: DocumentService = Depends(get_document_service)):
+    try:
+        doc = service.get_document(doc_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    path = service._resolve_path(doc["file_path"]).resolve()
+    upload_dir = service.settings.upload_dir.resolve()
+    if not path.is_relative_to(upload_dir) or not path.is_file():
+        raise HTTPException(status_code=404, detail="原文文件不存在")
+    is_pdf = path.suffix.lower() == ".pdf"
+    return FileResponse(
+        path, filename=doc["filename"],
+        media_type="application/pdf" if is_pdf else "application/octet-stream",
+        content_disposition_type="inline" if is_pdf else "attachment",
+    )
 
 
 @router.post("/{doc_id}/parse", response_model=ParseResult)

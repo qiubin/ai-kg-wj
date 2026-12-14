@@ -1,31 +1,16 @@
-import { DeleteOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined, LoadingOutlined } from '@ant-design/icons';
-import { Button, Drawer, List, message, Modal, Space, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert, Switch } from 'antd';
+import { DeleteOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined, LoadingOutlined, FileSearchOutlined } from '@ant-design/icons';
+import { Button, message, Modal, Space, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert, Switch } from 'antd';
 import type { MenuProps, UploadProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useRef, useState, type Key } from 'react';
-import { deleteDocument, getChunks, listDocuments, parseDocument, uploadDocuments } from '../api/documents';
+import { deleteDocument, listDocuments, parseDocument, uploadDocuments } from '../api/documents';
 import { searchDictTermsForSynonym } from '../api/dictSynonyms';
 import { SeqTable } from '../components/SeqTable';
 import { backfillRuleSources, extractGraph, listExtractJobs, listTemplateGroups, getTemplateGroupReadiness, type GraphTemplateGroup, type PackReadiness } from '../api/knowledge';
-import type { ChunkItem, DocumentItem } from '../types';
+import type { DocumentItem } from '../types';
 
-const statusColor: Record<string, string> = {
-  uploaded: 'blue',
-  parsing: 'processing',
-  parsed: 'cyan',
-  indexing: 'processing',
-  indexed: 'green',
-  failed: 'red'
-};
-
-const statusText: Record<string, string> = {
-  uploaded: '已上传',
-  parsing: '解析中',
-  parsed: '解析完成',
-  indexing: '索引中',
-  indexed: '已索引',
-  failed: '失败'
-};
+import { DocumentDetails } from '../components/DocumentDetails';
+import { extractionSummary, parseStatus } from '../utils/documentQuality';
 
 function extractionStage(status: string, detail: string | undefined, documentCount: number) {
   if (status === 'running') return '图谱抽取排队中';
@@ -54,7 +39,8 @@ export function Documents() {
   const refreshSequence = useRef(0);
   const jobsRefreshSequence = useRef(0);
   const activeExtractionNotices = useRef(new Set<string>());
-  const [chunks, setChunks] = useState<ChunkItem[]>([]);
+  const [detailDocId, setDetailDocId] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState('quality');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [extractingDocs, setExtractingDocs] = useState<Record<string, boolean>>({});
   const [jobProgress, setJobProgress] = useState<Record<string, number>>({});
@@ -389,10 +375,15 @@ export function Documents() {
     }
   }
 
-  async function viewChunks(docId: string) {
-    setChunks(await getChunks(docId));
+  function openDetails(docId: string, tab = 'quality') {
+    setDetailDocId(docId);
+    setDetailTab(tab);
     setDrawerOpen(true);
   }
+
+  const currentExtractDocs = extractDocs.map(doc => docs.find(item => item.id === doc.id) || doc);
+  const extractionBlocked = currentExtractDocs.some(doc =>
+    ['parsed', 'indexed', 'indexing'].includes(doc.status) && extractionSummary(doc).blocked);
 
   async function remove(docId: string) {
     Modal.confirm({
@@ -430,10 +421,6 @@ export function Documents() {
 
   // Graph extraction handling
   function openExtractModal(record: DocumentItem) {
-    if (record.parse_quality?.extraction_blocked) {
-      message.warning(record.parse_quality.blocking_reasons?.join('；') || '解析结果存在异常，请修复后再抽取');
-      return;
-    }
     setExtractDocs([record]);
     form.resetFields();
     void fetchTemplates();
@@ -447,11 +434,6 @@ export function Documents() {
       message.warning('请先勾选要做图谱抽取的文档');
       return;
     }
-    const blocked = selectedDocs.filter(doc => doc.parse_quality?.extraction_blocked);
-    if (blocked.length) {
-      message.warning(`以下文档解析结果需修复，请取消勾选后再提交：${blocked.map(doc => doc.filename).join('、')}`);
-      return;
-    }
     setExtractDocs(selectedDocs);
     form.resetFields();
     void fetchTemplates();
@@ -460,7 +442,11 @@ export function Documents() {
   }
 
   async function handleExtractSubmit() {
-    if (extractDocs.length === 0) return;
+    if (currentExtractDocs.length === 0) return;
+    if (extractionBlocked) {
+      message.warning('部分文档暂不可抽取，请查看原因并修复后再提交');
+      return;
+    }
     try {
       const values = await form.validateFields();
       const pack = packs.find((p) => p.id === values.pack_id);
@@ -470,7 +456,7 @@ export function Documents() {
       }
       setLoading(true);
 
-      const unparsedDocs = extractDocs.filter(doc => doc.status !== 'parsed' && doc.status !== 'indexed');
+      const unparsedDocs = currentExtractDocs.filter(doc => doc.status !== 'parsed' && doc.status !== 'indexed');
       if (unparsedDocs.length > 0) {
         for (const doc of unparsedDocs) {
           message.loading({ content: `正在自动解析文档：${doc.filename}`, key: 'extract_process' });
@@ -486,7 +472,7 @@ export function Documents() {
         return;
       }
 
-      const docIds = extractDocs.map((doc) => doc.id);
+      const docIds = currentExtractDocs.map((doc) => doc.id);
       const focusDiseases = Array.isArray(values.focus_diseases)
         ? values.focus_diseases.map((item: unknown) => String(item || '').trim()).filter(Boolean)
         : [];
@@ -565,62 +551,14 @@ export function Documents() {
 
   const columns: ColumnsType<DocumentItem> = [
     { title: '文件名', dataIndex: 'filename' },
-    { title: '状态', dataIndex: 'status', render: (v, record) => {
-        const progress = jobProgress[record.id];
-        if (extractingDocs[record.id]) {
-          return (
-            <Tag color="processing" icon={<LoadingOutlined />}>
-              图谱抽取中{typeof progress === 'number' ? ` ${progress}%` : ''}
-            </Tag>
-          );
-        }
-        const failure = jobFailures[record.id];
-        if (failure) {
-          return <Tooltip title={failure}><Tag color="error">图谱抽取失败</Tag></Tooltip>;
-        }
-        if (v === 'failed') {
-          return (
-            <Tooltip title={record.error || '文档解析失败，请点击重新解析'}>
-              <Tag color="red">解析失败</Tag>
-            </Tooltip>
-          );
-        }
-        if (record.parse_quality?.extraction_blocked) {
-          return (
-            <Tooltip title={`${record.parse_quality.blocking_reasons?.join('；')}。请重新解析，或上传内容完整、结构清晰的文件后再抽取。`}>
-              <Tag color="error">已解析·需修复</Tag>
-            </Tooltip>
-          );
-        }
-        if (record.dropped_pages?.length) {
-          return (
-            <Tooltip title={`解析时缺 ${record.dropped_pages.length} 页（第 ${record.dropped_pages.join('、')} 页），内容不完整，抽取结果可能缺失`}>
-              <Tag color="warning">已解析·缺页 {record.dropped_pages.length}</Tag>
-            </Tooltip>
-          );
-        }
-        const scope = record.parse_quality?.extraction_scope;
-        if (v === 'parsed' && scope?.mode === 'partial') {
-          return (
-            <Tooltip title={`可抽取 ${scope.eligible_chunks} 个有原页依据的切片，已隔离 ${scope.excluded_chunks} 个。原文和全部切片仍可检索。`}>
-              <Tag color="gold">可部分抽取</Tag>
-            </Tooltip>
-          );
-        }
-        if (v === 'parsed' && record.parse_quality?.needs_review) {
-          const issues = record.parse_quality.issues || [];
-          return (
-            <Tooltip title={issues.map(i => `${i.page_no ? `第 ${i.page_no} 页：` : ''}${i.message}`).join('；')}>
-              <Tag color="warning">已解析·待复核</Tag>
-            </Tooltip>
-          );
-        }
-        return <Tag color={statusColor[v] || 'default'}>{statusText[v] || v}</Tag>;
-      } },
+    { title: '解析状态', dataIndex: 'status', render: (value) => {
+      const status = parseStatus(value);
+      return <Tag color={status.color}>{status.text}</Tag>;
+    } },
     { title: '分块数', dataIndex: 'chunk_count', width: 90, render: (v: number, record) => (
         v > 0 ? (
           <Tooltip title="查看切片">
-            <Button type="link" size="small" style={{ padding: 0 }} onClick={() => viewChunks(record.id)}>
+            <Button type="link" size="small" style={{ padding: 0 }} onClick={() => openDetails(record.id, 'chunks')}>
               {v}
             </Button>
           </Tooltip>
@@ -632,6 +570,12 @@ export function Documents() {
       width: 200,
       render: (_, record) => {
         const moreItems: MenuProps['items'] = [
+          {
+            key: 'quality',
+            icon: <FileSearchOutlined />,
+            label: '解析质量',
+            onClick: () => openDetails(record.id)
+          },
           {
             key: 'reparse',
             icon: <PlayCircleOutlined />,
@@ -650,30 +594,22 @@ export function Documents() {
 
         return (
           <Space>
-            {record.status === 'failed' ? (
-              <Button
-                icon={<ReloadOutlined />}
-                danger
-                onClick={() => handleParse(record.id)}
-              >
-                重新解析
-              </Button>
-            ) : (
-              <Button
-                type="primary"
-                style={{ background: '#722ed1', borderColor: '#722ed1' }}
-                icon={<BuildOutlined />}
-                disabled={record.parse_quality?.extraction_blocked}
-                onClick={() => openExtractModal(record)}
-              >
-                ✨ 图谱抽取
-              </Button>
-            )}
+            <Button
+              type="primary"
+              style={{ background: '#722ed1', borderColor: '#722ed1' }}
+              icon={<BuildOutlined />}
+              loading={!!extractingDocs[record.id]}
+              onClick={() => openExtractModal(record)}
+            >
+              {extractingDocs[record.id]
+                ? `抽取中${typeof jobProgress[record.id] === 'number' ? ` ${jobProgress[record.id]}%` : ''}`
+                : jobFailures[record.id] ? '抽取失败 · 重试' : '✨ 图谱抽取'}
+            </Button>
             <Button icon={<LinkOutlined />} onClick={() => openSourceModal(record)}>
               溯源
             </Button>
             <Dropdown menu={{ items: moreItems }} placement="bottomRight">
-              <Button type="text" icon={<MoreOutlined />} />
+              <Button type="text" aria-label="更多操作" icon={<MoreOutlined />} />
             </Dropdown>
           </Space>
         );
@@ -713,30 +649,12 @@ export function Documents() {
         rowSelection={{ selectedRowKeys, onChange: (keys) => setSelectedRowKeys(keys) }}
       />
       
-      <Drawer title="文档切片查看" width={760} open={drawerOpen} onClose={() => setDrawerOpen(false)}>
-        <List
-          dataSource={chunks}
-          renderItem={(item) => (
-            <List.Item>
-              <div>
-                <Typography.Text type="secondary">
-                  #{item.chunk_index} {item.section_title ? `｜${item.section_title}` : ''} {item.page_no ? `｜第 ${item.page_no} 页` : ''}
-                </Typography.Text>
-                <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginTop: 8 }}>{item.content}</Typography.Paragraph>
-                {Boolean(item.metadata.needs_review) && <Tag color="warning">结构待复核，请对照原文</Tag>}
-                {Array.isArray(item.metadata.table_recovery_candidate) && (
-                  <details style={{ marginTop: 8 }}>
-                    <summary>查看模型恢复候选（未替换原文，行列关系待复核）</summary>
-                    <Typography.Paragraph style={{ whiteSpace: 'pre-wrap' }}>
-                      {(item.metadata.table_recovery_candidate as string[][]).map(row => row.join('\t')).join('\n')}
-                    </Typography.Paragraph>
-                  </details>
-                )}
-              </div>
-            </List.Item>
-          )}
-        />
-      </Drawer>
+      <DocumentDetails
+        document={docs.find(doc => doc.id === detailDocId) || null}
+        open={drawerOpen}
+        initialTab={detailTab}
+        onClose={() => setDrawerOpen(false)}
+      />
 
       <Modal
         title="✨ 图谱抽取（按知识包）"
@@ -744,7 +662,7 @@ export function Documents() {
         onOk={handleExtractSubmit}
         onCancel={() => setExtractModalOpen(false)}
         confirmLoading={loading}
-        okButtonProps={{ disabled: templatesLoading || packs.length === 0 || (!!selectedPackId && !selectedPack?.default_template_id) }}
+        okButtonProps={{ disabled: extractionBlocked || templatesLoading || packs.length === 0 || (!!selectedPackId && !selectedPack?.default_template_id) }}
         okText="开始图谱抽取"
       >
         <div style={{ marginBottom: 16 }}>
@@ -766,6 +684,23 @@ export function Documents() {
           <Typography.Text type="secondary">当前目标文档：</Typography.Text>
           <Typography.Text strong style={{ marginLeft: 8 }}>{extractDocs.length === 1 ? extractDocs[0].filename : `${extractDocs.length} 个文档`}</Typography.Text>
         </div>
+        {currentExtractDocs.map(doc => {
+          const summary = extractionSummary(doc);
+          const ready = ['parsed', 'indexed', 'indexing'].includes(doc.status);
+          return <Alert
+            key={doc.id}
+            style={{ marginBottom: 12 }}
+            showIcon
+            type={ready && (summary.partial || summary.blocked) ? 'warning' : 'info'}
+            message={currentExtractDocs.length > 1 ? doc.filename : '本次抽取范围'}
+            description={<>
+              {summary.text}
+              {ready && <div><Button type="link" style={{ padding: 0 }} onClick={() => openDetails(doc.id)}>
+                {summary.partial || summary.blocked || doc.parse_quality?.needs_review ? '查看原因' : '查看解析详情'}
+              </Button></div>}
+            </>}
+          />;
+        })}
         <Form form={form} layout="vertical">
           <Form.Item
             name="pack_id"
