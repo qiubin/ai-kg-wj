@@ -612,14 +612,20 @@ def extract_lineless_tables(
         return []
 
 
-def _visual_rows(page: Any, *, retain_part_ends: bool = False) -> list[dict[str, Any]]:
+def _visual_rows(page: Any, *, retain_part_ends: bool = False, marks=()) -> list[dict[str, Any]]:
     """Text lines merged into visual rows (kerned fragments re-joined)."""
     data = page.get_text("dict")
+    points = {(round(m["x"], 2), round(m["y"], 2)): m for m in marks if m["kind"] == "dot"}
     spans = []
     for block in data.get("blocks", []):
         for line in block.get("lines", []):
             for span in line.get("spans", []):
                 text = span.get("text") or ""
+                if text == " " and points and "origin" in span:
+                    point = points.get(tuple(round(v, 2) for v in span["origin"]))
+                    if point:
+                        text = "."
+                        point["restored"] = True
                 if not text.strip():
                     continue
                 x0, y0, x1, y1 = span["bbox"]
@@ -634,6 +640,14 @@ def _visual_rows(page: Any, *, retain_part_ends: bool = False) -> list[dict[str,
     bands = []
     for span in sorted(spans):
         if not bands or span[0] - bands[-1][0][0] > min(3.0, span[6] * .35):
+            # Superscripts or smaller type in another column can shift the
+            # band anchor. Check the local baseline before detaching a suffix.
+            if (retain_part_ends and bands and span[0] - bands[-1][0][0] < span[6]*.55
+                    and any(abs(prev[3]-span[1]) < span[6]*.5
+                            and abs(prev[6]-span[6]) < span[6]*.2
+                            and abs(prev[0]-span[0]) < span[6]*.2 for prev in bands[-1])):
+                bands[-1].append(span)
+                continue
             bands.append([])
         bands[-1].append(span)
     visual = []

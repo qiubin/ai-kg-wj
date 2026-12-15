@@ -11,7 +11,7 @@ interface SyncCandidate {
 const isMissingStrictCode = (n: SyncCandidate) =>
   n.label === 'Disease' && !String(n.dict_term_code || '').trim();
 
-/** 同步到 CDSS 确认：同步即确认，直接同步范围内节点、关系及对应病种的依据标准与组合规则。 */
+/** 同步前说明范围，待审项保持原状态。 */
 export function toolbarSyncConfirm({
   selectedNodes,
   filteredTotal,
@@ -28,14 +28,19 @@ export function toolbarSyncConfirm({
   executeSyncFiltered: () => Promise<void> | void;
 }) {
   if (selectedNodes.length > 0) {
-    const missingCodeCount = selectedNodes.filter(isMissingStrictCode).length;
+    const active = selectedNodes.filter(n => n.status === 'active');
+    if (!active.length) {
+      message.warning('选中节点尚未生效，请先完成审核');
+      return;
+    }
+    const missingCodeCount = active.filter(isMissingStrictCode).length;
     Modal.confirm({
       title: <Space><CloudUploadOutlined style={{ color: '#0E7490' }} /><span>确认同步已选节点到 CDSS？</span></Space>,
       icon: <ExclamationCircleOutlined style={{ color: '#0E7490' }} />,
       content: (
         <div style={{ marginTop: 8 }}>
           <p>
-            将直接确认并同步已选的 <b>{selectedNodes.length}</b> 个节点、关联关系，以及对应病种的<b>依据标准与组合规则</b>写入业务库。
+            已选 {selectedNodes.length} 个节点，其中 <b>{active.length}</b> 个已生效。仅同步已生效且通过校验的节点、关系、依据标准和组合规则。待审项不会自动通过。
           </p>
           {missingCodeCount > 0 && (
             <p style={{ color: '#b45309', fontSize: 13 }}>
@@ -44,9 +49,9 @@ export function toolbarSyncConfirm({
           )}
         </div>
       ),
-      okText: `确认同步 (${selectedNodes.length} 项)`,
+      okText: `确认同步 (${active.length} 项)`,
       cancelText: '取消',
-      onOk: () => executeSync(selectedNodes.map((x) => x.id)),
+      onOk: () => executeSync(active.map((x) => x.id)),
     });
     return;
   }
@@ -62,11 +67,11 @@ export function toolbarSyncConfirm({
       content: (
         <div style={{ marginTop: 8 }}>
           <p>
-            将直接确认并同步当前筛选结果中的 <b>{filteredTotal}</b> 个节点、关联关系，以及对应病种的<b>依据标准与组合规则</b>写入业务库。
+            当前筛选共 <b>{filteredTotal}</b> 个节点。仅同步已生效且通过校验的节点、关系、依据标准和组合规则。待审项不会自动通过。
           </p>
         </div>
       ),
-      okText: `确认同步 (${filteredTotal} 项)`,
+      okText: `同步已生效数据`,
       cancelText: '取消',
       onOk: () => executeSyncFiltered(),
     });
@@ -85,13 +90,13 @@ export function toolbarSyncConfirm({
         <Alert
           type="warning"
           showIcon
-          message={`本次将全量确认并同步 ${allTotal} 个节点、关联关系及全部依据标准与组合规则`}
-          description="按「标签 + 名称」幂等写入与更新业务库（neo4j_node / neo4j_relationship / KG_STANDARDS / KG_RULES）。"
+          message={`全库共 ${allTotal} 个节点，仅同步已生效且通过校验的数据`}
+          description="将写入符合条件的节点、关系、依据标准与组合规则。待审项不会自动通过。"
           style={{ marginBottom: 8 }}
         />
       </div>
     ),
-    okText: `确认全量同步 (${allTotal} 项)`,
+    okText: `同步全库已生效数据`,
     cancelText: '取消',
     okButtonProps: { danger: true },
     onOk: () => executeSync(),

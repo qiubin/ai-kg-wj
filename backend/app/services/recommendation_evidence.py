@@ -1,4 +1,5 @@
 """Extract explicit recommendation markers with offsets, never infer a grade."""
+import json
 import re
 import unicodedata
 
@@ -145,7 +146,113 @@ def other_disease_section(chunk, offset, disease, aliases):
     return not any(term and term in title for term in (disease, *aliases))
 
 
+# These checks depend on the physical source, not on an LLM verdict or score.
+CONTEXT_TYPES = {
+    "DISEASE_HAS_IMAGEOLOGY", "DISEASE_HAS_EXAM_BASIS", "DISEASE_HAS_LAB_BASIS",
+    "DISEASE_HAS_COMPLICATION", "RECOMMEND_CHECK", "RECOMMEND_LAB_CHECK",
+}
+
+
+def source_context_flags(kind, start, end, props, evidence, content="", aliases=()):
+    if kind not in CONTEXT_TYPES:
+        return []
+    quote = re.sub(r"\s+", "", str(evidence.get("quote") or props.get("evidence_text") or ""))
+    if not quote:
+        return []
+    offset = evidence.get("start")
+    if not isinstance(offset, int) or not 0 <= offset <= len(content):
+        offset = max(0, content.find(str(evidence.get("quote") or "")))
+    prefix = content[:offset]
+    flags = []
+    if kind in {"RECOMMEND_CHECK", "RECOMMEND_LAB_CHECK"}:
+        label = re.sub(r"\s+", "", end or "")
+        if (quote.rstrip(":：。") == label or quote.endswith(("方法:", "方法：", "结果:", "结果："))
+                or re.search(r"□是□否|□有□无", quote)
+                or re.search(r"能力评价表|诊疗能力[\t ]|设备配置表|报告模板|空白表单", prefix[:220])):
+            flags.append("non_clinical_recommendation")
+    elif kind == "DISEASE_HAS_COMPLICATION":
+        headings = re.findall(r"(?m)^\s*\d+(?:\.\d+)+[ \t]+([^\n]{2,48})$", prefix)
+        if re.search(r"(?:手术|术后|介入|治疗|操作)(?:相关|的)?并发症", headings[-1] if headings else ""):
+            flags.append("treatment_complication_attribution")
+    else:
+        # A comparison may mention the focus disease *after* the finding.
+        # Match its grammatical subject right after the numbered heading (using
+        # match.end(), never rfind() which breaks when the body repeats the heading).
+        heading_matches = list(re.finditer(r"(?m)^\s*\d+(?:\.\d+)+[ \t]+([^\n]{2,48})$", prefix))
+        last_heading = heading_matches[-1] if heading_matches else None
+        title = re.sub(r"\s+", "", last_heading.group(1)) if last_heading else ""
+        subject = re.split(r"和|与|及|、", title)[0]
+        own = {re.sub(r"\s+", "", str(term)).casefold() for term in (start, *aliases) if term}
+        section_lead = (
+            re.sub(r"\s+", "", content[last_heading.end():offset]) + quote
+            if last_heading is not None
+            else quote
+        )
+        subject_forms = [subject]
+        if subject.endswith("因素") and len(subject) >= 4:
+            subject_forms.append(subject[:-2])
+        if subject.startswith("强化") and len(subject) >= 4:
+            subject_forms.append(subject[2:])
+        other_subj_hit = False
+        if (len(subject) >= 2 and subject.casefold() not in own
+                and not any(term in subject.casefold() for term in own)):
+            for form in subject_forms:
+                if not form:
+                    continue
+                if re.match(
+                    r"(?:长期(?:使用|服用|应用)(?:一些|某些)?)?"
+                    + re.escape(form)
+                    + r"(?:[^。；;]{0,30}(?:可以|可|常|多|易)?(?:所致|导致|引起|诱发)|(?:患者|多见|中|常见|是|为|指|系))",
+                    section_lead,
+                ):
+                    other_subj_hit = True
+                    break
+        if other_subj_hit:
+            flags.append("other_disease_section")
+        elif kind == "DISEASE_HAS_IMAGEOLOGY":
+            if (re.search(r"而(?:该病|" + re.escape(start or "") + r"|[A-Z]{2,8})患者", quote)
+                    and re.search(r"(?:中|患者|所致|导致).{0,100}(?:≥|≤|＞|＜|<|>)", quote.split("而")[0])):
+                flags.append("image_secondary_cause")
+        if kind == "DISEASE_HAS_IMAGEOLOGY":
+            if (not str(props.get("condition") or "").strip()
+                    and re.search(r"基因.{0,8}阳性者|家系成员|仅限于|有家族史者", quote)
+                    and re.search(r"[≥≤<>＞＜]\d", quote)):
+                flags.append("image_condition_missing")
+    return flags
+
+
+def live_context_flags(conn, kind, doc_id, start, end, raw, properties):
+    """Recheck old rows without rewriting the evidence or its review history."""
+    if kind not in CONTEXT_TYPES:
+        return []
+    try:
+        evidence = json.loads(raw or "{}") if isinstance(raw, str) else raw or {}
+        props = json.loads(properties or "{}") if isinstance(properties, str) else properties or {}
+    except ValueError:
+        return ["relation_source_missing"]
+    if isinstance(evidence, list):
+        evidence = {"quote": evidence[0] if evidence else ""}
+    if not isinstance(evidence, dict) or not isinstance(props, dict):
+        return ["relation_source_missing"]
+    content = ""
+    index = evidence.get("chunk_index")
+    if isinstance(index, int) and doc_id:
+        row = conn.execute("SELECT content FROM chunks WHERE doc_id=? AND chunk_index=?",
+                           (doc_id, index)).fetchone()
+        if not row:
+            return ["relation_source_missing"]
+        content = row[0] or ""
+        if evidence.get("status") in ("exact", "exact_ws"):
+            left, right = evidence.get("start"), evidence.get("end")
+            if (not isinstance(left, int) or not isinstance(right, int) or not 0 <= left < right <= len(content)
+                    or content[left:right] != evidence.get("quote")):
+                return ["relation_source_missing"]
+    return source_context_flags(kind, start, end, props, evidence, content)
+
+
 SCOPE_FLAGS = {
+    "non_clinical_recommendation": "报告字段、能力表或检查名称不能单独证明检查推荐",
+    "image_condition_missing": "影像阈值缺少适用人群或遗传背景条件",
     "truncated_source_scope": "引句可能截掉前提、否定或例外，需核对完整原文",
     "verifier_partial": "独立复核仅支持部分陈述",
     "verifier_conflict": "独立复核发现原文矛盾",

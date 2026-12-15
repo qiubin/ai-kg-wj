@@ -341,12 +341,12 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
             for rid, end_id, end_name, rtype, props, flags in [
                 (
                     "r-ctn", "n-ctn", "肌钙蛋白", "DISEASE_HAS_LAB_BASIS",
-                    {"direction": "HIGH", "evidence_text": shared_quote},
+                    {"direction": "HIGH", "role": "DIAGNOSTIC", "evidence_text": shared_quote},
                     '["basis_evidence_mismatch"]',
                 ),
                 (
                     "r-st", "n-st", "ST段抬高(弓背向上)", "DISEASE_HAS_EXAM_BASIS",
-                    {"polarity": "POS", "evidence_text": shared_quote},
+                    {"polarity": "POS", "role": "DIAGNOSTIC", "evidence_text": shared_quote},
                     '["basis_endpoint_no_code"]',
                 ),
                 (
@@ -581,10 +581,11 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
             self.assertIsNone(res["standards_sync"])
             self.assertIsNone(res["rules_sync"])
 
-    def test_http_api_defaults_to_include_pending_and_rules(self):
-        """HTTP API 默认 include_pending=True, include_rules=True 并透传返回字段。"""
+    def test_http_api_defaults_to_active_only_with_rules(self):
+        """HTTP API 默认 include_pending=False, include_rules=True 并透传返回字段。"""
         req = GraphSyncRequest()
-        self.assertTrue(req.include_pending)
+        self.assertFalse(req.include_pending)
+        self.assertTrue(GraphSyncRequest(include_pending=True).include_pending)
         self.assertTrue(req.include_rules)
 
         app = FastAPI()
@@ -623,7 +624,7 @@ class UnifiedAutoConfirmAndBundledSyncTest(unittest.TestCase):
             resp = client.post("/api/knowledge/sync-business/graph", json={"node_ids": ["n-stemi"]})
 
         self.assertEqual(resp.status_code, 200)
-        self.assertTrue(captured["include_pending"])
+        self.assertFalse(captured["include_pending"])
         self.assertTrue(captured["include_rules"])
         body = resp.json()
         self.assertEqual(body["auto_approved_nodes"], 1)

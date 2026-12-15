@@ -6,6 +6,7 @@ import {
   FileTextOutlined,
   PlusOutlined,
   RobotOutlined,
+  SearchOutlined,
 } from '@ant-design/icons';
 import { Button, Col, Descriptions, Divider, Form, Input, Row, Segmented, Select, Space, Tag, Tooltip, Typography } from 'antd';
 import type { FormInstance } from 'antd';
@@ -575,6 +576,7 @@ export function NodeInfoSection({
           <Input
             size="small"
             allowClear
+            prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
             placeholder="搜索属性名或值"
             value={propertyFilter}
             onChange={(event) => setPropertyFilter(event.target.value)}

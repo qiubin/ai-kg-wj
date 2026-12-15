@@ -16,7 +16,10 @@ from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401 
 # v9: 参考文献后「附录/附表」恢复、超长表格按行组拆分并重复表头、层级路径 section_path、
 #     坐标溯源 bboxes 透传、Markdown 管道表结构化切块、page_no=None 安全防护。
 # v11: Refresh legacy chunks with source-conservation diagnostics and extraction gate.
-CHUNKER_VERSION = 22
+# v24: Filter front-matter author/email/DOI metadata, stray reference entries
+#      after dual-column appendices, and orphan heading-only chunks; allow
+#      geometry-clipped native_prose chunks with normal figure/table citations.
+CHUNKER_VERSION = 24
 
 
 @dataclass
@@ -95,8 +98,36 @@ _ROSTER_PREFIX_RE = re.compile(
 )
 _WEB_UI_NOISE_RE = re.compile(
     r"^(?:点击查看表格|点击查看大图|查看原图)$|"
-    r"^发表者[：:].{0,120}(?:人已访问|访问人次)"
+    r"^发表者[：:].{0,120}(?:人已访问|访问人次)|"
+    r"^https?://\S+$|"
+    r"^[·•\-—]\s*(?:标准与规范|指南与共识|专家共识|临床指南|述评|论著)\s*[·•\-—]$|"
+    r"^(?:收稿日期|修回日期|网络首发日期|本文编辑)\s*[:：]?\s*\d{4}|"
+    r"^中图分类号\s*[:：]"
 )
+_FRONT_META_START_RE = re.compile(
+    r"^(?:通信作者|通讯作者|基金项目|作者单位|第一作者|文献标志码|文章编号)\s*[:：]|"
+    r"^(?:Co-?corresponding\s*Authors?|Corresponding\s*author)\b|"
+    r"^DOI\s*[:：]?\s*10\.\d{4,9}",
+    re.IGNORECASE,
+)
+_FRONT_META_ZH_CONT_RE = re.compile(
+    r"@|Email|E-mail|邮编|\b\d{6}\b|(?:sinacom|educn|163com|126com|qqcom)|"
+    r"(?:医院|重点实验室|分中心|医学中心|医学院|大学|心内科|超声.*科|基金|SFGC|YFF|YFC)",
+    re.IGNORECASE,
+)
+_FRONT_META_STOP_EN_RE = re.compile(
+    r"^(?:Abstract|Key\s*words?|Introduction|Background|Methods?|Results?|Conclusion)\b",
+    re.IGNORECASE,
+)
+_REF_DOI_RE = re.compile(r"DOI\s*[:：]?\s*10(?:\.\d{4,9}|\b)", re.IGNORECASE)
+_REF_ENTRY_START_RE = re.compile(
+    r"^(?:\[\d{1,3}\]|\d{1,3}\s+)[A-Z][A-Za-z\-]{1,24}\s*[A-Z]{1,3}\b"
+)
+_REF_YEAR_PAGES_DOI_RE = re.compile(
+    r"(?:19|20)\d{2}\s*\d{0,4}\s*\d{1,5}\s*[-–—]\s*\d{1,5}.*DOI",
+    re.IGNORECASE,
+)
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 # Journal running heads ("中国循环杂志 2024 年 10 月 第 39 卷 第 10 期").
 _JOURNAL_HEADER_RE = re.compile(
     # Optional leading page marker ("·604·中华高血压杂志…"); the trailing
@@ -249,9 +280,17 @@ class ChunkService:
                            and (table := item.get("bbox")) and 0 <= table[1] - box[3] <= 16
                            and table[0] <= box[0] < box[2] <= table[2] for item in boxes)
 
-            native = [b for b in native if not duplicate_caption(b)]
+            # Native PDF rows may lose the space after a section number.
+            # Trust a title only on the exact page specified by the PDF outline.
+            toc = {(entry.get("page_no"), heading_key(entry.get("title") or "")): entry["title"]
+                   for entry in (parsed.get("metadata") or {}).get("toc") or []
+                   if isinstance(entry, dict) and entry.get("title")}
+            native = [dict(b, outline_title=toc.get((b["page_no"], heading_key(b["text"]))))
+                      for b in native if not duplicate_caption(b)]
             prose = self._chunks_from_blocks(native, doc_title, parsed.get("metadata") or {})
-            chunks = sorted([*retained, *prose], key=lambda chunk: chunk.page_no or 0)
+            chunks = self._resolve_heading_only_chunks(
+                sorted([*retained, *prose], key=lambda chunk: chunk.page_no or 0)
+            )
         for diagram in diagrams:
             graph = diagram["metadata"].get("diagram_evidence") or {}
             content = "[流程图文字：箭头及分支关系待复核]\n" + diagram["text"]
@@ -279,7 +318,17 @@ class ChunkService:
                           "chunker_version": CHUNKER_VERSION, "content_type": "text",
                           "bboxes": self._extract_block_bboxes(diagram, diagram["page_no"])},
             ))
-        if diagrams:
+        for page in source.get("pages", []):
+            n = page["page_no"]
+            for idx, region in enumerate(page.get("review_regions", [])):
+                chunks.append(ChunkDraft(
+                    "[版面关系待复核] " + region["caption"] + "\n" + region["text"], n, None,
+                    metadata={"block_id": f"review_{n}_{idx}", "doc_title": doc_title,
+                              "page_no": n, "chunker_version": CHUNKER_VERSION, "content_type": "text",
+                              "needs_review": True, "review_region": region["code"],
+                              "bboxes": [{"page_no": n, "bbox": region["bbox"]}]},
+                ))
+        if diagrams or any(page.get("review_regions") for page in source.get("pages", [])):
             chunks.sort(key=lambda chunk: chunk.page_no or 0)
         set_chunk_extraction_scope(parsed, chunks)
         return chunks
@@ -379,6 +428,67 @@ class ChunkService:
         if _ROSTER_PREFIX_RE.match(stripped) and hits >= 2:
             return True
         return False
+
+    @staticmethod
+    def _is_front_meta_start(text: str) -> str | None:
+        """Return 'zh', 'en', or 'single' when a page-1 block starts journal metadata."""
+        stripped = (text or "").strip()
+        if not stripped or "\n" in stripped:
+            return None
+        if re.match(r"^(?:Co-?corresponding\s*Authors?|Corresponding\s*author)", stripped, re.IGNORECASE):
+            return "en"
+        if re.match(r"^(?:通信作者|通讯作者|作者单位|第一作者)\s*[:：]", stripped):
+            return "zh"
+        if re.match(r"^(?:基金项目|文献标志码|文章编号)\s*[:：]", stripped):
+            return "single"
+        if re.match(r"^DOI\s*[:：]?\s*10\.\d{4,9}", stripped, re.IGNORECASE):
+            return "single"
+        return None
+
+    @staticmethod
+    def _is_front_meta_continuation(text: str, lang: str) -> bool:
+        stripped = (text or "").strip()
+        if not stripped or "\n" in stripped:
+            return False
+        if lang == "en":
+            if _CJK_CHAR_RE.search(stripped) or _FRONT_META_STOP_EN_RE.match(stripped):
+                return False
+            # Stop if this looks like an English body sentence (multi-word prose
+            # ending with a period and without email/affiliation markers).
+            if stripped.endswith(".") and " " in stripped and not re.search(
+                r"@|Email|University|Hospital|Department|Laboratory|Institute|Society|Association|Committee|China",
+                stripped, re.IGNORECASE,
+            ):
+                return False
+            return True
+        if lang == "zh":
+            if re.match(r"^(?:摘要|关键词|引言|前言|一、|1[\s.、])", stripped):
+                return False
+            return bool(_FRONT_META_ZH_CONT_RE.search(stripped))
+        if lang == "single":
+            # Wrapped grant number line like "(2021SFGC0503)".
+            return bool(re.match(r"^[（(][A-Za-z0-9\-_,，、\s]{4,40}[）)]$", stripped))
+        return False
+
+    @staticmethod
+    def _is_stray_reference_line(text: str) -> bool:
+        stripped = (text or "").strip()
+        if not stripped:
+            return False
+        if _REF_DOI_RE.search(stripped) or _REF_YEAR_PAGES_DOI_RE.search(stripped):
+            return True
+        if _REF_ENTRY_START_RE.match(stripped) and not _CJK_CHAR_RE.search(stripped):
+            return True
+        return False
+
+    @staticmethod
+    def _is_stray_reference_continuation(text: str) -> bool:
+        stripped = (text or "").strip()
+        if not stripped or _CJK_CHAR_RE.search(stripped):
+            return False
+        if stripped.startswith(("□", "☐", "☑")):
+            return False
+        return True
 
     @staticmethod
     def _is_reference_heading(text: str) -> bool:
@@ -599,6 +709,8 @@ class ChunkService:
         count when neither neighbour is itself numbered, which filters
         consecutive list items ("1. 减少钠盐摄入\n2. 增加钾盐摄入").
         """
+        if re.match(r"^(?:19|20)\d{2}\s*年", stripped):
+            return None
         if is_heading_line(stripped):
             if _CHAPTER_RE.match(stripped) or _MULTI_DOT_RE.match(stripped):
                 return stripped, len(stripped)
@@ -698,6 +810,8 @@ class ChunkService:
         )
         ref_threshold_page = max(1, int(total_pages * 0.4))
         in_references = False
+        in_stray_reference = False
+        front_meta_lang: str | None = None
 
         def push_heading(heading_text: str, level: int = 0) -> None:
             nonlocal current_section
@@ -734,7 +848,11 @@ class ChunkService:
                     "chunker_version": CHUNKER_VERSION,
                     "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
                 }
-                metadata["heading_only"] = bool(buffer_block_ids) and all(source_types.get(bid) == "heading" for bid in buffer_block_ids)
+                is_heading_only = (
+                    (bool(buffer_block_ids) and all(source_types.get(bid) == "heading" for bid in buffer_block_ids))
+                    or (bool(buffer_section) and heading_key(piece) == heading_key(buffer_section))
+                )
+                metadata["heading_only"] = is_heading_only
                 if buffer_bboxes:
                     metadata["bboxes"] = list(buffer_bboxes)
                 pages = [int(p) for bid in buffer_block_ids for p in source_ranges.get(bid, []) if p]
@@ -864,6 +982,9 @@ class ChunkService:
             block_id = block.get("id") or ""
             block_bboxes = self._extract_block_bboxes(block, page_no)
 
+            if safe_page != 1:
+                front_meta_lang = None
+
             if in_references:
                 # Resume if an explicit appendix ("附录" / "附表" / "Appendix")
                 # starts after the reference/committee section.
@@ -871,9 +992,31 @@ class ChunkService:
                     first_line = str(block.get("text") or "").strip().split("\n", 1)[0].strip()
                     if self._is_appendix_heading(first_line):
                         in_references = False
+                        in_stray_reference = False
                         push_heading(first_line, int(block.get("level") or 1))
                         append_text(block["text"], page_no, block_id, block_bboxes)
                 continue
+
+            if block_type != "table" and safe_page == 1:
+                meta_kind = self._is_front_meta_start(block["text"])
+                if meta_kind:
+                    flush()
+                    front_meta_lang = meta_kind
+                    continue
+                if front_meta_lang:
+                    if self._is_front_meta_continuation(block["text"], front_meta_lang):
+                        continue
+                    front_meta_lang = None
+
+            if block_type != "table" and safe_page > ref_threshold_page:
+                if self._is_stray_reference_line(block["text"]):
+                    flush()
+                    in_stray_reference = True
+                    continue
+                if in_stray_reference:
+                    if self._is_stray_reference_continuation(block["text"]):
+                        continue
+                    in_stray_reference = False
 
             if block_type == "table":
                 flush()
@@ -890,6 +1033,11 @@ class ChunkService:
                 continue
 
             text = block["text"]
+            if block.get("outline_title") and (block.get("metadata") or {}).get("native_prose"):
+                flush()
+                push_heading(block["outline_title"])
+                append_text(text, page_no, block_id, block_bboxes)
+                continue
             if block_type == "heading":
                 if confirmed_keys is not None:
                     trusted = heading_key(text) in confirmed_keys or self._is_appendix_heading(text)
@@ -1166,6 +1314,52 @@ class ChunkService:
     _MIN_FRAGMENT_LEN = 40
     _FRAGMENT_END_EXEMPT = ("。", "！", "？", "；", ";", "%", "）", ")")
 
+    def _resolve_heading_only_chunks(self, chunks: list[ChunkDraft]) -> list[ChunkDraft]:
+        """Attach heading-only drafts to their same-section successor or drop orphans."""
+        if len(chunks) <= 1:
+            return chunks
+        resolved: list[ChunkDraft] = []
+        for idx, draft in enumerate(chunks):
+            if draft.metadata.get("heading_only"):
+                if idx + 1 < len(chunks) and self._try_attach_heading(draft, chunks[idx + 1]):
+                    continue
+                # Orphan title with no body/table under this section carries no extractable fact.
+                continue
+            resolved.append(draft)
+        return resolved or chunks
+
+    def _try_attach_heading(self, draft: ChunkDraft, nxt: ChunkDraft) -> bool:
+        if draft.section_title != nxt.section_title:
+            return False
+        same_caption = (nxt.content_type == "table" and nxt.metadata.get("block_id")
+                        and draft.page_no == nxt.page_no
+                        and heading_key(nxt.metadata.get("table_caption") or "") == heading_key(draft.content))
+        if same_caption:
+            # The table marker must stay at the start. Keep both
+            # sources when the layout model repeated the caption.
+            nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
+        elif nxt.content_type == "table" and nxt.content.startswith("[TABLE]\n"):
+            # Keep [TABLE] at position 0 and promote the section
+            # heading onto the table header line for captionless tables.
+            if nxt.metadata.get("block_id"):
+                nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
+            heading_text = draft.content.strip()
+            nxt.content = f"[TABLE] {heading_text}\n" + nxt.content[len("[TABLE]\n"):]
+            if not nxt.metadata.get("table_caption") or nxt.metadata.get("table_caption") == "表格":
+                nxt.metadata["table_caption"] = heading_text
+        elif nxt.content_type == "table" and nxt.content.startswith("[TABLE] "):
+            # Keep [TABLE] at position 0 when attaching a distinct
+            # section heading ahead of a captioned table.
+            if nxt.metadata.get("block_id"):
+                nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
+            first_line, sep, rest = nxt.content.partition("\n")
+            if not heading_key(first_line).endswith(heading_key(draft.content)):
+                nxt.content = f"{first_line}\n{draft.content.rstrip()}{sep}{rest}"
+        elif not heading_key(nxt.content).startswith(heading_key(draft.content)):
+            nxt.content = draft.content.rstrip() + "\n" + nxt.content.lstrip()
+        self._merge_provenance(nxt, draft)
+        return True
+
     def _merge_small_fragments(self, chunks: list[ChunkDraft]) -> list[ChunkDraft]:
         """Merge undersized incomplete text fragments into their neighbours.
 
@@ -1185,37 +1379,10 @@ class ChunkService:
             # Do not leave a chapter title as a 4-character retrieval unit.
             # Attach it to its immediate content/table, including across a
             # page break, while preserving both sources.
-            if draft.metadata.get("heading_only") and idx + 1 < len(chunks):
-                nxt = chunks[idx + 1]
-                if draft.section_title == nxt.section_title:
-                    same_caption = (nxt.content_type == "table" and nxt.metadata.get("block_id")
-                                    and draft.page_no == nxt.page_no
-                                    and heading_key(nxt.metadata.get("table_caption") or "") == heading_key(draft.content))
-                    if same_caption:
-                        # The table marker must stay at the start. Keep both
-                        # sources when the layout model repeated the caption.
-                        nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
-                    elif nxt.content_type == "table" and nxt.content.startswith("[TABLE]\n"):
-                        # Keep [TABLE] at position 0 and promote the section
-                        # heading onto the table header line for captionless tables.
-                        if nxt.metadata.get("block_id"):
-                            nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
-                        heading_text = draft.content.strip()
-                        nxt.content = f"[TABLE] {heading_text}\n" + nxt.content[len("[TABLE]\n"):]
-                        if not nxt.metadata.get("table_caption") or nxt.metadata.get("table_caption") == "表格":
-                            nxt.metadata["table_caption"] = heading_text
-                    elif nxt.content_type == "table" and nxt.content.startswith("[TABLE] "):
-                        # Keep [TABLE] at position 0 when attaching a distinct
-                        # section heading ahead of a captioned table.
-                        if nxt.metadata.get("block_id"):
-                            nxt.metadata.setdefault("block_ids", [nxt.metadata["block_id"]])
-                        first_line, sep, rest = nxt.content.partition("\n")
-                        if not heading_key(first_line).endswith(heading_key(draft.content)):
-                            nxt.content = f"{first_line}\n{draft.content.rstrip()}{sep}{rest}"
-                    elif not heading_key(nxt.content).startswith(heading_key(draft.content)):
-                        nxt.content = draft.content.rstrip() + "\n" + nxt.content.lstrip()
-                    self._merge_provenance(nxt, draft)
+            if draft.metadata.get("heading_only"):
+                if idx + 1 < len(chunks) and self._try_attach_heading(draft, chunks[idx + 1]):
                     continue
+                continue
             if draft.content_type == "table":
                 merged.append(draft)
                 continue
@@ -1253,7 +1420,7 @@ class ChunkService:
                 self._merge_provenance(nxt, draft)
                 continue
             merged.append(draft)
-        return merged
+        return merged or chunks
 
     @staticmethod
     def _merge_provenance(target: ChunkDraft, source: ChunkDraft) -> None:

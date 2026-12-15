@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.services.clinical_support import review_token, support_status
+from app.services.recommendation_evidence import live_context_flags
 from app.services.graph_evidence_screen import citation_key, screen_relation
 from app.services.knowledge_center.graph_consolidation import ensure_source_tables_exist
 
@@ -443,7 +444,7 @@ class GraphQueryMixin:
                 neighbor_ids: dict[str, set[str]] = {pid: set() for pid in page_ids}
                 page_id_set = set(page_ids)
                 for rr in conn.execute(
-                    f"SELECT id, start_node_id, end_node_id, status, quality_flags "
+                    f"SELECT id, start_node_id, end_node_id, status, quality_flags, kg_context_issue(evidence_json, relation_type, doc_id, start_node_name, end_node_name, properties_json) AS context_issue "
                     f"FROM kg_relationships "
                     f"WHERE status IN ('active', 'pending') "
                     f"AND (start_node_id IN ({ph}) OR end_node_id IN ({ph}))",
@@ -451,7 +452,7 @@ class GraphQueryMixin:
                 ).fetchall():
                     rid = str(rr["id"])
                     r_flags = _parse_flags(self.db, rr["quality_flags"])
-                    r_has_issue, _ = _classify_rel_issues(str(rr["status"] or ""), r_flags)
+                    r_has_issue = rr["context_issue"] or _classify_rel_issues(str(rr["status"] or ""), r_flags)[0]
                     start_id, end_id = str(rr["start_node_id"]), str(rr["end_node_id"])
                     for pid in (start_id, end_id):
                         if pid in page_id_set and rid not in seen_per_node[pid]:
@@ -544,7 +545,7 @@ class GraphQueryMixin:
 
             # 统计连接的关系与关联节点计数（轻量 SQL，仅当前节点 1-hop）
             rel_rows = conn.execute(
-                "SELECT id, start_node_id, end_node_id, status, quality_flags "
+                "SELECT id, start_node_id, end_node_id, status, quality_flags, kg_context_issue(evidence_json, relation_type, doc_id, start_node_name, end_node_name, properties_json) AS context_issue "
                 "FROM kg_relationships "
                 "WHERE status IN ('active', 'pending') AND (start_node_id = ? OR end_node_id = ?)",
                 (node_id, node_id),
@@ -561,7 +562,7 @@ class GraphQueryMixin:
                 seen_rel_ids.add(rid)
                 relations_count += 1
                 r_flags = _parse_flags(self.db, rr["quality_flags"])
-                r_has_issue, _ = _classify_rel_issues(str(rr["status"] or ""), r_flags)
+                r_has_issue = rr["context_issue"] or _classify_rel_issues(str(rr["status"] or ""), r_flags)[0]
                 if r_has_issue:
                     relations_issue_count += 1
                 other_id = (
@@ -754,6 +755,9 @@ class GraphQueryMixin:
                     rel_type, str(r.get("relation_name") or ""), rel_name_map
                 )
                 r_flags = _parse_flags(self.db, r.get("quality_flags"))
+                live_flags = live_context_flags(conn, rel_type, r["doc_id"], r["start_node_name"],
+                                                r["end_node_name"], r["evidence_json"], r["properties_json"])
+                r_flags.extend(f for f in live_flags if f not in r_flags)
                 r_has_issue, r_issue_flags = _classify_rel_issues(str(r.get("status") or ""), r_flags)
                 did = str(r.get("doc_id") or "")
                 bucket[rid] = {
@@ -933,6 +937,8 @@ class GraphQueryMixin:
                     SELECT r.id, r.status, r.relation_type, review_name(r.relation_type,r.relation_name) AS display,
                            review_issue(r.status,r.quality_flags) AS issue,
                            review_state(r.evidence_json,r.relation_type) AS support,
+                           kg_context_issue(r.evidence_json,r.relation_type,r.doc_id,r.start_node_name,
+                                            r.end_node_name,r.properties_json) AS context_issue,
                            CASE WHEN r.start_node_id=:node THEN 'outbound' ELSE 'inbound' END AS direction,
                            COALESCE(NULLIF(n.name,''), CASE WHEN r.start_node_id=:node THEN r.end_node_name ELSE r.start_node_name END, '') AS other_name,
                            (n.status='active' AND :active AND r.status='active') AS ready
@@ -941,6 +947,8 @@ class GraphQueryMixin:
                         THEN r.end_node_id ELSE r.start_node_id END AND n.status IN ('active','pending')
                     WHERE r.status IN ('active','pending') AND (r.start_node_id=:node OR r.end_node_id=:node)
                 """, {"node": node_id, "active": exists["status"] == "active"})
+                conn.execute("UPDATE relation_index SET issue=1, support=CASE WHEN support IN ('SUPPORTED','LEGACY') "
+                             "THEN 'INSUFFICIENT' ELSE support END WHERE context_issue")
                 usable = "support='SUPPORTED' AND ready"
                 unsupported = "support NOT IN ('SUPPORTED','LEGACY')"
                 stats = dict(conn.execute(
@@ -980,6 +988,10 @@ class GraphQueryMixin:
 
             endpoint_ids: set[str] = set()
             for r in raw_rels:
+                r["_live_flags"] = live_context_flags(
+                    conn, r["relation_type"], r["doc_id"], r["start_node_name"], r["end_node_name"],
+                    r["evidence_json"], r["properties_json"],
+                )
                 for eid in (str(r.get("start_node_id") or ""), str(r.get("end_node_id") or "")):
                     if eid and eid != node_id:
                         endpoint_ids.add(eid)
@@ -1036,6 +1048,10 @@ class GraphQueryMixin:
             raw_props = read_json(r.pop("properties_json", "{}"))
             props = raw_props if isinstance(raw_props, dict) else {}
             r_flags = _parse_flags(self.db, r.get("quality_flags"))
+            live_flags = r.pop("_live_flags")
+            r_flags.extend(f for f in live_flags if f not in r_flags)
+            if live_flags:
+                r["quality_score"] = min(float(r.get("quality_score") or 0), .6)
             has_issue, issue_flags = _classify_rel_issues(str(r.get("status") or ""), r_flags)
             did = str(r.get("doc_id") or "")
 
@@ -1061,6 +1077,8 @@ class GraphQueryMixin:
             start_id, end_id = r["start_node_id"], r["end_node_id"]
             evidence = read_json(r.get("evidence_json"))
             r["support_status"] = support_status(evidence, rel_type)
+            if live_flags and r["support_status"] in ("SUPPORTED", "LEGACY"):
+                r["support_status"] = "INSUFFICIENT"
             r["usable"] = (r["support_status"] == "SUPPORTED" and r.get("status") == "active"
                            and all(endpoint_map.get(nid, {}).get("status") == "active" for nid in (start_id, end_id)))
             if scope_norm == "evidence":

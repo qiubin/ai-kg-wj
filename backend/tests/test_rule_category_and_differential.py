@@ -458,7 +458,11 @@ class RuleCategoryConfigAndDifferentialTest(unittest.IsolatedAsyncioTestCase):
                 {"code": "患侧呼吸音减弱", "available": True, "dir": "POS"},
             ],
         )
-        self.assertEqual(sim_pos["diff_status"], "HIGH_SUSPICION")
+        # A single descriptive sign preserves the high-risk reminder without
+        # inflating a mandatory workup to high suspicion.
+        self.assertEqual(sim_pos["diff_status"], "MUST_RULE_OUT")
+        self.assertTrue(sim_pos["triggered"])
+        self.assertIn("单项", sim_pos["explanation"])
 
         # Manual differential save with RULE_OUT_TARGET & simulate LOW_LIKELIHOOD
         saved = svc.save_rule(
@@ -565,7 +569,14 @@ class RuleCategoryConfigAndDifferentialTest(unittest.IsolatedAsyncioTestCase):
                         "item_name": "PR段压低",
                         "leaf_role": "SUPPORT_TARGET",
                         "judgment": {"kind": "direction", "direction": "POS"},
-                    }
+                    },
+                    {
+                        "item_kind": "exam",
+                        "item_code": "friction_rub",
+                        "item_name": "心包摩擦音",
+                        "leaf_role": "SUPPORT_TARGET",
+                        "judgment": {"kind": "direction", "direction": "POS"},
+                    },
                 ],
                 "approve": True,
             }
@@ -576,7 +587,7 @@ class RuleCategoryConfigAndDifferentialTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(sync_svc, "_connect", return_value=fake):
             res = sync_svc.sync_rules()
         self.assertEqual(res["inserted"], 1)
-        self.assertEqual(res["leaves"], 1)
+        self.assertEqual(res["leaves"], 2)
         sqls = fake.cursor_obj.executed
         self.assertTrue(any("ALTER TABLE ZYCDSS.KG_RULES ADD (RULE_CATEGORY" in s for s, _ in sqls))
         rule_ins = [(s, p) for s, p in sqls if "INSERT INTO ZYCDSS.KG_RULES" in s][0]

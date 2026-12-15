@@ -127,8 +127,34 @@ class DocumentService:
         dropped = quality.get("dropped_pages") or []
         if dropped:
             doc["dropped_pages"] = dropped
-            doc["source_page_count"] = quality.get("source_page_count")
+        page_count = quality.get("source_page_count") or quality.get("page_count")
+        if page_count is not None:
+            doc["source_page_count"] = page_count
         doc["parse_quality"] = quality
+
+    def _attach_excluded_pages(self, docs):
+        # Older snapshots marked partial extraction but only listed parser errors.
+        # Compute affected pages in one indexed query, without re-parsing or editing the files.
+        scopes = {}
+        for doc in docs:
+            quality = doc.get("parse_quality") or {}
+            scope = quality.get("extraction_scope") or {}
+            if scope.get("excluded_chunks"):
+                quality["needs_review"] = True
+                scopes[doc["id"]] = scope
+        if not scopes:
+            return
+        pages = {doc: set(scope.get("affected_pages") or []) for doc, scope in scopes.items()}
+        with self.db.connect() as conn:
+            for doc, page in conn.execute(
+                "SELECT DISTINCT doc_id,page_no FROM chunks WHERE doc_id IN (SELECT value FROM json_each(?)) "
+                "AND page_no IS NOT NULL AND CASE WHEN json_valid(metadata_json) "
+                "THEN json_extract(metadata_json,'$.extraction_eligible')=0 ELSE 0 END",
+                (self.db.json_dumps(list(scopes)),),
+            ):
+                pages[doc].add(page)
+        for doc, scope in scopes.items():
+            scope["affected_pages"] = sorted(pages[doc])
 
     def list_documents(self) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
@@ -169,6 +195,7 @@ class DocumentService:
                     self._attach_quality_fields(d, quality)
             except Exception:  # 元数据缺失不影响列表
                 pass
+        self._attach_excluded_pages(docs)
         return docs
 
     def get_document(self, doc_id: str) -> dict[str, Any]:
@@ -203,6 +230,7 @@ class DocumentService:
                     self._attach_quality_fields(item, quality)
             except Exception:  # 元数据缺失不应影响文档读取
                 pass
+        self._attach_excluded_pages([item])
         return item
 
     def get_chunks(self, doc_id: str) -> list[dict[str, Any]]:

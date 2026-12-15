@@ -87,7 +87,7 @@ export function buildNodeTableColumns({
     {
       title: '类别',
       dataIndex: 'label',
-      width: 72,
+      width: 92,
       render: (v: string) => (
         <span className="tpl-pill">{labelToNameMap[v] || DEFAULT_LABEL_MAP[v] || v || '—'}</span>
       ),
@@ -127,7 +127,7 @@ export function buildNodeTableColumns({
     },
     {
       title: '状态',
-      width: 70,
+      width: 82,
       render: (_, r) => {
         const aiNote = r.ai_verdict
             ? `${AI_VERDICT_LABEL[r.ai_verdict] || r.ai_verdict}${r.ai_reason ? `：${r.ai_reason}` : ''}`
@@ -144,7 +144,7 @@ export function buildNodeTableColumns({
         }
         if (r.status === 'pending') {
           return (
-              <Tooltip title={aiNote || '待确认：补上字典码或关系后可确认，也可以在「有问题」里批量确认；尚未同步'}>
+              <Tooltip title={aiNote || '待确认：补上字典码或关系后可确认，也可以在「待处理」里批量确认；尚未同步'}>
               <span className="tpl-meta-item" style={{ color: '#b45309', fontSize: 13 }}>
                 <span className="tpl-dot tpl-dot-warn" />
                 <span>待确认</span>
@@ -255,7 +255,7 @@ export function buildNodeTableColumns({
     },
     {
       title: '节点 / 关系',
-      width: 132,
+      width: 122,
       align: 'right' as const,
       render: (_, row) => {
         const dStats = diseaseStatsMap?.[row.id];
@@ -358,7 +358,8 @@ export function buildNodeTableColumns({
     },
     {
       title: '操作',
-      width: 190,
+      width: 202,
+      fixed: 'right',
       align: 'center' as const,
       render: (_, row) => {
         const isDisease = String(row.label || '').toLowerCase() === 'disease';
@@ -366,7 +367,7 @@ export function buildNodeTableColumns({
         // 已驳回的条目不能审核或同步，只能删除或撤销驳回
         const rejected = row.status === 'rejected';
         return (
-          <Space size={2} style={{ whiteSpace: 'nowrap' }}>
+          <Space size={2} wrap style={{ whiteSpace: 'nowrap' }}>
             {!rejected && (
               <>
                 {isDisease && openPanorama && (

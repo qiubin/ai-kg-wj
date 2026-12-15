@@ -1,3 +1,4 @@
+import { QueryBar, useQueryDraft } from '../../components/QueryBar';
 import { Alert, Button, Form, Input, Modal, Popconfirm, Segmented, Select, Space, Tag, Typography, message } from 'antd';
 import { SeqTable } from '../../components/SeqTable';
 import { useCallback, useEffect, useState } from 'react';
@@ -330,13 +331,13 @@ export function DictCandidateReview() {
     }
   }
 
-  function resetFilters() {
-    setKeyword('');
-    setState('');
-    setCategory('');
+  const filters = useQueryDraft({ keyword, state, category }, { keyword: '', state: 'pending', category: '' }, (next, reset) => {
+    setKeyword(next.keyword);
+    setState(next.state);
+    setCategory(next.category);
     setPage(1);
-    if (jobId) setSearch({});
-  }
+    if (reset && jobId) setSearch({});
+  });
 
   function clearJobFilter() {
     const next = new URLSearchParams(search);
@@ -358,7 +359,6 @@ export function DictCandidateReview() {
   const nameFullWidth = active ? !hasClassField && !hasCodeField : false;
   const hasAction = mode === 'bind' ? canBind : canRegister;
   const publishable = Boolean(active) && !locked && hasAction;
-  const hasFilter = Boolean(keyword || state || category || jobId);
 
   return <div className="tpl-main">
     <div className="tpl-main-header">
@@ -370,21 +370,20 @@ export function DictCandidateReview() {
       </div>
     </div>
     <div className="tpl-toolbar">
-      <Space size={8} wrap>
-        <Select showSearch={SEARCHABLE_SELECT} allowClear style={{ width: 185 }} value={category}
-          onChange={(value) => { setCategory(value ?? ''); setPage(1); }} options={[
+      <QueryBar {...filters.bar} loading={loading}>
+        <Select showSearch={SEARCHABLE_SELECT} allowClear style={{ width: 185 }} value={filters.draft.category}
+          onChange={value => filters.update({ category: value ?? '' })} options={[
             { value: '', label: '全部字典' }, ...Object.entries(categories).map(([value, label]) => ({ value, label })),
           ]} />
-        <Select showSearch={SEARCHABLE_SELECT} allowClear style={{ width: 140 }} value={state || undefined}
-          onChange={(value) => { setState(value ?? ''); setPage(1); }} options={[
+        <Select showSearch={SEARCHABLE_SELECT} allowClear style={{ width: 140 }} value={filters.draft.state}
+          onChange={value => filters.update({ state: value ?? '' })} options={[
             { value: '', label: '全部状态' },
             ...stateFilters.map((value) => ({ value, label: stateMeta[value].label })),
           ]} />
-        <Input.Search placeholder="搜索原词" allowClear style={{ width: 220 }}
-          onSearch={(value) => { setKeyword(value); setPage(1); }} />
+        <Input value={filters.draft.keyword} placeholder="搜索原词" allowClear style={{ width: 220 }}
+          onChange={e => filters.update({ keyword: e.target.value })} />
         {jobId && <Tag closable onClose={clearJobFilter} title={jobId}>抽取记录 {jobId.slice(0, 10)}…</Tag>}
-        {hasFilter && <Button type="text" size="small" onClick={resetFilters}>重置</Button>}
-      </Space>
+      </QueryBar>
     </div>
     <div className="tpl-table-wrap">
       <SeqTable<Candidate> rowKey="id" size="middle" loading={loading} dataSource={items}

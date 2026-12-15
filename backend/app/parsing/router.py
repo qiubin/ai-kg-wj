@@ -16,6 +16,7 @@ files never re-parse.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import tempfile
@@ -55,6 +56,16 @@ from app.parsing.quality import assess_quality, explain_low_quality, is_garbled,
 logger = logging.getLogger("zoe-cdss")
 
 _LINELESS_RECOGNIZER: LinelessRecognizer | None = None
+
+
+@lru_cache(maxsize=1)
+def pdf_code_version() -> str:
+    """Invalidate PDF artifacts when the parser changes, including helper modules."""
+    digest = hashlib.sha256()
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        digest.update(path.name.encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
 
 
 def _lineless_recognizer() -> LinelessRecognizer | None:
@@ -157,6 +168,7 @@ class ParseRouter:
                 (
                     "docling=" + self._dependency_version("docling"),
                     "fitz=" + self._dependency_version("pymupdf"),
+                    "pdf_code=" + pdf_code_version(),
                     f"text_first={self.settings.parser_pdf_text_first}",
                 )
             )
@@ -176,7 +188,7 @@ class ParseRouter:
                 #      窄边距表区裁剪、OCR 后残余少量纯图/空白页降级放行。
                 # v13: 电子 PDF 无框表矢量文字落格（零 OCR 误差）、PDF 原生 TOC 提取与
                 #      层级校准、跨页续表/跨页断句自动合并、同页回补块坐标排序修复。
-                "parse-router-v33",
+                "parse-router-v34",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",

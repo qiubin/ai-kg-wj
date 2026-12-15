@@ -65,6 +65,9 @@ class ParserClient:
     async def _parse_with_cloud(self, file_path: Path, mime_type: str | None) -> dict[str, Any]:
         # 云端解析同样走内容哈希缓存与质量门禁，避免重复付费或接收乱码/空结果。
         cloud_profile = f"cloud|{self.CONTRACT_VERSION}|{self.settings.parser_api_url}"
+        if file_path.suffix.lower() == ".pdf":
+            from app.parsing.router import pdf_code_version
+            cloud_profile += "|pdf_code=" + pdf_code_version()
         cache_key = self.router.cache.cache_key(file_path, cloud_profile)
         cached = self.router.cache.get(cache_key)
         if cached is not None:

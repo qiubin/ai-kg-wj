@@ -1,7 +1,8 @@
+import { QueryBar, useQueryDraft } from '../components/QueryBar';
 import { ReloadOutlined } from '@ant-design/icons';
-import { Alert, Button, Card, Descriptions, Drawer, Select, Space, Spin, Tabs, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, Descriptions, Drawer, Select, Space, Spin, Tabs, Tag, Tooltip, Typography } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../utils/tablePagination';
 import { SEARCHABLE_SELECT } from '../utils/selectSearch';
 import { api } from '../api/client';
@@ -12,13 +13,8 @@ import { tableDetailColumn } from '../components/TableDetails';
 import { SeqTable } from '../components/SeqTable';
 import { buildGraphNodeLabelMap, graphNodeDisplayName } from './knowledge/graph/useGraphMeta';
 
-const jobStatuses = {
-  running: { label: '排队中', color: 'processing' },
-  parsing: { label: '解析中', color: 'processing' },
-  extracting: { label: '抽取中', color: 'processing' },
-  success: { label: '已完成', color: 'success' },
-  failed: { label: '失败', color: 'error' },
-};
+import { PageHeader } from '../components/PageHeader';
+import { jobStatuses, jobSummary } from '../utils/extractionDisplay';
 
 const itemStatuses: Record<string, { label: string; color: string }> = {
   active: { label: '已通过', color: 'success' },
@@ -128,9 +124,20 @@ export function ExtractionHistory() {
   const [jobs, setJobs] = useState<ExtractJob[]>([]);
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
-  const [docFilter, setDocFilter] = useState<string>();
-  const [statusFilter, setStatusFilter] = useState<ExtractJob['status']>();
   const [refresh, setRefresh] = useState(0);
+  const [docFilter, setDocFilter] = useState<string>();
+  const [params, setParams] = useSearchParams();
+  const status = params.get('status');
+  const statusFilter = status && Object.prototype.hasOwnProperty.call(jobStatuses, status) ? status as ExtractJob['status'] : undefined;
+  const search = useQueryDraft({ docFilter, statusFilter }, { docFilter: undefined, statusFilter: undefined }, next => {
+    setDocFilter(next.docFilter);
+    const updated = new URLSearchParams(params);
+    if (next.statusFilter) updated.set('status', next.statusFilter);
+    else updated.delete('status');
+    setParams(updated, { replace: true });
+    setPage(1);
+    setRefresh(value => value + 1);
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedJob, setSelectedJob] = useState<ExtractJob>();
@@ -192,40 +199,51 @@ export function ExtractionHistory() {
   }
 
   return (
-    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-      <Typography.Title level={4} style={{ margin: 0 }}>抽取记录</Typography.Title>
-      <Card>
-        <Space wrap style={{ marginBottom: 16 }}>
+    <div className="tpl-main">
+      <PageHeader title="抽取记录" count={total}>
+        <Button icon={<ReloadOutlined />} loading={loading} onClick={() => setRefresh(value => value + 1)}>刷新</Button>
+      </PageHeader>
+      <div className="tpl-toolbar">
+        <QueryBar {...search.bar} loading={loading}>
           <Select
             aria-label="来源文档" placeholder="全部文档" allowClear showSearch={SEARCHABLE_SELECT}
-            options={docOptions} value={docFilter} style={{ width: 280 }}
-            onChange={value => { setDocFilter(value); setPage(1); }}
+            options={docOptions} value={search.draft.docFilter} style={{ width: 280 }}
+            onChange={value => search.update({ docFilter: value })}
           />
           <Select
-            aria-label="抽取状态" placeholder="全部状态" allowClear showSearch={SEARCHABLE_SELECT} value={statusFilter} style={{ width: 140 }}
+            aria-label="抽取状态" placeholder="全部状态" allowClear showSearch={SEARCHABLE_SELECT} value={search.draft.statusFilter} style={{ width: 150 }}
             options={Object.entries(jobStatuses).map(([value, item]) => ({ value, label: item.label }))}
-            onChange={value => { setStatusFilter(value); setPage(1); }}
+            onChange={value => search.update({ statusFilter: value })}
           />
-          <Button icon={<ReloadOutlined />} onClick={() => setRefresh(value => value + 1)}>刷新</Button>
-        </Space>
+        </QueryBar>
+      </div>
+      <div className="tpl-table-wrap">
         {error && <Alert showIcon type="error" title="无法加载抽取记录" description={error} />}
         <SeqTable
-          rowKey="id" loading={loading} dataSource={jobs} scroll={{ x: 930 }}
-          pagination={{ current: page, pageSize: DEFAULT_TABLE_PAGE_SIZE, total, showSizeChanger: false, onChange: setPage }}
+          rowKey="id" loading={loading} dataSource={jobs} scroll={{ x: 986 }} tableLayout="fixed" size="middle"
+          pagination={{ current: page, pageSize: DEFAULT_TABLE_PAGE_SIZE, total, hideOnSinglePage: true, showSizeChanger: false, onChange: setPage }}
           locale={{ emptyText: '暂无抽取记录' }}
           columns={[
-            { title: '文档', render: (_, job) => (job.doc_ids?.length ? job.doc_ids : [job.doc_id]).map(id => docNames[id] || id).join('、') },
-            { title: '抽取方式', render: (_, job) => {
+            { title: '文档', render: (_, job) => {
+              const names = (job.doc_ids?.length ? job.doc_ids : [job.doc_id]).map(id => docNames[id] || id);
+              return <Tooltip title={names.map((name, i) => <div key={i}>{name}</div>)}>
+                <div tabIndex={0}>
+                  <span className="clamp-text">{names[0]}</span>
+                  {names.length > 1 && <span className="table-subtext">等 {names.length} 份文档</span>}
+                </div>
+              </Tooltip>;
+            } },
+            { title: '抽取方式', width: 112, render: (_, job) => {
               const multiple = (job.doc_ids?.length ?? 0) > 1;
               if (job.focus_diseases?.length) return multiple ? '病种合并抽取' : '病种抽取';
               return multiple ? '批量抽取' : '文档独立抽取';
             } },
-            { title: '抽取模板', render: (_, job) => {
+            { title: '抽取模板', width: 175, render: (_, job) => {
               const id = job.graph_template_id || job.knowledge_template_id;
               const label = (id && (templateNames[id] || id)) || (job.pack_id && (packNames[job.pack_id] || job.pack_id)) || '—';
               const focusList = job.focus_diseases || [];
               return (
-                <Space size={4} wrap>
+                <div className="history-template">
                   <span>{label}</span>
                   {focusList.slice(0, 2).map(disease => (
                     <Tag key={disease} color="purple" bordered={false}>病种：{disease}</Tag>
@@ -244,23 +262,25 @@ export function ExtractionHistory() {
                       <Tag color="orange" bordered={false}>模板已变更</Tag>
                     </Tooltip>
                   ) : null}
-                </Space>
+                </div>
               );
             } },
-            { title: '开始时间', dataIndex: 'created_at', render: (value: string) => new Date(value).toLocaleString() },
-            { title: '状态', render: (_, job) => (
-              <Space size={4}>
+            { title: '开始时间', width: 114, dataIndex: 'created_at', render: (value: string) => new Date(value).toLocaleString() },
+            { title: '状态', width: 94, render: (_, job) => (
+              <Space size={4} wrap>
                 <Tag color={jobStatuses[job.status]?.color}>{jobStatuses[job.status]?.label || job.status}</Tag>
                 {['parsing', 'extracting'].includes(job.status) && `${job.progress ?? 0}%`}
               </Space>
             ) },
-            { title: '任务信息', dataIndex: 'message', ellipsis: true },
-            { title: '操作', render: (_, job) => job.status === 'success' ? (
-              <Button type="link" onClick={() => viewResult(job)}>查看抽取结果</Button>
+            { title: '任务信息', width: 132, render: (_, job) => (
+              <Tooltip title={job.message}><span className={job.status === 'failed' ? 'clamp-text' : undefined} tabIndex={0}>{jobSummary(job.status, job.message)}</span></Tooltip>
+            ) },
+            { title: '操作', width: 104, fixed: 'right', render: (_, job) => job.status === 'success' ? (
+              <Button type="link" size="small" onClick={() => viewResult(job)}>查看结果</Button>
             ) : '—' },
           ]}
         />
-      </Card>
+      </div>
       <Drawer title="抽取结果" width="min(1040px, 100vw)" open={Boolean(selectedJob)} onClose={() => setSelectedJob(undefined)}>
         {selectedJob && (
           <Space orientation="vertical" size={16} style={{ width: '100%' }}>
@@ -298,6 +318,6 @@ export function ExtractionHistory() {
           </Space>
         )}
       </Drawer>
-    </Space>
+    </div>
   );
 }

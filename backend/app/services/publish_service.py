@@ -23,6 +23,8 @@ from app.db.database import Database, utc_now
 from app.db.schema import ensure_once
 from app.services.business_sync_service import BusinessSyncService
 from app.services.clinical_support import support_status
+from app.services.judgment import standard_requires_context
+from app.services.rule_evidence import EVIDENCE_LABELS, execution_flags
 from app.services.dict_bindings import load_bindings
 from app.services.graph_evidence_screen import REQUIRED_CODED_LABELS
 from app.services.sys_config_service import SysConfigService
@@ -161,7 +163,7 @@ class PublishService:
                 rels = [
                     dict(r)
                     for r in conn.execute(
-                        f"SELECT *, kg_supported(evidence_json,relation_type) AS supported FROM kg_relationships WHERE start_node_id IN ({dph}) "
+                        f"SELECT *, kg_supported(evidence_json, relation_type, doc_id, start_node_name, end_node_name, properties_json) AS supported FROM kg_relationships WHERE start_node_id IN ({dph}) "
                         f"AND status != 'rejected'{rel_doc_clause}",
                         [*disease_node_ids, *rel_doc_param],
                     ).fetchall()
@@ -220,7 +222,7 @@ class PublishService:
                 rph = ",".join("?" * len(rlist))
                 for row in conn.execute(
                     "SELECT r.id, r.doc_id, r.status, r.relation_type, r.start_node_id, r.end_node_id, "
-                    "       r.evidence_json, kg_supported(r.evidence_json,r.relation_type) AS supported, "
+                    "       r.evidence_json, kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json) AS supported, "
                     "       s.dict_term_code AS start_dict_code, s.code AS start_code, s.name AS start_name, "
                     "       e.dict_term_code AS end_dict_code, e.code AS end_code, e.name AS end_name, "
                     "       e.label AS end_label, e.status AS end_status "
@@ -278,12 +280,16 @@ class PublishService:
         pending_nodes = [n for n in scope["nodes"] if str(n.get("status") or "") != "active"]
         active_rels = [r for r in scope["relationships"] if r["status"] == "active" and r["supported"]]
         blocked_rels = [r for r in scope["relationships"] if r["status"] == "active" and not r["supported"]]
+        def blocked_state(edge):
+            state = support_status(edge["evidence_json"], edge["relation_type"])
+            return "INSUFFICIENT" if state in ("LEGACY", "SUPPORTED") else state
+
         if blocked_rels:
             warnings.append({
                 "code": "unsupported_relationships_excluded",
                 "message": f"{len(blocked_rels)} 条已入图关系未通过证据检查，已排除，请核对来源与适用范围",
                 "detail": {"relationships": [
-                    {"id": r["id"], "support_status": support_status(r["evidence_json"], r["relation_type"])}
+                    {"id": r["id"], "support_status": blocked_state(r)}
                     for r in blocked_rels
                 ]},
             })
@@ -292,6 +298,15 @@ class PublishService:
         pending_stds = [s for s in scope["standards"] if str(s.get("status") or "") != "active"]
         active_rules = [r for r in scope["rules"] if str(r.get("status") or "") == "active"]
         pending_rules = [r for r in scope["rules"] if str(r.get("status") or "") != "active"]
+
+        for std in active_stds:
+            if standard_requires_context(std):
+                blockers.append({"code": "derived_measure_requires_context", "entity_type": "basis_standard",
+                                 "local_id": std["id"], "message": EVIDENCE_LABELS["rule_derived_measure"]})
+        for rule in active_rules:
+            for flag in execution_flags(rule):
+                blockers.append({"code": flag, "entity_type": "generated_rule",
+                                 "local_id": rule["id"], "message": EVIDENCE_LABELS[flag]})
 
         if not scope["active_disease_ids"]:
             blockers.append({
@@ -322,7 +337,7 @@ class PublishService:
         def evidence_blocked(edge, owner, kind):
             if not edge or edge["status"] != "active" or edge["supported"]:
                 return False
-            state = support_status(edge["evidence_json"], edge["relation_type"])
+            state = blocked_state(edge)
             label = "标准" if kind == "standard" else "组合规则"
             blockers.append({
                 "code": f"unsupported_{kind}_edge",

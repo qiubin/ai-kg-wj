@@ -1,5 +1,5 @@
-import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
-import { Button, Checkbox, Input, Select, Space, Typography } from 'antd';
+import { QueryBar } from '../../../components/QueryBar';
+import { Checkbox, Input, Select, Space, Typography } from 'antd';
 import type { DocumentItem } from '../../../types';
 import { SEARCHABLE_SELECT } from '../../../utils/selectSearch';
 import { DEFAULT_FILTERS } from './constants';
@@ -8,7 +8,8 @@ export function FilterToolbar({
   docs,
   filters,
   onChange,
-  onReset,
+  actions,
+  loading,
   nodeTypeOptions,
   counts,
   filteredCount,
@@ -18,26 +19,19 @@ export function FilterToolbar({
   docs: DocumentItem[];
   filters: typeof DEFAULT_FILTERS;
   onChange: (next: typeof DEFAULT_FILTERS) => void;
-  onReset: () => void;
+  actions: Pick<React.ComponentProps<typeof QueryBar>, 'onReset' | 'onQuery' | 'dirty'>;
+  loading: boolean;
   nodeTypeOptions: { value: string; label: string }[];
   counts: { all: number; pending: number; unsynced: number; synced: number; rejected?: number; ai_uncertain?: number; unattached?: number };
   filteredCount: number;
   selectedCount: number;
   extraRight?: React.ReactNode;
 }) {
-  const hasFilter = Boolean(
-    filters.status !== DEFAULT_FILTERS.status
-    || filters.nodeType !== DEFAULT_FILTERS.nodeType
-    || filters.docId
-    || filters.keyword.trim()
-    || filters.aiUncertain,
-  );
-
   return (
     <div className="tpl-toolbar">
-      <Space size={8} wrap>
+      <QueryBar {...actions} loading={loading}>
         <Select
-          style={{ width: 165 }}
+          style={{ width: 142 }}
           showSearch={SEARCHABLE_SELECT}
           value={filters.status}
           onChange={(val) =>
@@ -52,7 +46,7 @@ export function FilterToolbar({
             { value: 'all', label: `全部状态 (${counts.all})` },
             { value: 'unsynced', label: `待同步 (${counts.unsynced})` },
             { value: 'synced', label: `已同步 (${counts.synced})` },
-            { value: 'pending', label: `有问题 (${counts.pending})` },
+            { value: 'pending', label: `待处理 (${counts.pending})` },
             ...((counts.unattached || 0) > 0 || filters.status === 'unattached'
               ? [{ value: 'unattached', label: `未挂靠 (${counts.unattached || 0})` }]
               : []),
@@ -69,7 +63,7 @@ export function FilterToolbar({
         )}
         <Select
           placeholder="全部节点类型"
-          style={{ width: 175 }}
+          style={{ width: 148 }}
           value={filters.nodeType}
           onChange={(val) => onChange({ ...filters, nodeType: val })}
           allowClear
@@ -78,7 +72,7 @@ export function FilterToolbar({
         />
         <Select
           placeholder="全部来源文档"
-          style={{ width: 220 }}
+          style={{ width: 188 }}
           value={filters.docId}
           onChange={(val) => onChange({ ...filters, docId: val })}
           allowClear
@@ -87,18 +81,12 @@ export function FilterToolbar({
         />
         <Input
           placeholder="搜索实体名称或编码"
-          prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
-          style={{ width: 210 }}
+          style={{ width: 200 }}
           value={filters.keyword}
           onChange={(e) => onChange({ ...filters, keyword: e.target.value })}
           allowClear
         />
-        {hasFilter && (
-          <Button size="small" type="text" icon={<ReloadOutlined />} onClick={onReset}>
-            重置
-          </Button>
-        )}
-      </Space>
+      </QueryBar>
 
       <Space size={10} wrap>
         {extraRight}

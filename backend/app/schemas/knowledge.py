@@ -116,9 +116,9 @@ class GraphSyncRequest(BaseModel):
     node_ids: list[str] | None = None  # 指定节点；缺省按 doc_id 或全部
     doc_id: str | None = None
     dry_run: bool = False
-    # 同步即确认：将同步范围内待核对（pending）的节点和关系一并确认并同步
-    include_pending: bool = True
-    # 同步图谱时一并确认并同步对应病种的依据标准（KG_STANDARDS）与组合规则（KG_RULES/KG_RULE_LEAVES）
+    # 默认仅同步已生效数据。待审项必须由调用方明确选择。
+    include_pending: bool = False
+    # 同步图谱时一并同步对应病种的依据标准（KG_STANDARDS）与组合规则（KG_RULES/KG_RULE_LEAVES）
     include_rules: bool = True
 
 

@@ -1,6 +1,6 @@
 """判定口径（judgment）的单一实现：识别、展示文本、校验、质量标记。
 
-四种口径（覆盖指南真实表述）：
+四种可执行口径，另用 review 暂存尚不支持的派生指标：
     direction       方向型：HIGH/LOW/POS/NEG（依据边本身的方向语义）
     percentile      百分位型：> 参考上限第 N 百分位（如心肌标志物 99）
     uln_multiplier  倍数型：> N× 参考上限（N 固定 2-10）
@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import unicodedata
@@ -38,8 +39,10 @@ FLAG_JUDGMENT_KIND_MISMATCH = "judgment_kind_mismatch"
 FLAG_QUOTE_IS_TITLE = "quote_is_title"
 FLAG_QUOTE_IS_FRAGMENT = "quote_is_fragment"
 FLAG_ATTRIBUTION_UNCERTAIN = "attribution_uncertain"
-STANDARD_HARD_FLAGS = (FLAG_JUDGMENT_KIND_MISMATCH, FLAG_QUOTE_IS_TITLE, FLAG_ATTRIBUTION_UNCERTAIN)
+FLAG_DERIVED_MEASURE = "derived_measure_requires_context"
+STANDARD_HARD_FLAGS = (FLAG_DERIVED_MEASURE, FLAG_JUDGMENT_KIND_MISMATCH, FLAG_QUOTE_IS_TITLE, FLAG_ATTRIBUTION_UNCERTAIN)
 STANDARD_FLAG_LABELS = {
+    FLAG_DERIVED_MEASURE: "Z 值或比值缺少专用指标及适用条件，不能按普通数值启用",
     FLAG_JUDGMENT_KIND_MISMATCH: "口径与指标类型不符",
     FLAG_QUOTE_IS_TITLE: "原文依据是标题行",
     FLAG_QUOTE_IS_FRAGMENT: "原文依据过短",
@@ -162,6 +165,32 @@ def _match_uln(text: str) -> re.Match | None:
     return None
 
 
+def derived_measure(quote: str, item_name: str = "") -> str:
+    """Identify thresholds whose input cannot be an ordinary raw measurement."""
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(quote or "")))
+    if re.search(r"(?<![A-Za-z])Z(?:值|分数|[-_]?score)(?:大于|小于|超过|高于|低于|不低于|不超过)[+-]?\d", text, re.I):
+        return "z_score"
+    for hit in _ABSOLUTE_PATTERN.finditer(text):
+        before, after = text[:hit.start()], text[hit.end():]
+        if re.search(r"(?<![a-z])Z(?:值|分数|[-_]?score)?[)）]?$", before or str(item_name or ""), re.I):
+            return "z_score"
+        if (re.match(r"[:∶]1(?:\D|$)", after)
+                or re.search(r"(?:厚度|直径|面积|容积)/(?:[^,。;]{1,20})(?:厚度|直径|面积|容积)$", before)
+                or re.search(r"(?:之比|比值|厚度比)$", before)):
+            return "ratio"
+    return ""
+
+
+def unsafe_measure(quote, item_name, judgment):
+    return bool(judgment.get("kind") == "review" or judgment.get("derived_measure") or derived_measure(quote, item_name))
+
+
+def standard_requires_context(row):
+    raw = row.get("judgment_json") or row.get("judgment") or {}
+    judgment = json.loads(raw) if isinstance(raw, str) else raw
+    return unsafe_measure(row.get("evidence_text"), row.get("item_name"), judgment)
+
+
 def judge_from_quote(
     evidence_text: str,
     direction: str,
@@ -177,6 +206,10 @@ def judge_from_quote(
     - 绝对值：指标名不在引句里时，整句只能有一个不同的阈值才采信。
     """
     quote = str(evidence_text or "")
+    measure = derived_measure(quote, item_name)
+    if measure:
+        # No executable fallback to a raw thickness or a binary positive test.
+        return {"kind": "review", "derived_measure": measure}
     scope, named = scoped_quote(quote, item_name, aliases)
     if item_kind != "exam" and named:
         m = _PERCENTILE_PATTERN.search(scope)
@@ -207,6 +240,8 @@ def judge_from_quote(
 def judgment_text(judgment: dict[str, Any]) -> str:
     """判定口径 → 人读文本（列表/审核/详情展示的唯一渲染入口）。"""
     kind = str(judgment.get("kind") or "")
+    if judgment.get("derived_measure"):
+        return ("Z 值" if judgment["derived_measure"] == "z_score" else "比值") + "（需专用指标，暂停判定）"
     if kind == "direction":
         return DIRECTION_LABELS.get(str(judgment.get("direction")), str(judgment.get("direction") or ""))
     if kind == "percentile":
@@ -328,7 +363,9 @@ def standard_quality_flags(
     flat = norm_text(quote)
     kind = str((judgment or {}).get("kind") or "")
     flags: list[str] = []
-    if item_kind == "exam" and kind not in EXAM_ALLOWED_KINDS:
+    if unsafe_measure(quote, item_name, judgment):
+        flags.append(FLAG_DERIVED_MEASURE)
+    elif item_kind == "exam" and kind not in EXAM_ALLOWED_KINDS:
         flags.append(FLAG_JUDGMENT_KIND_MISMATCH)
     prose = bool(_CLAUSE_PUNCT.search(quote))
     if quote and not prose and len(flat) <= 45 and (_TITLE_MARKERS.search(quote) or _TITLE_TAIL.search(quote)):
@@ -346,6 +383,8 @@ def standard_quality_flags(
 
 def evaluate_judgment(judgment: dict[str, Any], finding: dict[str, Any] | None) -> dict[str, Any]:
     """执行单条判定口径，供试算沙盒与正反例校验共用（None=信息缺失未出报告）。"""
+    if judgment.get("derived_measure") or judgment.get("kind") == "review":
+        return {"matched": None, "detail": "需核验专用指标和人群条件，不能用普通测量值判定"}
     if not finding or finding.get("available") is False:
         return {"matched": None, "detail": "未出报告/待核实"}
     kind = str(judgment.get("kind") or "")
@@ -353,7 +392,7 @@ def evaluate_judgment(judgment: dict[str, Any], finding: dict[str, Any] | None) 
         def unit(value):
             return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")))
         expected, actual_unit = unit(judgment.get("unit")), unit(finding.get("unit"))
-        if expected and actual_unit and expected != actual_unit:
+        if expected != actual_unit:
             return {"matched": None, "detail": "实测单位与规则不一致，需核实换算"}
     for value in (finding.get("value") if kind != "direction" else None,
                   judgment.get("value") if kind == "absolute" else None):

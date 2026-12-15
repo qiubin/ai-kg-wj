@@ -1,3 +1,4 @@
+import { QueryBar, useQueryDraft } from '../../../components/QueryBar';
 import { Alert, Button, Input, Select, Space, Tag } from 'antd';
 import { useEffect, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
@@ -43,19 +44,15 @@ export function PendingReviewSection({
     issue?: string;
     keyword: string;
   }>(`${nodeId}:pending`, { page: 1, pageSize: DEFAULT_TABLE_PAGE_SIZE, keyword: '' });
-  const [keyword, setKeyword] = useState(query.keyword);
+  const search = useQueryDraft(
+    { kind: query.kind, issue: query.issue, keyword: query.keyword },
+    { kind: undefined, issue: undefined, keyword: '' },
+    next => setQuery(current => ({ ...current, ...next, keyword: next.keyword.trim(), page: 1 })),
+  );
   const [data, setData] = useState<Awaited<ReturnType<typeof listKgNodeReviewIssues>>>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      const next = keyword.trim();
-      setQuery((current) => current.keyword === next ? current : { ...current, keyword: next, page: 1 });
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [keyword, setQuery]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -88,14 +85,14 @@ export function PendingReviewSection({
 
   return (
     <Space orientation="vertical" size={14} style={{ display: 'flex' }}>
-      <Space wrap>
+      <QueryBar {...search.bar} loading={loading}>
         <Select<KgNodeReviewIssue['kind']>
           allowClear
           showSearch={SEARCHABLE_SELECT}
           placeholder="全部对象"
           style={{ width: 145 }}
-          value={query.kind}
-          onChange={(kind) => setQuery((current) => ({ ...current, kind, issue: undefined, page: 1 }))}
+          value={search.draft.kind}
+          onChange={(kind) => search.update({ kind, issue: undefined })}
           options={Object.entries(targetLabels).map(([value, label]) => ({ value, label }))}
         />
         <Select
@@ -103,18 +100,18 @@ export function PendingReviewSection({
           showSearch={SEARCHABLE_SELECT}
           placeholder="全部问题类型"
           style={{ width: 175 }}
-          value={query.issue}
-          onChange={(issue) => setQuery((current) => ({ ...current, issue, page: 1 }))}
+          value={search.draft.issue}
+          onChange={(issue) => search.update({ issue })}
           options={(data?.issue_types || []).map((value) => ({ value, label: issueLabel(value) }))}
         />
         <Input
           allowClear
           placeholder="搜索对象、属性或来源"
-          value={keyword}
-          onChange={(event) => setKeyword(event.target.value)}
+          value={search.draft.keyword}
+          onChange={(event) => search.update({ keyword: event.target.value })}
           style={{ width: 240 }}
         />
-      </Space>
+      </QueryBar>
       {error && (
         <Alert type="error" showIcon message="加载待处理项失败" description={error}
           action={<Button size="small" onClick={() => setRetry((count) => count + 1)}>重试</Button>} />

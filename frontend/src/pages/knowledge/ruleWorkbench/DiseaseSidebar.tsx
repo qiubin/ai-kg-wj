@@ -1,4 +1,4 @@
-import { CheckCircleFilled, CloudUploadOutlined, ReloadOutlined } from '@ant-design/icons';
+import { CheckCircleFilled, CloudUploadOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { Badge, Button, Empty, Input, Popconfirm, Segmented, Spin, Typography } from 'antd';
 import { DiseaseBucket } from './shared';
 export function DiseaseSidebar(props: {
@@ -38,7 +38,7 @@ export function DiseaseSidebar(props: {
   return (
     <div
       style={{
-        width: 240,
+        width: 'clamp(196px, 16vw, 232px)',
         flexShrink: 0,
         background: '#fff',
         borderRadius: 8,
@@ -55,7 +55,7 @@ export function DiseaseSidebar(props: {
           </Typography.Text>
           <Button type="text" size="small" icon={<ReloadOutlined />} onClick={() => void loadAll()} title="刷新" />
         </div>
-        <Input.Search
+        <Input prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
           allowClear
           placeholder="搜索疾病名称"
           value={searchText}

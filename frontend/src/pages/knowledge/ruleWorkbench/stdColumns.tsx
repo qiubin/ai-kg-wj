@@ -17,11 +17,11 @@ export function buildStdColumns(handlers: {
     {
       title: '指标名称',
       key: 'item',
-      width: 210,
+      width: 140,
       render: (_: unknown, s: BasisStandard) => {
         const km = KIND_META[s.item_kind] || KIND_META.lab;
         return (
-          <Space size={6}>
+          <Space orientation="vertical" size={3}>
             <Tag color={km.color} style={{ margin: 0 }}>{km.label}</Tag>
             <Typography.Text strong>{s.item_name}</Typography.Text>
           </Space>
@@ -29,58 +29,43 @@ export function buildStdColumns(handlers: {
       },
     },
     {
-      title: '怎样算异常',
+      title: '判定条件与参考范围',
       key: 'judgment',
-      width: 220,
+      width: 174,
       render: (_: unknown, s: BasisStandard) => (
-        <Typography.Text strong style={{ color: '#0f766e' }}>
-          {plainJudgmentText(s.judgment, s.item_kind)}
-        </Typography.Text>
-      ),
-    },
-    {
-      title: '参考正常区间',
-      key: 'normal_ref',
-      width: 240,
-      render: (_: unknown, s: BasisStandard) => {
-        if (s.item_kind === 'lab') {
-          return s.reference_range ? (
-            <Space orientation="vertical" size={0}>
-              <Typography.Text strong>{s.reference_range}</Typography.Text>
-              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                参考区间（线上以化验单为准）
-              </Typography.Text>
-            </Space>
-          ) : (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              按医院化验单范围（可点修改补充参考值）
-            </Typography.Text>
-          );
-        }
-        return (
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {normalRangeExplain(s.judgment, s.item_kind)}
+        <Space orientation="vertical" size={3}>
+          <Typography.Text strong style={{ color: '#0f766e' }}>
+            {s.quality_flags?.includes('derived_measure_requires_context')
+              ? '暂停判定，需核对 Z 值或比值'
+              : plainJudgmentText(s.judgment, s.item_kind)}
           </Typography.Text>
-        );
-      },
+          <span className="table-subtext">
+            {s.quality_flags?.includes('derived_measure_requires_context') ? '请核对指标定义、人群和原文条件' : s.item_kind !== 'lab' ? normalRangeExplain(s.judgment, s.item_kind)
+              : s.reference_range ? `参考区间 ${s.reference_range}（以本院化验单为准）`
+              : '按医院化验单范围，可点修改补充参考值'}
+          </span>
+        </Space>
+      ),
     },
     {
       title: '指南原文依据',
       dataIndex: 'evidence_text',
       key: 'evidence',
-      ellipsis: true,
       render: (text: string, s: BasisStandard) => (
-        <Typography.Text ellipsis={{ tooltip: text }} style={{ fontSize: 13 }}>
+        <Typography.Paragraph
+          ellipsis={{ rows: 2, expandable: 'collapsible', symbol: expanded => expanded ? '收起' : '展开' }}
+          style={{ margin: 0, fontSize: 13 }}
+        >
           {text || '—'}
           {s.source_name ? ` （《${s.source_name}》）` : ''}
-        </Typography.Text>
+        </Typography.Paragraph>
       ),
     },
     {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 230,
+      width: 96,
       render: (st: string, s: BasisStandard) => (
         <ReviewNote status={st} reviewedBy={s.reviewed_by} blockingReasons={s.blocking_reasons} />
       ),
@@ -88,13 +73,15 @@ export function buildStdColumns(handlers: {
     {
       title: '操作',
       key: 'actions',
-      width: 190,
+      width: 169,
+      fixed: 'right' as const,
       render: (_: unknown, s: BasisStandard) => (
-        <Space size={6}>
+        <Space size={4} wrap className="review-actions">
           {(s.status === 'pending' || s.status === 'stale') && (
             <Button
               size="small"
               type="primary"
+              disabled={s.quality_flags?.includes('derived_measure_requires_context')}
               icon={<CheckOutlined />}
               onClick={async () => {
                 await approveBasisStandard(s.id);
@@ -105,7 +92,7 @@ export function buildStdColumns(handlers: {
               通过
             </Button>
           )}
-          <Button size="small" icon={<EditOutlined />} onClick={() => openEditStandard(s)}>
+          <Button size="small" disabled={s.quality_flags?.includes('derived_measure_requires_context')} icon={<EditOutlined />} onClick={() => openEditStandard(s)}>
             修改
           </Button>
           <Popconfirm
@@ -118,7 +105,7 @@ export function buildStdColumns(handlers: {
               void loadAll();
             }}
           >
-            <Button size="small" type="text" danger icon={<CloseOutlined />} />
+            <Button size="small" type="text" danger title="不采用" aria-label="不采用" icon={<CloseOutlined />} />
           </Popconfirm>
         </Space>
       ),

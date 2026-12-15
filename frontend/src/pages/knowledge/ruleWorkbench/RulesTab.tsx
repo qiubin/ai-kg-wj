@@ -39,7 +39,7 @@ export function RulesTab(props: {
   const blockedRuleCount = pendingRules.length - approvableRules.length;
 
   return (
-    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '14px 20px', gap: 10 }}>
+    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '10px 14px', gap: 8, overflow: 'auto' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <Alert
           type="info"
@@ -52,7 +52,7 @@ export function RulesTab(props: {
               : '疑似疾病规则用于 CDSS 疑似疾病诊断推荐：满足组合条件时优先提示该疾病，点击「详情」可看图与试算。')
           }
         />
-        <Space size={8}>
+        <Space size={8} wrap>
           <Button icon={<PlusOutlined />} onClick={onCreateRule}>
             {shortBtnLabel}
           </Button>
@@ -116,7 +116,7 @@ export function RulesTab(props: {
       >
         <Space size={6} wrap>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {isDiff ? '规则来源与允许叶子：' : '当前规则证据：'}
+            {isDiff ? '鉴别依据' : '规则证据'}
           </Typography.Text>
           {isDiff && categoryConfig?.differential_stats && (
             <Tooltip
@@ -159,7 +159,7 @@ export function RulesTab(props: {
         </Space>
         <Tooltip title="证据来源的启用在独立配置页维护；入选规则为内置质量门槛">
           <Button size="small" icon={<SettingOutlined />} onClick={onManageCategoryConfig}>
-            分类与依据配置
+            依据配置
           </Button>
         </Tooltip>
       </div>
@@ -188,15 +188,15 @@ export function RulesTab(props: {
           </Empty>
         </div>
       ) : (
-        <div style={{ flex: 1, minHeight: 0 }}>
+        <div style={{ flex: 1, minHeight: 240 }}>
           <SeqTable
             className="fill-table"
             rowKey="id"
             size="middle"
             columns={ruleColumns}
             dataSource={rules}
-            scroll={{ x: 920, y: 1 }}
-            pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false }}
+            scroll={{ x: 760, y: 1 }}
+            pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, hideOnSinglePage: true, showSizeChanger: false }}
           />
         </div>
       )}

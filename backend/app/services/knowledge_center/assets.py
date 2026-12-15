@@ -1409,7 +1409,7 @@ class AssetsMixin:
         review_token: str | None = None,
     ) -> dict[str, Any]:
         from app.services.clinical_support import review_token as current_token, scope_details
-        from app.services.recommendation_evidence import RELATION_REVIEW_FLAGS
+        from app.services.recommendation_evidence import RELATION_REVIEW_FLAGS, SCOPE_FLAGS, live_context_flags
 
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1507,6 +1507,11 @@ class AssetsMixin:
                 if snapshot.get("support_status") == "SUPPORTED":
                     snapshot["support_status"] = "UNVERIFIED"
                     raw_evidence = self.db.json_dumps(snapshot)
+            if new_status == "active":
+                risks = live_context_flags(conn, new_type, selected_doc, row["start_node_name"],
+                                           row["end_node_name"], raw_evidence, curr_props)
+                if risks:
+                    raise ValueError(SCOPE_FLAGS.get(risks[0], "请核对疾病归属与原文证据，当前关系不能生效"))
             if clear_review_flags and new_status == "active":
                 resolved_flags.update({
                     "basis_evidence_mismatch",
@@ -1619,12 +1624,12 @@ class AssetsMixin:
                     SELECT r.*, r.end_node_id AS related_id, r.start_node_name AS disease_name,
                            'outbound' AS direction
                     FROM kg_relationships r JOIN disease_ids d ON d.id = r.start_node_id
-                    WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type)
+                    WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json)
                     UNION ALL
                     SELECT r.*, r.start_node_id AS related_id, r.end_node_name AS disease_name,
                            'inbound' AS direction
                     FROM kg_relationships r JOIN disease_ids d ON d.id = r.end_node_id
-                    WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) AND r.start_node_id NOT IN (SELECT id FROM disease_ids)
+                    WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json) AND r.start_node_id NOT IN (SELECT id FROM disease_ids)
                 )
                 SELECT links.id, links.doc_id, links.disease_name, links.direction,
                        links.relation_type, links.relation_name, links.evidence_json,
@@ -1655,7 +1660,7 @@ class AssetsMixin:
             knowledge_items = [dict(row) for row in conn.execute(f"SELECT * FROM knowledge_items ORDER BY {self.ITEM_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             sections = [dict(row) for row in conn.execute("SELECT * FROM knowledge_sections ORDER BY sort_no LIMIT ? OFFSET ?", (page_size * 3, offset)).fetchall()]
             active_nodes = [dict(row) for row in conn.execute(f"SELECT * FROM kg_nodes WHERE {status_clause} ORDER BY {self.NODE_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
-            rel_clause = status_clause if include_pending else status_clause + " AND kg_supported(evidence_json, relation_type)"
+            rel_clause = status_clause if include_pending else status_clause + " AND kg_supported(evidence_json, relation_type, doc_id, start_node_name, end_node_name, properties_json)"
             active_rels = [dict(row) for row in conn.execute(f"SELECT * FROM kg_relationships WHERE {rel_clause} ORDER BY {self.REL_RISK_ORDER} LIMIT ? OFFSET ?", (page_size, offset)).fetchall()]
             
             try:

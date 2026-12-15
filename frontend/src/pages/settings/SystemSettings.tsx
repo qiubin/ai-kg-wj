@@ -70,7 +70,7 @@ export function SystemSettings() {
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
-      <Typography.Title level={3} style={{ marginBottom: 16 }}>系统配置</Typography.Title>
+      <Typography.Title level={4} style={{ margin: '0 0 12px' }}>系统配置</Typography.Title>
       <Tabs
         activeKey={['model', 'database', 'env', 'assistant', 'prompts'].includes(currentTab) ? currentTab : 'model'}
         onChange={handleTabChange}

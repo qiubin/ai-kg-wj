@@ -319,7 +319,7 @@ export default function RuleWorkbench() {
   const canAutoGenerateCurrentTab = activeTab === 'suspected' || activeTab === 'differential' || activeTab === 'standards';
 
   return (
-    <div style={{ display: 'flex', gap: 12, height: 'calc(100vh - 32px)', overflow: 'hidden' }}>
+    <div className="rule-workspace">
       <DiseaseSidebar
         loading={loading}
         syncing={syncing}
@@ -372,7 +372,7 @@ export default function RuleWorkbench() {
           <>
             <div
               style={{
-                padding: '14px 20px',
+                padding: '10px 14px',
                 borderBottom: '1px solid #f0f0f0',
                 display: 'flex',
                 flexWrap: 'wrap',
@@ -381,7 +381,7 @@ export default function RuleWorkbench() {
                 gap: 12,
               }}
             >
-              <Space size={14} align="center" wrap>
+              <Space className="rule-tabs" size={10} align="center" wrap>
                 <Typography.Title level={4} style={{ margin: 0 }}>
                   {currentDisease.diseaseName}
                 </Typography.Title>
@@ -410,7 +410,7 @@ export default function RuleWorkbench() {
                 />
               </Space>
 
-              <Space size={8}>
+              <Space size={8} wrap>
                 {canAutoGenerateCurrentTab ? (
                   <Popconfirm
                     title={`重新根据图谱生成该疾病的${activeTab === 'differential' ? '鉴别诊断规则' : activeTab === 'suspected' ? '疑似疾病规则' : '全部规则'}？`}

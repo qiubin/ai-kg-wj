@@ -81,10 +81,40 @@ def _inline_fragments(rows, order):
     return result
 
 
-def native_reading_blocks(page, tables):
-    import fitz
+def _split_gutter_rows(rows, mid):
+    """Recover a narrow gutter when the PDF grouped both column starts as one row."""
+    for row in rows:
+        parts, ends = row["parts"], row["part_ends"]
+        cuts = [i for i in range(1, len(parts))
+                if ends[i-1] < mid < parts[i][0] and parts[i][0] - ends[i-1] > 6]
+        if len(cuts) != 1 or row["x0"] > mid * .6 or row["x1"] < mid * 1.4:
+            yield row
+            continue
+        cut = cuts[0]
+        # Demand nearby paired lines ending and starting on these margins.
+        # A centred heading, large word space or an isolated citation is not enough.
+        height = max(row["y1"] - row["y0"], 1)
+        nearby = [r for r in rows if 0 < abs(r["y0"] - row["y0"]) < 6 * height]
+        left = [r for r in nearby if r["x1"] <= mid and abs(r["x1"] - ends[cut-1]) <= 7]
+        right = [r for r in nearby if r["x0"] >= mid and abs(r["x0"] - parts[cut][0]) <= 7]
+        paired = {round(l["y0"]) for l in left for r in right if abs(l["y0"] - r["y0"]) < height * .4}
+        if len(paired) < 2:
+            yield row
+            continue
+        yield {**row, "parts": parts[:cut], "part_ends": ends[:cut], "x1": ends[cut-1]}
+        yield {**row, "parts": parts[cut:], "part_ends": ends[cut:], "x0": parts[cut][0]}
 
-    rows = _visual_rows(page, retain_part_ends=True)
+
+def native_reading_blocks(page, tables, *, source=None):
+    import fitz
+    from app.parsing.pdf_safety import numeric_marks, review_regions
+
+    marks = numeric_marks(page)
+    rows = _visual_rows(page, retain_part_ends=True, marks=marks)
+    if source is not None:
+        missing = review_regions(page, tables, rows)
+        source.update(review_regions=missing, numeric_marks=marks)
+        tables = [*tables, *(r["bbox"] for r in missing)]
     if len(rows) < 5:
         return []
     text = "".join(_row_text(row) for row in rows)
@@ -97,6 +127,8 @@ def native_reading_blocks(page, tables):
     for row in rows:
         rect = fitz.Rect(row["x0"], row["y0"], row["x1"], row["y1"])
         if any((rect & region).get_area() > 0 for region in regions):
+            continue
+        if rect.y0 > page.rect.height * .85 and "@" in _row_text(row):
             continue
         selected.append(row)
     selected = _restore_inline_glyphs(selected)
@@ -112,15 +144,17 @@ def native_reading_blocks(page, tables):
     )
     two_columns = (((left >= 5 and right >= 5) or (parallel and left > 0 and right > 0))
                    and (left + right) >= len(selected) * .7)
+    if two_columns:
+        selected = list(_split_gutter_rows(selected, mid))
     # Full-width titles interrupt the two-column flow. Each band is read
     # down the left column before continuing down the right column.
     wide = [r for r in selected if r["x0"] < mid - 5 and r["x1"] > mid + 5]
-    barriers = sorted({r["y0"] for r in wide} |
+    barriers = sorted({r["y0"] for r in wide} | {r["y1"] for r in wide} |
                       {region.y1 for region in regions if region.x0 < mid - 5 and region.x1 > mid + 5})
     def order(row):
         if not two_columns:
             return row["y0"], row["x0"]
-        band = sum(y < row["y0"] for y in barriers)
+        band = sum(y <= row["y0"] for y in barriers)
         col = 1 if row["x0"] > mid - 5 else 0
         return band, col, row["y0"], row["x0"]
     selected.sort(key=order)

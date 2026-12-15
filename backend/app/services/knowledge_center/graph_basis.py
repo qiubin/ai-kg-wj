@@ -217,6 +217,11 @@ class GraphBasisMixin:
                 return True
             if self._MANAGEMENT_CONDITION_CLAUSE_RE.search(nm):
                 return True
+            if re.match(r"^(?:指南更新|指南修订|指南制定|推荐意见形成|传播与实施|文献检索|证据分级)$", nm):
+                return True
+        if lbl == "LabCheck" and not str(dict_term_code or "").strip():
+            if re.search(r"(?:变异分级|致病性评估|致病性重新分析|家系共分离分析)$", nm):
+                return True
         if lbl == "Complication":
             from app.services.dict_matcher import is_icd10_r_symptom_code
 
@@ -246,6 +251,8 @@ class GraphBasisMixin:
             return True
         if lbl == "Imageology" and not self._IMAGEOLOGY_CUE_RE.search(nm):
             if self._NON_IMAGEOLOGY_HISTORY_RE.search(nm) or self._NON_IMAGEOLOGY_ARRHYTHMIA_RE.match(nm):
+                return True
+            if re.search(r"(?:水平型|下斜型).{0,6}(?:下移|压低)|^较基础状态.{0,12}(?:下移|压低)", nm):
                 return True
             if dict_matcher is not None:
                 core = self._TRAILING_ASCII_PAREN_RE.sub("", nm).strip()

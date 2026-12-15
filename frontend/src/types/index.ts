@@ -14,11 +14,31 @@ export interface DocumentItem {
   dropped_pages?: number[];
   source_page_count?: number | null;
   parse_quality?: {
+    page_count?: number;
+    source_page_count?: number;
+    processed_page_count?: number;
+    coverage_ratio?: number;
+    effective_coverage_ratio?: number;
+    dropped_pages?: number[];
+    failed_pages?: number[];
+    image_heavy_pages?: number[];
+    block_count?: number;
+    text_block_count?: number;
+    table_count?: number;
+    flat_table_count?: number;
+    duplicate_block_ratio?: number;
+    char_count?: number;
+    has_text?: boolean;
+    has_tables?: boolean;
+    garbled_ratio?: number;
+    empty_page_ratio?: number;
+    score?: number;
     extraction_blocked?: boolean;
     extraction_scope?: { mode: "partial" | "blocked"; eligible_chunks: number; excluded_chunks: number; affected_pages: number[] };
     blocking_reasons?: string[];
     score_kind?: string;
     needs_review?: boolean;
+    review_block_count?: number;
     issues?: { code: string; message: string; page_no?: number | null; block_id?: string }[];
   } | null;
 }

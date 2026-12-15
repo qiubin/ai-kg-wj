@@ -14,7 +14,7 @@ from typing import Any
 
 from app.db.schema import ensure_once
 from app.services.judgment import (
-    STANDARD_FLAG_LABELS,
+    FLAG_DERIVED_MEASURE, STANDARD_FLAG_LABELS, standard_requires_context, derived_measure,
     STANDARD_HARD_FLAGS,
     infer_lab_reference_range,
     judge_from_quote,
@@ -430,7 +430,23 @@ class BasisStandardService:
         now = _utc_now()
         with self.db.connect() as conn:
             lexicon = _DiseaseLexicon(conn)
+            # A canonical edge has one standard slot. A later adult/general
+            # source must never silently turn a scoped draft into a raw threshold.
+            scoped_sources = {}
+            if edges and conn.execute("SELECT 1 FROM sqlite_master WHERE name='kg_rel_sources'").fetchone():
+                for source in conn.execute(
+                    "SELECT rel_id,doc_id,properties_json FROM kg_rel_sources WHERE status='active' "
+                    "AND rel_id IN (SELECT value FROM json_each(?)) AND kg_supported(evidence_json,'') "
+                    "ORDER BY doc_id", (json.dumps([e["edge_id"] for e in edges]),)
+                ):
+                    props = json.loads(source["properties_json"] or "{}")
+                    text = props.get("evidence_text") or ""
+                    if derived_measure(text):
+                        scoped_sources.setdefault(source["rel_id"], (source["doc_id"], text, props.get("source_name")))
             for e in edges:
+                if e["edge_id"] in scoped_sources:
+                    doc, text, source = scoped_sources[e["edge_id"]]
+                    e = {**e, "doc_id": doc, "evidence_text": text, "source_name": source or ""}
                 is_lab = e.get("relation_type", "").endswith("LAB_BASIS")
                 item_kind = "lab" if is_lab else "exam"
                 judgment = self._judge_from_quote({**e, "item_kind": item_kind})
@@ -546,6 +562,24 @@ class BasisStandardService:
                     ),
                 )
                 result["created"] += 1
+            if doc_id is None and edge_ids is None and not focus_diseases:
+                has_rels = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_relationships'"
+                ).fetchone()
+                if has_rels:
+                    orphans = conn.execute(
+                        "SELECT id, status, human_locked FROM basis_standards "
+                        "WHERE edge_id NOT IN (SELECT id FROM kg_relationships)"
+                    ).fetchall()
+                    for orph in orphans:
+                        if str(orph["status"] or "") == "pending" and not orph["human_locked"]:
+                            conn.execute("DELETE FROM basis_standards WHERE id = ?", (orph["id"],))
+                        elif str(orph["status"] or "") == "active":
+                            conn.execute(
+                                "UPDATE basis_standards SET status = 'stale', updated_at = ? WHERE id = ?",
+                                (now, orph["id"]),
+                            )
+                            self._cascade_to_rules(conn, orph["id"], None, mark_stale=True)
         logger.info("basis standards drafted: %s", result)
         return result
 
@@ -564,7 +598,7 @@ class BasisStandardService:
             "FROM kg_relationships r "
             "JOIN kg_nodes s ON s.id = r.start_node_id "
             "JOIN kg_nodes e ON e.id = r.end_node_id "
-            "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) "
+            "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json) "
             "AND r.relation_type IN ('DISEASE_HAS_LAB_BASIS', 'DISEASE_HAS_EXAM_BASIS')"
         )
         params: list[Any] = []
@@ -742,6 +776,8 @@ class BasisStandardService:
                 ),
                 known_diseases=lexicon.surfaces,
             ), ensure_ascii=False)
+            if approve_immediately and FLAG_DERIVED_MEASURE in json.loads(flags_json):
+                return {"ok": False, "error": STANDARD_FLAG_LABELS[FLAG_DERIVED_MEASURE]}
             next_status = "active" if approve_immediately else "pending"
             updated = conn.execute(
                 "UPDATE basis_standards SET judgment_json = ?, reference_range = ?, status = ?, "
@@ -761,36 +797,39 @@ class BasisStandardService:
 
     def approve(self, standard_id: str) -> dict[str, Any]:
         """人工通过：加锁并记血缘；之后自动起草和同步时的自动确认都不再改动它。"""
-        now = _utc_now()
-        with self.db.connect() as conn:
-            updated = conn.execute(
-                "UPDATE basis_standards SET status = 'active', human_locked = 1, reviewed_by = 'human', "
-                "reviewed_at = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'stale')",
-                (now, now, standard_id),
-            ).rowcount or 0
-        return {"ok": bool(updated)}
+        result = self.batch_approve([standard_id])
+        if result.get("blocked"):
+            return {"ok": False, "error": result["blocked"][0]["reason"]}
+        return {"ok": bool(result.get("approved"))}
 
     def batch_approve(
         self, standard_ids: list[str] | None = None, disease_code: str | None = None
     ) -> dict[str, Any]:
         now = _utc_now()
         where = ["status IN ('pending', 'stale')"]
-        params: list[Any] = [now, now]
+        params: list[Any] = []
         if standard_ids:
-            where.append(f"id IN ({','.join('?' * len(standard_ids))})")
-            params.extend(standard_ids)
+            where.append("id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(standard_ids))
         if disease_code:
             where.append("disease_code = ?")
             params.append(disease_code)
         if not standard_ids and not disease_code:
             return {"ok": False, "error": "请指定 disease_code 或 standard_ids"}
+        blocked, approved = [], []
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for row in conn.execute(f"SELECT * FROM basis_standards WHERE {' AND '.join(where)}", params):
+                if standard_requires_context(dict(row)):
+                    blocked.append({"id": row["id"], "reason": STANDARD_FLAG_LABELS[FLAG_DERIVED_MEASURE]})
+                else:
+                    approved.append(row["id"])
             count = conn.execute(
-                f"UPDATE basis_standards SET status = 'active', human_locked = 1, reviewed_by = 'human', "
-                f"reviewed_at = ?, updated_at = ? WHERE {' AND '.join(where)}",
-                params,
+                "UPDATE basis_standards SET status = 'active', human_locked = 1, reviewed_by = 'human', "
+                "reviewed_at = ?, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))",
+                (now, now, json.dumps(approved)),
             ).rowcount or 0
-        return {"ok": True, "approved": count}
+        return {"ok": True, "approved": count, "blocked": blocked}
 
     def reject(self, standard_id: str, reason: str = "") -> dict[str, Any]:
         now = _utc_now()

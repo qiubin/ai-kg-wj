@@ -1,4 +1,5 @@
-import { FileTextOutlined, NodeIndexOutlined, RobotOutlined, SearchOutlined } from '@ant-design/icons';
+import { QueryBar, useQueryDraft } from '../../../components/QueryBar';
+import { FileTextOutlined, NodeIndexOutlined, RobotOutlined } from '@ant-design/icons';
 import { Button, Input, Segmented, Select, Space, Tag, Tooltip, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useMemo, useState } from 'react';
@@ -24,7 +25,7 @@ export interface RelatedNodesAiTriggerOptions {
 
 /**
  * 审核工作台「关联节点」后端分页紧凑表格。
- * - 每次仅拉取当前页 10~15 条，支持类别胶囊、实质问题筛选、关键词防抖搜索；
+ * - 每次仅拉取当前页 10~15 条，支持类别胶囊、实质问题筛选、关键词查询；
  * - 支持勾选同类型重复节点一键合并，点击节点名称直接钻取审核。
  */
 export function RelatedNodesTab({
@@ -57,24 +58,24 @@ export function RelatedNodesTab({
   const [pageSize, setPageSize] = useReviewViewState(`${viewKey}:size`, DEFAULT_TABLE_PAGE_SIZE);
   const [scope, setScope] = useReviewViewState<'all' | 'issues'>(`${viewKey}:scope`, 'all');
   const [labelFilter, setLabelFilter] = useReviewViewState<string | undefined>(`${viewKey}:label`, undefined);
-  const [debouncedKeyword, setDebouncedKeyword] = useReviewViewState(`${viewKey}:keyword`, '');
-  const [keywordInput, setKeywordInput] = useState(debouncedKeyword);
+  const [keyword, setKeyword] = useReviewViewState(`${viewKey}:keyword`, '');
+  const search = useQueryDraft(
+    { labelFilter, keyword },
+    { labelFilter: undefined, keyword: '' },
+    (next, reset) => {
+      setLabelFilter(next.labelFilter);
+      setKeyword(next.keyword.trim());
+      if (reset) setScope('all');
+      setPage(1);
+      setSelectedMap({});
+    },
+  );
   const [loading, setLoading] = useState(true);
-  const requestKey = JSON.stringify([page, pageSize, scope, labelFilter, debouncedKeyword]);
+  const requestKey = JSON.stringify([page, pageSize, scope, labelFilter, keyword]);
   const [loaded, setLoaded] = useState<{ key: string; result: KgRelatedNodesPage } | null>(null);
   const data = loaded?.result;
   const pageItems = loaded?.key === requestKey ? loaded.result.items : [];
   const [selectedMap, setSelectedMap] = useState<Record<string, MergeNodeRow>>({});
-
-  useEffect(() => {
-    const next = keywordInput.trim();
-    if (debouncedKeyword === next) return;
-    const timer = window.setTimeout(() => {
-      setDebouncedKeyword(next);
-      setPage(1);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [keywordInput, debouncedKeyword, setDebouncedKeyword, setPage]);
 
   useEffect(() => {
     setSelectedMap({});
@@ -90,7 +91,7 @@ export function RelatedNodesTab({
         page_size: pageSize,
         scope,
         label: labelFilter,
-        keyword: debouncedKeyword || undefined,
+        keyword: keyword || undefined,
       },
       ctrl.signal,
     )
@@ -109,7 +110,7 @@ export function RelatedNodesTab({
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [nodeId, page, pageSize, scope, labelFilter, debouncedKeyword, refreshKey, requestKey, setPage]);
+  }, [nodeId, page, pageSize, scope, labelFilter, keyword, refreshKey, requestKey, setPage]);
 
   const categoryCounts = data?.category_counts || [];
   const labelCn = (lbl: string) => labelToNameMap[lbl] || DEFAULT_LABEL_MAP[lbl] || lbl;
@@ -331,46 +332,19 @@ export function RelatedNodesTab({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <Space size={8} wrap>
-          <Segmented
-            size="small"
-            value={scope}
-            onChange={(val) => {
-              setScope(val as 'all' | 'issues');
-              setPage(1);
-            }}
-            options={[
-              { value: 'all', label: `全部 (${data?.total_all ?? 0})` },
-              { value: 'issues', label: `仅看待处理 (${data?.issue_total ?? 0})` },
-            ]}
-          />
-          <Select
-            size="small"
-            allowClear
-            showSearch={SEARCHABLE_SELECT}
-            placeholder="节点类型"
-            style={{ width: 155 }}
-            value={labelFilter}
-            onChange={(value) => {
-              setLabelFilter(value);
-              setPage(1);
-            }}
-            options={categoryCounts.map((category) => ({
-              value: category.label,
-              label: `${labelCn(category.label)} (${category.count})`,
-            }))}
-          />
-          <Input
-            size="small"
-            allowClear
-            prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
-            placeholder="搜索节点名称、编码或关系"
-            style={{ width: 220 }}
-            value={keywordInput}
-            onChange={(e) => setKeywordInput(e.target.value)}
-          />
-        </Space>
-
+        <Segmented
+          size="small"
+          value={scope}
+          onChange={(val) => {
+            setScope(val as 'all' | 'issues');
+            setSelectedMap({});
+            setPage(1);
+          }}
+          options={[
+            { value: 'all', label: `全部 (${data?.total_all ?? 0})` },
+            { value: 'issues', label: `仅看待处理 (${data?.issue_total ?? 0})` },
+          ]}
+        />
         <Space size={8} wrap>
           {selectedKeys.length >= 2 && (
             <Button size="small" icon={<NodeIndexOutlined />} onClick={handleOpenMerge}>
@@ -385,7 +359,7 @@ export function RelatedNodesTab({
           <Button
             size="small"
             icon={<RobotOutlined />}
-            disabled={loading || keywordInput.trim() !== debouncedKeyword || aiNodeIds.length === 0}
+            disabled={loading || search.dirty || aiNodeIds.length === 0}
             onClick={() => onAiReviewRelatedNodes({
               targetNodeIds: aiNodeIds,
               scopeLabel: aiScopeLabel,
@@ -395,6 +369,29 @@ export function RelatedNodesTab({
           </Button>
         </Space>
       </div>
+      <QueryBar {...search.bar} small loading={loading}>
+        <Select
+          size="small"
+          allowClear
+          showSearch={SEARCHABLE_SELECT}
+          placeholder="节点类型"
+          style={{ width: 155 }}
+          value={search.draft.labelFilter}
+          onChange={value => search.update({ labelFilter: value })}
+          options={categoryCounts.map((category) => ({
+            value: category.label,
+            label: `${labelCn(category.label)} (${category.count})`,
+          }))}
+        />
+        <Input
+          size="small"
+          allowClear
+          placeholder="搜索节点名称、编码或关系"
+          style={{ width: 220 }}
+          value={search.draft.keyword}
+          onChange={e => search.update({ keyword: e.target.value })}
+        />
+      </QueryBar>
 
       {/* 后端真分页紧凑表格 */}
       <SeqTable<KgRelatedNodeItem>

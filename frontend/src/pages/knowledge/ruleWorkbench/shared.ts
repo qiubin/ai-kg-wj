@@ -39,6 +39,7 @@ export const DIFF_STATUS_META: Record<DiffStatus, { color: string; label: string
 /** 通俗直白的异常判断描述（去掉“口径/ULN”等晦涩词） */
 export function plainJudgmentText(j?: StandardJudgment, itemKind?: string): string {
   if (!j) return '异常 / 阳性';
+  if (j.kind === 'review') return j.derived_measure === 'z_score' ? 'Z 值待核对' : '比值待核对';
   if (j.kind === 'direction') {
     const d = String(j.direction || 'POS').toUpperCase();
     if (itemKind === 'symptom') return d === 'NEG' ? '无此症状' : '有此症状';
@@ -87,6 +88,10 @@ export function errDetail(e: unknown): string {
  * 只能修上游图谱依据边或重新生成规则，不能靠“通过”按钮绕过。
  */
 const STRUCTURAL_RULE_BLOCK_FLAGS: Record<string, true> = {
+  diff_negative_direction: true,
+  diff_single_finding: true,
+  diff_no_decision: true,
+  rule_derived_measure: true,
   upstream_edge_missing: true,
   upstream_edge_inactive: true,
 };

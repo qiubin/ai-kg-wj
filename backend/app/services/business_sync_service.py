@@ -41,6 +41,8 @@ from app.db.schema import ensure_once
 from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.sys_config_service import SysConfigService
 from app.services.recommendation_evidence import RELATION_REVIEW_FLAGS
+from app.services.judgment import standard_requires_context
+from app.services.rule_evidence import execution_flags
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -1486,7 +1488,7 @@ class BusinessSyncService:
                 params = [doc_id] if doc_id else []
                 is_node = table == "kg_nodes"
                 extra_cols = (", label, dict_term_code" if is_node else
-                              ", kg_supported(evidence_json, relation_type) AS supported")
+                              ", kg_supported(evidence_json, relation_type, doc_id, start_node_name, end_node_name, properties_json) AS supported")
                 if doc_id:
                     sources, key = ("kg_node_sources", "node_id") if is_node else ("kg_rel_sources", "rel_id")
                     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (sources,)).fetchone():
@@ -1717,7 +1719,7 @@ class BusinessSyncService:
         def _rel_cond(prefix: str) -> str:
             """边的可见条件：状态 + 排除带结构性反证标记的 pending 边。"""
             col = f"{prefix}status"
-            support = f"kg_supported({prefix}evidence_json, {prefix}relation_type)"
+            support = f"kg_supported({prefix}evidence_json, {prefix}relation_type, {prefix}doc_id, {prefix}start_node_name, {prefix}end_node_name, {prefix}properties_json)"
             if not include_pending:
                 return f"({col} = 'active' AND {support})"
             flags = f"{prefix}quality_flags"
@@ -2548,9 +2550,10 @@ class BusinessSyncService:
     ) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             sql = (
-                "SELECT * FROM basis_standards WHERE status = 'active' AND NOT EXISTS "
+                "SELECT * FROM basis_standards WHERE status = 'active' AND EXISTS "
                 "(SELECT 1 FROM kg_relationships r WHERE r.id=basis_standards.edge_id "
-                "AND (r.status!='active' OR NOT kg_supported(r.evidence_json, r.relation_type)))"
+                "AND r.status='active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, "
+                "r.start_node_name, r.end_node_name, r.properties_json))"
             )
             params: list[Any] = []
             if standard_ids:
@@ -2559,7 +2562,7 @@ class BusinessSyncService:
             if disease_code:
                 sql += " AND disease_code = ?"
                 params.append(disease_code)
-            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+            return [row for row in map(dict, conn.execute(sql, params)) if not standard_requires_context(row)]
 
     def _load_active_rules(
         self,
@@ -2607,21 +2610,23 @@ class BusinessSyncService:
                     ids.add(std_rows.get(leaf.get("standard_id"), {}).get("edge_id"))
                 row["_edges"] = ids - {None, ""}
                 referenced.update(row["_edges"])
-            blocked_edges = {r[0] for r in conn.execute(
+            blocked_edges = referenced - {r[0] for r in conn.execute(
                 "SELECT id FROM kg_relationships WHERE id IN (SELECT value FROM json_each(?)) "
-                "AND (status!='active' OR NOT kg_supported(evidence_json, relation_type))",
+                "AND status='active' AND kg_supported(evidence_json, relation_type, doc_id, "
+                "start_node_name, end_node_name, properties_json)",
                 (json.dumps(list(referenced)),),
             )}
         valid_rows: list[dict[str, Any]] = []
         for row in rows:
-            if row.pop("_edges") & blocked_edges:
+            if row.pop("_edges") & blocked_edges or execution_flags(row):
                 continue
             leaves = row["condition"].get("leaves", [])
             # 安全门禁：若叶子引用的本地标准存在但已非 active（如被改口径退回待审或被拒绝），拦截该规则外发
             blocked = False
             for leaf in leaves:
                 sid = leaf.get("standard_id")
-                if sid and sid in std_rows and std_rows[sid].get("status") != "active":
+                if sid and (sid not in std_rows or std_rows[sid].get("status") != "active"
+                            or standard_requires_context(std_rows[sid])):
                     blocked = True
                     break
             if blocked:

@@ -715,7 +715,7 @@ class RulesStandardsSyncTest(unittest.TestCase):
         service = BusinessSyncService(db, settings)
         return db, service
 
-    def seed_rule_and_standard(self, db: Database):
+    def seed_rule_and_standard(self, db: Database, *, include_st=False):
         from app.services.basis_standard_service import BasisStandardService
         from app.services.knowledge_center_service import KnowledgeCenterService
         from tests.test_rule_generation import _seed_basis_edge
@@ -726,6 +726,9 @@ class RulesStandardsSyncTest(unittest.TestCase):
         from app.services.rule_generation_service import RuleGenerationService
 
         RuleGenerationService(db)  # 建 generated_rules 表
+        if include_st:
+            _seed_basis_edge(db, rel_id="r2", lab_code="ST", lab_name="ST段抬高",
+                             direction="POS", evidence="心电图可见ST段抬高")
         _seed_basis_edge(db, rel_id="r1", lab_code="CTN", lab_name="肌钙蛋白",
                          evidence="肌钙蛋白高于参考值上限的99百分位")
         now = utc_now()
@@ -802,10 +805,16 @@ class RulesStandardsSyncTest(unittest.TestCase):
             self.assertTrue(any("INSERT INTO ZYCDSS.KG_STANDARDS" in s for s in sqls))
             self.assertTrue(any("UPDATE ZYCDSS.KG_STANDARDS SET VALID_FLAG = 0" in s for s in sqls))
 
-    def test_sync_rules_expands_leaves(self):
+    def test_rule_with_missing_standard_is_not_exported(self):
         with tempfile.TemporaryDirectory() as tmp:
             db, service = self.make_service(tmp)
             self.seed_rule_and_standard(db)
+            self.assertEqual(service._load_active_rules(), [])
+
+    def test_sync_rules_expands_leaves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+            self.seed_rule_and_standard(db, include_st=True)
 
             fake = FakeOracleConn(
                 fetchone_results=[None],       # 规则不存在 → INSERT
@@ -826,7 +835,7 @@ class RulesStandardsSyncTest(unittest.TestCase):
     def test_sync_rules_dry_run_previews(self):
         with tempfile.TemporaryDirectory() as tmp:
             db, service = self.make_service(tmp)
-            self.seed_rule_and_standard(db)
+            self.seed_rule_and_standard(db, include_st=True)
             result = service.sync_rules(dry_run=True)
             self.assertEqual(result["status"], "preview")
             self.assertEqual(result["preview"][0]["min_hit"], 2)
@@ -856,7 +865,7 @@ class RulesStandardsSyncTest(unittest.TestCase):
         """以业务库为主：业务端已修改/停用的组合规则（BIZ_OVERRIDE）同步时不覆写头表、不删叶子。"""
         with tempfile.TemporaryDirectory() as tmp:
             db, service = self.make_service(tmp)
-            self.seed_rule_and_standard(db)
+            self.seed_rule_and_standard(db, include_st=True)
 
             fake = FakeOracleConn(
                 fetchone_results=[("kgrule_1", "BIZ_OVERRIDE")],

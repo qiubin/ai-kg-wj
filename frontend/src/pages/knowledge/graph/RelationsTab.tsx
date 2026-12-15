@@ -1,4 +1,5 @@
-import { FileTextOutlined, PlusOutlined, RobotOutlined, SearchOutlined } from '@ant-design/icons';
+import { QueryBar, useQueryDraft } from '../../../components/QueryBar';
+import { FileTextOutlined, PlusOutlined, RobotOutlined } from '@ant-design/icons';
 import { Button, Col, Descriptions, Form, Input, Modal, Popconfirm, Row, Segmented, Select, Space, Tag, Tooltip, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useMemo, useState } from 'react';
@@ -337,23 +338,24 @@ export function RelationsTab({
   const [relTypeFilter, setRelTypeFilter] = useReviewViewState<string | undefined>(`${viewKey}:type`, undefined);
   const [direction, setDirection] = useReviewViewState<KgNodeRelationshipItem['direction'] | undefined>(`${viewKey}:direction`, undefined);
   const [status, setStatus] = useReviewViewState<'active' | 'pending' | undefined>(`${viewKey}:status`, undefined);
-  const [debouncedKeyword, setDebouncedKeyword] = useReviewViewState(`${viewKey}:keyword`, '');
-  const [keywordInput, setKeywordInput] = useState(debouncedKeyword);
+  const [keyword, setKeyword] = useReviewViewState(`${viewKey}:keyword`, '');
+  const search = useQueryDraft(
+    { relTypeFilter, direction, status, keyword },
+    { relTypeFilter: undefined, direction: undefined, status: undefined, keyword: '' },
+    (next, reset) => {
+      setRelTypeFilter(next.relTypeFilter);
+      setDirection(next.direction);
+      setStatus(next.status);
+      setKeyword(next.keyword.trim());
+      if (reset) setScope('all');
+      setPage(1);
+    },
+  );
   const [loading, setLoading] = useState(true);
-  const requestKey = JSON.stringify([page, pageSize, scope, relTypeFilter, direction, status, debouncedKeyword]);
+  const requestKey = JSON.stringify([page, pageSize, scope, relTypeFilter, direction, status, keyword]);
   const [loaded, setLoaded] = useState<{ key: string; result: KgNodeRelationshipsPage } | null>(null);
   const data = loaded?.result;
   const [newModalOpen, setNewModalOpen] = useState(false);
-
-  useEffect(() => {
-    const next = keywordInput.trim();
-    if (next === debouncedKeyword) return;
-    const timer = window.setTimeout(() => {
-      setDebouncedKeyword(next);
-      setPage(1);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [keywordInput, debouncedKeyword, setDebouncedKeyword, setPage]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -367,7 +369,7 @@ export function RelationsTab({
         relation_type: relTypeFilter,
         direction,
         status,
-        keyword: debouncedKeyword || undefined,
+        keyword: keyword || undefined,
       },
       ctrl.signal,
     )
@@ -386,7 +388,7 @@ export function RelationsTab({
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [selectedNode.id, page, pageSize, scope, relTypeFilter, direction, status, debouncedKeyword, refreshKey, requestKey, setPage]);
+  }, [selectedNode.id, page, pageSize, scope, relTypeFilter, direction, status, keyword, refreshKey, requestKey, setPage]);
 
   const relTypeOptions = useMemo(
     () =>
@@ -584,73 +586,20 @@ export function RelationsTab({
         </Typography.Text>
       )}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <Space size={8} wrap>
-          <Segmented
-            size="small"
-            value={scope}
-            onChange={(val) => {
-              setScope(val as 'all' | 'issues' | 'literal' | 'evidence' | 'usable' | 'unsupported');
-              setPage(1);
-            }}
-            options={reviewScopes(data)}
-          />
-          {relTypeOptions.length > 0 && (
-            <Select
-              size="small"
-              allowClear
-              showSearch={SEARCHABLE_SELECT}
-              placeholder="按关系类型"
-              style={{ width: 170 }}
-              value={relTypeFilter}
-              onChange={(val) => {
-                setRelTypeFilter(val);
-                setPage(1);
-              }}
-              options={relTypeOptions}
-            />
-          )}
-          <Select
-            size="small"
-            allowClear
-            showSearch={SEARCHABLE_SELECT}
-            placeholder="方向"
-            style={{ width: 95 }}
-            value={direction}
-            onChange={(value) => {
-              setDirection(value);
-              setPage(1);
-            }}
-            options={[{ value: 'outbound', label: '出向' }, { value: 'inbound', label: '入向' }]}
-          />
-          <Select
-            size="small"
-            allowClear
-            showSearch={SEARCHABLE_SELECT}
-            placeholder="确认状态"
-            style={{ width: 112 }}
-            value={status}
-            onChange={(value) => {
-              setStatus(value);
-              setPage(1);
-            }}
-            options={[{ value: 'pending', label: '待确认' }, { value: 'active', label: '已确认' }]}
-          />
-          <Input
-            size="small"
-            allowClear
-            prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
-            placeholder="搜索对端节点、关系或依据"
-            style={{ width: 220 }}
-            value={keywordInput}
-            onChange={(e) => setKeywordInput(e.target.value)}
-          />
-        </Space>
-
+        <Segmented
+          size="small"
+          value={scope}
+          onChange={(val) => {
+            setScope(val as 'all' | 'issues' | 'literal' | 'evidence' | 'usable' | 'unsupported');
+            setPage(1);
+          }}
+          options={reviewScopes(data)}
+        />
         <Space size={8} wrap>
           <Button
             size="small"
             icon={<RobotOutlined />}
-            disabled={loading || keywordInput.trim() !== debouncedKeyword || !pageItems.length}
+            disabled={loading || search.dirty || !pageItems.length}
             onClick={() => onAiReviewRelations({
               targetRelIds: pageItems.map((relation) => relation.id),
               relScopeLabel: aiScopeLabel,
@@ -669,6 +618,48 @@ export function RelationsTab({
           </Button>
         </Space>
       </div>
+      <QueryBar {...search.bar} small loading={loading}>
+        {relTypeOptions.length > 0 && (
+          <Select
+            size="small"
+            allowClear
+            showSearch={SEARCHABLE_SELECT}
+            placeholder="按关系类型"
+            style={{ width: 170 }}
+            value={search.draft.relTypeFilter}
+            onChange={value => search.update({ relTypeFilter: value })}
+            options={relTypeOptions}
+          />
+        )}
+        <Select
+          size="small"
+          allowClear
+          showSearch={SEARCHABLE_SELECT}
+          placeholder="方向"
+          style={{ width: 95 }}
+          value={search.draft.direction}
+          onChange={value => search.update({ direction: value })}
+          options={[{ value: 'outbound', label: '出向' }, { value: 'inbound', label: '入向' }]}
+        />
+        <Select
+          size="small"
+          allowClear
+          showSearch={SEARCHABLE_SELECT}
+          placeholder="确认状态"
+          style={{ width: 112 }}
+          value={search.draft.status}
+          onChange={value => search.update({ status: value })}
+          options={[{ value: 'pending', label: '待确认' }, { value: 'active', label: '已确认' }]}
+        />
+        <Input
+          size="small"
+          allowClear
+          placeholder="搜索对端节点、关系或依据"
+          style={{ width: 220 }}
+          value={search.draft.keyword}
+          onChange={e => search.update({ keyword: e.target.value })}
+        />
+      </QueryBar>
 
       <SeqTable<KgNodeRelationshipItem>
         className="borderless-table"

@@ -10,7 +10,7 @@ export function SeqTable<T extends object>({ columns, ...rest }: TableProps<T>) 
     <Table<T>
       {...rest}
       columns={[
-        { title: '序号', width: 48, align: 'center', render: (_v, _r, index) => index + 1 },
+        { title: '序号', className: 'seq-number', width: 48, align: 'center', render: (_v, _r, index) => index + 1 },
         ...(columns ?? [])
       ]}
     />

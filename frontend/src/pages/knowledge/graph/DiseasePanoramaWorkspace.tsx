@@ -533,7 +533,7 @@ export function DiseasePanoramaWorkspace({
         </div>
 
         <div className="pano-header-right">
-          <Input
+          {viewMode === 'graph' && <Input
             size="small"
             allowClear
             className="pano-search-pill"
@@ -541,7 +541,7 @@ export function DiseasePanoramaWorkspace({
             placeholder="搜索节点或编码"
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
-          />
+          />}
 
           <div className="pano-view-switch" role="tablist" aria-label="视图切换">
             <button
@@ -629,7 +629,8 @@ export function DiseasePanoramaWorkspace({
               <PanoramaAllNodesView
                 index={index}
                 onlyPending={onlyPending}
-                globalKeyword={debouncedSearch}
+                initialKeyword={searchInput}
+                onResetScope={() => setOnlyPending(false)}
                 onSelect={handleSelectFromCanvas}
                 onLocateInGraph={handleFocusItem}
                 onEditNodeDrawer={onEditNodeDrawer}

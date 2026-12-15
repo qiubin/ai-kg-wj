@@ -1,3 +1,4 @@
+import { QueryBar, useQueryDraft } from '../components/QueryBar';
 import { DeleteOutlined, ReloadOutlined, UploadOutlined, BuildOutlined, MoreOutlined, PlayCircleOutlined, LinkOutlined, LoadingOutlined, FileSearchOutlined } from '@ant-design/icons';
 import { Button, message, Modal, Space, Tag, Tooltip, Typography, Upload, Form, Select, Input, Dropdown, Radio, Alert, Switch } from 'antd';
 import type { MenuProps, UploadProps } from 'antd';
@@ -5,6 +6,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useRef, useState, type Key } from 'react';
 import { deleteDocument, listDocuments, parseDocument, uploadDocuments } from '../api/documents';
 import { searchDictTermsForSynonym } from '../api/dictSynonyms';
+import { PageHeader } from '../components/PageHeader';
 import { SeqTable } from '../components/SeqTable';
 import { backfillRuleSources, extractGraph, listExtractJobs, listTemplateGroups, getTemplateGroupReadiness, type GraphTemplateGroup, type PackReadiness } from '../api/knowledge';
 import type { DocumentItem } from '../types';
@@ -31,6 +33,9 @@ function extractionStage(status: string, detail: string | undefined, documentCou
 // 中医包模板现在同样可抽取。
 
 export function Documents() {
+  const [page, setPage] = useState(1);
+  const [query, setQuery] = useState('');
+  const [parseFilter, setParseFilter] = useState<string>();
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<{ completed: number; total: number } | null>(null);
@@ -549,9 +554,23 @@ export function Documents() {
     }
   }
 
+  const search = useQueryDraft({ query, parseFilter }, { query: '', parseFilter: undefined }, next => {
+    setQuery(next.query);
+    setParseFilter(next.parseFilter);
+    setSelectedRowKeys([]);
+    setPage(1);
+  });
+  const keyword = query.trim().toLowerCase();
+  const visibleDocs = docs.filter(doc =>
+    (!keyword || doc.filename.toLowerCase().includes(keyword)) &&
+    (!parseFilter || parseStatus(doc.status).text === parseFilter)
+  );
+
   const columns: ColumnsType<DocumentItem> = [
-    { title: '文件名', dataIndex: 'filename' },
-    { title: '解析状态', dataIndex: 'status', render: (value) => {
+    { title: '文件名', dataIndex: 'filename', render: (name: string, doc) => (
+      <button type="button" className="doc-title clamp-text" title={name} onClick={() => openDetails(doc.id)}>{name}</button>
+    ) },
+    { title: '解析状态', width: 108, dataIndex: 'status', render: (value) => {
       const status = parseStatus(value);
       return <Tag color={status.color}>{status.text}</Tag>;
     } },
@@ -567,7 +586,7 @@ export function Documents() {
     { title: '更新时间', dataIndex: 'updated_at', width: 190, render: (v) => v ? new Date(v).toLocaleString() : '-' },
     {
       title: '操作',
-      width: 200,
+      width: 248,
       render: (_, record) => {
         const moreItems: MenuProps['items'] = [
           {
@@ -593,23 +612,22 @@ export function Documents() {
         ];
 
         return (
-          <Space>
+          <Space wrap size={4}>
             <Button
-              type="primary"
-              style={{ background: '#722ed1', borderColor: '#722ed1' }}
+              type="link" size="small"
               icon={<BuildOutlined />}
               loading={!!extractingDocs[record.id]}
               onClick={() => openExtractModal(record)}
             >
               {extractingDocs[record.id]
                 ? `抽取中${typeof jobProgress[record.id] === 'number' ? ` ${jobProgress[record.id]}%` : ''}`
-                : jobFailures[record.id] ? '抽取失败 · 重试' : '✨ 图谱抽取'}
+                : jobFailures[record.id] ? '抽取失败 · 重试' : '图谱抽取'}
             </Button>
-            <Button icon={<LinkOutlined />} onClick={() => openSourceModal(record)}>
+            <Button type="link" size="small" icon={<LinkOutlined />} onClick={() => openSourceModal(record)}>
               溯源
             </Button>
             <Dropdown menu={{ items: moreItems }} placement="bottomRight">
-              <Button type="text" aria-label="更多操作" icon={<MoreOutlined />} />
+              <Button type="text" size="small" aria-label="更多操作" icon={<MoreOutlined />} />
             </Dropdown>
           </Space>
         );
@@ -618,46 +636,64 @@ export function Documents() {
   ];
 
   return (
-    <div>
-      <Space style={{ marginBottom: 16 }}>
-        <Upload
-          multiple
-          accept=".pdf,.docx,.txt,.md,.csv,.json"
-          beforeUpload={handleBeforeUpload}
-          showUploadList={false}
-          disabled={Boolean(uploadProgress)}
-        >
-          <Button icon={<UploadOutlined />} loading={Boolean(uploadProgress)}>
-            {uploadProgress ? `上传中（${uploadProgress.completed}/${uploadProgress.total}）` : '上传文档'}
-          </Button>
-        </Upload>
-        <Button icon={<ReloadOutlined />} onClick={refresh}>刷新</Button>
+    <div className="tpl-main">
+      <PageHeader title="文档管理" count={visibleDocs.length}>
+        <Space wrap>
+          <Button icon={<ReloadOutlined />} onClick={refresh} loading={loading}>刷新</Button>
+          <Upload
+            multiple
+            accept=".pdf,.docx,.txt,.md,.csv,.json"
+            beforeUpload={handleBeforeUpload}
+            showUploadList={false}
+            disabled={Boolean(uploadProgress)}
+          >
+            <Button type="primary" icon={<UploadOutlined />} loading={Boolean(uploadProgress)}>
+              {uploadProgress ? `上传中（${uploadProgress.completed}/${uploadProgress.total}）` : '上传文档'}
+            </Button>
+          </Upload>
+        </Space>
+      </PageHeader>
+      <div className="tpl-toolbar">
+        <QueryBar {...search.bar}>
+          <Input allowClear placeholder="搜索文件名" aria-label="搜索文件名" value={search.draft.query}
+            onChange={e => search.update({ query: e.target.value })} style={{ width: 280 }} />
+          <Select allowClear placeholder="全部解析状态" aria-label="解析状态" value={search.draft.parseFilter}
+            onChange={value => search.update({ parseFilter: value })} style={{ width: 150 }}
+            options={['待解析', '解析中', '解析完成', '解析失败'].map(value => ({ value, label: value }))} />
+        </QueryBar>
         <Button
-          type="primary"
+          type={selectedRowKeys.length ? 'primary' : 'default'}
           icon={<BuildOutlined />}
-          disabled={selectedRowKeys.length === 0}
+          disabled={search.dirty || selectedRowKeys.length === 0}
           onClick={openBulkExtractModal}
         >
           批量图谱抽取（{selectedRowKeys.length}）
         </Button>
-      </Space>
-      <SeqTable
-        rowKey="id"
-        loading={loading}
-        columns={columns}
-        dataSource={docs}
-        rowSelection={{ selectedRowKeys, onChange: (keys) => setSelectedRowKeys(keys) }}
-      />
+      </div>
+      <div className="tpl-table-wrap">
+        <SeqTable
+          rowKey="id"
+          tableLayout="fixed"
+          size="middle"
+          scroll={{ x: 940 }}
+          pagination={{ current: page, onChange: setPage, hideOnSinglePage: true, showTotal: total => `共 ${total} 份` }}
+          loading={loading}
+          columns={columns}
+          dataSource={visibleDocs}
+          rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
+        />
+      </div>
       
       <DocumentDetails
         document={docs.find(doc => doc.id === detailDocId) || null}
         open={drawerOpen}
         initialTab={detailTab}
         onClose={() => setDrawerOpen(false)}
+        onReparse={handleParse}
       />
 
       <Modal
-        title="✨ 图谱抽取（按知识包）"
+        title="图谱抽取（按知识包）"
         open={extractModalOpen}
         onOk={handleExtractSubmit}
         onCancel={() => setExtractModalOpen(false)}
@@ -684,23 +720,6 @@ export function Documents() {
           <Typography.Text type="secondary">当前目标文档：</Typography.Text>
           <Typography.Text strong style={{ marginLeft: 8 }}>{extractDocs.length === 1 ? extractDocs[0].filename : `${extractDocs.length} 个文档`}</Typography.Text>
         </div>
-        {currentExtractDocs.map(doc => {
-          const summary = extractionSummary(doc);
-          const ready = ['parsed', 'indexed', 'indexing'].includes(doc.status);
-          return <Alert
-            key={doc.id}
-            style={{ marginBottom: 12 }}
-            showIcon
-            type={ready && (summary.partial || summary.blocked) ? 'warning' : 'info'}
-            message={currentExtractDocs.length > 1 ? doc.filename : '本次抽取范围'}
-            description={<>
-              {summary.text}
-              {ready && <div><Button type="link" style={{ padding: 0 }} onClick={() => openDetails(doc.id)}>
-                {summary.partial || summary.blocked || doc.parse_quality?.needs_review ? '查看原因' : '查看解析详情'}
-              </Button></div>}
-            </>}
-          />;
-        })}
         <Form form={form} layout="vertical">
           <Form.Item
             name="pack_id"
@@ -742,7 +761,7 @@ export function Documents() {
       </Modal>
 
       <Modal
-        title="🔗 规则溯源"
+        title="规则溯源"
         open={sourceModalOpen}
         onOk={handleSourceSubmit}
         onCancel={() => setSourceModalOpen(false)}

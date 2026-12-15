@@ -13,7 +13,7 @@ export function StandardsTab(props: {
 }) {
   const { currentDisease, stdColumns, pendingStdCount, loadAll } = props;
   return (
-    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '14px 20px', gap: 12 }}>
+    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: '10px 14px', gap: 10, overflow: 'auto' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
         <Alert
           type="info"
@@ -27,23 +27,27 @@ export function StandardsTab(props: {
             icon={<CheckOutlined />}
             onClick={async () => {
               const res = await batchApproveBasisStandards({ disease_code: currentDisease.diseaseCode });
-              message.success(`已全部通过（共 ${res.approved} 条）`);
+              if (res.blocked?.length) {
+                message.warning(`通过 ${res.approved} 条，拦截 ${res.blocked.length} 条。${res.blocked[0].reason}`);
+              } else {
+                message.success(`已通过 ${res.approved} 条`);
+              }
               void loadAll();
             }}
           >
-            一键全部通过 ({pendingStdCount})
+            批量审核通过 ({pendingStdCount})
           </Button>
         )}
       </div>
 
-      <div style={{ flex: 1, minHeight: 0 }}>
+      <div style={{ flex: 1, minHeight: 240 }}>
         <SeqTable
           className="fill-table"
           rowKey="id"
           size="middle"
           columns={stdColumns}
           dataSource={currentDisease.standards}
-          scroll={{ y: 1 }}
+          scroll={{ x: 760, y: 1 }}
           pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false }}
         />
       </div>

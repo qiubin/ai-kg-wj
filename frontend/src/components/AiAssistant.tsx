@@ -30,7 +30,7 @@ function savePos(key: string, p: Pos) {
 }
 
 function defaultBallPos(): Pos {
-  return { x: Math.max(8, window.innerWidth - 24 - 52), y: Math.max(8, window.innerHeight - 96 - 52) };
+  return { x: 12, y: window.innerHeight - 44 };
 }
 
 function defaultPanelPos(): Pos {
@@ -54,7 +54,8 @@ function useDraggable(storageKey: string, defaultPos: () => Pos) {
   const posRef = useRef<Pos>(loadPos(storageKey) ?? defaultPos());
   const [pos, setPos] = useState<Pos>(posRef.current);
   const dragging = useRef<{ sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
-  const sizeRef = useRef({ w: 0, h: 0 });
+  const sizeRef = useRef(storageKey === BALL_POS_KEY ? { w: 38, h: 38 } : { w: 400, h: Math.max(420, window.innerHeight * 0.72) });
+  const [floating, setFloating] = useState(() => Boolean(loadPos(storageKey)));
   const justDragged = useRef(false);
 
   useEffect(() => {
@@ -65,6 +66,7 @@ function useDraggable(storageKey: string, defaultPos: () => Pos) {
       const dy = e.clientY - d.sy;
       if (!d.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return; // 抖动阈值
       d.moved = true;
+      setFloating(true);
       const next = clampPos({ x: d.ox + dx, y: d.oy + dy }, sizeRef.current.w, sizeRef.current.h);
       posRef.current = next;
       setPos(next);
@@ -73,7 +75,12 @@ function useDraggable(storageKey: string, defaultPos: () => Pos) {
       const d = dragging.current;
       if (!d) return;
       justDragged.current = d.moved;
-      if (d.moved) savePos(storageKey, posRef.current);
+      if (d.moved) {
+        if (storageKey === BALL_POS_KEY && posRef.current.x < 50) {
+          setFloating(false);
+          try { localStorage.removeItem(storageKey); } catch { /* 仅本次停靠 */ }
+        } else savePos(storageKey, posRef.current);
+      }
       dragging.current = null;
       document.body.style.userSelect = '';
       // 若拖动后在元素外释放导致 click 不触发，下一帧清除标记。
@@ -91,15 +98,17 @@ function useDraggable(storageKey: string, defaultPos: () => Pos) {
   // 窗口缩小后把位置拉回可视区。
   useEffect(() => {
     const onResize = () => {
+      if (storageKey === PANEL_POS_KEY) sizeRef.current.h = Math.max(420, window.innerHeight * 0.72);
       const next = clampPos(posRef.current, sizeRef.current.w, sizeRef.current.h);
       if (next.x !== posRef.current.x || next.y !== posRef.current.y) {
         posRef.current = next;
         setPos(next);
       }
     };
+    onResize();
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, []);
+  }, [storageKey]);
 
   const onPointerDown = useCallback((e: ReactPointerEvent<HTMLElement>) => {
     const handle = e.currentTarget as HTMLElement;
@@ -111,21 +120,21 @@ function useDraggable(storageKey: string, defaultPos: () => Pos) {
     // data-drag-size 指向真正需要约束的容器（面板整体，而非仅标题栏）。
     const sizeEl = (handle.closest('[data-drag-size]') as HTMLElement | null) ?? handle;
     const rect = sizeEl.getBoundingClientRect();
-    sizeRef.current = { w: rect.width, h: rect.height };
+    sizeRef.current = storageKey === BALL_POS_KEY ? { w: 38, h: 38 } : { w: rect.width, h: rect.height };
     dragging.current = {
       sx: e.clientX, sy: e.clientY,
-      ox: posRef.current.x, oy: posRef.current.y,
+      ox: rect.x, oy: rect.y,
       moved: false,
     };
     justDragged.current = false;
     document.body.style.userSelect = 'none';
-  }, []);
+  }, [storageKey]);
 
-  return { pos, onPointerDown, justDragged };
+  return { pos, onPointerDown, justDragged, floating };
 }
 
 /** 系统级 AI 助手：开关开启后显示；悬浮球与对话面板均可拖动，位置记忆。 */
-export function AiAssistant() {
+export function AiAssistant({ compact }: { compact: boolean }) {
   const [enabled, setEnabled] = useState(false);
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
@@ -205,30 +214,22 @@ export function AiAssistant() {
 
   return (
     <>
-      {!open && (
-        <Button
-          type="primary"
-          shape="circle"
-          size="large"
-          icon={<CommentOutlined />}
-          onPointerDown={ballDrag.onPointerDown}
-          onClick={() => {
-            if (ballDrag.justDragged.current) { ballDrag.justDragged.current = false; return; }
-            setOpen(true);
-          }}
-          style={{
-            position: 'fixed',
-            left: ballDrag.pos.x,
-            top: ballDrag.pos.y,
-            zIndex: 1000,
-            width: 52,
-            height: 52,
-            cursor: 'grab',
-            touchAction: 'none',
-            boxShadow: '0 4px 16px rgba(0,0,0,0.25)',
-          }}
-        />
-      )}
+      <Button
+        type={ballDrag.floating ? 'primary' : 'text'}
+        aria-label="AI 助手"
+        title="AI 助手（可拖动，拖至左边缘停靠）"
+        icon={<CommentOutlined />}
+        onPointerDown={ballDrag.onPointerDown}
+        onClick={() => {
+          if (ballDrag.justDragged.current) return;
+          setOpen(!open);
+        }}
+        style={ballDrag.floating ? {
+          position: 'fixed', left: ballDrag.pos.x, top: ballDrag.pos.y,
+          width: 38, height: 38, borderRadius: '50%', color: 'white',
+          zIndex: 999, touchAction: 'none', display: open ? 'none' : undefined,
+        } : { touchAction: 'none' }}
+      >{!compact && !ballDrag.floating && 'AI 助手'}</Button>
       {open && (
         <div
           data-drag-size
@@ -265,7 +266,7 @@ export function AiAssistant() {
             </Tooltip>
             <div style={{ display: 'flex', gap: 4 }}>
               <Button type="text" size="small" icon={<ClearOutlined />} onClick={clear} disabled={messages.length === 0}>清空</Button>
-              <Button type="text" size="small" icon={<CloseOutlined />} onClick={() => setOpen(false)} />
+              <Button type="text" size="small" aria-label="关闭助手" icon={<CloseOutlined />} onClick={() => setOpen(false)} />
             </div>
           </div>
           <div style={{ flex: 1, overflowY: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>

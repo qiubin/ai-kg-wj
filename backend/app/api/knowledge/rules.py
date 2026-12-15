@@ -336,7 +336,7 @@ def batch_approve_basis_standards(
 def approve_basis_standard(standard_id: str, service=Depends(get_basis_standard_service)):
     result = service.approve(standard_id)
     if not result.get("ok"):
-        raise HTTPException(status_code=400, detail="仅 pending/stale 状态可审批")
+        raise HTTPException(status_code=400, detail=result.get("error") or "仅 pending/stale 状态可审批")
     return result
 
 

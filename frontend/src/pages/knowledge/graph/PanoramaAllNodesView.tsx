@@ -1,3 +1,4 @@
+import { QueryBar, useQueryDraft } from '../../../components/QueryBar';
 import {
   BookOutlined,
   CheckOutlined,
@@ -6,7 +7,6 @@ import {
   FileTextOutlined,
   NodeIndexOutlined,
   RobotOutlined,
-  SearchOutlined,
   StopOutlined,
 } from '@ant-design/icons';
 import { Button, Empty, Input, Popconfirm, Select, Space, Tag, Tooltip, Typography } from 'antd';
@@ -26,7 +26,8 @@ import {
 interface PanoramaAllNodesViewProps {
   index: SubgraphIndex;
   onlyPending: boolean;
-  globalKeyword: string;
+  initialKeyword: string;
+  onResetScope: () => void;
   onSelect: (sel: InspectorSelection) => void;
   onLocateInGraph: (item: { kind: 'node'; id: string; anchorNodeId: string }) => void;
   onEditNodeDrawer: (node: SubgraphNode) => void;
@@ -40,7 +41,8 @@ interface PanoramaAllNodesViewProps {
 export function PanoramaAllNodesView({
   index,
   onlyPending,
-  globalKeyword,
+  initialKeyword,
+  onResetScope,
   onSelect,
   onLocateInGraph,
   onEditNodeDrawer,
@@ -53,8 +55,22 @@ export function PanoramaAllNodesView({
   const [labelFilter, setLabelFilter] = useState<string | undefined>(undefined);
   const [depthFilter, setDepthFilter] = useState<'all' | '1' | 'deep'>('all');
   const [codeFilter, setCodeFilter] = useState<'all' | 'coded' | 'uncoded'>('all');
-  const [localKeyword, setLocalKeyword] = useState('');
+  const [localKeyword, setLocalKeyword] = useState(initialKeyword);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [page, setPage] = useState(1);
+  const search = useQueryDraft(
+    { labelFilter, depthFilter, codeFilter, localKeyword },
+    { labelFilter: undefined, depthFilter: 'all', codeFilter: 'all', localKeyword: '' },
+    (next, reset) => {
+      if (reset) onResetScope();
+      setLabelFilter(next.labelFilter);
+      setDepthFilter(next.depthFilter);
+      setCodeFilter(next.codeFilter);
+      setLocalKeyword(next.localKeyword);
+      setSelectedIds([]);
+      setPage(1);
+    },
+  );
 
   const allNodes = useMemo(() => {
     const list = [...index.nodeById.values()];
@@ -80,7 +96,7 @@ export function PanoramaAllNodesView({
       }));
   }, [allNodes]);
 
-  const effectiveKw = (localKeyword.trim() || globalKeyword.trim()).toLowerCase();
+  const effectiveKw = localKeyword.trim().toLowerCase();
 
   const filteredNodes = useMemo(() => {
     return allNodes.filter((n) => {
@@ -294,23 +310,23 @@ export function PanoramaAllNodesView({
   return (
     <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
       <div className="pano-tree-toolbar">
-        <Space size={8} wrap>
+        <QueryBar {...search.bar} small>
           <Select
             size="small"
             allowClear
             showSearch={SEARCHABLE_SELECT}
             placeholder={`全部类别 (${allNodes.length})`}
             style={{ width: 165 }}
-            value={labelFilter}
-            onChange={setLabelFilter}
+            value={search.draft.labelFilter}
+            onChange={value => search.update({ labelFilter: value })}
             options={labelOptions}
           />
           <Select
             size="small"
             showSearch={SEARCHABLE_SELECT}
             style={{ width: 132 }}
-            value={depthFilter}
-            onChange={setDepthFilter}
+            value={search.draft.depthFilter}
+            onChange={value => search.update({ depthFilter: value })}
             options={[
               { value: 'all', label: '全部层级' },
               { value: '1', label: '仅 1 跳直连' },
@@ -321,8 +337,8 @@ export function PanoramaAllNodesView({
             size="small"
             showSearch={SEARCHABLE_SELECT}
             style={{ width: 112 }}
-            value={codeFilter}
-            onChange={setCodeFilter}
+            value={search.draft.codeFilter}
+            onChange={value => search.update({ codeFilter: value })}
             options={[
               { value: 'all', label: '全部编码' },
               { value: 'coded', label: '已有编码' },
@@ -332,18 +348,17 @@ export function PanoramaAllNodesView({
           <Input
             size="small"
             allowClear
-            prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
             placeholder="筛本病种节点名或编码"
             style={{ width: 180 }}
-            value={localKeyword}
-            onChange={(e) => setLocalKeyword(e.target.value)}
+            value={search.draft.localKeyword}
+            onChange={e => search.update({ localKeyword: e.target.value })}
           />
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            共 {filteredNodes.length} / {allNodes.length} 个去重节点
-          </Typography.Text>
-        </Space>
+        </QueryBar>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          共 {filteredNodes.length} / {allNodes.length} 个去重节点
+        </Typography.Text>
 
-        {nonRootSelected.length > 0 && (
+        {!search.dirty && nonRootSelected.length > 0 && (
           <Space size={6} wrap>
             <Button
               size="small"
@@ -407,6 +422,7 @@ export function PanoramaAllNodesView({
             style: { cursor: 'pointer' },
           })}
           pagination={{
+            current: page, onChange: setPage,
             defaultPageSize: 30,
             showSizeChanger: true,
             pageSizeOptions: [20, 30, 50, 100],

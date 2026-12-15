@@ -8,7 +8,7 @@ import {
 } from '../../api/sysConfig';
 
 /**
- * 界面偏好：AI 助手悬浮球的总开关。
+ * 界面偏好：AI 助手入口的总开关。
  * 状态持久化到后端 sys_configs；关闭后悬浮球完全隐藏，这里可随时重新打开。
  */
 export function AssistantSettings() {
@@ -31,7 +31,7 @@ export function AssistantSettings() {
       window.dispatchEvent(
         new CustomEvent(UI_CONFIG_CHANGED_EVENT, { detail: { ai_assistant_enabled: next } }),
       );
-      message.success(next ? 'AI 助手悬浮球已开启' : 'AI 助手悬浮球已关闭');
+      message.success(next ? 'AI 助手入口已开启' : 'AI 助手入口已关闭');
     } catch {
       message.error('保存失败，请重试');
     } finally {
@@ -44,10 +44,10 @@ export function AssistantSettings() {
       <Space direction="vertical" size={16} style={{ width: '100%' }}>
         <div>
           <Typography.Title level={5} style={{ marginBottom: 4 }}>
-            <RobotOutlined /> AI 助手悬浮球
+            <RobotOutlined /> AI 助手入口
           </Typography.Title>
           <Typography.Text type="secondary">
-            开启后全页面右下角显示 AI 助手入口；可拖动悬浮球与对话面板，位置自动记忆。
+            助手默认停靠在左侧导航底部。拖出入口可悬浮显示，拖回窗口左边缘即可重新停靠。
           </Typography.Text>
         </div>
         <Space>
@@ -64,7 +64,7 @@ export function AssistantSettings() {
           <Alert
             type="info"
             showIcon
-            message="当前为关闭状态，页面上不会出现 AI 助手悬浮球。在此开启即可重新显示。"
+            message="当前为关闭状态，页面上不会出现 AI 助手入口。在此开启即可重新显示。"
           />
         )}
       </Space>

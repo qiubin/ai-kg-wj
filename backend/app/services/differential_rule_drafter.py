@@ -18,7 +18,8 @@ import logging
 import re
 from typing import Any
 
-from app.services.judgment import judgment_text
+from app.services.judgment import judgment_text, unsafe_measure
+from app.services.rule_evidence import explicit_exclusion
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -61,6 +62,36 @@ _VALID_TEST_SUFFIX_RE = re.compile(
 # Device / procedure names that occasionally leak into unreviewed ExamBasis nodes
 _EXAM_DEVICE_NOISE_RE = re.compile(r"(?:^12导联心电图|超声心电图|心电图和|评估.*指标|测LVOTG)")
 _ANCHOR_COMPARE_PREFIX_RE = re.compile(r"^(?:而|但|与)")
+# Imaging / echocardiography metrics sometimes miscategorized under lab_subitem in hospital lexicons
+_EXAM_METRIC_OVERRIDES = frozenset({
+    "lvef", "lvotg", "lvot", "lvoto", "lge", "sam征", "e/e'", "室壁厚度", "室间隔厚度", "左心室射血分数",
+})
+
+
+def _is_disease_like(norm: str, disease_norms: set[str]) -> bool:
+    if not norm:
+        return False
+    if norm in disease_norms:
+        return True
+    if len(norm) >= 3 and norm.endswith("病") and norm[:-1] in disease_norms:
+        return True
+    if len(norm) >= 2 and (norm + "病") in disease_norms:
+        return True
+    return False
+
+
+def _same_disease_surface(name: str, target_name: str) -> bool:
+    n_norm = _norm_code(name)
+    t_norm = _norm_code(target_name)
+    if not n_norm or not t_norm:
+        return False
+    if n_norm == t_norm:
+        return True
+    if len(n_norm) >= 3 and n_norm.endswith("病") and n_norm[:-1] == t_norm:
+        return True
+    if len(t_norm) >= 3 and t_norm.endswith("病") and t_norm[:-1] == n_norm:
+        return True
+    return False
 
 
 def _norm_code(name: str) -> str:
@@ -202,17 +233,19 @@ def _load_vocabularies(conn: Any) -> dict[str, Any]:
                 for s in surfaces:
                     _put_basis(s, "exam", code, term, 3)
             elif cat == "lab_subitem":
+                eff_kind = "exam" if _norm_code(term) in _EXAM_METRIC_OVERRIDES else "lab"
                 for s in surfaces:
-                    _put_basis(s, "lab", code, term, 3)
-                    _put_test(s, "lab", code, term, 4)
+                    _put_basis(s, eff_kind, code, term, 3)
+                    if eff_kind == "lab":
+                        _put_test(s, "lab", code, term, 4)
             elif cat == "lab":
                 for s in surfaces:
                     _put_test(s, "lab", code, term, 4)
             elif cat == "symptom":
-                if _norm_code(term) in disease_norms:
+                if _is_disease_like(_norm_code(term), disease_norms):
                     continue
                 for s in surfaces:
-                    if _norm_code(s) in disease_norms:
+                    if _is_disease_like(_norm_code(s), disease_norms):
                         continue
                     _put_basis(s, "symptom", code, term, 4)
             elif cat == "exam":
@@ -240,7 +273,7 @@ def _load_vocabularies(conn: Any) -> dict[str, Any]:
             elif cat == "lab":
                 _put_test(syn, "lab", code, target_term, 4)
             elif cat == "symptom":
-                if _norm_code(target_term) in disease_norms or _norm_code(syn) in disease_norms:
+                if _is_disease_like(_norm_code(target_term), disease_norms) or _is_disease_like(_norm_code(syn), disease_norms):
                     continue
                 _put_basis(syn, "symptom", code, target_term, 4)
             elif cat == "exam":
@@ -525,6 +558,9 @@ def _extract_diff_leaves_deterministic(
         direction = "POS"
         name = clause
         if _NEG_CUE_RE.search(clause) and not clause.startswith("低"):
+            # Absence in a description does not imply exclusion of the target.
+            if not re.search(r"(?:可|能|有助于|可辅助|可协助)(?:排除|除外)", clause):
+                continue
             role = "RULE_OUT_TARGET"
             direction = "NEG"
             name = re.sub(r"(?:阴性|正常|未见异常|未见)$", "", clause).strip()
@@ -634,7 +670,7 @@ async def _extract_diff_leaves_via_llm(
         "\"leaf_role\":\"SUPPORT_TARGET|RULE_OUT_TARGET\",\"direction\":\"POS|NEG|HIGH|LOW\"}]}\n"
         "严格约束：\n"
         "- SUPPORT_TARGET：患者出现该具体检查异常（检查依据）、检验指标异常（检验依据）或临床症状/体征时倾向考虑待鉴别疾病 B\n"
-        "- RULE_OUT_TARGET：患者该项阴性或正常时可辅助排除 B\n"
+        "- RULE_OUT_TARGET：仅在原文明示该结果可排除 B 时使用。B 常不伴某表现不能用于排除 B\n"
         "- 严禁输出单纯的检查/检验项目名称（如 超声心动图、心电图、胸部CT、基因检测），也严禁输出其他疾病名（如 肝硬化、糖尿病）充当症状\n"
         "- item_name 必须是简短的标准临床术语（2-12字，如 PR段压低、左心室高电压、D-二聚体、心包摩擦音、皮肤色素沉着）\n"
         "- 严禁输出长句子、病理染色/电镜形态描述、遗传方式（如X连锁显性遗传）、流行病学比例或数值叙述句；"
@@ -668,11 +704,10 @@ async def _extract_diff_leaves_via_llm(
         if not name or len(name) < 2 or len(name) > 20:
             continue
         # Anti-hallucination grounding check: item must be mentioned in diff_points or evidence_text
-        raw_norm = _norm_code(_PAREN_RE.sub("", name))
-        stripped_norm = _norm_code(
-            re.sub(r"(?:升高|增高|降低|减低|阳性|阴性|正常|异常)$", "", _PAREN_RE.sub("", name).strip())
-        )
-        if source_norm and raw_norm not in source_norm and (not stripped_norm or stripped_norm not in source_norm):
+        raw_clean = _PAREN_RE.sub("", name).strip()
+        stripped_clean = re.sub(r"(?:升高|增高|降低|减低|阳性|阴性|正常|异常)$", "", raw_clean).strip()
+        source_combined = f"{diff_points} {evidence_text}"
+        if source_norm and not _finding_matches_sentence(source_combined, raw_clean, stripped_clean):
             continue
         role = str(entry.get("leaf_role") or "SUPPORT_TARGET").strip().upper()
         if role not in ("SUPPORT_TARGET", "RULE_OUT_TARGET", "SUGGEST_TEST"):
@@ -718,7 +753,7 @@ async def _extract_diff_leaves_via_llm(
             direction = str(entry.get("direction") or ("NEG" if role == "RULE_OUT_TARGET" else "POS")).strip().upper()
             if direction not in ("POS", "NEG", "HIGH", "LOW"):
                 direction = "NEG" if role == "RULE_OUT_TARGET" else "POS"
-            if kind != "lab" and direction in ("HIGH", "LOW"):
+            if kind != "lab" and _norm_code(canon_name) not in _EXAM_METRIC_OVERRIDES and direction in ("HIGH", "LOW"):
                 direction = "NEG" if role == "RULE_OUT_TARGET" else "POS"
 
         out.append(
@@ -785,24 +820,91 @@ def _target_unique_basis_leaves(
     return out
 
 
-def _local_finding_quote(content: str, anchor: str, target: str, finding: str) -> str:
-    """Recover a nearby finding without borrowing from a neighboring condition."""
+def _finding_matches_sentence(sentence: str, finding: str, alt_surface: str = "") -> bool:
+    norm_sent = _norm_code(sentence)
+    for cand in (finding, alt_surface):
+        nf = _norm_code(cand)
+        if not nf:
+            continue
+        if nf in norm_sent:
+            return True
+        # Allow modality-prefixed findings such as "心电图低电压" -> "心电图表现为低电压"
+        for prefix in ("心电图", "超声心动图", "超声", "心脏磁共振", "cmr"):
+            if nf.startswith(prefix) and len(nf) - len(prefix) >= 3:
+                core = nf[len(prefix):]
+                if prefix in norm_sent and core in norm_sent:
+                    return True
+    return False
+
+
+def _target_subsection_quote(content: str, target: str, finding: str, *, alt_surface: str = "") -> str:
+    """Locate a finding strictly inside a numbered/itemized subsection titled with `target`."""
+    norm_target = _norm_code(target)
+    if not norm_target or norm_target not in _norm_code(content):
+        return ""
+    heading_re = re.compile(r"(?m)(?:^\s*\d+(?:\.\d+)+[ \t]+[^\n]{2,48}|(?:^|\n)\s*[（(]\d+[）)][^\n：:]{1,36}[：:])")
+    matches = list(heading_re.finditer(content))
+    for i, m in enumerate(matches):
+        if norm_target not in _norm_code(m.group(0)):
+            continue
+        sub_start = m.start()
+        sub_end = matches[i + 1].start() if i + 1 < len(matches) else len(content)
+        subsection = content[sub_start:sub_end]
+        for sentence in re.split(r"(?<=[。！？；])", subsection):
+            if _finding_matches_sentence(sentence, finding, alt_surface):
+                return sentence.strip()
+    return ""
+
+
+def _local_finding_quote(
+    content: str,
+    anchor: str,
+    target: str,
+    finding: str,
+    *,
+    alt_surface: str = "",
+) -> str:
+    """Recover a nearby finding within the same disease subsection without crossing boundaries."""
     from app.services.evidence_aligner import align_in_text
 
-    if not anchor or not finding or not target or _norm_code(target) not in _norm_code(anchor):
+    if not anchor or not finding or not target:
         return ""
-    if _norm_code(target) not in _norm_code(content):
+    norm_target = _norm_code(target)
+    if norm_target not in _norm_code(content):
         return ""
     match = align_in_text(content, anchor)
     if not match or match[3] == "fuzzy":
-        return ""
+        return _target_subsection_quote(content, target, finding, alt_surface=alt_surface)
     start, end = match[:2]
-    tail = content[end:end + 480]
-    tail = re.split(r"(?:[（(]\d+[）)]|\n\s*\d+(?:\.\d+)+\s+|\n\s*\n)", tail)[0]
+
+    # Locate subsection boundaries around `anchor` (never cross numbered headings or `(2)` items).
+    boundary_re = re.compile(r"(?:[（(]\d+[）)]|\n\s*\d+(?:\.\d+)+\s+)")
+    pre_window_start = max(0, start - 360)
+    pre_slice = content[pre_window_start:start]
+    pre_hits = list(boundary_re.finditer(pre_slice))
+    sub_start = pre_window_start + pre_hits[-1].start() if pre_hits else pre_window_start
+
+    post_slice = content[end:end + 850]
+    post_hit = boundary_re.search(post_slice)
+    sub_end = end + post_hit.start() if post_hit else min(len(content), end + 850)
+
+    # Target disease must anchor either `anchor` itself or the current subsection header/lead-in.
+    if norm_target not in _norm_code(anchor) and norm_target not in _norm_code(content[sub_start:end]):
+        return ""
+
+    # 1) Prefer sentences following `anchor` within the same subsection (preserves original span shape).
+    tail = content[end:sub_end]
+    cursor = end
     for sentence in re.split(r"(?<=[。！？；])", tail):
-        end += len(sentence)
-        if _norm_code(finding) in _norm_code(sentence):
-            return content[start:end].strip()
+        cursor += len(sentence)
+        if _finding_matches_sentence(sentence, finding, alt_surface):
+            return content[start:cursor].strip()
+
+    # 2) Also check earlier sentences within the same target subsection.
+    head = content[sub_start:start]
+    for sentence in re.split(r"(?<=[。！？；])", head):
+        if _finding_matches_sentence(sentence, finding, alt_surface):
+            return sentence.strip()
     return ""
 
 
@@ -844,7 +946,7 @@ async def generate_differential_drafts(
             "FROM kg_relationships r "
             "JOIN kg_nodes s ON s.id = r.start_node_id "
             "JOIN kg_nodes t ON t.id = r.end_node_id "
-            "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type) AND UPPER(r.relation_type) = 'DISEASE_HAS_DIFFERENTIAL' "
+            "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json) AND UPPER(r.relation_type) = 'DISEASE_HAS_DIFFERENTIAL' "
             "AND s.status != 'rejected' AND t.status != 'rejected'"
         )
         params: list[Any] = []
@@ -1002,6 +1104,7 @@ async def generate_differential_drafts(
                             "lab_code": t_code,
                             "lab_name": test_name,
                             "leaf_role": "SUGGEST_TEST",
+                            "raw_surface": kt,
                             "judgment": {"kind": "direction", "direction": "POS"},
                         }
                     )
@@ -1023,18 +1126,46 @@ async def generate_differential_drafts(
             name = str(raw_leaf.get("lab_name") or code).strip()
             if not code or not name:
                 return None
-            # 同义反复叶子：「HCM → 高血压」的鉴别条件是"出现高血压"，剔除。
-            if _norm_code(name) == _norm_code(bucket["target_disease_name"]):
+            # 同义反复叶子：「HCM → 高血压」的鉴别条件是"出现高血压/高血压病"，剔除。
+            if _same_disease_surface(name, bucket["target_disease_name"]):
                 return None
             judgment = raw_leaf.get("judgment") or {"kind": "direction", "direction": "POS"}
             evidence = str(raw_leaf.get("evidence_text") or merged_ev)
+            alt_surface = ""
+            if role == "SUGGEST_TEST":
+                # Keep a short surface token from key_tests if the canonical dict name is longer.
+                raw_kt = str(raw_leaf.get("raw_surface") or "")
+                for tok in re.split(r"[、,，；;\n]+", raw_kt):
+                    clean_tok = _SUGGEST_TEST_TAIL_RE.sub("", _PAREN_RE.sub("", tok)).strip()
+                    if clean_tok and (
+                        _norm_code(clean_tok) in _norm_code(name)
+                        or _norm_code(name) in _norm_code(clean_tok)
+                    ):
+                        alt_surface = clean_tok
+                        break
             texts = source_texts.get(bucket["doc_id"])
-            if texts and not raw_leaf.get("standard_id") and _norm_code(name) not in _norm_code(evidence):
+            if texts and not raw_leaf.get("standard_id") and not _finding_matches_sentence(evidence, name, alt_surface):
                 evidence = next((quote for text in texts if (quote := _local_finding_quote(
-                    text, evidence, bucket["target_disease_name"], name
+                    text, evidence, bucket["target_disease_name"], name, alt_surface=alt_surface,
                 ))), "")
+                if not evidence and role == "SUGGEST_TEST":
+                    # A SUGGEST_TEST derived from key_tests may sit in the adjacent chunk of the same
+                    # differential section; require the exact target + test surface in one local sentence.
+                    for text in texts:
+                        if _norm_code(bucket["target_disease_name"]) not in _norm_code(text):
+                            continue
+                        for sent in re.split(r"(?<=[。！？；])", text):
+                            if _finding_matches_sentence(sent, name, alt_surface):
+                                evidence = sent.strip()
+                                break
+                        if evidence:
+                            break
                 if not evidence:
                     return None
+            if role == "RULE_OUT_TARGET" and not explicit_exclusion(evidence, name):
+                return None
+            if unsafe_measure(evidence, name, judgment):
+                return None
             return {
                 "item_kind": kind,
                 "lab_code": code,
@@ -1092,6 +1223,12 @@ async def generate_differential_drafts(
         if bucket["priority"] == "MUST_RULE_OUT" and require_human_must:
             quality_flags.append("must_rule_out_requires_human_review")
 
+        has_explicit_rule_out = any(
+            lf.get("leaf_role") == "RULE_OUT_TARGET" for lf in picked_decisions
+        )
+        diff_tier = "confirm" if (len(picked_decisions) >= 2 or has_explicit_rule_out) else "early"
+        diff_boost = 25 if diff_tier == "confirm" else 15
+
         rule_payload = {
             "doc_id": bucket["doc_id"],
             "disease_code": d_code,
@@ -1103,8 +1240,8 @@ async def generate_differential_drafts(
             "priority": bucket["priority"],
             "diff_summary": merged_diff[:1000],
             "logic_mode": "differential",
-            "tier": "confirm",
-            "boost_score": 25,
+            "tier": diff_tier,
+            "boost_score": diff_boost,
             "leaves": combined_leaves,
             "min_hit": 1,
             "source_edge_ids": bucket["edge_ids"],

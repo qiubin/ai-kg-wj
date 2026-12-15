@@ -1,11 +1,17 @@
 """Conservative checks on the evidence for an executable rule, independent of model grades."""
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 
+from app.services.judgment import unsafe_measure, standard_requires_context
+
 
 EVIDENCE_LABELS = {
+    "rule_derived_measure": "缺少 Z 值或比值专用指标及适用条件",
+    "diff_negative_direction": "阴性表现不能直接作为排除目标疾病的依据",
+    "diff_single_finding": "单项鉴别线索缺少独立触发依据，需补充证据",
     "rule_mixed_documents": "判定条件来自不同文档，需核对适用人群与组合依据",
     "rule_combination_unverified": "未找到明确要求这些条件同时成立的共同原句",
     "rule_complex_logic_review": "分组或命中数量需对照原文人工确认",
@@ -96,3 +102,65 @@ def rule_evidence_flag(condition: dict, category: str) -> str:
         if _explicit_list(sentence[marker.end():], leaves):
             return ""
     return "rule_combination_unverified"
+
+
+def explicit_exclusion(text, name):
+    """Only a local exclusion statement can authorize a rule-out leaf."""
+    term = _compact(name)
+    if not term:
+        return False
+    for sentence in _BOUNDARY.split(_compact(text)):
+        if term not in sentence or re.search(r"不能|不可|不应|不宜|难以|未能|不足以|无法|尚不能|需排除|待排除", sentence):
+            continue
+        if re.search(re.escape(term) + r"[^,。;]{0,12},?(?:可|可以|能|有助于|可辅助|可协助|支持)(?:排除|除外)", sentence):
+            return True
+    return False
+
+
+def execution_flags(rule, condition=None):
+    """Non-overridable checks, including previously approved rule snapshots."""
+    if condition is None:
+        condition = rule.get("condition") or json.loads(rule.get("condition_json") or "{}")
+    leaves = condition.get("leaves") or []
+    flags = []
+    if any(unsafe_measure(l.get("evidence_text"), l.get("lab_name"), l.get("judgment") or {}) for l in leaves):
+        flags.append("rule_derived_measure")
+    if rule.get("rule_category") != "differential" and condition.get("logic_mode") != "differential":
+        return flags
+    decisions = [l for l in leaves if l.get("leaf_role") != "SUGGEST_TEST"]
+    if not decisions:
+        flags.append("diff_no_decision")
+    for leaf in decisions:
+        source = _compact(leaf.get("evidence_text") or rule.get("diff_summary"))
+        name = leaf.get("lab_name")
+        exclude = leaf.get("leaf_role") == "RULE_OUT_TARGET"
+        explicit = explicit_exclusion(source, name)
+        if exclude and not explicit:
+            flags.append("diff_negative_direction")
+        if len(decisions) == 1 and not (exclude and explicit) and not flags:
+            flags.append("diff_single_finding")
+    return list(dict.fromkeys(flags))
+
+
+def activation_error(conn, rule, condition):
+    flags = execution_flags(rule, condition)
+    if flags:
+        return EVIDENCE_LABELS[flags[0]]
+    edges = {str(l["edge_id"]) for l in condition.get("leaves", []) if l.get("edge_id")}
+    if edges:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM kg_relationships WHERE id IN (SELECT value FROM json_each(?)) "
+            "AND status='active' AND kg_supported(evidence_json,relation_type,doc_id,start_node_name,"
+            "end_node_name,properties_json)", (json.dumps(sorted(edges)),)
+        ).fetchone()[0]
+        if count != len(edges):
+            return "上游依据边缺失或未通过证据检查"
+    ids = {str(l["standard_id"]) for l in condition.get("leaves", []) if l.get("standard_id")}
+    if ids:
+        rows = conn.execute("SELECT * FROM basis_standards WHERE id IN (SELECT value FROM json_each(?))",
+                            (json.dumps(sorted(ids)),)).fetchall()
+        if len(rows) != len(ids) or any(r["status"] == "rejected" for r in rows):
+            return "引用的标准已被删除或驳回"
+        if any(standard_requires_context(dict(r)) for r in rows):
+            return EVIDENCE_LABELS["rule_derived_measure"]
+    return ""

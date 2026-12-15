@@ -1,29 +1,44 @@
-import { useEffect, useState } from 'react';
-import { Alert, Button, Drawer, List, Space, Spin, Tag, Typography } from 'antd';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Alert, Button, Drawer, Input, List, Progress, Segmented, Space, Spin, Tag, Tooltip, Typography,
+} from 'antd';
+import {
+  CheckCircleOutlined, ExclamationCircleOutlined, FilePdfOutlined, InfoCircleOutlined, ReloadOutlined, SearchOutlined,
+} from '@ant-design/icons';
 import { getChunks, getDocument, documentSourceUrl } from '../api/documents';
 import type { ChunkItem, DocumentItem } from '../types';
-import { extractionSummary, parseStatus } from '../utils/documentQuality';
+import {
+  extractionSummary, formatCharCount, formatPercent, getChunkExclusionReason,
+  getChunkPageLabel, isChunkExcluded, isTableChunk, parseStatus, summarizeQuality,
+} from '../utils/documentQuality';
 
 type Props = {
   document: DocumentItem | null;
   open: boolean;
   initialTab: string;
   onClose: () => void;
+  onReparse?: (docId: string) => void;
 };
 
-export function DocumentDetails({ document, open, initialTab, onClose }: Props) {
+type ChunkScope = 'all' | 'eligible' | 'excluded';
+
+export function DocumentDetails({ document, open, initialTab, onClose, onReparse }: Props) {
   const [detail, setDetail] = useState<DocumentItem | null>(null);
   const [chunks, setChunks] = useState<ChunkItem[]>([]);
-  const [tab, setTab] = useState(initialTab);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
-  const [filter, setFilter] = useState<{ page?: number; block?: string } | null>(null);
+  const [expandedChunkIds, setExpandedChunkIds] = useState<Record<string, boolean>>({});
+  const [chunkScope, setChunkScope] = useState<ChunkScope>('all');
+  const [chunkKeyword, setChunkKeyword] = useState('');
   const [attempt, setAttempt] = useState(0);
+
+  const isQualityView = initialTab === 'quality';
 
   useEffect(() => {
     if (!open || !document) return;
-    setTab(initialTab);
-    setFilter(null);
+    setExpandedChunkIds({});
+    setChunkScope('all');
+    setChunkKeyword('');
   }, [open, document?.id, initialTab]);
 
   useEffect(() => {
@@ -44,58 +59,368 @@ export function DocumentDetails({ document, open, initialTab, onClose }: Props) 
   const quality = detail?.parse_quality;
   const summary = doc ? extractionSummary(doc) : null;
   const status = parseStatus(doc?.status || 'uploaded');
-  const related = (chunk: ChunkItem) => !filter || (
-    filter.block
-      ? chunk.metadata.block_id === filter.block || (Array.isArray(chunk.metadata.block_ids) && chunk.metadata.block_ids.includes(filter.block))
-      : chunk.page_no === filter.page || (Array.isArray(chunk.metadata.page_range)
-          && Number(chunk.metadata.page_range[0]) <= Number(filter.page) && Number(chunk.metadata.page_range[1]) >= Number(filter.page))
-  );
+  const metrics = useMemo(() => (detail ? summarizeQuality(detail, chunks) : null), [detail, chunks]);
+
   const issues = quality?.issues || [];
   const reasons = [...new Set([
     ...(quality?.blocking_reasons || []),
     ...(doc?.dropped_pages?.length ? [`缺失第 ${doc.dropped_pages.join('、')} 页`] : []),
   ])];
-  const sourceLink = (page?: number | null) => doc && (
+
+  const sourceLink = (page?: number | null, label?: string) => doc && (
     <Typography.Link href={documentSourceUrl(doc.id, page)} target="_blank" rel="noopener noreferrer">
-      {page ? `打开原文第 ${page} 页` : '打开原文'}
+      {label || (page ? `打开原文第 ${page} 页` : '打开原文')}
     </Typography.Link>
   );
 
-  return <Drawer title={`${tab === 'quality' ? '解析质量' : '文档分块'} · ${doc?.filename || ''}`} width={860} zIndex={1200} open={open} onClose={onClose}>
-    {error ? <Alert type="error" showIcon message="文档详情加载失败" action={<Button onClick={() => setAttempt(v => v + 1)}>重试</Button>} /> :
-      <Spin spinning={loading}>
-        {detail && (tab === 'quality' ? <Space orientation="vertical" style={{ width: '100%' }} size="middle">
-            <Space><Tag color={status.color}>{status.text}</Tag>{sourceLink()}</Space>
-            <Alert showIcon type={summary?.blocked || summary?.partial || quality?.needs_review ? 'warning' : 'success'} message={summary?.text}
-              description={`总分块 ${detail.chunk_count} 个${detail.source_page_count ? `，原文 ${detail.source_page_count} 页` : ''}。解析完成表示已产出结果，抽取范围由原文依据校验决定。`} />
-            {detail.error && <Alert type="error" message="解析失败原因" description={detail.error} />}
-            {reasons.length > 0 && <Alert type="warning" message="抽取限制原因" description={<ul style={{ paddingLeft: 20, margin: 0 }}>{reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>} />}
-            <Typography.Title level={5} style={{ margin: 0 }}>问题明细</Typography.Title>
-            <List dataSource={issues} locale={{ emptyText: quality?.needs_review ? '该解析结果标记为待复核，暂无详细诊断，请对照原文或重新解析。' : '暂无详细问题记录' }} renderItem={issue => <List.Item>
-              <Space orientation="vertical" style={{ width: '100%' }}>
-                <Typography.Text>{issue.page_no ? `第 ${issue.page_no} 页：` : ''}{issue.message}</Typography.Text>
-                <Space>
-                  {(issue.block_id || issue.page_no) && <Button size="small" onClick={() => {
-                    setFilter({ page: issue.page_no || undefined, block: issue.block_id });
-                    setTab('chunks');
-                  }}>查看相关切片</Button>}
-                  {sourceLink(issue.page_no)}
-                </Space>
+  const toggleExpand = (id: string) => {
+    setExpandedChunkIds(prev => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const filteredChunks = useMemo(() => {
+    const kw = chunkKeyword.trim().toLowerCase();
+    return chunks.filter(chunk => {
+      if (chunkScope === 'eligible' && isChunkExcluded(chunk)) return false;
+      if (chunkScope === 'excluded' && !isChunkExcluded(chunk)) return false;
+      if (kw) {
+        const inContent = (chunk.content || '').toLowerCase().includes(kw);
+        const inSection = (chunk.section_title || '').toLowerCase().includes(kw);
+        if (!inContent && !inSection) return false;
+      }
+      return true;
+    });
+  }, [chunks, chunkScope, chunkKeyword]);
+
+  const qualityContent = detail && metrics && (
+    <Space orientation="vertical" style={{ width: '100%' }} size="middle">
+      <Alert
+        showIcon
+        type={summary?.blocked ? 'error' : (summary?.partial || quality?.needs_review ? 'warning' : 'success')}
+        message={summary?.text}
+        description={
+          `总分块 ${metrics.totalChunks} 个`
+          + `${metrics.sourcePages ? `，原文 ${metrics.sourcePages} 页` : ''}`
+          + `${metrics.coverageRatio !== null ? `（页覆盖率 ${formatPercent(metrics.coverageRatio)}）` : ''}。`
+          + '解析完成表示已产出文本与结构，实际抽取范围由原文依据校验决定。'
+        }
+      />
+
+      {['parsed', 'indexing', 'indexed'].includes(detail.status) && (
+        <div className="doc-quality-metrics">
+          <div className="doc-quality-card">
+            <span className="doc-quality-label">原文页覆盖</span>
+            <strong className="doc-quality-value">
+              {metrics.sourcePages
+                ? `${metrics.processedPages ?? metrics.sourcePages} / ${metrics.sourcePages} 页`
+                : '未记录'}
+            </strong>
+            <div className="doc-quality-sub">
+              {metrics.droppedPages.length > 0 ? (
+                <Tag color="red">缺/失败页：{metrics.droppedPages.join('、')}</Tag>
+              ) : (
+                <Typography.Text type="secondary">
+                  {metrics.coverageRatio !== null ? `覆盖率 ${formatPercent(metrics.coverageRatio)}` : '完整解析'}
+                </Typography.Text>
+              )}
+            </div>
+          </div>
+
+          <div className="doc-quality-card">
+            <span className="doc-quality-label">可抽取切片</span>
+            <strong className="doc-quality-value">
+              {metrics.eligibleCount} / {metrics.totalChunks}
+            </strong>
+            <div className="doc-quality-sub">
+              <Progress
+                percent={metrics.eligiblePercent}
+                size="small"
+                strokeColor={summary?.blocked ? '#cf1322' : metrics.excludedCount > 0 ? '#d97706' : '#0e7490'}
+                format={p => `${p}%`}
+              />
+            </div>
+          </div>
+
+          <div className="doc-quality-card">
+            <span className="doc-quality-label">文档结构</span>
+            <strong className="doc-quality-value">
+              {metrics.tableCount} 表格
+              {metrics.textBlockCount !== null ? ` · ${metrics.textBlockCount} 文本块` : ''}
+            </strong>
+            <div className="doc-quality-sub">
+              {metrics.flatTableCount > 0 ? (
+                <Tag color="orange">{metrics.flatTableCount} 个表格待恢复行列</Tag>
+              ) : (
+                <Typography.Text type="secondary">
+                  {metrics.tableCount > 0 ? '表格结构已识别' : '纯文本/无表格文档'}
+                </Typography.Text>
+              )}
+            </div>
+          </div>
+
+          <div className="doc-quality-card">
+            <span className="doc-quality-label">
+              文本可读性{' '}
+              <Tooltip title="反映文本提取完整性与乱码情况；不代表医学语义准确度，最终抽取仍以原文依据校验为准">
+                <InfoCircleOutlined style={{ fontSize: 12 }} />
+              </Tooltip>
+            </span>
+            <strong className="doc-quality-value">{formatCharCount(metrics.charCount)}</strong>
+            <div className="doc-quality-sub">
+              <Space size={4} wrap>
+                {metrics.garbledRatio !== null && (
+                  <Tag color={metrics.garbledRatio > 0.01 ? 'orange' : 'green'}>
+                    {metrics.garbledRatio === 0 ? '无乱码' : `乱码 ${formatPercent(metrics.garbledRatio)}`}
+                  </Tag>
+                )}
+                {metrics.emptyPageRatio !== null && metrics.emptyPageRatio > 0 && (
+                  <Tag color="orange">空页 {formatPercent(metrics.emptyPageRatio)}</Tag>
+                )}
+                {metrics.imageHeavyPages.length > 0 && (
+                  <Tag color="blue">重图页：{metrics.imageHeavyPages.join('、')}</Tag>
+                )}
+                {metrics.garbledRatio === null && metrics.imageHeavyPages.length === 0 && (
+                  <Typography.Text type="secondary">基础文本正常</Typography.Text>
+                )}
               </Space>
-            </List.Item>} />
-            {summary?.partial && <Typography.Text type="secondary">未参与抽取的切片仍保留，可通过列表分块数查看；若需补全抽取范围，请对照原文检查后重新解析。</Typography.Text>}
-          </Space> : <>
-            <Typography.Paragraph type="secondary">解析分块数：{detail.chunk_count}</Typography.Paragraph>
-            {filter && <Alert style={{ marginBottom: 12 }} type="info" message={`正在查看${filter.block ? '问题关联' : `第 ${filter.page} 页`}切片`} action={<Button size="small" onClick={() => setFilter(null)}>查看全部</Button>} />}
-            <List dataSource={chunks.filter(related)} locale={{ emptyText: filter ? '未找到关联分块，请切换到全部分块查看。' : '暂无分块' }} renderItem={item => <List.Item>
-              <div style={{ width: '100%' }}>
-                <Space wrap>
-                  <Typography.Text type="secondary">#{item.chunk_index} {item.section_title ? `｜${item.section_title}` : ''} {item.page_no ? `｜第 ${item.page_no} 页` : ''}</Typography.Text>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {detail.error && <Alert type="error" showIcon message="解析失败原因" description={detail.error} />}
+      {reasons.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message="抽取限制原因"
+          description={<ul style={{ paddingLeft: 20, margin: 0 }}>{reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>}
+        />
+      )}
+
+      {metrics.excludedChunks.length > 0 && (
+        <div className="doc-quality-section">
+          <div className="doc-quality-section-head">
+            <Space size={8} wrap>
+              <Typography.Title level={5} style={{ margin: 0 }}>
+                未参与抽取的切片（{metrics.excludedChunks.length}）
+              </Typography.Title>
+              {metrics.affectedPages.length > 0 && (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  涉及页码：第 {metrics.affectedPages.join('、')} 页
+                </Typography.Text>
+              )}
+            </Space>
+          </div>
+          <List
+            size="small"
+            bordered
+            dataSource={metrics.excludedChunks}
+            renderItem={chunk => {
+              const pageLabel = getChunkPageLabel(chunk);
+              const expanded = Boolean(expandedChunkIds[chunk.id]);
+              return (
+                <List.Item>
+                  <div style={{ width: '100%' }}>
+                    <div className="doc-quality-item-head">
+                      <Space size={6} wrap>
+                        <Tag>#{chunk.chunk_index}</Tag>
+                        {isTableChunk(chunk) ? <Tag color="purple">表格</Tag> : <Tag color="default">正文</Tag>}
+                        {pageLabel && <Tag color="cyan">{pageLabel}</Tag>}
+                        {chunk.section_title && (
+                          <Typography.Text strong style={{ fontSize: 13 }}>{chunk.section_title}</Typography.Text>
+                        )}
+                      </Space>
+                      <Space size={8}>
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ padding: 0 }}
+                          onClick={() => toggleExpand(chunk.id)}
+                        >
+                          {expanded ? '收起内容' : '展开全文'}
+                        </Button>
+                        {chunk.page_no && sourceLink(chunk.page_no, `原文第 ${chunk.page_no} 页`)}
+                      </Space>
+                    </div>
+                    <div style={{ marginTop: 6 }}>
+                      <Tag icon={<ExclamationCircleOutlined />} color="orange" style={{ whiteSpace: 'normal', height: 'auto' }}>
+                        {getChunkExclusionReason(chunk)}
+                      </Tag>
+                    </div>
+                    {expanded ? (
+                      <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginTop: 8, marginBottom: 0, fontSize: 13 }}>
+                        {chunk.content}
+                      </Typography.Paragraph>
+                    ) : (
+                      <Typography.Text type="secondary" className="clamp-text" style={{ marginTop: 6, fontSize: 12 }}>
+                        {chunk.content}
+                      </Typography.Text>
+                    )}
+                  </div>
+                </List.Item>
+              );
+            }}
+          />
+          <Typography.Text type="secondary" style={{ fontSize: 12, marginTop: 8, display: 'block' }}>
+            说明：隔离切片仍完整保留在分块库中（可用于检索与人工核对），仅在自动抽取时跳过以防图表/跨栏错位内容污染知识图谱。
+          </Typography.Text>
+        </div>
+      )}
+
+      <div className="doc-quality-section">
+        <Typography.Title level={5} style={{ margin: '0 0 8px' }}>
+          结构解析诊断{issues.length > 0 ? `（${issues.length}）` : ''}
+        </Typography.Title>
+        {issues.length > 0 ? (
+          <List
+            size="small"
+            bordered
+            dataSource={issues}
+            renderItem={issue => (
+              <List.Item>
+                <Space orientation="vertical" style={{ width: '100%' }} size={4}>
+                  <Typography.Text>{issue.page_no ? `第 ${issue.page_no} 页：` : ''}{issue.message}</Typography.Text>
+                  <Space>{sourceLink(issue.page_no)}</Space>
                 </Space>
-                <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginTop: 8 }}>{item.content}</Typography.Paragraph>
+              </List.Item>
+            )}
+          />
+        ) : (
+          <div className="doc-quality-ok-box">
+            <CheckCircleOutlined style={{ color: '#0e7490', marginRight: 8 }} />
+            <Typography.Text type="secondary">
+              {metrics.excludedChunks.length > 0
+                ? '未检测到表格破损、乱码或漏页等结构性解析异常；上方隔离切片为原文依据校验的保守保护。'
+                : quality?.needs_review
+                  ? '该解析结果标记为待复核，建议对照原文关键表格或重新解析。'
+                  : '解析结构完整，未发现表格破损、乱码或漏页问题，全部切片均可参与抽取。'}
+            </Typography.Text>
+          </div>
+        )}
+      </div>
+    </Space>
+  );
+
+  const chunksContent = detail && metrics && (
+    <Space orientation="vertical" style={{ width: '100%' }} size="middle">
+      <div className="doc-chunks-toolbar">
+        {metrics.excludedChunks.length > 0 ? (
+          <Segmented
+            value={chunkScope}
+            onChange={v => setChunkScope(v as ChunkScope)}
+            options={[
+              { label: `全部 (${chunks.length})`, value: 'all' },
+              { label: `可抽取 (${chunks.length - metrics.excludedChunks.length})`, value: 'eligible' },
+              { label: `未参与抽取 (${metrics.excludedChunks.length})`, value: 'excluded' },
+            ]}
+          />
+        ) : (
+          <Typography.Text type="secondary">解析分块数：{chunks.length}</Typography.Text>
+        )}
+        <Input
+          allowClear
+          size="small"
+          prefix={<SearchOutlined />}
+          placeholder="搜索切片正文或章节标题"
+          value={chunkKeyword}
+          onChange={e => setChunkKeyword(e.target.value)}
+          style={{ width: 240 }}
+        />
+      </div>
+
+      <List
+        dataSource={filteredChunks}
+        locale={{ emptyText: chunkKeyword || chunkScope !== 'all' ? '当前筛选条件下无匹配分块' : '暂无分块' }}
+        renderItem={item => {
+          const excluded = isChunkExcluded(item);
+          const pageLabel = getChunkPageLabel(item);
+          return (
+            <List.Item className={excluded ? 'doc-chunk-excluded' : undefined}>
+              <div style={{ width: '100%' }}>
+                <div className="doc-quality-item-head">
+                  <Space wrap size={6}>
+                    <Tag>#{item.chunk_index}</Tag>
+                    {isTableChunk(item) && <Tag color="purple">表格</Tag>}
+                    {pageLabel && <Tag color="cyan">{pageLabel}</Tag>}
+                    {excluded ? (
+                      <Tooltip title={getChunkExclusionReason(item)}>
+                        <Tag color="orange">未参与抽取</Tag>
+                      </Tooltip>
+                    ) : (
+                      <Tag color="green">可抽取</Tag>
+                    )}
+                    {item.section_title && (
+                      <Typography.Text type="secondary">{item.section_title}</Typography.Text>
+                    )}
+                  </Space>
+                  {item.page_no && sourceLink(item.page_no, `原文第 ${item.page_no} 页`)}
+                </div>
+                {excluded && (
+                  <Typography.Text type="warning" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
+                    隔离原因：{getChunkExclusionReason(item)}
+                  </Typography.Text>
+                )}
+                <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginTop: 8, marginBottom: 0 }}>
+                  {item.content}
+                </Typography.Paragraph>
               </div>
-            </List.Item>} />
-          </>)}
-      </Spin>}
-  </Drawer>;
+            </List.Item>
+          );
+        }}
+      />
+    </Space>
+  );
+
+  return (
+    <Drawer
+      title={
+        <Space size={8} wrap>
+          <span>{`${isQualityView ? '解析质量' : '文档分块'} · ${doc?.filename || ''}`}</span>
+          {isQualityView && <Tag color={status.color} style={{ marginInlineEnd: 0 }}>{status.text}</Tag>}
+        </Space>
+      }
+      extra={
+        <Space size={10}>
+          {doc && (
+            <Button
+              size="small"
+              icon={<FilePdfOutlined />}
+              href={documentSourceUrl(doc.id)}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              打开原文
+            </Button>
+          )}
+          {isQualityView && doc && onReparse && (
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              disabled={doc.status === 'parsing'}
+              onClick={() => onReparse(doc.id)}
+            >
+              重新解析
+            </Button>
+          )}
+        </Space>
+      }
+      width={900}
+      zIndex={1200}
+      open={open}
+      onClose={onClose}
+    >
+      {error ? (
+        <Alert
+          type="error"
+          showIcon
+          message="文档详情加载失败"
+          action={<Button onClick={() => setAttempt(v => v + 1)}>重试</Button>}
+        />
+      ) : (
+        <Spin spinning={loading}>
+          {detail && (isQualityView ? qualityContent : chunksContent)}
+        </Spin>
+      )}
+    </Drawer>
+  );
 }

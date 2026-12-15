@@ -1,4 +1,4 @@
-import { CheckOutlined, CloseOutlined, EditOutlined } from '@ant-design/icons';
+import { CheckOutlined, CloseOutlined } from '@ant-design/icons';
 import { Button, Popconfirm, Space, Tag, Tooltip, Typography, message } from 'antd';
 import type { TableColumnType } from 'antd';
 import {
@@ -120,7 +120,7 @@ function SuspectedConditionCell({ rule }: { rule: GeneratedRule }) {
         </div>
       )}
       {rule.llm_reason && (
-        <Typography.Text type="secondary" style={{ fontSize: 12, lineHeight: 1.45, wordBreak: 'break-word' }}>
+        <Typography.Text type="secondary" style={{ fontSize: 13, lineHeight: 1.55, wordBreak: 'break-word' }}>
           说明：{rule.llm_reason}
         </Typography.Text>
       )}
@@ -138,8 +138,8 @@ function RuleActionCell(props: {
   const { rule, setDetailRuleId, handleApproveRule, openEditRule, loadAll } = props;
   const blocked = !isRuleApprovable(rule);
   return (
-    <Space size={4} wrap={false}>
-      <Button size="small" onClick={() => setDetailRuleId(rule.id)}>
+    <Space size={2} wrap className="review-actions">
+      <Button type="link" size="small" onClick={() => setDetailRuleId(rule.id)}>
         详情
       </Button>
       {(rule.status === 'pending' || rule.status === 'stale') &&
@@ -161,7 +161,7 @@ function RuleActionCell(props: {
             通过
           </Button>
         ))}
-      <Button size="small" icon={<EditOutlined />} onClick={() => void openEditRule(rule)}>
+      <Button type="link" size="small" onClick={() => void openEditRule(rule)}>
         修改
       </Button>
       <Popconfirm
@@ -174,7 +174,7 @@ function RuleActionCell(props: {
           void loadAll();
         }}
       >
-        <Button size="small" type="text" danger icon={<CloseOutlined />} />
+        <Button size="small" type="text" danger title="不采用" aria-label="不采用" icon={<CloseOutlined />} />
       </Popconfirm>
     </Space>
   );
@@ -230,7 +230,7 @@ export function buildRuleColumns(handlers: {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 118,
+      width: 100,
       render: (st: string, r: GeneratedRule) => (
         <ReviewNote status={st} reviewedBy={r.reviewed_by} blockingReasons={r.blocking_reasons} />
       ),
@@ -238,7 +238,8 @@ export function buildRuleColumns(handlers: {
     {
       title: '操作',
       key: 'actions',
-      width: 215,
+      width: 186,
+      fixed: 'right',
       render: (_: unknown, r: GeneratedRule) => (
         <RuleActionCell
           rule={r}
@@ -263,7 +264,7 @@ export function buildDifferentialRuleColumns(handlers: {
     {
       title: '待鉴别疾病 B',
       key: 'target_disease',
-      width: 185,
+      width: 139,
       render: (_: unknown, r: GeneratedRule) => {
         const mustRuleOut = (r.priority || r.condition.priority) === 'MUST_RULE_OUT';
         const targetName = r.target_disease_name || r.condition.target_disease_name || '未命名目标病';
@@ -335,7 +336,7 @@ export function buildDifferentialRuleColumns(handlers: {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 118,
+      width: 100,
       render: (st: string, r: GeneratedRule) => (
         <ReviewNote status={st} reviewedBy={r.reviewed_by} blockingReasons={r.blocking_reasons} />
       ),
@@ -343,7 +344,8 @@ export function buildDifferentialRuleColumns(handlers: {
     {
       title: '操作',
       key: 'actions',
-      width: 215,
+      width: 186,
+      fixed: 'right',
       render: (_: unknown, r: GeneratedRule) => (
         <RuleActionCell
           rule={r}

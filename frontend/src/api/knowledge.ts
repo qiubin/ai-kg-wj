@@ -916,7 +916,7 @@ export async function syncGraphToBusiness(payload: {
   include_rules?: boolean;
 }) {
   const { data } = await api.post('/knowledge/sync-business/graph', {
-    include_pending: true,
+    include_pending: false,
     include_rules: true,
     ...payload,
   });
@@ -1241,10 +1241,11 @@ export async function deleteRuleConcept(code: string) {
 
 // ── 检验检查依据标准（basis_standards）────────────────────────────
 
-export type JudgmentKind = 'direction' | 'percentile' | 'uln_multiplier' | 'absolute';
+export type JudgmentKind = 'review' | 'direction' | 'percentile' | 'uln_multiplier' | 'absolute';
 
 export interface StandardJudgment {
   kind: JudgmentKind;
+  derived_measure?: 'z_score' | 'ratio';
   direction?: string;
   percentile?: number;
   multiplier?: number;
@@ -1311,7 +1312,7 @@ export async function batchApproveBasisStandards(payload: {
   disease_code?: string;
 }) {
   const { data } = await api.post('/knowledge/basis-standards/batch-approve', payload);
-  return data as { ok: boolean; approved: number };
+  return data as { ok: boolean; approved: number; blocked?: { id: string; reason: string }[] };
 }
 
 export async function rejectBasisStandard(id: string, reason: string) {

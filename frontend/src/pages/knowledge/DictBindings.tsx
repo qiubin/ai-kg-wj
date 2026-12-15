@@ -1,3 +1,4 @@
+import { QueryBar, useQueryDraft } from '../../components/QueryBar';
 import {
   CloudDownloadOutlined,
   DatabaseOutlined,
@@ -190,6 +191,12 @@ export function DictBindings() {
       (payload?.options.identities ?? []).find((item) => item.dict_code === dictCode),
     [payload],
   );
+
+  const search = useQueryDraft({ keyword, categoryFilter }, { keyword: '', categoryFilter: undefined }, next => {
+    setKeyword(next.keyword);
+    setCategoryFilter(next.categoryFilter);
+    setPage(1);
+  });
 
   const filteredRows = useMemo(() => {
     const q = keyword.trim().toLowerCase();
@@ -545,34 +552,13 @@ export function DictBindings() {
         </div>
 
         <div className="tpl-toolbar">
-          <Space size={10} wrap>
-            <Input.Search
-              allowClear
-              placeholder="搜索图谱类、类编码或字典"
-              value={keyword}
-              onChange={(e) => {
-                setKeyword(e.target.value);
-                setPage(1);
-              }}
-              onSearch={(value) => {
-                setKeyword(value);
-                setPage(1);
-              }}
-              style={{ width: 280 }}
-            />
-            <Select
-              allowClear
-              showSearch={SEARCHABLE_SELECT}
-              placeholder="按字典筛选"
-              style={{ width: 180 }}
-              value={categoryFilter}
-              onChange={(value) => {
-                setCategoryFilter(value);
-                setPage(1);
-              }}
-              options={categoryFilterOptions}
-            />
-          </Space>
+          <QueryBar {...search.bar}>
+            <Input allowClear placeholder="搜索图谱类、类编码或字典" style={{ width: 280 }}
+              value={search.draft.keyword} onChange={e => search.update({ keyword: e.target.value })} />
+            <Select allowClear showSearch={SEARCHABLE_SELECT} placeholder="按字典筛选" style={{ width: 180 }}
+              value={search.draft.categoryFilter} onChange={value => search.update({ categoryFilter: value })}
+              options={categoryFilterOptions} />
+          </QueryBar>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
             共 {filteredRows.length} 条绑定（点击「词条」弹窗查看词条数据）
           </Typography.Text>

@@ -3,7 +3,7 @@ body,
 #root {
   height: 100%;
   margin: 0;
-  background-color: #f0f2f5; 
+  background-color: #f4f7fa;
 }
 
 /* App shell pins the viewport: sidebar/header stay fixed and ONLY the
@@ -20,23 +20,6 @@ body,
   height: 100%;
   min-width: 0;
 }
-
-/* Sider customization */
-.app-sider {
-  border-right: 1px solid #f0f0f0;
-}
-
-.logo {
-  height: 64px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 0 24px;
-  font-weight: 700;
-  font-size: 16px;
-  color: #fff;
-}
-
 
 .app-content {
   flex: 1;
@@ -314,10 +297,9 @@ body,
 
 /* Borderless Table for RAGFlow Aesthetic */
 .borderless-table .ant-table-thead > tr > th {
-  background: transparent !important;
-  border-bottom: 1px solid #f0f0f0 !important;
-  color: #64748b !important;
-  font-weight: 500 !important;
+  background: #f5f8fa;
+  color: #42576a;
+  font-weight: 600;
 }
 
 /* Sticky columns overlay the scrolling header; keep them opaque so the
@@ -328,7 +310,7 @@ body,
 }
 
 .borderless-table .ant-table-tbody > tr > td {
-  border-bottom: 1px solid #f8fafc !important;
+  border-bottom: 1px solid #edf1f5;
 }
 
 .borderless-table .ant-table-tbody > tr:hover > td {

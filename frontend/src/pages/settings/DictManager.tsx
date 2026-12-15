@@ -1,6 +1,7 @@
-import { CloudDownloadOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
+import { QueryBar, useQueryDraft } from '../../components/QueryBar';
+import { CloudDownloadOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Button, Form, Input, Modal, Popconfirm, Select, Space, Tooltip, Typography, message } from 'antd';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import { SEARCHABLE_SELECT } from '../../utils/selectSearch';
 import { api } from '../../api/client';
@@ -102,7 +103,9 @@ export function CategoryTermSearch({
   const [saving, setSaving] = useState(false);
   const [addForm] = Form.useForm();
 
+  const latestRequest = useRef(0);
   const fetchPage = useCallback((q: string, nextPage: number, nextSize: number) => {
+    const request = ++latestRequest.current;
     setLoading(true);
     api.get<{ total: number; items: DictTermRow[] }>('/dict/terms', {
       params: {
@@ -114,11 +117,12 @@ export function CategoryTermSearch({
       },
     })
       .then((res) => {
+        if (request !== latestRequest.current) return;
         setRows(res.data.items);
         setTotal(res.data.total);
       })
-      .catch(() => message.error('词条查询失败'))
-      .finally(() => setLoading(false));
+      .catch(() => { if (request === latestRequest.current) message.error('词条查询失败'); })
+      .finally(() => { if (request === latestRequest.current) setLoading(false); });
   }, [category, classId]);
 
   useEffect(() => {
@@ -145,6 +149,14 @@ export function CategoryTermSearch({
     setPage(1);
     fetchPage(query, 1, pageSize);
   }, [category, query, pageSize, fetchPage]);
+
+  const search = useQueryDraft({ query, classId }, { query: '', classId: undefined }, next => {
+    const text = next.query.trim();
+    setPage(1);
+    if (text === query && next.classId === classId) fetchPage(text, 1, pageSize);
+    setQuery(text);
+    setClassId(next.classId);
+  });
 
   const handleAddTerm = async () => {
     try {
@@ -240,26 +252,15 @@ export function CategoryTermSearch({
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
-        <Input.Search
-          allowClear
-          prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
-          placeholder={`在「${displayLabel}」中搜索词条、编码或别名`}
-          onSearch={(val) => {
-            setQuery(val.trim());
-            setPage(1);
-          }}
-          onChange={(e) => {
-            if (!e.target.value) {
-              setQuery('');
-              setPage(1);
-            }
-          }}
-          style={{ width: 340 }}
-        />
-        {category === 'clinical_term' && <Select allowClear showSearch={SEARCHABLE_SELECT} placeholder="按分类及下级筛选"
-          style={{ minWidth: 200 }} value={classId} onChange={setClassId} options={termClasses.map((item) => ({
-            value: item.business_id, label: item.metadata?.parent_name ? `${item.metadata.parent_name} / ${item.term}` : item.term,
-          }))} />}
+        <QueryBar {...search.bar} loading={loading}>
+          <Input allowClear placeholder={`在「${displayLabel}」中搜索词条、编码或别名`}
+            value={search.draft.query} onChange={e => search.update({ query: e.target.value })} style={{ width: 300 }} />
+          {category === 'clinical_term' && <Select allowClear showSearch={SEARCHABLE_SELECT} placeholder="按分类及下级筛选"
+            style={{ width: 180 }} value={search.draft.classId} onChange={value => search.update({ classId: value })}
+            options={termClasses.map(item => ({
+              value: item.business_id, label: item.metadata?.parent_name ? `${item.metadata.parent_name} / ${item.term}` : item.term,
+            }))} />}
+        </QueryBar>
         {editable && (
           <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => setAddOpen(true)}>
             新增本地词条
@@ -285,7 +286,7 @@ export function CategoryTermSearch({
             const targetPage = sizeChanged ? 1 : nextPage;
             setPageSize(nextSize);
             setPage(targetPage);
-            fetchPage(query, targetPage, nextSize);
+            if (!sizeChanged) fetchPage(query, targetPage, nextSize);
           },
         }}
       />

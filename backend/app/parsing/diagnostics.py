@@ -13,6 +13,7 @@ from app.parsing.cell_evidence import (matches_native_grid, reconcile_numeric_ce
 from app.parsing.cache import ParseCache
 from app.parsing.markdown_tables import split_markdown_tables
 from app.parsing.native_prose import native_reading_blocks
+from app.parsing.pdf_safety import check_pdf_chunks, REVIEW_MESSAGES
 from app.parsing.table_regions import add_diagram_evidence, separate_framed_figures
 from app.parsing.image_tables import recover_image_table
 from app.parsing.multirow import recover_multirow
@@ -26,6 +27,7 @@ BLOCKING_ISSUE_CODES = frozenset({
     "missing_table_numbers", "missing_table_text", "missing_table_measurements",
     "flat_table", "ragged_table", "suspected_diagram", "image_table", "cell_position_conflict",
     "ambiguous_cell_layout",
+    *REVIEW_MESSAGES,
 })
 
 
@@ -127,6 +129,18 @@ def _reference_parts(text):
 
 
 def set_chunk_extraction_scope(parsed, chunks) -> None:
+    quality = parsed.get("quality") or {}
+    # A rebuild must recompute findings from the current drafts, never treat
+    # a previous review chunk id as a missing parser block.
+    if quality.get("issues"):
+        quality["issues"] = [i for i in quality["issues"] if i.get("code") not in REVIEW_MESSAGES]
+    _set_source_scope(parsed, chunks)
+    check_pdf_chunks(parsed, chunks)
+    if parsed.get("quality"):
+        update_extraction_gate(parsed["quality"])
+
+
+def _set_source_scope(parsed, chunks) -> None:
     """Authorize only independently located prose when table diagnostics are local."""
     q = parsed.get("quality")
     if not q:
@@ -144,10 +158,12 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
         if (meta.get("isolated_diagram") or meta.get("raster_matrix")
                 or any(cell.get("composition") for cell in (meta.get("native_matrix") or {}).get("cells", []))):
             resolved.add(block.get("id"))
-    if not reasons and not resolved:
+    source = parsed.get("source_pdf") or {}
+    review_pages = {p["page_no"] for p in source.get("pages", []) if p.get("review_regions")}
+    diagram_pages.update(review_pages)
+    if not reasons and not resolved and not review_pages:
         update_extraction_gate(q)
         return
-    source = parsed.get("source_pdf") or {}
     pages = {p["page_no"] for p in source.get("pages", [])}
     native_blocks = [b for p in source.get("pages", []) for b in p.get("reading_blocks", [])]
     blocks = {b.get("id"): b for b in [*(parsed.get("blocks") or []), *native_blocks]}
@@ -155,7 +171,7 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
     affected_ids = set()
     unsafe_pages = set()
     issues = [i for i in q.get("issues", []) if i.get("code") in BLOCKING_ISSUE_CODES]
-    localized = bool(source.get("sha256") and (issues or resolved) and q.get("coverage_ratio") == 1
+    localized = bool(source.get("sha256") and (issues or resolved or review_pages) and q.get("coverage_ratio") == 1
                      and not q.get("dropped_pages") and not q.get("failed_pages")
                      and pages == set(range(1, (q.get("source_page_count") or 0) + 1)))
     for issue in issues:
@@ -199,11 +215,12 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
             origin.update(range(start, end + 1))
         for bid in ids:
             origin.add((blocks.get(bid) or {}).get("page_no"))
+        is_native_prose = bool(ids) and all((blocks.get(bid, {}).get("metadata") or {}).get("native_prose") for bid in ids)
         allowed = bool(localized and origin <= pages and not origin.intersection(unsafe_pages) and not set(ids).intersection(affected_ids)
                        and chunk.content_type == "text" and not meta.get("needs_review")
                        and not meta.get("heading_only") and not meta.get("suspected_diagram")
                        and all((blocks.get(bid) or {}).get("type") in ("text", "heading", "list") for bid in ids)
-                       and not _TABLE_REFERENCE.search(chunk.section_title or ""))
+                       and (is_native_prose or not _TABLE_REFERENCE.search(chunk.section_title or "")))
         table_block = blocks.get(meta.get("block_id")) or {}
         table_meta = table_block.get("metadata") or {}
         evidence_ok = (localized and origin <= pages and not origin.intersection(unsafe_pages)
@@ -214,6 +231,7 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
                 and graph.get("edges") and meta.get("diagram_evidence") == graph
                 and chunk.content.startswith("[流程图] ")):
             meta["extraction_eligible"] = True
+            meta.pop("exclusion_reason", None)
             meta["matched_source_page"] = chunk.page_no
             eligible += 1
             partitioned.append(chunk)
@@ -224,31 +242,52 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
                 and chunk.content.startswith(("[TABLE] ", "[TABLE]\n")) and not table_meta.get("source_regions")
                 and not table_meta.get("table_recovery_candidate")):
             meta["extraction_eligible"] = True
+            meta.pop("exclusion_reason", None)
             meta["matched_source_page"] = chunk.page_no
             eligible += 1
             partitioned.append(chunk)
             continue
-        if allowed and all((blocks.get(bid, {}).get("metadata") or {}).get("native_prose") for bid in ids):
+        if allowed and is_native_prose:
             evidence = _source_key("\n".join(blocks[bid]["text"] for bid in ids))
             if _source_key(chunk.content) in evidence:
-                parts = _reference_parts(chunk.content)
-                if parts or not _TABLE_REFERENCE.search(chunk.content):
-                    for i, part in enumerate(parts or (chunk.content,)):
-                        piece = replace(chunk, content=part, metadata=dict(meta)) if parts else chunk
-                        mapping = _native_ranges(part, ids, blocks) if len(origin) > 1 else []
-                        if mapping:
-                            piece.metadata["source_page_offsets"] = mapping
-                            piece.page_no = piece.metadata["page_no"] = mapping[0][1]
-                        piece.metadata["extraction_eligible"] = i == 0
-                        if i == 0:
-                            piece.metadata.update(matched_source_page=piece.page_no, native_prose=True)
-                            eligible += 1
-                        partitioned.append(piece)
-                    continue
+                # Native reading blocks already clip out every table, image,
+                # framed diagram, and review region by PDF geometry, and
+                # unsafe_pages are excluded above; normal prose mentions of
+                # "表1"/"图2" do not mix in chart text and remain extractable.
+                mapping = _native_ranges(chunk.content, ids, blocks) if len(origin) > 1 else []
+                if mapping:
+                    meta["source_page_offsets"] = mapping
+                    chunk.page_no = meta["page_no"] = mapping[0][1]
+                meta["extraction_eligible"] = True
+                meta.pop("exclusion_reason", None)
+                meta.update(matched_source_page=chunk.page_no, native_prose=True)
+                eligible += 1
+                partitioned.append(chunk)
+                continue
+        exclusion_reason = None
+        if not allowed:
+            if not localized:
+                exclusion_reason = "文档存在全局解析限制，暂不可用于抽取"
+            elif origin.intersection(unsafe_pages):
+                exclusion_reason = "所在页存在未完全恢复的表格或流程图"
+            elif set(ids).intersection(affected_ids):
+                exclusion_reason = "对应内容块存在待复核的解析异常"
+            elif chunk.content_type == "table":
+                exclusion_reason = "表格网格尚未通过原文坐标校验"
+            elif meta.get("heading_only"):
+                exclusion_reason = "仅包含标题，无正文内容"
+            elif meta.get("suspected_diagram") or meta.get("needs_review"):
+                exclusion_reason = "疑似流程图或标记为待复核区块"
+            elif _TABLE_REFERENCE.search(chunk.section_title or ""):
+                exclusion_reason = "章节标题含图表引用，已隔离防串入图表文字"
+            else:
+                exclusion_reason = "块类型或页码范围未通过原文准入校验"
         if _TABLE_REFERENCE.search(chunk.content):
             allowed = False
+            exclusion_reason = exclusion_reason or "内容含图表引用，为防串入图表文字已隔离"
         if origin.intersection(diagram_pages):
             allowed = False
+            exclusion_reason = exclusion_reason or "与流程图同页，已隔离防流程图文字串入"
         if allowed:
             page = _matched_page(chunk.content, origin, native_text)
             if page is not None:
@@ -263,15 +302,29 @@ def set_chunk_extraction_scope(parsed, chunks) -> None:
                     for part, match in zip(parts, matches):
                         part_meta = dict(meta, extraction_eligible=match is not None)
                         if match is not None:
+                            part_meta.pop("exclusion_reason", None)
                             part_meta["matched_source_page"] = match
                             eligible += 1
+                        else:
+                            part_meta["exclusion_reason"] = "段落未能与原页文字层精确对齐"
                         partitioned.append(replace(chunk, content=part, metadata=part_meta))
                     continue
                 allowed = False
+                exclusion_reason = "未能与原页文字层精确对齐（可能跨栏、跨页或被截断）"
         meta["extraction_eligible"] = allowed
+        if allowed:
+            meta.pop("exclusion_reason", None)
+        elif exclusion_reason:
+            meta["exclusion_reason"] = exclusion_reason
         eligible += int(allowed)
         partitioned.append(chunk)
     chunks[:] = partitioned
+    for chunk in chunks:
+        if chunk.metadata.get("extraction_eligible") is False:
+            affected.add(chunk.page_no)
+            affected.update(pair[1] for pair in chunk.metadata.get("source_page_offsets") or [])
+    if eligible < len(chunks):
+        q["needs_review"] = True
     q["extraction_scope"] = {"mode": "partial" if eligible else "blocked",
                              "eligible_chunks": eligible, "excluded_chunks": len(chunks) - eligible,
                              "affected_pages": sorted(p for p in affected if p in pages)}
@@ -310,7 +363,7 @@ def require_extractable_document(doc: dict[str, Any]) -> None:
 
 _MEASUREMENT_RE = re.compile(
     r"(?<![\d.])(?:[≤≥<>±]|<=|>=)?\s*\d+(?:\.\d+)?\s*"
-    r"(?:mmol\s*/\s*L|mg\s*/\s*dL|mmHg|[µμu]g|mg|kg|mL|ml|g|L|%|°C|U\s*/\s*L)(?![A-Za-z])",
+    r"(?:mmol\s*/\s*L|mg\s*/\s*dL|mmHg|m\s*/\s*s|kPa|mm|[µμu]g|mg|kg|mL|ml|g|L|%|°C|U\s*/\s*L)(?![A-Za-z])",
     re.IGNORECASE,
 )
 
@@ -548,7 +601,7 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
                 if box.get("bbox"):
                     table_boxes.setdefault(box["page_no"], []).append(box["bbox"])
         for page, source in zip(doc, parsed["source_pdf"]["pages"]):
-            source["reading_blocks"] = native_reading_blocks(page, table_boxes.get(page.number + 1, []))
+            source["reading_blocks"] = native_reading_blocks(page, table_boxes.get(page.number + 1, []), source=source)
 
 
 def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:

@@ -1,3 +1,4 @@
+import { QueryBar, useQueryDraft } from '../../components/QueryBar';
 import {
   ArrowLeftOutlined,
   DatabaseOutlined,
@@ -100,6 +101,16 @@ export function GraphTemplates() {
   const [selectedTemplate, setSelectedTemplate] = useState<KnowledgeTemplate | null>(null);
   const [packQuery, setPackQuery] = useState('');
   const [modelQuery, setModelQuery] = useState('');
+  const [modelPage, setModelPage] = useState(1);
+  const [packPage, setPackPage] = useState(1);
+  const packsSearch = useQueryDraft({ text: packQuery }, { text: '' }, next => {
+    setPackQuery(next.text);
+    setPackPage(1);
+  });
+  const modelsSearch = useQueryDraft({ text: modelQuery }, { text: '' }, next => {
+    setModelQuery(next.text);
+    setModelPage(1);
+  });
   const [previewOpen, setPreviewOpen] = useState(false);
   const [dictPack, setDictPack] = useState<GraphTemplateGroup | null>(null);
 
@@ -801,7 +812,7 @@ export function GraphTemplates() {
                   type="text"
                   size="small"
                   icon={<ArrowLeftOutlined />}
-                  onClick={() => { setActivePackId(''); setModelQuery(''); }}
+                  onClick={() => { setActivePackId(''); modelsSearch.bar.onReset(); }}
                   style={{ paddingInline: 6 }}
                 >
                   图谱模板
@@ -849,14 +860,10 @@ export function GraphTemplates() {
           </div>
 
           <div className="tpl-toolbar">
-            <Input.Search
-              allowClear
-              placeholder="搜索模型名称、类编码或备注"
-              value={modelQuery}
-              onChange={(e) => setModelQuery(e.target.value)}
-              onSearch={setModelQuery}
-              style={{ width: 280 }}
-            />
+            <QueryBar {...modelsSearch.bar}>
+              <Input allowClear placeholder="搜索模型名称、类编码或备注" value={modelsSearch.draft.text}
+                onChange={e => modelsSearch.update({ text: e.target.value })} style={{ width: 280 }} />
+            </QueryBar>
             <Space size={10}>
               <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
                 共 {packModelRows.length} 个模型
@@ -870,11 +877,12 @@ export function GraphTemplates() {
           <div className="tpl-table-wrap">
             <SeqTable
               className="borderless-table"
+              scroll={{ x: 970 }}
               size="middle"
               loading={loading}
               columns={modelColumns}
               dataSource={packModelRows}
-              pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
+              pagination={{ current: modelPage, onChange: setModelPage, pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
               onRow={(r) => ({ onDoubleClick: () => setSelectedTemplate(r.template), style: { cursor: 'pointer' } })}
               locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该知识模板下暂无图谱模型" /> }}
             />
@@ -895,7 +903,7 @@ export function GraphTemplates() {
         <div>
           <span style={{ fontWeight: 500, color: '#0f172a', fontSize: 14 }}>{name}</span>
           {g.description && (
-            <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2 }}>{g.description}</div>
+            <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>{g.description}</div>
           )}
         </div>
       ),
@@ -911,8 +919,8 @@ export function GraphTemplates() {
       ),
     },
     {
-      title: <Tooltip title={modelRelationsHint}>默认模型关联节点类 / 关系</Tooltip>,
-      width: 195,
+      title: <Tooltip title={modelRelationsHint}>节点类 / 关系</Tooltip>,
+      width: 145,
       align: 'right' as const,
       render: (_: unknown, g: GraphTemplateGroup) => {
         const template = templateById[g.default_template_id];
@@ -926,7 +934,7 @@ export function GraphTemplates() {
     },
     {
       title: '字典词条',
-      width: 150,
+      width: 126,
       align: 'right' as const,
       render: (_: unknown, g: GraphTemplateGroup) => {
         const rd = packReadiness[g.id];
@@ -944,7 +952,7 @@ export function GraphTemplates() {
     },
     {
       title: '默认抽取模型',
-      width: 180,
+      width: 142,
       render: (_: unknown, g: GraphTemplateGroup) => {
         const defTpl = g.default_template_id ? templateById[g.default_template_id] : undefined;
         if (defTpl) {
@@ -965,10 +973,10 @@ export function GraphTemplates() {
     },
     {
       title: '操作',
-      width: 260,
+      width: 224,
       align: 'right' as const,
       render: (_: unknown, g: GraphTemplateGroup) => (
-        <Space size={2}>
+        <Space size={2} wrap>
           <Button type="link" size="small" onClick={() => setActivePackId(g.id)}>
             图谱模型
           </Button>
@@ -1007,7 +1015,7 @@ export function GraphTemplates() {
           <div>
             <h2 className="tpl-main-title">图谱模板</h2>
             <div className="tpl-meta-row">
-              <span>按知识模板管理默认抽取入口、字典域与图谱模型；点击「图谱模型」进入维护具体节点类与出边。</span>
+              <span>管理默认抽取模型、字典域和图谱结构。</span>
             </div>
           </div>
           <Space size={8}>
@@ -1021,14 +1029,10 @@ export function GraphTemplates() {
         </div>
 
         <div className="tpl-toolbar">
-          <Input.Search
-            allowClear
-            placeholder="搜索知识模板名称或说明"
-            value={packQuery}
-            onChange={(e) => setPackQuery(e.target.value)}
-            onSearch={setPackQuery}
-            style={{ width: 280 }}
-          />
+          <QueryBar {...packsSearch.bar}>
+            <Input allowClear placeholder="搜索知识模板名称或说明" value={packsSearch.draft.text}
+              onChange={e => packsSearch.update({ text: e.target.value })} style={{ width: 280 }} />
+          </QueryBar>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
             共 {filteredPacks.length} 个知识模板
           </Typography.Text>
@@ -1041,8 +1045,10 @@ export function GraphTemplates() {
             rowKey="id"
             loading={loading}
             columns={packColumns}
+            tableLayout="fixed"
+            scroll={{ x: 980 }}
             dataSource={filteredPacks}
-            pagination={{ defaultPageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
+            pagination={{ current: packPage, onChange: setPackPage, defaultPageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
             onRow={(g) => ({ onDoubleClick: () => setActivePackId(g.id), style: { cursor: 'pointer' } })}
             locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无知识模板" /> }}
           />

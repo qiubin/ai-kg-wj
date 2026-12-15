@@ -13,7 +13,7 @@ from app.services.clinical_support import (
 from app.services.clinical_verifier import verifier_flag
 from app.services.recommendation_evidence import (
     plan_population_unverified,
-    RELATION_REVIEW_FLAGS, other_disease_section, relation_support_flags, table_quote_body,
+    RELATION_REVIEW_FLAGS, source_context_flags, other_disease_section, relation_support_flags, table_quote_body,
 )
 from app.services.knowledge_center.graph_consolidation import (
     ensure_source_tables_exist,
@@ -1091,7 +1091,7 @@ class GraphPersistMixin:
             def check_statement(rel_type, start_name, end_name, rel_props, rel_span, rel_evidence_payload):
                 citation = rel_evidence_payload.get("quote") or ""
                 heading = ""
-                if span_aligner and rel_span and "chunk_index" in rel_span and therapeutic(rel_type):
+                if span_aligner and rel_span and "chunk_index" in rel_span:
                     heading = source_heading(span_aligner.chunk_at(rel_span["chunk_index"]), rel_span)
                     if heading:
                         rel_evidence_payload["scope_heading"] = heading
@@ -1100,6 +1100,11 @@ class GraphPersistMixin:
                     grade_marker=rel_evidence_payload.get("grade_marker"), heading=heading,
                     aliases=(node_props_by_name.get(end_name) or {}).get("aliases"),
                 )
+                chunk = (span_aligner.chunk_at(rel_span["chunk_index"]) or {}
+                         if span_aligner and rel_span and "chunk_index" in rel_span else {})
+                checks.extend(source_context_flags(
+                    rel_type, start_name, end_name, rel_props, rel_evidence_payload, chunk.get("content") or "",
+                ))
                 if therapeutic(rel_type):
                     checks.extend(check_source_scope(span_aligner, rel_span, rel_props, rel_evidence_payload))
                 flag = verifier_flag(rel_evidence_payload.get("verification"))

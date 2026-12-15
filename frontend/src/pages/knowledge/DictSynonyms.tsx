@@ -1,8 +1,8 @@
+import { QueryBar, useQueryDraft } from '../../components/QueryBar';
 import {
   PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
-  SearchOutlined,
 } from '@ant-design/icons';
 import {
   AutoComplete,
@@ -112,8 +112,10 @@ export function DictSynonyms() {
   const [aiSuggestions, setAiSuggestions] = useState<(LocalSynonymAiSuggestion & { key: string })[]>([]);
   const [aiSelectedKeys, setAiSelectedKeys] = useState<React.Key[]>([]);
 
+  const latestRequest = useRef(0);
   const reload = useCallback(
     async (targetPage = page, targetSize = pageSize) => {
+      const request = ++latestRequest.current;
       setLoading(true);
       try {
         const res = await listLocalSynonyms({
@@ -124,11 +126,11 @@ export function DictSynonyms() {
           limit: targetSize,
           offset: (targetPage - 1) * targetSize,
         });
-        setPayload(res);
+        if (request === latestRequest.current) setPayload(res);
       } catch {
-        message.error('同义词列表加载失败');
+        if (request === latestRequest.current) message.error('同义词列表加载失败');
       } finally {
-        setLoading(false);
+        if (request === latestRequest.current) setLoading(false);
       }
     },
     [category, source, enabledFilter, keyword, page, pageSize],
@@ -400,7 +402,17 @@ export function DictSynonyms() {
     }
   };
 
-  const hasFilter = Boolean(category || source || enabledFilter !== undefined || keyword.trim());
+  const search = useQueryDraft(
+    { category, source, enabledFilter, keyword },
+    { category: undefined, source: undefined, enabledFilter: undefined, keyword: '' },
+    next => {
+      setCategory(next.category);
+      setSource(next.source);
+      setEnabledFilter(next.enabledFilter);
+      setKeyword(next.keyword);
+      setPage(1);
+    },
+  );
   const stats = payload?.stats;
 
   const columns = [
@@ -524,14 +536,14 @@ export function DictSynonyms() {
         </div>
 
         <div className="tpl-toolbar">
-          <Space size={8} wrap>
+          <QueryBar {...search.bar} loading={loading}>
             <Select
               allowClear
               showSearch={SEARCHABLE_SELECT}
               placeholder="全部字典"
               style={{ width: 185 }}
-              value={category}
-              onChange={(val) => { setCategory(val); setPage(1); }}
+              value={search.draft.category}
+              onChange={val => search.update({ category: val })}
               options={categoryOptions}
             />
             <Select
@@ -539,8 +551,8 @@ export function DictSynonyms() {
               showSearch={SEARCHABLE_SELECT}
               placeholder="全部来源"
               style={{ width: 125 }}
-              value={source}
-              onChange={(val) => { setSource(val); setPage(1); }}
+              value={search.draft.source}
+              onChange={val => search.update({ source: val })}
               options={[
                 { value: 'manual', label: '人工维护' },
                 { value: 'ai', label: 'AI 生成' },
@@ -551,11 +563,8 @@ export function DictSynonyms() {
               showSearch={SEARCHABLE_SELECT}
               placeholder="全部状态"
               style={{ width: 120 }}
-              value={enabledFilter === undefined ? undefined : enabledFilter ? '1' : '0'}
-              onChange={(val) => {
-                setEnabledFilter(val === undefined ? undefined : val === '1');
-                setPage(1);
-              }}
+              value={search.draft.enabledFilter === undefined ? undefined : search.draft.enabledFilter ? '1' : '0'}
+              onChange={val => search.update({ enabledFilter: val === undefined ? undefined : val === '1' })}
               options={[
                 { value: '1', label: '已启用' },
                 { value: '0', label: '已停用' },
@@ -563,28 +572,12 @@ export function DictSynonyms() {
             />
             <Input
               allowClear
-              prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
               placeholder="搜索同义词、标准词或编码"
               style={{ width: 230 }}
-              value={keyword}
-              onChange={(e) => { setKeyword(e.target.value); setPage(1); }}
+              value={search.draft.keyword}
+              onChange={e => search.update({ keyword: e.target.value })}
             />
-            {hasFilter && (
-              <Button
-                size="small"
-                type="text"
-                onClick={() => {
-                  setCategory(undefined);
-                  setSource(undefined);
-                  setEnabledFilter(undefined);
-                  setKeyword('');
-                  setPage(1);
-                }}
-              >
-                重置
-              </Button>
-            )}
-          </Space>
+          </QueryBar>
 
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
             共 {payload?.total ?? 0} 条

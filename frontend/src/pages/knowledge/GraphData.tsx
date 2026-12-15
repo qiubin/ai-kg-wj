@@ -1,3 +1,4 @@
+import { useQueryDraft } from '../../components/QueryBar';
 import {
   CheckOutlined,
   CloudUploadOutlined,
@@ -127,15 +128,15 @@ export function GraphData() {
   const [filters, setFilters] = useState<typeof DEFAULT_FILTERS>(() => ({
     ...DEFAULT_FILTERS,
     docId: linkedDocId,
-    nodeType: linkedStatus === 'pending' ? undefined : DEFAULT_FILTERS.nodeType,
+    nodeType: ['pending', 'unsynced', 'synced'].includes(linkedStatus || '') ? undefined : DEFAULT_FILTERS.nodeType,
     status: linkedStatus === 'pending' || linkedStatus === 'synced' || linkedStatus === 'unsynced' ? linkedStatus : 'all',
   }));
-  const [debouncedKeyword, setDebouncedKeyword] = useState('');
+  const appliedKeyword = filters.keyword.trim();
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_TABLE_PAGE_SIZE);
   const [listLoading, setListLoading] = useState(false);
   const [loadedListQuery, setLoadedListQuery] = useState('');
-  const listQuery = JSON.stringify([filters.status, filters.nodeType, filters.docId, debouncedKeyword, filters.aiUncertain]);
+  const listQuery = JSON.stringify([filters.status, filters.nodeType, filters.docId, appliedKeyword, filters.aiUncertain]);
   const [pageItems, setPageItems] = useState<NodeTableRow[]>([]);
   const [filteredTotal, setFilteredTotal] = useState(0);
   const [counts, setCounts] = useState<KgNodesCounts>(EMPTY_COUNTS);
@@ -195,20 +196,18 @@ export function GraphData() {
     setFilters({
       ...DEFAULT_FILTERS,
       docId: linkedDocId,
-      nodeType: linkedStatus === 'pending' ? undefined : DEFAULT_FILTERS.nodeType,
+      nodeType: ['pending', 'unsynced', 'synced'].includes(linkedStatus || '') ? undefined : DEFAULT_FILTERS.nodeType,
       status: linkedStatus === 'pending' || linkedStatus === 'synced' || linkedStatus === 'unsynced' ? linkedStatus : 'all',
     });
     setPage(1);
     setSelectedMap({});
   }, [linkedDocId, linkedStatus]);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedKeyword(filters.keyword.trim());
-      setPage(1);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [filters.keyword]);
+  const search = useQueryDraft(filters, DEFAULT_FILTERS, next => {
+    setFilters({ ...next });
+    setPage(1);
+    setSelectedMap({});
+  });
 
   // ── 病种多跳全景摘要（给主列表的疾病行补充全景统计 & 未挂靠计数） ─────────
   useEffect(() => {
@@ -259,7 +258,7 @@ export function GraphData() {
         status: isUnattached ? 'all' : filters.status,
         label: filters.nodeType,
         doc_id: filters.docId,
-        keyword: debouncedKeyword || undefined,
+        keyword: appliedKeyword || undefined,
         ai_verdict: filters.aiUncertain ? 'uncertain' : undefined,
         unattached_only: isUnattached ? true : undefined,
       },
@@ -290,7 +289,7 @@ export function GraphData() {
         if (!ctrl.signal.aborted) setListLoading(false);
       });
     return () => ctrl.abort();
-  }, [page, pageSize, filters.status, filters.nodeType, filters.docId, debouncedKeyword, listRefreshKey, listQuery]);
+  }, [page, pageSize, filters, appliedKeyword, listRefreshKey, listQuery]);
 
   const docMap = useMemo(() => Object.fromEntries(docs.map((d) => [d.id, d])), [docs]);
   const { relationOptionsFor, labelToNameMap, nodeTypeOptions, propLabelMap } = useGraphMeta(templates, labelCounts);
@@ -832,7 +831,7 @@ export function GraphData() {
     const unattached = res.unattached?.length || 0;
     message.success(
       unattached
-        ? `已恢复 ${res.activated_nodes} 个，${unattached} 个还没有生效的挂靠关系，留在「有问题」里`
+        ? `已恢复 ${res.activated_nodes} 个，${unattached} 个还没有生效的挂靠关系，留在「待处理」里`
         : `已恢复 ${res.activated_nodes} 个节点`,
     );
     setSelectedMap({});
@@ -845,11 +844,7 @@ export function GraphData() {
       setBizSyncing(true);
       try {
         message.loading({ content: '正在同步图谱节点、关系及依据标准/规则到 CDSS 业务库…', key: 'kg_biz_sync', duration: 0 });
-        const res = await syncGraphToBusiness(
-          nodeIds
-            ? { node_ids: nodeIds, include_pending: true, include_rules: true }
-            : { include_pending: true, include_rules: true },
-        );
+        const res = await syncGraphToBusiness({ node_ids: nodeIds, include_pending: false, include_rules: true });
         setBizSyncResult(res);
         message.destroy('kg_biz_sync');
         const parts = [
@@ -858,7 +853,13 @@ export function GraphData() {
         ];
         if (res.standards_sync && res.standards_sync.total > 0) parts.push(`标准 ${res.standards_sync.total}`);
         if (res.rules_sync && res.rules_sync.total > 0) parts.push(`规则 ${res.rules_sync.total}`);
-        message.success(`同步完成：${parts.join('，')}`);
+        if (res.failed?.length || res.standards_sync?.failed?.length || res.rules_sync?.failed?.length) {
+          message.warning('部分数据同步失败，请查看同步明细');
+        } else if (!res.total_nodes && !res.total_relationships) {
+          message.info('没有符合条件的已生效数据，请核对审核状态和证据');
+        } else {
+          message.success(`同步完成，${parts.join('，')}`);
+        }
         setSelectedMap({});
         bumpAllRefresh();
       } catch (err) {
@@ -883,7 +884,8 @@ export function GraphData() {
           status: isUnattached ? 'all' : filters.status,
           label: filters.nodeType,
           doc_id: filters.docId,
-          keyword: debouncedKeyword || undefined,
+          keyword: appliedKeyword || undefined,
+          ai_verdict: filters.aiUncertain ? 'uncertain' : undefined,
           unattached_only: isUnattached ? true : undefined,
           include_summary: false,
         });
@@ -901,8 +903,8 @@ export function GraphData() {
     }
   };
 
-  const hasSyncFilters = Boolean(filters.nodeType || filters.docId || filters.status !== 'all' || debouncedKeyword);
-  const syncRangeReady = loadedListQuery === listQuery && filters.keyword.trim() === debouncedKeyword && !listLoading;
+  const hasSyncFilters = Boolean(filters.nodeType || filters.docId || filters.status !== 'all' || appliedKeyword);
+  const syncRangeReady = loadedListQuery === listQuery && !search.dirty && !listLoading;
   const handleToolbarSync = () =>
     toolbarSyncConfirm({
       selectedNodes,
@@ -1148,7 +1150,7 @@ export function GraphData() {
           />
         </Suspense>
       ) : (
-        <div className="tpl-main">
+        <div className="tpl-main node-list">
           <div className="tpl-main-header">
             <div style={{ minWidth: 0 }}>
               <h2 className="tpl-main-title">图谱节点实例</h2>
@@ -1160,6 +1162,7 @@ export function GraphData() {
                       className="tpl-meta-item"
                       style={{ color: '#b45309', cursor: 'pointer', fontWeight: 500 }}
                       onClick={() => {
+                        setSelectedMap({});
                         setFilters((prev) => {
                           const enteringPending = prev.status !== 'pending';
                           return {
@@ -1173,7 +1176,7 @@ export function GraphData() {
                       }}
                     >
                       <span className="tpl-dot tpl-dot-warn" />
-                      <span>有问题 {counts.pending}</span>
+                      <span>待处理 {counts.pending}</span>
                     </span>
                   </Tooltip>
                 )}
@@ -1183,6 +1186,7 @@ export function GraphData() {
                       className="tpl-meta-item"
                       style={{ color: '#64748b', cursor: 'pointer' }}
                       onClick={() => {
+                        setSelectedMap({});
                         setFilters((prev) => {
                           const entering = prev.status !== 'unattached';
                           return {
@@ -1295,12 +1299,12 @@ export function GraphData() {
               )}
               <Tooltip title={filters.status === 'rejected'
                 ? '已驳回的条目不能同步；先撤销驳回'
-                : '同步即确认：直接同步节点、关系以及对应病种的依据标准与组合规则到 CDSS 业务库'}>
+                : '仅同步已生效且通过校验的数据，待审项保留原状态'}>
                 <Button
                   type="primary"
                   icon={<CloudUploadOutlined />}
                   loading={bizSyncing}
-                  disabled={counts.all === 0 || filters.status === 'rejected' || (selectedNodes.length === 0 && !syncRangeReady)}
+                  disabled={search.dirty || counts.all === 0 || filters.status === 'rejected' || (selectedNodes.length === 0 && !syncRangeReady)}
                   onClick={handleToolbarSync}
                 >
                   {selectedNodes.length > 0
@@ -1313,23 +1317,16 @@ export function GraphData() {
 
           <FilterToolbar
             docs={docs}
-            filters={filters}
-            onChange={(next) => {
-              setFilters(next);
-              if (next.keyword === filters.keyword) setPage(1);
-            }}
-            onReset={() => {
-              setFilters(DEFAULT_FILTERS);
-              setDebouncedKeyword('');
-              setPage(1);
-              setSelectedMap({});
-            }}
+            filters={search.draft}
+            onChange={search.update}
+            actions={search.bar}
+            loading={listLoading}
             nodeTypeOptions={nodeTypeOptions}
             counts={toolbarCounts}
             filteredCount={filteredTotal}
             selectedCount={selectedRowKeys.length}
             extraRight={
-              filters.status === 'pending' && counts.pending > 0 ? (
+              !search.dirty && filters.status === 'pending' && counts.pending > 0 ? (
                 <Dropdown
                   trigger={['click']}
                   menu={{
@@ -1354,7 +1351,8 @@ export function GraphData() {
 
           <div className="tpl-table-wrap">
             <SeqTable<NodeTableRow>
-              className="borderless-table"
+              scroll={{ x: 980, y: 1 }}
+              className="fill-table"
               size="middle"
               tableLayout="fixed"
               rowKey="id"

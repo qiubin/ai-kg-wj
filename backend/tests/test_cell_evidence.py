@@ -290,6 +290,92 @@ def test_native_prose_fix_keeps_body_on_same_page_as_bad_table(tmp_path):
     set_chunk_extraction_scope(parsed,chunks)
     assert not chunks[0].metadata["extraction_eligible"]
 
+
+def test_native_prose_with_normal_table_or_figure_citation_stays_eligible():
+    from app.parsing.diagnostics import annotate_parse_issues, set_chunk_extraction_scope
+    from app.services.chunk_service import ChunkDraft
+
+    body = (
+        "4.5 诊断流程\n"
+        "临床诊断应结合病史与超声检查（见图2）。"
+        "成人临床诊断标准为左心室舒张末任意节段室壁厚度≥15 mm，具体分级见表1。"
+    )
+    native = {"id": "native_1_0", "type": "text", "page_no": 1, "text": body,
+              "metadata": {"native_prose": True}}
+    bad = {"id": "bad", "type": "table", "page_no": 2, "table": [["unresolved"]],
+           "metadata": {"bbox": [20, 500, 280, 650]}}
+    parsed = {
+        "blocks": [bad],
+        "source_pdf": {
+            "sha256": "digest",
+            "pages": [
+                {"page_no": 1, "text_blocks": [{"text": body}], "reading_blocks": [native]},
+                {"page_no": 2, "text_blocks": [{"text": "unresolved"}], "reading_blocks": []},
+            ],
+        },
+        "quality": {"source_page_count": 2, "coverage_ratio": 1.0},
+    }
+    annotate_parse_issues(parsed)
+    chunks = [ChunkDraft(body, 1, "2.适应证与禁忌证(见表)", metadata={"block_id": "native_1_0", "block_ids": ["native_1_0"]})]
+    set_chunk_extraction_scope(parsed, chunks)
+    assert len(chunks) == 1
+    assert chunks[0].metadata["extraction_eligible"] is True
+    assert chunks[0].metadata.get("exclusion_reason") is None
+
+
+def test_chunk_service_filters_front_meta_stray_refs_and_orphan_headings():
+    service = ChunkService(Settings(_env_file=None))
+    blocks = [
+        {"id": "b1", "type": "text", "page_no": 1, "text": "通信作者:张梅,山东大学齐鲁医院心内科,济南250012,Email:daixh@vip"},
+        {"id": "b2", "type": "text", "page_no": 1, "text": "sinacom;张运,山东大学齐鲁医院心内科,济南250012,Email:zhangyun@sdu"},
+        {"id": "b3", "type": "text", "page_no": 1, "text": "基金项目:国家重点研发计划(2021YFF0501403)"},
+        {"id": "b4", "type": "text", "page_no": 1, "text": "(2021SFGC0503)"},
+        {"id": "b5", "type": "text", "page_no": 1, "text": "DOI:10.3760cmajcn131148-20240429-00259"},
+        {"id": "b6", "type": "text", "page_no": 1, "text": "CorrespondingauthorZhangMeiDepartmentofCardiology"},
+        {"id": "b7", "type": "text", "page_no": 1, "text": "QiluHospitalofShandongUniversityJinan250012ChinaEmailzhangyun@sdueducn"},
+        {"id": "b8", "type": "text", "page_no": 1, "text": "摘要"},
+        {"id": "b9", "type": "text", "page_no": 1, "text": "肥厚型心肌病是常见的遗传性心肌病，超声心动图是首选诊断方法。"},
+        {"id": "b10", "type": "heading", "page_no": 2, "level": 1, "text": "2.适应证与禁忌证(见表)"},
+        {"id": "b11", "type": "heading", "page_no": 2, "level": 1, "text": "3.检查方法"},
+        {"id": "b12", "type": "text", "page_no": 2, "text": "患者左侧卧位同步行超声心动图检查，测量左心室流出道压差。"},
+        {"id": "b13", "type": "heading", "page_no": 5, "level": 1, "text": "参考文献"},
+        {"id": "b14", "type": "text", "page_no": 5, "text": "1 MaronBJ Hypertrophic cardiomyopathy. Lancet 2013."},
+        {"id": "b15", "type": "text", "page_no": 6, "text": "附件1 临床检查报告模板"},
+        {"id": "b16", "type": "text", "page_no": 6, "text": "36 SheikhKH PearceFB KissloJ UseofDoppler"},
+        {"id": "b17", "type": "text", "page_no": 6, "text": "JChest1990972389-395DOI10.1378chest97.2"},
+        {"id": "b18", "type": "text", "page_no": 6, "text": "收稿日期2024-04-29"},
+        {"id": "b19", "type": "text", "page_no": 6, "text": "超声心动图检查测量指标包括左心室流出道压力阶差与室壁厚度。"},
+    ]
+    chunks = service.build_chunks({"blocks": blocks}, "guide")
+    joined = "\n".join(c.content for c in chunks)
+    assert "通信作者" not in joined
+    assert "QiluHospital" not in joined
+    assert "2021SFGC0503" not in joined
+    assert "SheikhKH" not in joined
+    assert "收稿日期" not in joined
+    assert not any(c.content.strip() == "2.适应证与禁忌证(见表)" for c in chunks)
+    assert "超声心动图是首选诊断方法" in joined
+    assert "患者左侧卧位同步行超声心动图检查" in joined
+    assert "左心室流出道压力阶差与室壁厚度" in joined
+
+
+def test_native_prose_places_wide_heading_after_upper_right_column():
+    from app.parsing.native_prose import native_reading_blocks
+
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=540, height=400)
+        for row in range(5):
+            page.insert_text((30, 50 + row * 16), f"Left upper line {row}.")
+            page.insert_text((300, 50 + row * 16), f"Right upper line {row}.")
+        page.insert_text((180, 160), "Full-width centered appendix title spanning columns")
+        for row in range(3):
+            page.insert_text((30, 210 + row * 16), f"Left lower line {row}.")
+            page.insert_text((300, 210 + row * 16), f"Right lower line {row}.")
+        blocks = native_reading_blocks(page, [])
+    lines = [b["text"] for b in blocks]
+    assert lines.index("Right upper line 4.") < lines.index("Full-width centered appendix title spanning columns")
+    assert lines.index("Full-width centered appendix title spanning columns") < lines.index("Left lower line 0.")
+
 def test_flat_boolean_table_is_recovered_without_filling_blank_marks(tmp_path):
     source=[["Capability","Center A","Center B"],["Diagnosis","X","X"],["Imaging","X",""]]
     # Use actual tick glyphs embedded in a CJK font, including a clipped note.
