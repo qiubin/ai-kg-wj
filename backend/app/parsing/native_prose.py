@@ -83,6 +83,13 @@ def _inline_fragments(rows, order):
 
 def _split_gutter_rows(rows, mid):
     """Recover a narrow gutter when the PDF grouped both column starts as one row."""
+    # Compute page-wide left/right column gutter boundaries so even the very
+    # first line of a two-column section (with only 1 nearby paired line) splits.
+    left_edges = sorted(r["x1"] for r in rows if r["x1"] <= mid + 2)
+    right_edges = sorted(r["x0"] for r in rows if r["x0"] >= mid - 2)
+    typical_left_end = left_edges[int(len(left_edges) * 0.8)] if len(left_edges) >= 5 else None
+    typical_right_start = right_edges[int(len(right_edges) * 0.2)] if len(right_edges) >= 5 else None
+
     for row in rows:
         parts, ends = row["parts"], row["part_ends"]
         cuts = [i for i in range(1, len(parts))
@@ -91,6 +98,7 @@ def _split_gutter_rows(rows, mid):
             yield row
             continue
         cut = cuts[0]
+        gap = parts[cut][0] - ends[cut-1]
         # Demand nearby paired lines ending and starting on these margins.
         # A centred heading, large word space or an isolated citation is not enough.
         height = max(row["y1"] - row["y0"], 1)
@@ -98,7 +106,15 @@ def _split_gutter_rows(rows, mid):
         left = [r for r in nearby if r["x1"] <= mid and abs(r["x1"] - ends[cut-1]) <= 7]
         right = [r for r in nearby if r["x0"] >= mid and abs(r["x0"] - parts[cut][0]) <= 7]
         paired = {round(l["y0"]) for l in left for r in right if abs(l["y0"] - r["y0"]) < height * .4}
-        if len(paired) < 2:
+        page_gutter_match = (
+            gap >= 10
+            and typical_left_end is not None
+            and typical_right_start is not None
+            and abs(ends[cut-1] - typical_left_end) <= 8
+            and abs(parts[cut][0] - typical_right_start) <= 8
+            and len(paired) >= 1
+        )
+        if len(paired) < 2 and not page_gutter_match:
             yield row
             continue
         yield {**row, "parts": parts[:cut], "part_ends": ends[:cut], "x1": ends[cut-1]}

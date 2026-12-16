@@ -1,6 +1,8 @@
 import { expect, it } from 'vitest';
 import type { ChunkItem, DocumentItem } from '../../types';
 import {
+  dedupeBlockingReasons,
+  extractionBadge,
   extractionSummary,
   formatCharCount,
   getChunkExclusionReason,
@@ -85,4 +87,53 @@ it('summarizes parse quality metrics and excluded chunks cleanly', () => {
   expect(m.tableCount).toBe(15);
   expect(m.imageHeavyPages).toEqual([5]);
   expect(formatCharCount(m.charCount)).toBe('9.97 万字');
+});
+
+it('reports zero eligible chunks when document is globally blocked without scope', () => {
+  const blockedDoc: DocumentItem = {
+    ...doc,
+    filename: 'broken.pdf',
+    chunk_count: 20,
+    dropped_pages: [2],
+    parse_quality: {
+      extraction_blocked: true,
+      blocking_reasons: ['缺失或未成功解析第 2 页'],
+      table_count: 2,
+      flat_table_count: 0,
+      issues: [{ code: 'missing_table_numbers', message: '数值差异', page_no: 1 }],
+    },
+  };
+  const chunks: ChunkItem[] = [
+    { id: 'c1', doc_id: 'd1', doc_title: 't', content: '正文内容', chunk_index: 0, page_no: 1, metadata: {}, created_at: '' },
+  ];
+  const m = summarizeQuality(blockedDoc, chunks);
+  expect(m.eligibleCount).toBe(0);
+  expect(m.excludedCount).toBe(20);
+  expect(m.eligiblePercent).toBe(0);
+  expect(m.eligibleCharRatio).toBe(0);
+  expect(m.tableIssueCount).toBe(1);
+  expect(dedupeBlockingReasons(blockedDoc)).toEqual(['缺失或未成功解析第 2 页']);
+  expect(extractionBadge(blockedDoc)?.text).toBe('暂不可抽');
+});
+
+it('treats docx and non-paginated docs accurately and builds list badges', () => {
+  const docxDoc: DocumentItem = {
+    ...doc,
+    filename: 'guideline.docx',
+    chunk_count: 10,
+    parse_quality: {
+      page_numbers_known: false,
+      embedded_image_count: 3,
+      nested_table_count: 2,
+      needs_review: true,
+      issues: [{ code: 'docx_embedded_images', message: '文档包含 3 处内嵌图片' }],
+    },
+  };
+  const m = summarizeQuality(docxDoc, []);
+  expect(m.isPaginated).toBe(false);
+  expect(m.sourcePages).toBeNull();
+  expect(m.embeddedImageCount).toBe(3);
+  expect(m.nestedTableCount).toBe(2);
+  expect(extractionBadge(docxDoc)).toMatchObject({ text: '可抽 · 待复核', color: 'gold' });
+  expect(extractionBadge(doc)).toMatchObject({ text: '全部可抽', color: 'green' });
 });

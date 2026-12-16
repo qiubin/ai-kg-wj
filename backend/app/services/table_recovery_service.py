@@ -116,3 +116,10 @@ class TableRecoveryService:
             await asyncio.wait_for(run(), timeout=self.settings.parser_table_recovery_timeout_seconds)
         except asyncio.TimeoutError:
             logger.warning("table recovery time budget exhausted; original tables retained")
+        candidate_count = sum(
+            1
+            for b in parsed.get("blocks") or []
+            if b.get("type") == "table" and (b.get("metadata") or {}).get("table_recovery_candidate")
+        )
+        if candidate_count:
+            parsed.setdefault("quality", {})["table_recovery_candidate_count"] = candidate_count

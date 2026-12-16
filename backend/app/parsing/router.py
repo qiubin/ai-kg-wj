@@ -160,7 +160,7 @@ class ParseRouter:
         except PackageNotFoundError:
             return "missing"
 
-    def _cache_profile(self, file_path: Path | None = None) -> str:
+    def _cache_profile(self, file_path: Path | None = None, *, parse_mode: str = "auto") -> str:
         suffix = file_path.suffix.lower() if file_path else ""
         dependency = "python-docx"
         if suffix == ".pdf":
@@ -172,6 +172,7 @@ class ParseRouter:
                     f"text_first={self.settings.parser_pdf_text_first}",
                 )
             )
+        mode_part = (f"mode={parse_mode}",) if parse_mode and parse_mode != "auto" else ()
         return "|".join(
             (
                 # v6: 表格页 Docling 替换不再丢块（v5 会把回补页整体删空）。
@@ -188,7 +189,9 @@ class ParseRouter:
                 #      窄边距表区裁剪、OCR 后残余少量纯图/空白页降级放行。
                 # v13: 电子 PDF 无框表矢量文字落格（零 OCR 误差）、PDF 原生 TOC 提取与
                 #      层级校准、跨页续表/跨页断句自动合并、同页回补块坐标排序修复。
-                "parse-router-v34",
+                # v35: DOCX 内嵌图片/嵌套表诊断与空块清理、PUA 乱码与连续质量扣分、
+                #      空白页 OCR 试探不误升 failed_pages。
+                "parse-router-v35",
                 CONTRACT_VERSION,
                 self.settings.parser_engine,
                 f"ocr={self.settings.parser_ocr_enabled}",
@@ -199,23 +202,35 @@ class ParseRouter:
                 f"{self.settings.parser_table_page_min_drawings}:"
                 f"{self.settings.parser_table_page_max_ratio}",
                 f"{dependency}",
+                *mode_part,
             )
         )
 
-    def parse(self, file_path: Path, mime_type: str | None = None) -> dict[str, Any]:
+    def parse(
+        self,
+        file_path: Path,
+        mime_type: str | None = None,
+        *,
+        force_reparse: bool = False,
+        parse_mode: str = "auto",
+    ) -> dict[str, Any]:
         """Parse a file into the normalized contract dict.
 
-        Content-hash cached results are returned directly; otherwise the
-        routed engine runs and its output must pass the quality gate. For
+        Content-hash cached results are returned directly unless `force_reparse=True`;
+        otherwise the routed engine runs and its output must pass the quality gate. For
         PDFs with a few failed pages, only those pages are re-parsed with
         OCR (the correct engine for scans); a globally low-quality result
         is re-parsed whole with OCR. OCR failure is a hard error — degraded
         output is never accepted.
         """
+        if parse_mode not in {"auto", "docling", "force_ocr"}:
+            raise ValueError(f"不支持的解析模式：{parse_mode}")
         timings: dict[str, float] = {}
         stage = time.perf_counter()
-        file_hash = self.cache.cache_key(file_path, self._cache_profile(file_path))
-        cached = self.cache.get(file_hash)
+        file_hash = self.cache.cache_key(
+            file_path, self._cache_profile(file_path, parse_mode=parse_mode)
+        )
+        cached = None if force_reparse else self.cache.get(file_hash)
         timings["cache_lookup"] = round(time.perf_counter() - stage, 3)
         if cached is not None:
             logger.info(
@@ -224,7 +239,7 @@ class ParseRouter:
             )
             return cached
 
-        engine = self._route(file_path, mime_type)
+        engine = self._route(file_path, mime_type, parse_mode=parse_mode)
         logger.info("parse start file=%s engine=%s", file_path.name, engine.name)
         stage = time.perf_counter()
         try:
@@ -250,12 +265,15 @@ class ParseRouter:
             result.metadata["image_heavy_pages"] = image_heavy_pages
 
         stage = time.perf_counter()
+        result_meta = result.metadata or {}
         quality = assess_quality(
             result.blocks,
-            source_page_count=(result.metadata or {}).get("source_page_count"),
-            processed_page_count=(result.metadata or {}).get("processed_page_count"),
-            failed_pages=(result.metadata or {}).get("failed_pages"),
+            source_page_count=result_meta.get("source_page_count"),
+            processed_page_count=result_meta.get("processed_page_count"),
+            failed_pages=result_meta.get("failed_pages"),
             image_heavy_pages=image_heavy_pages,
+            page_numbers_known=result_meta.get("page_numbers_known"),
+            embedded_image_count=result_meta.get("embedded_image_count"),
         )
         result.quality = quality
         timings["quality"] = round(time.perf_counter() - stage, 3)
@@ -401,13 +419,19 @@ class ParseRouter:
             failed_pages = [int(p) for p in quality.get("failed_pages") or []]
             source_page_count = int(quality.get("source_page_count") or 0)
             recovered_table_pages = set((result.metadata or {}).get("table_rec_pages") or [])
+            empty_doc_pages = [
+                int(p)
+                for p in (result.metadata or {}).get("empty_pages") or []
+                if int(p) not in recovered_table_pages
+                and self._page_extracted_chars(result.blocks, int(p)) < 20
+            ]
             unrecovered_image_pages = [
                 p
                 for p in image_heavy_pages
                 if p not in recovered_table_pages
                 and self._page_extracted_chars(result.blocks, p) < 260
             ]
-            ocr_target_pages = sorted(set(failed_pages) | set(unrecovered_image_pages))
+            ocr_target_pages = sorted(set(failed_pages) | set(unrecovered_image_pages) | set(empty_doc_pages))
 
             stage = time.perf_counter()
             # A handful of failed / image-heavy pages should not force a
@@ -419,8 +443,8 @@ class ParseRouter:
                 and len(ocr_target_pages) / source_page_count <= 0.25
             ):
                 logger.info(
-                    "pdf failed/image-heavy pages %s/%s (failed=%s image_heavy=%s), retrying only those with OCR",
-                    ocr_target_pages, source_page_count, failed_pages, unrecovered_image_pages,
+                    "pdf failed/image-heavy/empty pages %s/%s (failed=%s image_heavy=%s empty=%s), retrying only those with OCR",
+                    ocr_target_pages, source_page_count, failed_pages, unrecovered_image_pages, empty_doc_pages,
                 )
                 retried = self._retry_pages_with_docling(
                     file_path,
@@ -575,6 +599,17 @@ class ParseRouter:
             data["text"] = DoclingEngine._blocks_to_text(rebuilt_blocks)
             data["markdown"] = DoclingEngine._blocks_to_markdown(rebuilt_blocks)
             data["pages"] = DoclingEngine._build_pages(rebuilt_blocks, quality.get("source_page_count"))
+            meta_for_q = data.get("metadata") or {}
+            data["quality"] = assess_quality(
+                rebuilt_blocks,
+                source_page_count=meta_for_q.get("source_page_count"),
+                processed_page_count=meta_for_q.get("processed_page_count"),
+                failed_pages=meta_for_q.get("failed_pages"),
+                dropped_pages=meta_for_q.get("dropped_pages"),
+                image_heavy_pages=meta_for_q.get("image_heavy_pages"),
+                page_numbers_known=meta_for_q.get("page_numbers_known"),
+                embedded_image_count=meta_for_q.get("embedded_image_count"),
+            )
         annotate_parse_issues(data)
         self.cache.put(file_hash, data)
         timings["cache_put"] = round(time.perf_counter() - stage, 3)
@@ -1061,10 +1096,37 @@ class ParseRouter:
                 # Page accounting from the blocks that actually survived:
                 # accumulating len(recovered) on top of the base count double
                 # counted pages and pushed coverage_ratio above 1.
-                metadata["failed_pages"] = [
-                    p for p in range(1, source_page_count + 1) if p not in covered
-                ]
-                metadata["processed_page_count"] = len(covered)
+                # Genuine blank/illustration pages (previously in `empty_pages`
+                # but NOT in `failed_pages`) must NOT be promoted to `failed_pages`
+                # when OCR also yields 0 blocks — unless the retry itself failed
+                # to process them.
+                prev_failed = {
+                    int(p) for p in metadata.get("failed_pages") or []
+                    if 1 <= int(p) <= source_page_count
+                }
+                prev_empty = {
+                    int(p) for p in metadata.get("empty_pages") or []
+                    if 1 <= int(p) <= source_page_count
+                }
+                retry_failed = {
+                    original_of.get(int(p), int(p))
+                    for p in (retry_result.metadata or {}).get("failed_pages") or []
+                    if 1 <= original_of.get(int(p), int(p)) <= source_page_count
+                }
+                still_failed = (prev_failed - covered) | (retry_failed - covered)
+                unaccounted_missing = {
+                    p for p in range(1, source_page_count + 1)
+                    if p not in covered and p not in prev_empty
+                }
+                final_failed = sorted(still_failed | unaccounted_missing)
+                metadata["failed_pages"] = final_failed
+                metadata["processed_page_count"] = source_page_count - len(final_failed)
+                if prev_empty:
+                    remaining_empty = sorted(p for p in prev_empty if p not in covered)
+                    if remaining_empty:
+                        metadata["empty_pages"] = remaining_empty
+                    else:
+                        metadata.pop("empty_pages", None)
             if ocr:
                 prev_ocr = set(metadata.get("ocr_recovered_pages") or [])
                 metadata["ocr_recovered_pages"] = sorted(prev_ocr | set(recovered))
@@ -1101,7 +1163,13 @@ class ParseRouter:
             )
             return None
 
-    def _route(self, file_path: Path, mime_type: str | None) -> ParseEngine:
+    def _route(
+        self,
+        file_path: Path,
+        mime_type: str | None,
+        *,
+        parse_mode: str = "auto",
+    ) -> ParseEngine:
         suffix = file_path.suffix.lower()
         if suffix in TextEngine.SUPPORTED_SUFFIXES:
             return TextEngine(file_path, mime_type)
@@ -1109,6 +1177,28 @@ class ParseRouter:
             return DocxEngine(file_path, mime_type)
         if suffix == ".pdf":
             probe = self._probe_text_layer(file_path)
+            if parse_mode == "force_ocr":
+                logger.info("pdf parse_mode=force_ocr, starting directly with OCR")
+                docling_ocr = DoclingEngine(
+                    file_path,
+                    mime_type,
+                    ocr=True,
+                    timeout_seconds=self.settings.parser_docling_document_timeout,
+                    batch_pages=self.settings.parser_pdf_batch_pages,
+                )
+                docling_ocr.probe_result = probe
+                return docling_ocr
+            if parse_mode == "docling":
+                logger.info("pdf parse_mode=docling, skipping fitz fast path")
+                docling_eng = DoclingEngine(
+                    file_path,
+                    mime_type,
+                    ocr=False,
+                    timeout_seconds=self.settings.parser_docling_document_timeout,
+                    batch_pages=self.settings.parser_pdf_batch_pages,
+                )
+                docling_eng.probe_result = probe
+                return docling_eng
             # Text-layer PDFs take the PyMuPDF fast path (seconds, no layout
             # model); the quality gate still guards its output.
             if probe["is_text_layer"] and self.settings.parser_pdf_text_first:

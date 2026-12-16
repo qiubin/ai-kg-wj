@@ -4,7 +4,7 @@ import { Button, message, Modal, Space, Tag, Tooltip, Typography, Upload, Form, 
 import type { MenuProps, UploadProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useRef, useState, type Key } from 'react';
-import { deleteDocument, listDocuments, parseDocument, uploadDocuments } from '../api/documents';
+import { deleteDocument, listDocuments, parseDocument, uploadDocuments, type ParseOptions } from '../api/documents';
 import { searchDictTermsForSynonym } from '../api/dictSynonyms';
 import { PageHeader } from '../components/PageHeader';
 import { SeqTable } from '../components/SeqTable';
@@ -12,7 +12,7 @@ import { backfillRuleSources, extractGraph, listExtractJobs, listTemplateGroups,
 import type { DocumentItem } from '../types';
 
 import { DocumentDetails } from '../components/DocumentDetails';
-import { extractionSummary, parseStatus } from '../utils/documentQuality';
+import { dedupeBlockingReasons, extractionBadge, extractionSummary, parseStatus } from '../utils/documentQuality';
 
 function extractionStage(status: string, detail: string | undefined, documentCount: number) {
   if (status === 'running') return '图谱抽取排队中';
@@ -362,12 +362,18 @@ export function Documents() {
     return Upload.LIST_IGNORE;
   };
 
-  async function handleParse(docId: string) {
+  async function handleParse(docId: string, options?: ParseOptions) {
     setLoading(true);
     try {
-      const res = await parseDocument(docId);
+      const effectiveOptions: ParseOptions = options ?? { force: true, mode: 'auto' };
+      const res = await parseDocument(docId, effectiveOptions);
+      const modeHint = effectiveOptions.mode === 'force_ocr'
+        ? '（强制 OCR 重扫）'
+        : effectiveOptions.mode === 'docling'
+          ? '（版面引擎重解析）'
+          : '';
       if (res?.status === 'parsing') {
-        message.info({ content: '已开始后台解析，完成后将自动刷新', key: `parse_${docId}` });
+        message.info({ content: `已开始后台重新解析${modeHint}，完成后将自动刷新`, key: `parse_${docId}` });
       } else {
         message.success({ content: '解析完成！', key: `parse_${docId}` });
       }
@@ -387,8 +393,9 @@ export function Documents() {
   }
 
   const currentExtractDocs = extractDocs.map(doc => docs.find(item => item.id === doc.id) || doc);
-  const extractionBlocked = currentExtractDocs.some(doc =>
+  const blockedExtractDocs = currentExtractDocs.filter(doc =>
     ['parsed', 'indexed', 'indexing'].includes(doc.status) && extractionSummary(doc).blocked);
+  const extractionBlocked = blockedExtractDocs.length > 0;
 
   async function remove(docId: string) {
     Modal.confirm({
@@ -574,6 +581,21 @@ export function Documents() {
       const status = parseStatus(value);
       return <Tag color={status.color}>{status.text}</Tag>;
     } },
+    { title: '可抽状态', width: 136, key: 'extraction_badge', render: (_, record) => {
+      const badge = extractionBadge(record);
+      if (!badge) return <Typography.Text type="secondary">-</Typography.Text>;
+      return (
+        <Tooltip title={badge.tooltip}>
+          <Tag
+            color={badge.color}
+            style={{ cursor: 'pointer', marginInlineEnd: 0 }}
+            onClick={() => openDetails(record.id, 'quality')}
+          >
+            {badge.text}
+          </Tag>
+        </Tooltip>
+      );
+    } },
     { title: '分块数', dataIndex: 'chunk_count', width: 90, render: (v: number, record) => (
         v > 0 ? (
           <Tooltip title="查看切片">
@@ -675,7 +697,7 @@ export function Documents() {
           rowKey="id"
           tableLayout="fixed"
           size="middle"
-          scroll={{ x: 940 }}
+          scroll={{ x: 1080 }}
           pagination={{ current: page, onChange: setPage, hideOnSinglePage: true, showTotal: total => `共 ${total} 份` }}
           loading={loading}
           columns={columns}
@@ -704,6 +726,30 @@ export function Documents() {
         <div style={{ marginBottom: 16 }}>
           <Typography.Text type="secondary">选择图谱知识模板类型（疾病 / 中医）：结构与字典知识数据都从该类型获取，抽取不再选具体模板。</Typography.Text>
         </div>
+        {extractionBlocked && (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message="部分文档解析质量未通过抽取门禁，暂不可提交"
+            description={(
+              <ul style={{ paddingLeft: 18, margin: '4px 0 0' }}>
+                {blockedExtractDocs.map(doc => {
+                  const docReasons = dedupeBlockingReasons(doc);
+                  return (
+                    <li key={doc.id}>
+                      <strong>{doc.filename}</strong>：
+                      {docReasons.length > 0 ? docReasons.join('；') : extractionSummary(doc).text}{' '}
+                      <Typography.Link onClick={() => { setExtractModalOpen(false); openDetails(doc.id, 'quality'); }}>
+                        查看解析质量
+                      </Typography.Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          />
+        )}
         {!templatesLoading && packs.length === 0 && (
           <Alert type="warning" showIcon message="暂无模板类型，请先到模板管理配置（类型 + 默认模板）。" style={{ marginBottom: 16 }} />
         )}

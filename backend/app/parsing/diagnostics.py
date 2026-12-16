@@ -325,8 +325,12 @@ def _set_source_scope(parsed, chunks) -> None:
             affected.update(pair[1] for pair in chunk.metadata.get("source_page_offsets") or [])
     if eligible < len(chunks):
         q["needs_review"] = True
+    total_chars = sum(len(c.content or "") for c in chunks)
+    eligible_chars = sum(len(c.content or "") for c in chunks if c.metadata.get("extraction_eligible") is not False)
     q["extraction_scope"] = {"mode": "partial" if eligible else "blocked",
                              "eligible_chunks": eligible, "excluded_chunks": len(chunks) - eligible,
+                             "eligible_chars": eligible_chars, "total_chars": total_chars,
+                             "eligible_char_ratio": round(eligible_chars / max(total_chars, 1), 4),
                              "affected_pages": sorted(p for p in affected if p in pages)}
     update_extraction_gate(q)
 
@@ -665,16 +669,47 @@ def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
                            "block_id": block.get("id"), "page_no": block.get("page_no"),
                            "bbox": meta.get("bbox")})
     quality = parsed.setdefault("quality", {})
+    parsed_meta = parsed.get("metadata") or {}
+    if parsed_meta.get("page_numbers_known") is not None:
+        quality["page_numbers_known"] = bool(parsed_meta["page_numbers_known"])
+    embedded_images = int(parsed_meta.get("embedded_image_count") or quality.get("embedded_image_count") or 0)
+    if embedded_images > 0:
+        quality["embedded_image_count"] = embedded_images
+        issues.append({
+            "code": "docx_embedded_images",
+            "message": f"文档包含 {embedded_images} 处内嵌图片（可能含流程图或截图表格），图片内文字未参与解析，请对照原文核对",
+            "block_id": None,
+            "page_no": None,
+            "bbox": None,
+        })
+    nested_tables = int(parsed_meta.get("nested_table_count") or quality.get("nested_table_count") or 0)
+    if nested_tables > 0:
+        quality["nested_table_count"] = nested_tables
+        issues.append({
+            "code": "docx_nested_tables",
+            "message": f"文档包含 {nested_tables} 处嵌套表格，内层表格行列已展平入外层单元格，请对照原文核对",
+            "block_id": None,
+            "page_no": None,
+            "bbox": None,
+        })
     tables = [b.get("table") or [] for b in parsed.get("blocks") or [] if b.get("type") == "table"]
+    candidate_tables = sum(
+        1 for b in parsed.get("blocks") or []
+        if b.get("type") == "table" and (b.get("metadata") or {}).get("table_recovery_candidate")
+    )
     quality["table_count"] = len(tables)
     quality["block_count"] = len(expanded)
     quality["text_block_count"] = len(expanded) - len(tables)
     quality["has_tables"] = bool(tables)
     quality["flat_table_count"] = sum(len(t) == 1 and len(t[0]) == 1 for t in tables)
+    if candidate_tables:
+        quality["table_recovery_candidate_count"] = candidate_tables
+    else:
+        quality.pop("table_recovery_candidate_count", None)
     quality.pop("extraction_scope", None)
     quality["issues"] = issues
     quality["needs_review"] = bool(issues or quality.get("dropped_pages"))
-    quality["review_block_count"] = len({i["block_id"] for i in issues})
+    quality["review_block_count"] = len({i["block_id"] for i in issues if i.get("block_id") is not None})
     quality["score_kind"] = "readability_not_accuracy"
     update_extraction_gate(quality)
     return issues

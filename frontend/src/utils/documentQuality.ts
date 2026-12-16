@@ -42,7 +42,69 @@ const REVIEW_REASON_LABELS: Record<string, string> = {
   cell_position_conflict: '表格数值与原页对应行列不一致',
   ambiguous_cell_layout: '单元格存在叠字或基线歧义',
   sparse_table: '表格空格较多，可能是合并单元格或识别不完整',
+  docx_embedded_images: 'Word 文档包含内嵌图片，图片内文字未参与解析',
+  docx_nested_tables: 'Word 文档包含嵌套表格，内层表格行列已展平入外层单元格',
 };
+
+const TABLE_ISSUE_CODES = new Set([
+  'flat_table',
+  'ragged_table',
+  'image_table',
+  'missing_table_numbers',
+  'missing_table_text',
+  'missing_table_measurements',
+  'cell_position_conflict',
+  'ambiguous_cell_layout',
+  'unresolved_table',
+]);
+
+export function extractionBadge(doc: DocumentItem): {
+  text: string;
+  color: string;
+  tooltip: string;
+} | null {
+  if (!['parsed', 'indexing', 'indexed'].includes(doc.status)) {
+    return null;
+  }
+  const summary = extractionSummary(doc);
+  const scope = doc.parse_quality?.extraction_scope;
+  if (summary.blocked) {
+    return {
+      text: '暂不可抽',
+      color: 'red',
+      tooltip: summary.text,
+    };
+  }
+  if (summary.partial && scope) {
+    return {
+      text: `部分可抽 ${scope.eligible_chunks}/${doc.chunk_count}`,
+      color: 'orange',
+      tooltip: summary.text,
+    };
+  }
+  if (doc.parse_quality?.needs_review) {
+    return {
+      text: '可抽 · 待复核',
+      color: 'gold',
+      tooltip: '全部切片均可抽取，但存在待复核提示，点击查看详情',
+    };
+  }
+  return {
+    text: '全部可抽',
+    color: 'green',
+    tooltip: summary.text,
+  };
+}
+
+export function dedupeBlockingReasons(doc: DocumentItem | null | undefined): string[] {
+  if (!doc) return [];
+  const blocking = doc.parse_quality?.blocking_reasons || [];
+  const hasMissingPageReason = blocking.some(r => r.includes('缺失') || r.includes('失败页'));
+  const extra = !hasMissingPageReason && doc.dropped_pages?.length
+    ? [`缺失第 ${doc.dropped_pages.join('、')} 页`]
+    : [];
+  return [...new Set([...blocking, ...extra])];
+}
 
 const TABLE_OR_FIGURE_REF_RE = /(?:图|表)\s*(?:[0-9０-９一二三四五六七八九十]+|中|所示)|(?:见|参照|上述|下列)[图表]|\b(?:table|fig(?:ure)?\.?)\s*\d/i;
 
@@ -102,17 +164,47 @@ export function formatPercent(ratio: number | undefined | null): string {
 export function summarizeQuality(doc: DocumentItem, chunks: ChunkItem[]) {
   const q = doc.parse_quality;
   const scope = q?.extraction_scope;
+  const summary = extractionSummary(doc);
   const totalChunks = doc.chunk_count || chunks.length;
   const excludedChunks = chunks.filter(isChunkExcluded);
-  const excludedCount = scope?.excluded_chunks ?? excludedChunks.length;
-  const eligibleCount = scope?.eligible_chunks ?? Math.max(0, totalChunks - excludedCount);
+  const isBlocked = summary.blocked;
+  const excludedCount = isBlocked
+    ? totalChunks
+    : (scope?.excluded_chunks ?? excludedChunks.length);
+  const eligibleCount = isBlocked
+    ? 0
+    : (scope?.eligible_chunks ?? Math.max(0, totalChunks - excludedCount));
   const eligiblePercent = totalChunks > 0 ? Math.round((eligibleCount / totalChunks) * 1000) / 10 : 0;
 
-  const sourcePages = doc.source_page_count ?? q?.source_page_count ?? q?.page_count ?? null;
-  const processedPages = q?.processed_page_count ?? q?.page_count ?? sourcePages;
-  const coverageRatio = typeof q?.coverage_ratio === 'number'
-    ? q.coverage_ratio
-    : (sourcePages && processedPages ? processedPages / sourcePages : null);
+  let eligibleCharRatio: number | null = null;
+  if (isBlocked) {
+    eligibleCharRatio = 0;
+  } else if (typeof scope?.eligible_char_ratio === 'number') {
+    eligibleCharRatio = scope.eligible_char_ratio;
+  } else if (chunks.length > 0) {
+    const totalChunkChars = chunks.reduce((sum, c) => sum + (c.content?.length || 0), 0);
+    if (totalChunkChars > 0) {
+      const eligibleChunkChars = chunks
+        .filter(c => !isChunkExcluded(c))
+        .reduce((sum, c) => sum + (c.content?.length || 0), 0);
+      eligibleCharRatio = Math.round((eligibleChunkChars / totalChunkChars) * 10000) / 10000;
+    }
+  }
+
+  const isPaginated = q?.page_numbers_known !== false
+    && (!doc.filename || doc.filename.toLowerCase().endsWith('.pdf'));
+
+  const sourcePages = isPaginated
+    ? (doc.source_page_count ?? q?.source_page_count ?? q?.page_count ?? null)
+    : null;
+  const processedPages = isPaginated
+    ? (q?.processed_page_count ?? q?.page_count ?? sourcePages)
+    : null;
+  const coverageRatio = !isPaginated
+    ? null
+    : (typeof q?.coverage_ratio === 'number'
+      ? q.coverage_ratio
+      : (sourcePages && processedPages ? processedPages / sourcePages : null));
 
   const affectedPages = Array.from(new Set([
     ...(scope?.affected_pages || []),
@@ -122,6 +214,12 @@ export function summarizeQuality(doc: DocumentItem, chunks: ChunkItem[]) {
   const tableCount = q?.table_count ?? chunks.filter(isTableChunk).length;
   const textBlockCount = q?.text_block_count ?? null;
   const flatTableCount = q?.flat_table_count ?? 0;
+  const issues = q?.issues || [];
+  const tableIssueCount = issues.filter(i => TABLE_ISSUE_CODES.has(i.code)).length;
+  const embeddedImageCount = q?.embedded_image_count ?? 0;
+  const nestedTableCount = q?.nested_table_count ?? 0;
+  const puaCharCount = q?.pua_char_count ?? 0;
+  const tableRecoveryCandidateCount = q?.table_recovery_candidate_count ?? 0;
   const charCount = q?.char_count ?? chunks.reduce((sum, c) => sum + (c.content?.length || 0), 0);
   const garbledRatio = typeof q?.garbled_ratio === 'number' ? q.garbled_ratio : null;
   const emptyPageRatio = typeof q?.empty_page_ratio === 'number' ? q.empty_page_ratio : null;
@@ -137,14 +235,21 @@ export function summarizeQuality(doc: DocumentItem, chunks: ChunkItem[]) {
     eligibleCount,
     excludedCount,
     eligiblePercent,
+    eligibleCharRatio,
     excludedChunks,
     affectedPages,
+    isPaginated,
     sourcePages,
     processedPages,
     coverageRatio,
     tableCount,
     textBlockCount,
     flatTableCount,
+    tableIssueCount,
+    embeddedImageCount,
+    nestedTableCount,
+    puaCharCount,
+    tableRecoveryCandidateCount,
     charCount,
     garbledRatio,
     emptyPageRatio,

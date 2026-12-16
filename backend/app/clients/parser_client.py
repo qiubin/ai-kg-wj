@@ -57,21 +57,45 @@ class ParserClient:
             settings, light_gate=self.light_gate, heavy_gate=self.heavy_gate
         )
 
-    async def parse(self, file_path: Path, mime_type: str | None = None) -> dict[str, Any]:
+    async def parse(
+        self,
+        file_path: Path,
+        mime_type: str | None = None,
+        *,
+        force_reparse: bool = False,
+        parse_mode: str = "auto",
+    ) -> dict[str, Any]:
         if self.settings.parser_api_url:
-            return await self._parse_with_cloud(file_path, mime_type)
-        return await self._parse_local(file_path, mime_type)
+            return await self._parse_with_cloud(
+                file_path, mime_type, force_reparse=force_reparse, parse_mode=parse_mode
+            )
+        return await self._parse_local(
+            file_path, mime_type, force_reparse=force_reparse, parse_mode=parse_mode
+        )
 
-    async def _parse_with_cloud(self, file_path: Path, mime_type: str | None) -> dict[str, Any]:
+    async def _parse_with_cloud(
+        self,
+        file_path: Path,
+        mime_type: str | None,
+        *,
+        force_reparse: bool = False,
+        parse_mode: str = "auto",
+    ) -> dict[str, Any]:
+        if parse_mode and parse_mode != "auto":
+            logger.warning(
+                "cloud parser ignores local parse_mode=%s for file=%s",
+                parse_mode, file_path.name,
+            )
         # 云端解析同样走内容哈希缓存与质量门禁，避免重复付费或接收乱码/空结果。
         cloud_profile = f"cloud|{self.CONTRACT_VERSION}|{self.settings.parser_api_url}"
         if file_path.suffix.lower() == ".pdf":
             from app.parsing.router import pdf_code_version
             cloud_profile += "|pdf_code=" + pdf_code_version()
         cache_key = self.router.cache.cache_key(file_path, cloud_profile)
-        cached = self.router.cache.get(cache_key)
-        if cached is not None:
-            return cached
+        if not force_reparse:
+            cached = self.router.cache.get(cache_key)
+            if cached is not None:
+                return cached
 
         headers = {}
         if self.settings.parser_api_key:
@@ -111,7 +135,14 @@ class ParserClient:
         self.router.cache.put(cache_key, normalized)
         return normalized
 
-    async def _parse_local(self, file_path: Path, mime_type: str | None) -> dict[str, Any]:
+    async def _parse_local(
+        self,
+        file_path: Path,
+        mime_type: str | None,
+        *,
+        force_reparse: bool = False,
+        parse_mode: str = "auto",
+    ) -> dict[str, Any]:
         """Run the structural engine router (subprocess-isolated for PDFs).
 
         When `parser_subprocess_enabled` is True, PDF files run inside a
@@ -129,13 +160,14 @@ class ParserClient:
                 self.settings.parser_subprocess_enabled
                 and file_path.suffix.lower() == ".pdf"
             ):
-                # Fast in-process cache hit avoids any IPC overhead.
-                cache_key = self.router.cache.cache_key(
-                    file_path, self.router._cache_profile(file_path)
-                )
-                cached = self.router.cache.get(cache_key)
-                if cached is not None:
-                    return cached
+                # Fast in-process cache hit avoids any IPC overhead (skipped on force_reparse).
+                if not force_reparse:
+                    cache_key = self.router.cache.cache_key(
+                        file_path, self.router._cache_profile(file_path, parse_mode=parse_mode)
+                    )
+                    cached = self.router.cache.get(cache_key)
+                    if cached is not None:
+                        return cached
                 runner = get_subprocess_parse_runner(
                     max_tasks=self.settings.parser_worker_max_tasks,
                     concurrency=self.settings.parser_max_concurrency,
@@ -155,11 +187,18 @@ class ParserClient:
                         timeout_seconds=max(0.001, deadline - time.monotonic()),
                         deadline=deadline,
                         cancelled=cancelled,
+                        force_reparse=force_reparse,
+                        parse_mode=parse_mode,
                     )
                 finally:
                     if acquired:
                         self.heavy_gate.release()
-            return self.router.parse(file_path, mime_type)
+            return self.router.parse(
+                file_path,
+                mime_type,
+                force_reparse=force_reparse,
+                parse_mode=parse_mode,
+            )
 
         try:
             return await asyncio.to_thread(run)

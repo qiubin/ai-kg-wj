@@ -41,8 +41,18 @@ export function documentSourceUrl(docId: string, page?: number | null) {
   return `${api.defaults.baseURL}/documents/${encodeURIComponent(docId)}/source${page ? `#page=${page}` : ''}`;
 }
 
-export async function parseDocument(docId: string) {
-  const { data } = await api.post(`/documents/${docId}/parse`);
+export type ParseMode = 'auto' | 'docling' | 'force_ocr';
+
+export interface ParseOptions {
+  force?: boolean;
+  mode?: ParseMode;
+}
+
+export async function parseDocument(docId: string, options?: ParseOptions) {
+  const params: Record<string, string | boolean> = {};
+  if (options?.force) params.force = true;
+  if (options?.mode && options.mode !== 'auto') params.mode = options.mode;
+  const { data } = await api.post(`/documents/${docId}/parse`, null, { params });
   return data;
 }
 

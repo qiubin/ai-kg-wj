@@ -57,6 +57,8 @@ class DocxEngine(ParseEngine):
         blocks: list[ParseBlock] = []
         current_section = ""
         order = 0
+        embedded_image_count = 0
+        nested_table_count = 0
 
         # Iterate body children in reading order (paragraphs and tables
         # interleaved exactly as authored).
@@ -68,6 +70,9 @@ class DocxEngine(ParseEngine):
             tag = child.tag.split("}")[-1]
             if tag == "p":
                 paragraph = Paragraph(child, document)
+                img_nodes = paragraph._element.xpath(".//w:drawing | .//w:pict")
+                if img_nodes:
+                    embedded_image_count += len(img_nodes)
                 block = self._paragraph_block(paragraph, current_section, order + 1)
                 if block is None:
                     continue
@@ -77,6 +82,12 @@ class DocxEngine(ParseEngine):
                 blocks.append(block)
             elif tag == "tbl":
                 table = Table(child, document)
+                img_nodes = child.xpath(".//w:drawing | .//w:pict")
+                if img_nodes:
+                    embedded_image_count += len(img_nodes)
+                nested_nodes = child.xpath(".//w:tc//w:tbl")
+                if nested_nodes:
+                    nested_table_count += len(nested_nodes)
                 matrix = self._table_matrix(table)
                 if not matrix:
                     continue
@@ -106,8 +117,13 @@ class DocxEngine(ParseEngine):
             markdown=self._blocks_to_markdown(blocks),
             text=text,
             pages=[{"page_no": 1, "text": text, "tables": self._collect_tables(blocks)}],
-            metadata={"file_name": self.file_path.name, "parser": self.name,
-                      "page_numbers_known": False},
+            metadata={
+                "file_name": self.file_path.name,
+                "parser": self.name,
+                "page_numbers_known": False,
+                **({"embedded_image_count": embedded_image_count} if embedded_image_count else {}),
+                **({"nested_table_count": nested_table_count} if nested_table_count else {}),
+            },
         )
         return result
 
@@ -131,7 +147,7 @@ class DocxEngine(ParseEngine):
         txbx_joined = "\n".join(t for t in txbx_texts if t).strip()
         if txbx_joined and txbx_joined not in text:
             text = f"{text}\n{txbx_joined}".strip() if text else txbx_joined
-        if not text and not paragraph._element.xpath(".//w:drawing"):
+        if not text:
             return None
 
         # Heading by style (Heading 1 / 标题 1 ...).

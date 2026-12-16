@@ -21,7 +21,15 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 _parse_tasks: dict[str, asyncio.Task] = {}
 
 
-def _start_background_parse(doc_id: str) -> None:
+ALLOWED_PARSE_MODES = frozenset({"auto", "docling", "force_ocr"})
+
+
+def _start_background_parse(
+    doc_id: str,
+    *,
+    force_reparse: bool = False,
+    parse_mode: str = "auto",
+) -> None:
     """Parse + chunk a freshly uploaded document in the background."""
     if doc_id in _parse_tasks and not _parse_tasks[doc_id].done():
         return
@@ -30,7 +38,9 @@ def _start_background_parse(doc_id: str) -> None:
         service = DocumentService(get_db(), get_settings())
         status, message = "parsed", ""
         try:
-            result = await service.parse_document(doc_id)
+            result = await service.parse_document(
+                doc_id, force_reparse=force_reparse, parse_mode=parse_mode
+            )
             message = f"解析完成，共 {result.get('chunk_count', 0)} 个切片"
         except Exception as exc:
             logger.warning("background parse failed doc=%s: %s", doc_id, exc)
@@ -142,8 +152,15 @@ def get_document_source(doc_id: str, service: DocumentService = Depends(get_docu
 async def parse_document(
     doc_id: str,
     sync: bool = False,
+    force: bool = False,
+    mode: str = "auto",
     service: DocumentService = Depends(get_document_service),
 ):
+    if mode not in ALLOWED_PARSE_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的解析模式：{mode}（可选：auto / docling / force_ocr）",
+        )
     # 回归：入口未查状态，POST /parse 可与在跑解析并发，状态互踩。
     try:
         doc = service.get_document(doc_id)
@@ -155,14 +172,14 @@ async def parse_document(
     if not sync:
         # 统一走后台异步解析 + WebSocket 推送，避免大文件解析阻塞 HTTP 请求超时。
         service._update_doc_status(doc_id, "parsing", None)
-        _start_background_parse(doc_id)
+        _start_background_parse(doc_id, force_reparse=force, parse_mode=mode)
         return {
             "doc_id": doc_id,
             "status": "parsing",
             "chunk_count": int(doc.get("chunk_count") or 0),
         }
     try:
-        return await service.parse_document(doc_id)
+        return await service.parse_document(doc_id, force_reparse=force, parse_mode=mode)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:

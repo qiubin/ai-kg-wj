@@ -124,10 +124,11 @@ class DoclingEngine(ParseEngine):
             ) from exc
 
         source_page_count = self._source_page_count(self.file_path)
+        empty_pages: list[int] = []
         try:
             converter = _shared_converter(DocumentConverter, self.ocr, self.timeout_seconds)
             if source_page_count and source_page_count > self.batch_pages:
-                blocks, processed_page_count, failed_pages = self._parse_batched(
+                blocks, processed_page_count, failed_pages, empty_pages = self._parse_batched(
                     converter, source_page_count
                 )
             else:
@@ -143,10 +144,25 @@ class DoclingEngine(ParseEngine):
                 )
                 blocks, _ = self._blocks_from_document(result.document, 0, 0, "")
                 document_pages = self._document_page_numbers(result.document, 0)
-                processed_page_count = len(document_pages) if document_pages is not None else (
-                    source_page_count or max((b.page_no for b in blocks), default=0)
-                )
-                failed_pages = []
+                block_pages = {b.page_no for b in blocks if b.page_no}
+                if source_page_count:
+                    expected_pages = set(range(1, source_page_count + 1))
+                    covered_pages = (
+                        expected_pages & document_pages
+                        if document_pages is not None
+                        else expected_pages & block_pages
+                    )
+                    processed_page_count = len(covered_pages)
+                    failed_pages = sorted(expected_pages - covered_pages)
+                    empty_pages = sorted(expected_pages - block_pages)
+                else:
+                    processed_page_count = (
+                        len(document_pages)
+                        if document_pages is not None
+                        else max(block_pages, default=0)
+                    )
+                    failed_pages = []
+                    empty_pages = []
         except Exception as exc:
             mode = " (OCR enabled)" if self.ocr else ""
             raise self._fail(f"docling conversion failed{mode}: {exc}") from exc
@@ -170,6 +186,7 @@ class DoclingEngine(ParseEngine):
                 "source_page_count": source_page_count or processed_page_count,
                 "processed_page_count": processed_page_count,
                 "failed_pages": sorted(set(failed_pages)),
+                **({"empty_pages": sorted(set(empty_pages))} if empty_pages else {}),
             },
         )
         return result
@@ -187,7 +204,7 @@ class DoclingEngine(ParseEngine):
 
     def _parse_batched(
         self, converter: Any, source_page_count: int
-    ) -> tuple[list[ParseBlock], int, list[int]]:
+    ) -> tuple[list[ParseBlock], int, list[int], list[int]]:
         """Convert large PDFs in bounded-memory batches and retain page failures."""
         try:
             import fitz
@@ -196,10 +213,13 @@ class DoclingEngine(ParseEngine):
             with _converter_lock((self.ocr, self.timeout_seconds)):
                 result = converter.convert(str(self.file_path))
             blocks, _ = self._blocks_from_document(result.document, 0, 0, "")
-            return blocks, source_page_count, []
+            expected_pages = set(range(1, source_page_count + 1))
+            block_pages = {b.page_no for b in blocks if b.page_no}
+            return blocks, source_page_count, [], sorted(expected_pages - block_pages)
 
         blocks: list[ParseBlock] = []
         failed_pages: list[int] = []
+        empty_pages: list[int] = []
         processed_page_count = 0
         current_section = ""
         order = 0
@@ -232,15 +252,18 @@ class DoclingEngine(ParseEngine):
                         blocks.extend(batch_blocks)
                         order += len(batch_blocks)
                         expected_pages = set(range(start + 1, end + 1))
+                        batch_block_pages = {block.page_no for block in batch_blocks if block.page_no}
                         document_pages = self._document_page_numbers(result.document, start)
                         if document_pages is None:
-                            document_pages = {block.page_no for block in batch_blocks}
+                            document_pages = batch_block_pages
                         processed_pages = expected_pages & document_pages
                         failed_pages.extend(expected_pages - processed_pages)
+                        empty_pages.extend(expected_pages - batch_block_pages)
                         processed_page_count += len(processed_pages)
                     except Exception:
                         failed_pages.extend(range(start + 1, end + 1))
-        return blocks, processed_page_count, failed_pages
+                        empty_pages.extend(range(start + 1, end + 1))
+        return blocks, processed_page_count, failed_pages, empty_pages
 
     @staticmethod
     def _document_page_numbers(doc: Any, page_offset: int) -> set[int] | None:

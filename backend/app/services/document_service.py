@@ -265,7 +265,13 @@ class DocumentService:
             chunks.append(item)
         return chunks, total
 
-    async def parse_document(self, doc_id: str) -> dict[str, Any]:
+    async def parse_document(
+        self,
+        doc_id: str,
+        *,
+        force_reparse: bool = False,
+        parse_mode: str = "auto",
+    ) -> dict[str, Any]:
         doc = self.get_document(doc_id)
         self._update_doc_status(doc_id, "parsing")
         started = time.perf_counter()
@@ -276,7 +282,12 @@ class DocumentService:
             # its own document_timeout; this protects the whole chain).
             parse_started = time.perf_counter()
             parsed = await asyncio.wait_for(
-                self.parser.parse(file_path, doc.get("mime_type")),
+                self.parser.parse(
+                    file_path,
+                    doc.get("mime_type"),
+                    force_reparse=force_reparse,
+                    parse_mode=parse_mode,
+                ),
                 timeout=self.settings.parser_local_timeout_seconds,
             )
             parse_elapsed = time.perf_counter() - parse_started

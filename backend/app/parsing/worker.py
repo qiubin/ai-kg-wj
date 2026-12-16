@@ -100,7 +100,12 @@ def _worker_main(conn: Any) -> None:
                     settings_obj.ensure_dirs()
                     router = ParseRouter(settings_obj)
                     last_cfg_key = cfg_key
-                data = router.parse(Path(msg["file_path"]), msg.get("mime_type"))
+                data = router.parse(
+                    Path(msg["file_path"]),
+                    msg.get("mime_type"),
+                    force_reparse=bool(msg.get("force_reparse", False)),
+                    parse_mode=str(msg.get("parse_mode") or "auto"),
+                )
                 conn.send({"ok": True, "data": data})
             except Exception as exc:  # noqa: BLE001
                 conn.send({"ok": False, "error": str(exc)})
@@ -210,6 +215,8 @@ class SubprocessParseRunner:
         *,
         deadline: float | None = None,
         cancelled: threading.Event | None = None,
+        force_reparse: bool = False,
+        parse_mode: str = "auto",
     ) -> dict[str, Any]:
         budget = float(timeout_seconds or getattr(settings, "parser_local_timeout_seconds", 300))
         deadline = min(deadline or float("inf"), time.monotonic() + budget)
@@ -221,6 +228,8 @@ class SubprocessParseRunner:
             "settings": _export_worker_settings(settings),
             "file_path": str(file_path),
             "mime_type": mime_type,
+            "force_reparse": bool(force_reparse),
+            "parse_mode": str(parse_mode or "auto"),
         }
         acquired = False
         try:
@@ -299,6 +308,8 @@ class SubprocessParsePool:
         *,
         deadline: float | None = None,
         cancelled: threading.Event | None = None,
+        force_reparse: bool = False,
+        parse_mode: str = "auto",
     ) -> dict[str, Any]:
         budget = float(timeout_seconds or getattr(settings, "parser_local_timeout_seconds", 300))
         effective_deadline = min(deadline or float("inf"), time.monotonic() + budget)
@@ -324,6 +335,8 @@ class SubprocessParsePool:
                 timeout_seconds=max(0.001, effective_deadline - time.monotonic()),
                 deadline=effective_deadline,
                 cancelled=cancelled,
+                force_reparse=force_reparse,
+                parse_mode=parse_mode,
             )
         finally:
             if worker is not None:

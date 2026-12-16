@@ -14,6 +14,9 @@ from app.parsing.base import BLOCK_HEADING, BLOCK_TABLE, ParseBlock
 
 # Replacement char / control chars / mojibake markers.
 _GARBLED_PATTERN = re.compile(r"[\ufffd\u0000-\u0008\u000b\u000c\u000e-\u001f]")
+# Private Use Area (U+E000..U+EFFF): missing-ToUnicode CMap glyphs in CJK PDFs
+# frequently land here; U+F020..U+F0FF is excluded because Wingdings/Symbol bullets live there.
+_PUA_PATTERN = re.compile(r"[\ue000-\uefff]")
 # Visible CJK / Latin / digit characters (content that is clearly text).
 _VISIBLE_PATTERN = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z0-9]")
 
@@ -72,6 +75,8 @@ def assess_quality(
     failed_pages: list[int] | None = None,
     dropped_pages: list[int] | None = None,
     image_heavy_pages: list[int] | None = None,
+    page_numbers_known: bool | None = None,
+    embedded_image_count: int | None = None,
 ) -> dict[str, Any]:
     """Compute quality metrics for a parsed document.
 
@@ -90,7 +95,9 @@ def assess_quality(
     if char_count is None:
         char_count = len(text)
 
-    garbled = len(_GARBLED_PATTERN.findall(text))
+    garbled_ctrl = len(_GARBLED_PATTERN.findall(text))
+    pua_chars = len(_PUA_PATTERN.findall(text))
+    garbled = garbled_ctrl + pua_chars
     visible = len(_VISIBLE_PATTERN.findall(text))
     garbled_ratio = round(garbled / max(len(text), 1), 4)
 
@@ -161,18 +168,26 @@ def assess_quality(
     # 绕过质量闸。乱码惩罚权重提升到 0.3（0.1 → 0.3）。
     if garbled_ratio > 0.02:
         score = round(max(score - 0.3, 0.0), 2)
-    # 退化 1×1 表格或明显重复页时温和扣分，避免坏产物依然拿满分 1.0。
-    if table_count > 0 and flat_table_count / table_count >= 0.5:
-        score = round(max(score - 0.15, 0.0), 2)
+    # 空页占比超过 30% 时按比例连续扣分（避免大半空页仍拿 0.9 高分绕过 OCR 重试）。
+    if effective_page_count >= 2 and empty_page_ratio > 0.3:
+        empty_penalty = round(min(0.45, (empty_page_ratio - 0.3) * 0.7), 2)
+        score = round(max(score - empty_penalty, 0.0), 2)
+    # 退化 1×1 表格或明显重复页时按比例扣分，避免坏产物依然拿高分。
+    if table_count > 0 and flat_table_count > 0:
+        flat_ratio = flat_table_count / table_count
+        if flat_ratio >= 0.5:
+            flat_penalty = round(min(0.3, flat_ratio * 0.3), 2)
+            score = round(max(score - flat_penalty, 0.0), 2)
     if duplicate_block_ratio >= 0.2:
-        score = round(max(score - 0.15, 0.0), 2)
+        dup_penalty = round(min(0.35, duplicate_block_ratio * 0.6), 2)
+        score = round(max(score - dup_penalty, 0.0), 2)
     score = round(min(score, 1.0), 2)
     # 回归：is_garbled 此前全仓零调用（死代码）；明确乱码直接判低质，
     # 触发 router 的 OCR 重试 / 硬失败路径。
     if is_garbled({"garbled_ratio": garbled_ratio}):
         score = min(score, 0.1)
 
-    return {
+    result: dict[str, Any] = {
         "page_count": effective_page_count,
         "source_page_count": source_page_count or effective_page_count,
         "processed_page_count": processed_page_count,
@@ -190,9 +205,15 @@ def assess_quality(
         "has_text": visible > 0,
         "has_tables": table_count > 0,
         "garbled_ratio": garbled_ratio,
+        "pua_char_count": pua_chars,
         "empty_page_ratio": empty_page_ratio,
         "score": score,
     }
+    if page_numbers_known is not None:
+        result["page_numbers_known"] = bool(page_numbers_known)
+    if embedded_image_count:
+        result["embedded_image_count"] = int(embedded_image_count)
+    return result
 
 
 def is_garbled(quality: dict[str, Any], threshold: float = 0.05) -> bool:

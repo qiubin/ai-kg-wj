@@ -157,6 +157,39 @@ REVIEW_MESSAGES = {
     "numeric_uncertain": "数字标点、比例或单位存在疑点，需核对原页",
 }
 
+_OVER_100_PCT_RE = re.compile(r"(?<![\d.])(?:10[1-9]|1[1-9]\d|[2-9]\d\d|\d{4,})\s*[%％]")
+_TRUNCATED_MMHG_RE = re.compile(r"\d\s*mmH(?![A-Za-z])")
+# Legitimate clinical contexts where percentages above 100% are expected
+# (e.g. predicted value %, upper limit of normal, relative increase/change, target HR).
+_LEGIT_OVER_100_PREFIX_RE = re.compile(
+    r"(?:"
+    r"预计值|预测值|正常值上限|正常上限|参考值上限|参考上限|标准体重|理想体重|目标心率|最大心率|基线|"
+    r"增加|升高|增长|提高|上升|增至|升至|扩大|"
+    r"\bULN\b|predicted|baseline|upper\s+limit|increase[ds]?(?:\s+(?:by|to))?|ris(?:e[sn]?|ing)(?:\s+(?:by|to))?|"
+    r"of\s+(?:target|normal|expected)"
+    r")[\s的为达至到约><≥≤~～±\-—:：()（）]{0,10}$",
+    re.IGNORECASE,
+)
+_LEGIT_OVER_100_SUFFIX_RE = re.compile(
+    r"^[\s的为()（）]{0,4}(?:"
+    r"预计值|预测值|正常值上限|正常上限|参考值上限|参考上限|标准体重|理想体重|基线|"
+    r"(?:of\s+)?(?:ULN|predicted|baseline|upper\s+limit|normal|target|expected)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_suspicious_measurement(text: str) -> bool:
+    """Detect truncated mmHg units or >100% values lacking legitimate clinical context."""
+    if _TRUNCATED_MMHG_RE.search(text):
+        return True
+    for match in _OVER_100_PCT_RE.finditer(text):
+        prefix = text[max(0, match.start() - 32):match.start()]
+        suffix = text[match.end():match.end() + 28]
+        if not (_LEGIT_OVER_100_PREFIX_RE.search(prefix) or _LEGIT_OVER_100_SUFFIX_RE.search(suffix)):
+            return True
+    return False
+
 
 def check_pdf_chunks(parsed, chunks):
     """Apply to ordinary PDFs too, even if no table diagnostics triggered partial mode."""
@@ -179,7 +212,7 @@ def check_pdf_chunks(parsed, chunks):
                 code = code or regions[chunk.page_no][0]["code"]
             elif marks.get(chunk.page_no):
                 code = code or "numeric_uncertain"
-        if re.search(r"(?<![\d.])(?:10[1-9]|1[1-9]\d|[2-9]\d\d|\d{4,})\s*[%％]|\d\s*mmH(?![A-Za-z])", text):
+        if _has_suspicious_measurement(text):
             code = code or "numeric_uncertain"
         for item in meta.get("bboxes") or []:
             page, box = item.get("page_no"), item.get("bbox")
@@ -198,6 +231,7 @@ def check_pdf_chunks(parsed, chunks):
         if not code:
             continue
         meta.update(needs_review=True, extraction_eligible=False)
+        meta.setdefault("exclusion_reason", REVIEW_MESSAGES[code])
         meta["review_reasons"] = sorted(set(meta.get("review_reasons", [])) | {code})
         affected.add(chunk.page_no)
         findings.append({"code": code, "message": REVIEW_MESSAGES[code], "page_no": chunk.page_no,
@@ -205,11 +239,20 @@ def check_pdf_chunks(parsed, chunks):
     if not findings:
         return
     eligible = 0
+    eligible_chars = 0
+    total_chars = 0
     for chunk in chunks:
-        eligible += int(chunk.metadata.setdefault("extraction_eligible", not q.get("extraction_blocked")))
+        chunk_len = len(chunk.content or "")
+        total_chars += chunk_len
+        is_ok = bool(chunk.metadata.setdefault("extraction_eligible", not q.get("extraction_blocked")))
+        eligible += int(is_ok)
+        if is_ok:
+            eligible_chars += chunk_len
     q.update(needs_review=True, issues=issues+findings,
-             review_block_count=len({i.get("block_id") for i in issues+findings}),
+             review_block_count=len({i.get("block_id") for i in issues+findings if i.get("block_id") is not None}),
              extraction_scope={"mode": "partial" if eligible else "blocked",
                                "eligible_chunks": eligible, "excluded_chunks": len(chunks)-eligible,
+                               "eligible_chars": eligible_chars, "total_chars": total_chars,
+                               "eligible_char_ratio": round(eligible_chars / max(total_chars, 1), 4),
                                "affected_pages": sorted(p for p in affected if p)})
     q["extraction_blocked"] = not eligible

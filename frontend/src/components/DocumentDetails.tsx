@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Drawer, Input, List, Progress, Segmented, Space, Spin, Tag, Tooltip, Typography,
+  Alert, Button, Drawer, Dropdown, Input, List, Progress, Segmented, Space, Spin, Tag, Tooltip, Typography,
 } from 'antd';
+import type { MenuProps } from 'antd';
 import {
-  CheckCircleOutlined, ExclamationCircleOutlined, FilePdfOutlined, InfoCircleOutlined, ReloadOutlined, SearchOutlined,
+  CheckCircleOutlined, DownOutlined, ExclamationCircleOutlined, FilePdfOutlined, FileTextOutlined,
+  InfoCircleOutlined, ReloadOutlined, SearchOutlined,
 } from '@ant-design/icons';
-import { getChunks, getDocument, documentSourceUrl } from '../api/documents';
+import { getChunks, getDocument, documentSourceUrl, type ParseOptions } from '../api/documents';
 import type { ChunkItem, DocumentItem } from '../types';
 import {
-  extractionSummary, formatCharCount, formatPercent, getChunkExclusionReason,
+  dedupeBlockingReasons, extractionSummary, formatCharCount, formatPercent, getChunkExclusionReason,
   getChunkPageLabel, isChunkExcluded, isTableChunk, parseStatus, summarizeQuality,
 } from '../utils/documentQuality';
 
@@ -17,7 +19,7 @@ type Props = {
   open: boolean;
   initialTab: string;
   onClose: () => void;
-  onReparse?: (docId: string) => void;
+  onReparse?: (docId: string, options?: ParseOptions) => void;
 };
 
 type ChunkScope = 'all' | 'eligible' | 'excluded';
@@ -62,16 +64,34 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
   const metrics = useMemo(() => (detail ? summarizeQuality(detail, chunks) : null), [detail, chunks]);
 
   const issues = quality?.issues || [];
-  const reasons = [...new Set([
-    ...(quality?.blocking_reasons || []),
-    ...(doc?.dropped_pages?.length ? [`缺失第 ${doc.dropped_pages.join('、')} 页`] : []),
-  ])];
+  const reasons = dedupeBlockingReasons(doc);
+  const isPdf = Boolean(doc?.filename?.toLowerCase().endsWith('.pdf'));
 
   const sourceLink = (page?: number | null, label?: string) => doc && (
-    <Typography.Link href={documentSourceUrl(doc.id, page)} target="_blank" rel="noopener noreferrer">
-      {label || (page ? `打开原文第 ${page} 页` : '打开原文')}
+    <Typography.Link href={documentSourceUrl(doc.id, isPdf ? page : undefined)} target="_blank" rel="noopener noreferrer">
+      {label || (isPdf && page ? `打开原文第 ${page} 页` : (isPdf ? '打开原文' : '下载原文'))}
     </Typography.Link>
   );
+
+  const reparseMenuItems: MenuProps['items'] = doc && onReparse ? [
+    {
+      key: 'auto',
+      label: '重新解析（忽略缓存）',
+      onClick: () => onReparse(doc.id, { force: true, mode: 'auto' }),
+    },
+    ...(isPdf ? [
+      {
+        key: 'docling',
+        label: '版面引擎重解析（Docling）',
+        onClick: () => onReparse(doc.id, { force: true, mode: 'docling' }),
+      },
+      {
+        key: 'force_ocr',
+        label: '强制全文 OCR 重扫',
+        onClick: () => onReparse(doc.id, { force: true, mode: 'force_ocr' }),
+      },
+    ] : []),
+  ] : [];
 
   const toggleExpand = (id: string) => {
     setExpandedChunkIds(prev => ({ ...prev, [id]: !prev[id] }));
@@ -110,12 +130,16 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
           <div className="doc-quality-card">
             <span className="doc-quality-label">原文页覆盖</span>
             <strong className="doc-quality-value">
-              {metrics.sourcePages
-                ? `${metrics.processedPages ?? metrics.sourcePages} / ${metrics.sourcePages} 页`
-                : '未记录'}
+              {!metrics.isPaginated
+                ? '流式文档'
+                : metrics.sourcePages
+                  ? `${metrics.processedPages ?? metrics.sourcePages} / ${metrics.sourcePages} 页`
+                  : '未记录'}
             </strong>
             <div className="doc-quality-sub">
-              {metrics.droppedPages.length > 0 ? (
+              {!metrics.isPaginated ? (
+                <Typography.Text type="secondary">无固定分页</Typography.Text>
+              ) : metrics.droppedPages.length > 0 ? (
                 <Tag color="red">缺/失败页：{metrics.droppedPages.join('、')}</Tag>
               ) : (
                 <Typography.Text type="secondary">
@@ -137,6 +161,11 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
                 strokeColor={summary?.blocked ? '#cf1322' : metrics.excludedCount > 0 ? '#d97706' : '#0e7490'}
                 format={p => `${p}%`}
               />
+              {metrics.eligibleCharRatio !== null && !summary?.blocked && metrics.excludedCount > 0 && (
+                <Typography.Text type="secondary" style={{ fontSize: 11, display: 'block', marginTop: 2 }}>
+                  正文字符可用率 {formatPercent(metrics.eligibleCharRatio)}
+                </Typography.Text>
+              )}
             </div>
           </div>
 
@@ -147,13 +176,26 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
               {metrics.textBlockCount !== null ? ` · ${metrics.textBlockCount} 文本块` : ''}
             </strong>
             <div className="doc-quality-sub">
-              {metrics.flatTableCount > 0 ? (
-                <Tag color="orange">{metrics.flatTableCount} 个表格待恢复行列</Tag>
-              ) : (
-                <Typography.Text type="secondary">
-                  {metrics.tableCount > 0 ? '表格结构已识别' : '纯文本/无表格文档'}
-                </Typography.Text>
-              )}
+              <Space size={4} wrap>
+                {metrics.flatTableCount > 0 ? (
+                  <Tag color="orange">{metrics.flatTableCount} 个表格待恢复行列</Tag>
+                ) : metrics.tableIssueCount > 0 ? (
+                  <Tag color="orange">{metrics.tableIssueCount} 项表格异常待复核</Tag>
+                ) : (
+                  <Typography.Text type="secondary">
+                    {metrics.tableCount > 0 ? '表格结构校验通过' : '纯文本/无表格文档'}
+                  </Typography.Text>
+                )}
+                {metrics.embeddedImageCount > 0 && (
+                  <Tag color="blue">含 {metrics.embeddedImageCount} 处内嵌图片</Tag>
+                )}
+                {metrics.nestedTableCount > 0 && (
+                  <Tag color="orange">含 {metrics.nestedTableCount} 处嵌套表</Tag>
+                )}
+                {metrics.tableRecoveryCandidateCount > 0 && (
+                  <Tag color="purple">{metrics.tableRecoveryCandidateCount} 份 AI 候选表</Tag>
+                )}
+              </Space>
             </div>
           </div>
 
@@ -171,6 +213,9 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
                   <Tag color={metrics.garbledRatio > 0.01 ? 'orange' : 'green'}>
                     {metrics.garbledRatio === 0 ? '无乱码' : `乱码 ${formatPercent(metrics.garbledRatio)}`}
                   </Tag>
+                )}
+                {metrics.puaCharCount > 0 && (
+                  <Tag color="orange">私有区字形 {metrics.puaCharCount} 处</Tag>
                 )}
                 {metrics.emptyPageRatio !== null && metrics.emptyPageRatio > 0 && (
                   <Tag color="orange">空页 {formatPercent(metrics.emptyPageRatio)}</Tag>
@@ -218,6 +263,10 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
             renderItem={chunk => {
               const pageLabel = getChunkPageLabel(chunk);
               const expanded = Boolean(expandedChunkIds[chunk.id]);
+              const rawCandidate = chunk.metadata?.table_recovery_candidate;
+              const candidateMatrix = Array.isArray(rawCandidate) && rawCandidate.every(Array.isArray)
+                ? (rawCandidate as string[][])
+                : null;
               return (
                 <List.Item>
                   <div style={{ width: '100%' }}>
@@ -225,6 +274,7 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
                       <Space size={6} wrap>
                         <Tag>#{chunk.chunk_index}</Tag>
                         {isTableChunk(chunk) ? <Tag color="purple">表格</Tag> : <Tag color="default">正文</Tag>}
+                        {candidateMatrix && <Tag color="geekblue">含 AI 候选表格</Tag>}
                         {pageLabel && <Tag color="cyan">{pageLabel}</Tag>}
                         {chunk.section_title && (
                           <Typography.Text strong style={{ fontSize: 13 }}>{chunk.section_title}</Typography.Text>
@@ -239,7 +289,7 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
                         >
                           {expanded ? '收起内容' : '展开全文'}
                         </Button>
-                        {chunk.page_no && sourceLink(chunk.page_no, `原文第 ${chunk.page_no} 页`)}
+                        {isPdf && chunk.page_no && sourceLink(chunk.page_no, `原文第 ${chunk.page_no} 页`)}
                       </Space>
                     </div>
                     <div style={{ marginTop: 6 }}>
@@ -248,9 +298,31 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
                       </Tag>
                     </div>
                     {expanded ? (
-                      <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginTop: 8, marginBottom: 0, fontSize: 13 }}>
-                        {chunk.content}
-                      </Typography.Paragraph>
+                      <>
+                        <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginTop: 8, marginBottom: 0, fontSize: 13 }}>
+                          {chunk.content}
+                        </Typography.Paragraph>
+                        {candidateMatrix && candidateMatrix.length > 0 && (
+                          <div style={{ marginTop: 10, padding: 8, background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 6, overflowX: 'auto' }}>
+                            <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
+                              AI 表格行列候选预览（仅供参考，需对照原页核对）：
+                            </Typography.Text>
+                            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                              <tbody>
+                                {candidateMatrix.map((row, ri) => (
+                                  <tr key={ri} style={{ background: ri === 0 ? '#eef2ff' : undefined }}>
+                                    {row.map((cell, ci) => (
+                                      <td key={ci} style={{ border: '1px solid #cbd5e1', padding: '4px 6px', whiteSpace: 'pre-wrap' }}>
+                                        {cell}
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </>
                     ) : (
                       <Typography.Text type="secondary" className="clamp-text" style={{ marginTop: 6, fontSize: 12 }}>
                         {chunk.content}
@@ -384,23 +456,31 @@ export function DocumentDetails({ document, open, initialTab, onClose, onReparse
           {doc && (
             <Button
               size="small"
-              icon={<FilePdfOutlined />}
+              icon={isPdf ? <FilePdfOutlined /> : <FileTextOutlined />}
               href={documentSourceUrl(doc.id)}
               target="_blank"
               rel="noopener noreferrer"
             >
-              打开原文
+              {isPdf ? '打开原文' : '下载原文'}
             </Button>
           )}
           {isQualityView && doc && onReparse && (
-            <Button
-              size="small"
-              icon={<ReloadOutlined />}
-              disabled={doc.status === 'parsing'}
-              onClick={() => onReparse(doc.id)}
-            >
-              重新解析
-            </Button>
+            isPdf ? (
+              <Dropdown menu={{ items: reparseMenuItems }} trigger={['click']} disabled={doc.status === 'parsing'}>
+                <Button size="small" icon={<ReloadOutlined />} disabled={doc.status === 'parsing'}>
+                  重新解析 <DownOutlined />
+                </Button>
+              </Dropdown>
+            ) : (
+              <Button
+                size="small"
+                icon={<ReloadOutlined />}
+                disabled={doc.status === 'parsing'}
+                onClick={() => onReparse(doc.id, { force: true, mode: 'auto' })}
+              >
+                重新解析
+              </Button>
+            )
           )}
         </Space>
       }

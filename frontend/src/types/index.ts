@@ -31,10 +31,23 @@ export interface DocumentItem {
     has_text?: boolean;
     has_tables?: boolean;
     garbled_ratio?: number;
+    pua_char_count?: number;
     empty_page_ratio?: number;
+    page_numbers_known?: boolean;
+    embedded_image_count?: number;
+    nested_table_count?: number;
+    table_recovery_candidate_count?: number;
     score?: number;
     extraction_blocked?: boolean;
-    extraction_scope?: { mode: "partial" | "blocked"; eligible_chunks: number; excluded_chunks: number; affected_pages: number[] };
+    extraction_scope?: {
+      mode: "partial" | "blocked";
+      eligible_chunks: number;
+      excluded_chunks: number;
+      eligible_chars?: number;
+      total_chars?: number;
+      eligible_char_ratio?: number;
+      affected_pages: number[];
+    };
     blocking_reasons?: string[];
     score_kind?: string;
     needs_review?: boolean;
