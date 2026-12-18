@@ -786,7 +786,7 @@ class RulesStandardsSyncTest(unittest.TestCase):
             with patch.object(BusinessSyncService, "_RULE_TABLE_DDL", ()):
                 with patch("time.sleep"):
                     service._ensure_rule_tables(Cursor())
-            self.assertEqual(Cursor.alter_calls, 12)
+            self.assertEqual(Cursor.alter_calls, len(BusinessSyncService._RULE_TABLE_ALTER_DDL) + 2)
 
     def test_sync_standards_inserts_and_invalidates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -804,6 +804,23 @@ class RulesStandardsSyncTest(unittest.TestCase):
             sqls = [s for s, _ in fake.cursor_obj.executed]
             self.assertTrue(any("INSERT INTO ZYCDSS.KG_STANDARDS" in s for s in sqls))
             self.assertTrue(any("UPDATE ZYCDSS.KG_STANDARDS SET VALID_FLAG = 0" in s for s in sqls))
+
+    def test_standard_exports_document_title_instead_of_generic_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, service = self.make_service(tmp)
+            self.seed_rule_and_standard(db)
+            with db.connect() as conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO documents(id, filename, title, mime_type, status, file_path, created_at, updated_at) "
+                    "VALUES ('doc1','demo.pdf','示例指南','application/pdf','parsed','demo.pdf',?,?)",
+                    (utc_now(), utc_now()),
+                )
+                conn.execute("UPDATE documents SET title='示例指南' WHERE id='doc1'")
+                conn.execute("UPDATE basis_standards SET source_name='正文' WHERE edge_id='r1'")
+            self.assertEqual(service._load_active_standards()[0]["source_name"], "示例指南")
+            with db.connect() as conn:
+                conn.execute("UPDATE basis_standards SET source_name='人工核对指南' WHERE edge_id='r1'")
+            self.assertEqual(service._load_active_standards()[0]["source_name"], "人工核对指南")
 
     def test_rule_with_missing_standard_is_not_exported(self):
         with tempfile.TemporaryDirectory() as tmp:

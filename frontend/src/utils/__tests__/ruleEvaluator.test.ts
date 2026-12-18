@@ -114,7 +114,16 @@ describe('evaluateRule', () => {
     leaf({ item_kind: 'exam', lab_name: `项目${dir}`, judgment: { kind: 'direction', direction: dir } });
   const mkInput = (dir: string, available = true): SimLeafInput => input({ dir, available, unit: '' });
 
-  it('min_hit 默认至少 2：单条命中不触发', () => {
+  it('单项定量规则保留 1 项门槛，临界值两侧结果不同', () => {
+    const finding = leaf({ item_kind: 'exam', lab_name: '左心室流出道梗阻',
+      judgment: { kind: 'absolute', operator: '>=', value: 30, unit: 'mmHg' } });
+    const r = rule([finding], 1, 'k_of_n');
+    const run = (value: number) => evaluateRule(r, { [leafKey(finding, 0)]: input({ value, unit: 'mmHg' }) });
+    expect(run(29).triggered).toBe(false);
+    expect(run(30).triggered).toBe(true);
+  });
+
+  it('多项规则默认至少 2 项，单条命中不触发', () => {
     const r = rule([mkLeaf('POS'), mkLeaf('NEG')]);
     const res = evaluateRule(r, { [leafKey(r.condition.leaves[0], 0)]: mkInput('POS') });
     expect(res.triggered).toBe(false);

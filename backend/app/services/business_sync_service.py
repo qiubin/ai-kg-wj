@@ -2425,6 +2425,7 @@ class BusinessSyncService:
             EVIDENCE_TEXT VARCHAR2(2000),
             SOURCE_NAME VARCHAR2(500),
             EDGE_ID VARCHAR2(64),
+            POPULATION_SCOPE VARCHAR2(32),
             VERSION NUMBER(10) DEFAULT 1,
             VALID_FLAG NUMBER(1) DEFAULT 1,
             SYNC_SOURCE VARCHAR2(16) DEFAULT 'PLATFORM',
@@ -2451,6 +2452,7 @@ class BusinessSyncService:
             TARGET_DISEASE_NAME VARCHAR2(200),
             PRIORITY VARCHAR2(32),
             DIFF_SUMMARY VARCHAR2(1000),
+            POPULATION_SCOPE VARCHAR2(32),
             VERSION NUMBER(10) DEFAULT 1,
             VALID_FLAG NUMBER(1) DEFAULT 1,
             SYNC_SOURCE VARCHAR2(16) DEFAULT 'PLATFORM',
@@ -2478,6 +2480,7 @@ class BusinessSyncService:
             EDGE_ID VARCHAR2(64),
             GROUP_NO NUMBER(4) DEFAULT 1,
             LEAF_ROLE VARCHAR2(32) DEFAULT 'MATCH',
+            POPULATION_SCOPE VARCHAR2(32),
             VALID_FLAG NUMBER(1) DEFAULT 1,
             CREATE_TIME DATE
         )
@@ -2485,6 +2488,7 @@ class BusinessSyncService:
     )
 
     _RULE_TABLE_ALTER_DDL = (
+        "ALTER TABLE ZYCDSS.KG_STANDARDS ADD (POPULATION_SCOPE VARCHAR2(32))",
         "ALTER TABLE ZYCDSS.KG_RULES ADD (RULE_CATEGORY VARCHAR2(32) DEFAULT 'suspected')",
         "ALTER TABLE ZYCDSS.KG_RULES ADD (LOGIC_MODE VARCHAR2(32) DEFAULT 'k_of_n')",
         "ALTER TABLE ZYCDSS.KG_RULES ADD (TIER VARCHAR2(32) DEFAULT 'confirm')",
@@ -2493,8 +2497,10 @@ class BusinessSyncService:
         "ALTER TABLE ZYCDSS.KG_RULES ADD (TARGET_DISEASE_NAME VARCHAR2(200))",
         "ALTER TABLE ZYCDSS.KG_RULES ADD (PRIORITY VARCHAR2(32))",
         "ALTER TABLE ZYCDSS.KG_RULES ADD (DIFF_SUMMARY VARCHAR2(1000))",
+        "ALTER TABLE ZYCDSS.KG_RULES ADD (POPULATION_SCOPE VARCHAR2(32))",
         "ALTER TABLE ZYCDSS.KG_RULE_LEAVES ADD (GROUP_NO NUMBER(4) DEFAULT 1)",
         "ALTER TABLE ZYCDSS.KG_RULE_LEAVES ADD (LEAF_ROLE VARCHAR2(32) DEFAULT 'MATCH')",
+        "ALTER TABLE ZYCDSS.KG_RULE_LEAVES ADD (POPULATION_SCOPE VARCHAR2(32))",
     )
 
     def _ensure_rule_tables(self, cur: Any) -> None:
@@ -2550,7 +2556,9 @@ class BusinessSyncService:
     ) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             sql = (
-                "SELECT * FROM basis_standards WHERE status = 'active' AND EXISTS "
+                "SELECT basis_standards.*, (SELECT title FROM documents d "
+                "WHERE d.id = basis_standards.doc_id) AS doc_title "
+                "FROM basis_standards WHERE status = 'active' AND EXISTS "
                 "(SELECT 1 FROM kg_relationships r WHERE r.id=basis_standards.edge_id "
                 "AND r.status='active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, "
                 "r.start_node_name, r.end_node_name, r.properties_json))"
@@ -2562,7 +2570,13 @@ class BusinessSyncService:
             if disease_code:
                 sql += " AND disease_code = ?"
                 params.append(disease_code)
-            return [row for row in map(dict, conn.execute(sql, params)) if not standard_requires_context(row)]
+            rows = [dict(row) for row in conn.execute(sql, params)]
+            # 原文抽取的章节名（如“正文”）不能作为 CDSS 的指南书名。
+            for row in rows:
+                title = str(row.pop("doc_title", None) or "").strip()
+                if title and str(row.get("source_name") or "").strip() in ("", "正文", "全文"):
+                    row["source_name"] = title
+            return [row for row in rows if not standard_requires_context(row)]
 
     def _load_active_rules(
         self,
@@ -2718,6 +2732,7 @@ class BusinessSyncService:
                         "id": s["id"],
                         "disease": s["disease_name"],
                         "item": s["item_name"],
+                        "population_scope": s.get("population_scope") or "",
                         "judgment": json.loads(s["judgment_json"] or "{}"),
                         "status": s["status"],
                     }
@@ -2751,35 +2766,37 @@ class BusinessSyncService:
                                 "reason": "已在业务库人工修改或维护，以业务库为准跳过覆盖",
                             })
                             continue
+                        pop_scope = str(s.get("population_scope") or "").strip() or None
                         cur.execute(
                             "UPDATE ZYCDSS.KG_STANDARDS SET DISEASE_CODE = :1, DISEASE_NAME = :2, "
                             "ITEM_KIND = :3, ITEM_CODE = :4, ITEM_NAME = :5, JUDGMENT_KIND = :6, "
                             "DIRECTION = :7, MULTIPLIER = :8, PERCENTILE = :9, OPERATOR = :10, "
                             "THRESHOLD = :11, UNIT = :12, EVIDENCE_TEXT = :13, SOURCE_NAME = :14, "
-                            "EDGE_ID = :15, VALID_FLAG = 1, VERSION = NVL(VERSION, 1) + 1, "
-                            "BATCH_ID = :16, MODIFY_TIME = SYSDATE WHERE ID = :17",
+                            "EDGE_ID = :15, POPULATION_SCOPE = :16, VALID_FLAG = 1, VERSION = NVL(VERSION, 1) + 1, "
+                            "BATCH_ID = :17, MODIFY_TIME = SYSDATE WHERE ID = :18",
                             (
                                 s["disease_code"], s["disease_name"], s["item_kind"], s["item_code"],
                                 s["item_name"], kind, direction, multiplier, percentile, operator,
                                 threshold, unit, s.get("evidence_text"), s.get("source_name"),
-                                s.get("edge_id"), batch_id, s["id"],
+                                s.get("edge_id"), pop_scope, batch_id, s["id"],
                             ),
                         )
                         updated += 1
                     else:
+                        pop_scope = str(s.get("population_scope") or "").strip() or None
                         cur.execute(
                             "INSERT INTO ZYCDSS.KG_STANDARDS "
                             "(ID, DISEASE_CODE, DISEASE_NAME, ITEM_KIND, ITEM_CODE, ITEM_NAME, "
                             " JUDGMENT_KIND, DIRECTION, MULTIPLIER, PERCENTILE, OPERATOR, THRESHOLD, "
-                            " UNIT, EVIDENCE_TEXT, SOURCE_NAME, EDGE_ID, VERSION, VALID_FLAG, "
+                            " UNIT, EVIDENCE_TEXT, SOURCE_NAME, EDGE_ID, POPULATION_SCOPE, VERSION, VALID_FLAG, "
                             " SYNC_SOURCE, BATCH_ID, CREATE_TIME) "
                             "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13, :14, "
-                            " :15, :16, 1, 1, 'PLATFORM', :17, SYSDATE)",
+                            " :15, :16, :17, 1, 1, 'PLATFORM', :18, SYSDATE)",
                             (
                                 s["id"], s["disease_code"], s["disease_name"], s["item_kind"],
                                 s["item_code"], s["item_name"], kind, direction, multiplier,
                                 percentile, operator, threshold, unit, s.get("evidence_text"),
-                                s.get("source_name"), s.get("edge_id"), batch_id,
+                                s.get("source_name"), s.get("edge_id"), pop_scope, batch_id,
                             ),
                         )
                         inserted += 1
@@ -2893,13 +2910,14 @@ class BusinessSyncService:
                     target_name = str(rule.get("target_disease_name") or cond.get("target_disease_name") or "").strip() or None
                     priority = str(rule.get("priority") or cond.get("priority") or "").strip() or None
                     diff_summary = str(rule.get("diff_summary") or "").strip()[:1000] or None
+                    rule_scope = str(rule.get("population_scope") or cond.get("population_scope") or "").strip() or None
                     values = (
                         rule["disease_code"], rule["disease_name"], rule.get("condition_text"),
                         int(rule["min_hit"]), len(leaves),
                         str(rule.get("source_edge_ids") or "[]"),
                         rule.get("llm_reason"), batch_id,
                         rule_cat, logic_mode, tier, boost_score,
-                        target_code, target_name, priority, diff_summary,
+                        target_code, target_name, priority, diff_summary, rule_scope,
                     )
                     if exists:
                         cur.execute(
@@ -2909,7 +2927,7 @@ class BusinessSyncService:
                             "VERSION = NVL(VERSION, 1) + 1, BATCH_ID = :8, "
                             "RULE_CATEGORY = :9, LOGIC_MODE = :10, TIER = :11, BOOST_SCORE = :12, "
                             "TARGET_DISEASE_CODE = :13, TARGET_DISEASE_NAME = :14, PRIORITY = :15, "
-                            "DIFF_SUMMARY = :16, MODIFY_TIME = SYSDATE WHERE ID = :17",
+                            "DIFF_SUMMARY = :16, POPULATION_SCOPE = :17, MODIFY_TIME = SYSDATE WHERE ID = :18",
                             (*values, rule["id"]),
                         )
                         updated += 1
@@ -2920,9 +2938,9 @@ class BusinessSyncService:
                             "(ID, DISEASE_CODE, DISEASE_NAME, CONDITION_TEXT, MIN_HIT, LEAF_COUNT, "
                             " SOURCE_EDGE_IDS, LLM_REASON, VERSION, VALID_FLAG, SYNC_SOURCE, "
                             " BATCH_ID, RULE_CATEGORY, LOGIC_MODE, TIER, BOOST_SCORE, "
-                            " TARGET_DISEASE_CODE, TARGET_DISEASE_NAME, PRIORITY, DIFF_SUMMARY, CREATE_TIME) "
+                            " TARGET_DISEASE_CODE, TARGET_DISEASE_NAME, PRIORITY, DIFF_SUMMARY, POPULATION_SCOPE, CREATE_TIME) "
                             "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, 1, 1, 'PLATFORM', :9, "
-                            " :10, :11, :12, :13, :14, :15, :16, :17, SYSDATE)",
+                            " :10, :11, :12, :13, :14, :15, :16, :17, :18, SYSDATE)",
                             (rule["id"], *values),
                         )
                         inserted += 1
@@ -2934,19 +2952,20 @@ class BusinessSyncService:
                         )
                         group_no = int(leaf.get("group_no") or (seq + 1))
                         leaf_role = str(leaf.get("leaf_role") or ("SUPPORT_TARGET" if rule_cat == "differential" else "MATCH")).upper()
+                        leaf_scope = str(leaf.get("population_scope") or "").strip() or None
                         cur.execute(
                             "INSERT INTO ZYCDSS.KG_RULE_LEAVES "
                             "(ID, RULE_ID, SEQ, ITEM_KIND, ITEM_CODE, ITEM_NAME, STANDARD_ID, "
                             " JUDGMENT_KIND, DIRECTION, MULTIPLIER, PERCENTILE, OPERATOR, "
-                            " THRESHOLD, UNIT, EDGE_ID, GROUP_NO, LEAF_ROLE, VALID_FLAG, CREATE_TIME) "
+                            " THRESHOLD, UNIT, EDGE_ID, GROUP_NO, LEAF_ROLE, POPULATION_SCOPE, VALID_FLAG, CREATE_TIME) "
                             "VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13, "
-                            " :14, :15, :16, :17, 1, SYSDATE)",
+                            " :14, :15, :16, :17, :18, 1, SYSDATE)",
                             (
                                 f"{rule['id']}_{seq}", rule["id"], seq,
                                 leaf.get("item_kind") or "lab", leaf["lab_code"],
                                 leaf.get("lab_name"), leaf.get("standard_id"), kind, direction,
                                 multiplier, percentile, operator, threshold, unit,
-                                leaf.get("edge_id"), group_no, leaf_role,
+                                leaf.get("edge_id"), group_no, leaf_role, leaf_scope,
                             ),
                         )
                         leaf_count += 1

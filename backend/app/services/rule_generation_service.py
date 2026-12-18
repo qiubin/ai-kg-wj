@@ -2396,9 +2396,14 @@ class RuleGenerationService:
                 leaves = [l for i, l in enumerate(leaves) if i != drop_leaf_index]
                 if len(leaves) < min_required:
                     return {"ok": False, "error": f"至少保留 {min_required} 个条件项；更少请直接拒绝"}
-            mh = 1 if is_diff else (int(min_hit) if min_hit else int(condition.get("min_hit") or min_required))
-            if not is_diff:
-                mh = max(min_required, min(mh, len(leaves)))
+            if not leaves:
+                return {"ok": False, "error": "没有可执行的条件项"}
+            if is_diff or len(leaves) == 1:
+                # 单项阈值草稿不能套用组合规则的最小条件数，否则会写出“1 项中满足 2 项”。
+                mh = 1
+            else:
+                mh = int(min_hit) if min_hit else int(condition.get("min_hit") or min_required)
+                mh = min(len(leaves), max(min_required, mh))
             condition["leaves"] = leaves
             condition["min_hit"] = mh
             error = activation_error(conn, row_dict, condition)

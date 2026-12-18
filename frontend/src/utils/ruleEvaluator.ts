@@ -319,7 +319,7 @@ export function evaluateRule(
   const hitLeaves = leafResults.filter((r) => r.matched === true).length;
   const unknownLeaves = leafResults.filter((r) => r.matched === null).length;
 
-  const minHit = Math.max(2, Number(rule.min_hit || rule.condition.min_hit || 2));
+  const minHit = Math.max(1, Number(rule.min_hit || rule.condition.min_hit || (leaves.length === 1 ? 1 : 2)));
   const missingNames = leaves
     .filter((_, i) => leafResults[i].matched === null)
     .map((l) => l.lab_name);
@@ -347,7 +347,7 @@ export function evaluateRule(
     groupHits = groups.size - missed.length;
     totalGroups = groups.size;
   } else {
-    // k_of_n：命中叶数达到 min_hit（下限 2）即触发
+    // 单项阈值、任选一项和组合规则均按已保存的门槛计算。
     triggered = hitLeaves >= minHit;
     explanation = triggered
       ? `已满足 ${hitLeaves}/${leaves.length} 项条件，触发「${rule.disease_name}」疑似推荐。`
