@@ -23,35 +23,43 @@ class RuleCategoryConfigUpdateRequest(BaseModel):
 
 @router.get("/rule-category-configs")
 def list_rule_category_configs(
+    disease_code: str | None = None,
     service=Depends(get_rule_category_config_service),
     rule_service=Depends(get_rule_generation_service),
 ):
-    """每个分类附各来源实时统计（可用数按内置入选规则现算）。"""
-    return {"items": _with_stats(service, rule_service, service.list_configs())}
+    """每个分类附各来源实时统计（可用数按内置入选规则现算）；传 disease_code 时仅统计该病种。"""
+    return {"items": _with_stats(service, rule_service, service.list_configs(), disease_code=disease_code)}
 
 
 @router.get("/rule-leaf-kinds")
 def list_rule_leaf_kinds(
+    disease_code: str | None = None,
     service=Depends(get_rule_category_config_service),
     rule_service=Depends(get_rule_generation_service),
 ):
     """全部候选证据来源（含未接入引擎的登记项），附各来源统计，供配置页渲染选项。"""
-    stats = service.source_stats(rule_service.evidence_eligible_counts("suspected"))
+    stats = service.source_stats(rule_service.evidence_eligible_counts("suspected", disease_code=disease_code))
     return {"items": [{**src, "stats": stats.get(src["kind"], {})} for src in service.list_sources()]}
 
 
-def _with_stats(service, rule_service, configs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _with_stats(
+    service,
+    rule_service,
+    configs: list[dict[str, Any]],
+    *,
+    disease_code: str | None = None,
+) -> list[dict[str, Any]]:
     out = []
     for cfg in configs:
         cat = str(cfg.get("category") or "suspected").lower()
         try:
-            eligible = rule_service.evidence_eligible_counts(cat)
+            eligible = rule_service.evidence_eligible_counts(cat, disease_code=disease_code)
         except Exception:  # 统计失败不影响配置读取
             eligible = {}
         enriched = {**cfg, "stats": service.source_stats(eligible, rule_category=cat)}
         if cat == "differential":
             try:
-                enriched["differential_stats"] = rule_service.differential_edge_stats()
+                enriched["differential_stats"] = rule_service.differential_edge_stats(disease_code=disease_code)
             except Exception:
                 enriched["differential_stats"] = {"edges_total": 0, "edges_active": 0, "eligible": 0, "rules_count": 0}
         out.append(enriched)
@@ -101,6 +109,7 @@ class RuleLeafInput(BaseModel):
     judgment: dict[str, Any] | None = None
     evidence_text: str | None = None
     source_name: str | None = None
+    source_phrase: str | None = None
 
 
 class RuleSaveRequest(BaseModel):

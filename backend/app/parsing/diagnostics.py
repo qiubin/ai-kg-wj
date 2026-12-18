@@ -26,7 +26,7 @@ from app.parsing.three_rule_tables import recover_three_rule_matrix
 BLOCKING_ISSUE_CODES = frozenset({
     "missing_table_numbers", "missing_table_text", "missing_table_measurements",
     "flat_table", "ragged_table", "suspected_diagram", "image_table", "cell_position_conflict",
-    "ambiguous_cell_layout",
+    "ambiguous_cell_layout", "unrecognized_scan_pages", "nested_table_unrecovered",
     *REVIEW_MESSAGES,
 })
 
@@ -214,7 +214,8 @@ def _set_source_scope(parsed, chunks) -> None:
             start, end = meta["page_range"]
             origin.update(range(start, end + 1))
         for bid in ids:
-            origin.add((blocks.get(bid) or {}).get("page_no"))
+            if not meta.get("image_prose"):
+                origin.add((blocks.get(bid) or {}).get("page_no"))
         is_native_prose = bool(ids) and all((blocks.get(bid, {}).get("metadata") or {}).get("native_prose") for bid in ids)
         allowed = bool(localized and origin <= pages and not origin.intersection(unsafe_pages) and not set(ids).intersection(affected_ids)
                        and chunk.content_type == "text" and not meta.get("needs_review")
@@ -226,6 +227,15 @@ def _set_source_scope(parsed, chunks) -> None:
         evidence_ok = (localized and origin <= pages and not origin.intersection(unsafe_pages)
                        and not set(ids).intersection(affected_ids)
                        and not table_meta.get("needs_review") and not meta.get("needs_review"))
+        if evidence_ok and meta.get("image_prose") and any(
+            r["text"] == chunk.content and meta.get("bboxes") == [{"page_no": chunk.page_no, "bbox": r["bbox"]}]
+            for p in source.get("pages", []) if p["page_no"] == chunk.page_no
+            for r in p.get("image_prose", [])
+        ):
+            meta.update(extraction_eligible=True, matched_source_page=chunk.page_no)
+            eligible += 1
+            partitioned.append(chunk)
+            continue
         graph = table_meta.get("diagram_evidence") or {}
         if (evidence_ok and table_meta.get("isolated_diagram") and graph.get("relationships_verified")
                 and graph.get("edges") and meta.get("diagram_evidence") == graph
@@ -339,7 +349,8 @@ def _has_partial_scope(quality):
     scope = quality.get("extraction_scope") or {}
     return (scope.get("mode") == "partial" and scope.get("eligible_chunks", 0) > 0
             and quality.get("coverage_ratio") == 1 and not quality.get("dropped_pages")
-            and not quality.get("failed_pages"))
+            and not quality.get("failed_pages")
+            and not quality.get("unrecognized_scan_pages"))
 
 
 def update_extraction_gate(quality: dict[str, Any]) -> None:
@@ -405,7 +416,7 @@ def _measurements(text: str) -> Counter:
     return Counter(re.sub(r"\s+", "", m).lower() for m in _MEASUREMENT_RE.findall(canonical))
 
 
-def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
+def attach_source_evidence(parsed: dict[str, Any], file_path: Path, *, image_ocr: bool = False) -> None:
     """Keep the native region text if reconstructed cells lost numeric tokens.
 
     This is a conservation check, not proof that cells are correctly aligned.
@@ -604,8 +615,13 @@ def attach_source_evidence(parsed: dict[str, Any], file_path: Path) -> None:
             for box in meta.get("bboxes") or [{"page_no": block.get("page_no"), "bbox": meta.get("bbox")}]:
                 if box.get("bbox"):
                     table_boxes.setdefault(box["page_no"], []).append(box["bbox"])
+        from app.parsing.image_prose import recover_image_prose
+        metadata = parsed.get("metadata") or {}
         for page, source in zip(doc, parsed["source_pdf"]["pages"]):
-            source["reading_blocks"] = native_reading_blocks(page, table_boxes.get(page.number + 1, []), source=source)
+            known = table_boxes.get(page.number + 1, [])
+            source["reading_blocks"] = native_reading_blocks(page, known, source=source)
+            if image_ocr:
+                recover_image_prose(page, source, known, retry_pages=metadata.get("ocr_recovered_pages") or [])
 
 
 def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
@@ -652,6 +668,8 @@ def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
                 reasons.append(("image_table", "表格包含图片，图像含义及文字需对照原页复核"))
             if meta.get("source_measurements_missing"):
                 reasons.append(("missing_table_measurements", "表格中的数值、单位或比较符号与原文对应不一致，已保留原始区域文字"))
+            if meta.get("nested_table_unrecovered"):
+                reasons.append(("nested_table_unrecovered", "包含多层嵌套或无法可靠恢复结构的内层表格，已隔离待复核"))
         if len(rows) == 1 and width == 1:
             reasons.append(("flat_table", "表格已压平，行列对应尚未恢复"))
         elif rows and width:
@@ -672,6 +690,22 @@ def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
     parsed_meta = parsed.get("metadata") or {}
     if parsed_meta.get("page_numbers_known") is not None:
         quality["page_numbers_known"] = bool(parsed_meta["page_numbers_known"])
+    unrecognized_scan = sorted({
+        int(p)
+        for p in (quality.get("unrecognized_scan_pages") or parsed_meta.get("unrecognized_scan_pages") or [])
+    })
+    if unrecognized_scan:
+        quality["unrecognized_scan_pages"] = unrecognized_scan
+        issues.append({
+            "code": "unrecognized_scan_pages",
+            "message": (
+                f"第 {'、'.join(map(str, unrecognized_scan))} 页为扫描图片页且未能识别出有效正文，"
+                "请使用「强制全文 OCR 重扫」或对照原页复核"
+            ),
+            "block_id": None,
+            "page_no": unrecognized_scan[0] if len(unrecognized_scan) == 1 else None,
+            "bbox": None,
+        })
     embedded_images = int(parsed_meta.get("embedded_image_count") or quality.get("embedded_image_count") or 0)
     if embedded_images > 0:
         quality["embedded_image_count"] = embedded_images
@@ -687,7 +721,7 @@ def annotate_parse_issues(parsed: dict[str, Any]) -> list[dict[str, Any]]:
         quality["nested_table_count"] = nested_tables
         issues.append({
             "code": "docx_nested_tables",
-            "message": f"文档包含 {nested_tables} 处嵌套表格，内层表格行列已展平入外层单元格，请对照原文核对",
+            "message": f"文档包含 {nested_tables} 处嵌套表格，内层表格已递归提取并展平入外层单元格（保留结构元数据），请对照原文核对",
             "block_id": None,
             "page_no": None,
             "bbox": None,

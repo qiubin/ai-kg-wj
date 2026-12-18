@@ -4,6 +4,7 @@ from typing import Any
 
 from app.core.config import Settings
 from app.parsing.diagnostics import set_chunk_extraction_scope
+from app.services.prose_reconciliation import reconcile_prose
 from app.parsing.markdown_tables import split_markdown_tables
 from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401  (re-exported for callers)
 
@@ -19,7 +20,8 @@ from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401 
 # v24: Filter front-matter author/email/DOI metadata, stray reference entries
 #      after dual-column appendices, and orphan heading-only chunks; allow
 #      geometry-clipped native_prose chunks with normal figure/table citations.
-CHUNKER_VERSION = 24
+# v25: Reconcile PDF text per page before mixing engine and native chunks.
+CHUNKER_VERSION = 25
 
 
 @dataclass
@@ -249,20 +251,35 @@ class ChunkService:
         body = parsed
         if diagrams:
             body = {**parsed, "blocks": [b for b in blocks if not (b.get("metadata") or {}).get("isolated_diagram")]}
-        chunks = self._build_chunks(body, doc_title, confirmed_headings)
         source = parsed.get("source_pdf") or {}
         native = [b for page in source.get("pages", []) for b in page.get("reading_blocks", [])]
+        native_pages = {b["page_no"] for b in native}
+        # Already stitched paragraphs can span a native and an OCR page.
+        # Keep the original engine authoritative across that entire span.
+        for block in body.get("blocks") or []:
+            span = (block.get("metadata") or {}).get("page_range")
+            if span and block.get("type") != "table":
+                pages = set(range(span[0], span[1] + 1))
+                if not pages <= native_pages:
+                    native_pages.difference_update(pages)
+        native = [b for b in native if b["page_no"] in native_pages]
         if native:
-            native_pages = {b["page_no"] for b in native}
+            body = {**body, "metadata": {**(body.get("metadata") or {}), "_native_pages": native_pages}}
+        chunks = self._build_chunks(body, doc_title, confirmed_headings)
+        if native:
             # Existing table chunks remain authoritative. Rebuild prose from
-            # native source rows so font/layout mistakes are corrected upstream.
+            # native source rows so font/layout mistakes are corrected upstream,
+            # while verifying that no non-duplicate original prose is silently lost.
             retained = []
+            replaced_candidates = []
             for chunk in chunks:
-                pages = {chunk.page_no}
+                pages = {chunk.page_no, *(chunk.metadata.get("page_range") or [])}
                 for box in chunk.metadata.get("bboxes", []):
                     pages.add(box.get("page_no"))
                 if chunk.content_type == "table" or chunk.metadata.get("suspected_diagram") or not pages <= native_pages:
                     retained.append(chunk)
+                else:
+                    replaced_candidates.append(chunk)
             # Native prose can repeat a caption already bound to a table.
             # Exclude only exact, same-page matches immediately above its box.
             captions = {}
@@ -287,9 +304,19 @@ class ChunkService:
                    if isinstance(entry, dict) and entry.get("title")}
             native = [dict(b, outline_title=toc.get((b["page_no"], heading_key(b["text"]))))
                       for b in native if not duplicate_caption(b)]
-            prose = self._chunks_from_blocks(native, doc_title, parsed.get("metadata") or {})
+            prose = self._chunks_from_blocks(native, doc_title, body["metadata"])
+            unmatched_retained = reconcile_prose(
+                replaced_candidates,
+                retained,
+                prose,
+                diagrams,
+                source.get("pages", []),
+                body.get("blocks", []),
+                lambda line: is_noise(line) or self._is_decorative_block(line),
+                self.settings.chunk_size,
+            )
             chunks = self._resolve_heading_only_chunks(
-                sorted([*retained, *prose], key=lambda chunk: chunk.page_no or 0)
+                sorted([*retained, *prose, *unmatched_retained], key=lambda chunk: chunk.page_no or 0)
             )
         for diagram in diagrams:
             graph = diagram["metadata"].get("diagram_evidence") or {}
@@ -320,6 +347,19 @@ class ChunkService:
             ))
         for page in source.get("pages", []):
             n = page["page_no"]
+            for idx, region in enumerate(page.get("image_prose", [])):
+                if n not in native_pages and any(
+                    c.page_no == n and heading_key(region["text"]) in heading_key(c.content)
+                    for c in chunks
+                ):
+                    continue
+                chunks.append(ChunkDraft(
+                    region["text"], n, None,
+                    metadata={"block_id": f"image_{n}_{idx}", "doc_title": doc_title,
+                              "page_no": n, "chunker_version": CHUNKER_VERSION, "content_type": "text",
+                              "image_prose": True, "ocr_min_confidence": region["min_confidence"],
+                              "bboxes": [{"page_no": n, "bbox": region["bbox"]}]},
+                ))
             for idx, region in enumerate(page.get("review_regions", [])):
                 chunks.append(ChunkDraft(
                     "[版面关系待复核] " + region["caption"] + "\n" + region["text"], n, None,
@@ -328,7 +368,7 @@ class ChunkService:
                               "needs_review": True, "review_region": region["code"],
                               "bboxes": [{"page_no": n, "bbox": region["bbox"]}]},
                 ))
-        if diagrams or any(page.get("review_regions") for page in source.get("pages", [])):
+        if diagrams or any(page.get("review_regions") or page.get("image_prose") for page in source.get("pages", [])):
             chunks.sort(key=lambda chunk: chunk.page_no or 0)
         set_chunk_extraction_scope(parsed, chunks)
         return chunks
@@ -800,6 +840,7 @@ class ChunkService:
         buffer_section_path: list[str] = []
         buffer_block_ids: list[str] = []
         buffer_bboxes: list[dict[str, Any]] = []
+        buffer_has_content = False
         # Reference lists at the end of medical guidelines are citation
         # noise: once a 参考文献 heading appears past 40% of the document,
         # citations are skipped — unless an explicit 附录/附表/Appendix heading
@@ -822,6 +863,7 @@ class ChunkService:
             current_section = heading_text
 
         def flush() -> None:
+            nonlocal buffer_has_content
             if not buffer:
                 return
             # Normalize the joined text once more so wrapped numbers split
@@ -849,8 +891,12 @@ class ChunkService:
                     "parser_contract_version": parse_metadata.get("parser_contract_version", ""),
                 }
                 is_heading_only = (
-                    (bool(buffer_block_ids) and all(source_types.get(bid) == "heading" for bid in buffer_block_ids))
-                    or (bool(buffer_section) and heading_key(piece) == heading_key(buffer_section))
+                    not buffer_has_content
+                    and bool(buffer_section)
+                    and (
+                        (bool(buffer_block_ids) and all(source_types.get(bid) == "heading" for bid in buffer_block_ids))
+                        or heading_key(piece) == heading_key(buffer_section)
+                    )
                 )
                 metadata["heading_only"] = is_heading_only
                 if buffer_bboxes:
@@ -870,21 +916,27 @@ class ChunkService:
             buffer.clear()
             buffer_block_ids.clear()
             buffer_bboxes.clear()
+            buffer_has_content = False
 
         def append_text(
             text: str,
             page_no: int | None,
             block_id: str,
             bboxes: list[dict[str, Any]] | None = None,
+            *,
+            is_heading: bool = False,
         ) -> None:
-            nonlocal buffer_page, buffer_section, buffer_section_path
+            nonlocal buffer_page, buffer_section, buffer_section_path, buffer_has_content
             if buffer and len("\n".join(buffer)) + len(text) + 1 > self.settings.chunk_size:
                 flush()
             if not buffer:
                 buffer_page = page_no
                 buffer_section = current_section
                 buffer_section_path = [title for _, title in section_stack]
+                buffer_has_content = False
             buffer.append(text)
+            if not is_heading:
+                buffer_has_content = True
             if block_id and (not buffer_block_ids or buffer_block_ids[-1] != block_id):
                 buffer_block_ids.append(block_id)
             if bboxes:
@@ -965,7 +1017,7 @@ class ChunkService:
                 pending = []
                 flush()
                 push_heading(heading_text)
-                append_text(heading_text, page_no, block_id, bboxes)
+                append_text(heading_text, page_no, block_id, bboxes, is_heading=True)
                 rest = stripped[rest_offset:].strip()
                 if rest:
                     append_text(rest, page_no, block_id, bboxes)
@@ -982,6 +1034,14 @@ class ChunkService:
             block_id = block.get("id") or ""
             block_bboxes = self._extract_block_bboxes(block, page_no)
 
+            # Never let an OCR-only page share a replaceable native draft.
+            native_pages = parse_metadata.get("_native_pages")
+            if buffer and native_pages and buffer_page != page_no:
+                if (block.get("metadata") or {}).get("native_prose"):
+                    if any(n not in native_pages for n in range(buffer_page or 0, safe_page)):
+                        flush()
+                elif buffer_page in native_pages or page_no in native_pages:
+                    flush()
             if safe_page != 1:
                 front_meta_lang = None
 
@@ -1036,7 +1096,7 @@ class ChunkService:
             if block.get("outline_title") and (block.get("metadata") or {}).get("native_prose"):
                 flush()
                 push_heading(block["outline_title"])
-                append_text(text, page_no, block_id, block_bboxes)
+                append_text(text, page_no, block_id, block_bboxes, is_heading=True)
                 continue
             if block_type == "heading":
                 if confirmed_keys is not None:
@@ -1069,7 +1129,7 @@ class ChunkService:
                 ):
                     flush()
                 push_heading(text, level)
-                append_text(text, page_no, block_id, block_bboxes)
+                append_text(text, page_no, block_id, block_bboxes, is_heading=True)
                 continue
 
             # text / list: skip tail-of-document author/expert affiliation rosters
@@ -1314,17 +1374,36 @@ class ChunkService:
     _MIN_FRAGMENT_LEN = 40
     _FRAGMENT_END_EXEMPT = ("。", "！", "？", "；", ";", "%", "）", ")")
 
+    @staticmethod
+    def _should_drop_orphan_heading(draft: ChunkDraft, nxt: ChunkDraft | None) -> bool:
+        """Drop only dead-end sibling headings superseded by an unrelated section.
+
+        Parent headings introducing a child subsection (present in the next
+        chunk's section_path) and trailing headings at the end of a document
+        are preserved so section hierarchy and provenance are never lost.
+        """
+        if nxt is None:
+            return False
+        section = draft.section_title or ""
+        if not section:
+            return False
+        nxt_path = nxt.metadata.get("section_path") or []
+        if section in nxt_path:
+            return False
+        return True
+
     def _resolve_heading_only_chunks(self, chunks: list[ChunkDraft]) -> list[ChunkDraft]:
-        """Attach heading-only drafts to their same-section successor or drop orphans."""
+        """Attach heading-only drafts to their same-section successor or drop dead-end orphans."""
         if len(chunks) <= 1:
             return chunks
         resolved: list[ChunkDraft] = []
         for idx, draft in enumerate(chunks):
             if draft.metadata.get("heading_only"):
-                if idx + 1 < len(chunks) and self._try_attach_heading(draft, chunks[idx + 1]):
+                nxt = chunks[idx + 1] if idx + 1 < len(chunks) else None
+                if nxt is not None and self._try_attach_heading(draft, nxt):
                     continue
-                # Orphan title with no body/table under this section carries no extractable fact.
-                continue
+                if self._should_drop_orphan_heading(draft, nxt):
+                    continue
             resolved.append(draft)
         return resolved or chunks
 
@@ -1380,8 +1459,12 @@ class ChunkService:
             # Attach it to its immediate content/table, including across a
             # page break, while preserving both sources.
             if draft.metadata.get("heading_only"):
-                if idx + 1 < len(chunks) and self._try_attach_heading(draft, chunks[idx + 1]):
+                nxt = chunks[idx + 1] if idx + 1 < len(chunks) else None
+                if nxt is not None and self._try_attach_heading(draft, nxt):
                     continue
+                if self._should_drop_orphan_heading(draft, nxt):
+                    continue
+                merged.append(draft)
                 continue
             if draft.content_type == "table":
                 merged.append(draft)

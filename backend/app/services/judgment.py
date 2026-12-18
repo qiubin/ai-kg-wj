@@ -25,8 +25,75 @@ import re
 import unicodedata
 from typing import Any
 
+from app.services.explicit_diagnosis import missing_lead_scope
+
 DIRECTIONS = {"HIGH", "LOW", "POS", "NEG"}
 DIRECTION_LABELS = {"HIGH": "升高", "LOW": "降低", "POS": "阳性", "NEG": "阴性"}
+
+POPULATION_SCOPES = ("", "adult", "child", "pregnant", "elderly", "genetic_family")
+POPULATION_SCOPE_LABELS = {
+    "": "通用",
+    "adult": "成人",
+    "child": "儿童",
+    "pregnant": "妊娠",
+    "elderly": "老年",
+    "genetic_family": "基因阳性/家系成员",
+}
+_CHILD_SCOPE_RE = re.compile(r"儿童|小儿|婴幼儿|新生儿|未成年|青少年|儿科")
+_ADULT_SCOPE_RE = re.compile(r"成人|成年")
+_PREGNANT_SCOPE_RE = re.compile(r"妊娠|孕妇|孕产妇|孕期")
+_ELDERLY_SCOPE_RE = re.compile(r"老年|高龄")
+_GENETIC_FAMILY_SCOPE_RE = re.compile(r"致病基因(?:检测)?阳性|基因(?:检测)?阳性|遗传受累家系|家系成员|一级亲属|家族史")
+
+
+def normalize_population_scope(value: Any) -> str:
+    s = str(value or "").strip().lower()
+    if s in {"adult", "成人", "成年"}:
+        return "adult"
+    if s in {"child", "pediatric", "儿童", "小儿"}:
+        return "child"
+    if s in {"pregnant", "pregnancy", "妊娠", "孕妇"}:
+        return "pregnant"
+    if s in {"elderly", "geriatric", "老年"}:
+        return "elderly"
+    if s in {"genetic_family", "基因阳性/家系成员", "基因阳性", "家系成员"}:
+        return "genetic_family"
+    return ""
+
+
+def population_scope_label(scope: Any) -> str:
+    return POPULATION_SCOPE_LABELS.get(normalize_population_scope(scope), "通用")
+
+
+def infer_population_scope(
+    evidence_text: str,
+    doc_title: str = "",
+    source_name: str = "",
+) -> str:
+    """Infer explicit clinical population scope from quote first, then doc title/source.
+
+    Returns '' when general or ambiguous across conflicting strata.
+    """
+    for text in (str(evidence_text or ""), f"{doc_title or ''} {source_name or ''}"):
+        compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+        if not compact:
+            continue
+        has_child = bool(_CHILD_SCOPE_RE.search(compact))
+        has_adult = bool(_ADULT_SCOPE_RE.search(compact))
+        has_preg = bool(_PREGNANT_SCOPE_RE.search(compact))
+        has_elderly = bool(_ELDERLY_SCOPE_RE.search(compact))
+        if has_preg and not has_child:
+            return "pregnant"
+        if has_child and not has_adult:
+            return "child"
+        if has_adult and not has_child:
+            return "adult"
+        if has_elderly and not (has_child or has_adult):
+            return "elderly"
+        # Quote explicitly mentions both adult and child — do not guess from title.
+        if has_child and has_adult and text == str(evidence_text or ""):
+            return ""
+    return ""
 
 JUDGMENT_KINDS = {"direction", "percentile", "uln_multiplier", "absolute"}
 OPERATORS = {">", ">=", "<", "<="}
@@ -40,9 +107,11 @@ FLAG_QUOTE_IS_TITLE = "quote_is_title"
 FLAG_QUOTE_IS_FRAGMENT = "quote_is_fragment"
 FLAG_ATTRIBUTION_UNCERTAIN = "attribution_uncertain"
 FLAG_DERIVED_MEASURE = "derived_measure_requires_context"
-STANDARD_HARD_FLAGS = (FLAG_DERIVED_MEASURE, FLAG_JUDGMENT_KIND_MISMATCH, FLAG_QUOTE_IS_TITLE, FLAG_ATTRIBUTION_UNCERTAIN)
+FLAG_SOURCE_INVALID = "standard_source_invalid"
+STANDARD_HARD_FLAGS = (FLAG_SOURCE_INVALID, FLAG_DERIVED_MEASURE, FLAG_JUDGMENT_KIND_MISMATCH, FLAG_QUOTE_IS_TITLE, FLAG_ATTRIBUTION_UNCERTAIN)
 STANDARD_FLAG_LABELS = {
-    FLAG_DERIVED_MEASURE: "Z 值或比值缺少专用指标及适用条件，不能按普通数值启用",
+    FLAG_SOURCE_INVALID: "来源关系、文献或引文已失效，请重新起草标准",
+    FLAG_DERIVED_MEASURE: "指标或分支条件尚未完整表达，不能直接启用",
     FLAG_JUDGMENT_KIND_MISMATCH: "口径与指标类型不符",
     FLAG_QUOTE_IS_TITLE: "原文依据是标题行",
     FLAG_QUOTE_IS_FRAGMENT: "原文依据过短",
@@ -168,17 +237,107 @@ def _match_uln(text: str) -> re.Match | None:
 def derived_measure(quote: str, item_name: str = "") -> str:
     """Identify thresholds whose input cannot be an ordinary raw measurement."""
     text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(quote or "")))
+    # A concentration and its saturation percentage are distinct analytes.
+    name = re.sub(r"\s+", "", str(item_name or ""))
+    if name and not name.endswith("饱和度") and name + "饱和度" in text and not re.search(
+        re.escape(name) + r"(?!饱和度)(?:浓度|水平)?(?:升高|降低|[<>≥≤])", text
+    ):
+        return "saturation"
     if re.search(r"(?<![A-Za-z])Z(?:值|分数|[-_]?score)(?:大于|小于|超过|高于|低于|不低于|不超过)[+-]?\d", text, re.I):
         return "z_score"
+    # Repeated measurements with different cutoffs in distinct contexts
+    # cannot be reduced to a single threshold or a generic positive test.
+    # When item_name literally appears in specific clause(s) of a multi-item sentence
+    # (e.g. "室间隔厚度/左室后壁厚度≥1.5:1; 二尖瓣前叶收缩期前向运动(SAM征)阳性"),
+    # scope ratio detection to the clause(s) containing item_name so unrelated qualitative
+    # signs are not falsely blocked by another metric's ratio.
+    ratio_scope = text
+    if name:
+        clauses = [c for c in re.split(r"[。！？；;,]|(?=\(\d+\))", text) if c]
+        matched_clauses = [c for c in clauses if name in c]
+        if matched_clauses:
+            ratio_scope = "；".join(matched_clauses)
+    cutoffs = {}
     for hit in _ABSOLUTE_PATTERN.finditer(text):
         before, after = text[:hit.start()], text[hit.end():]
+        metric = re.search(r"(厚度|直径|面积|容积|[A-Z]{2,12})$", before)
+        if metric and hit.group(3):
+            key = (metric.group(1), _clean_unit(hit.group(3)))
+            cutoffs.setdefault(key, set()).add((hit.group(1), float(hit.group(2))))
         if re.search(r"(?<![a-z])Z(?:值|分数|[-_]?score)?[)）]?$", before or str(item_name or ""), re.I):
             return "z_score"
+    for hit in _ABSOLUTE_PATTERN.finditer(ratio_scope):
+        before, after = ratio_scope[:hit.start()], ratio_scope[hit.end():]
         if (re.match(r"[:∶]1(?:\D|$)", after)
                 or re.search(r"(?:厚度|直径|面积|容积)/(?:[^,。;]{1,20})(?:厚度|直径|面积|容积)$", before)
                 or re.search(r"(?:之比|比值|厚度比)$", before)):
             return "ratio"
+    if re.search(
+        r"(?:之比|比值|厚度比)(?:多|一般|通常|常)?(?:大于|小于|高于|低于|超过|不超过|不低于|至少|至多)\s*\d",
+        ratio_scope,
+    ):
+        return "ratio"
+    if any(len(values) > 1 for values in cutoffs.values()) and re.search(
+        r"阳性者|家系成员|家族史|静息|负荷试验|激发后", text
+    ):
+        return "conditional_threshold"
     return ""
+
+
+def split_conditional_thresholds(
+    quote: str,
+    item_name: str,
+    direction: str,
+    *,
+    item_kind: str = "exam",
+    base_scope: str = "",
+) -> list[dict[str, Any]]:
+    """将含「一般人群 vs 基因阳性/家系成员」多阈值的完整诊断句，确定性拆分为独立人群的逐字分句。
+
+    仅在每个分句都各自具备单一明确绝对值阈值、无其他派生风险、且人群作用域互不相交时才拆分；
+    否则返回空列表，保持原句落 review 人工审核。
+    """
+    raw = str(quote or "").strip()
+    if not raw or derived_measure(raw, item_name) != "conditional_threshold":
+        return []
+    # 暂只拆分明确以「基因阳性/家系成员」区分的人群条件阈值，不拆分静息/激发分型阈值
+    if not _GENETIC_FAMILY_SCOPE_RE.search(re.sub(r"\s+", "", unicodedata.normalize("NFKC", raw))):
+        return []
+    clauses = [c.strip() for c in re.split(r"[，,；;。！？\n]+", raw) if c.strip()]
+    if len(clauses) < 2:
+        return []
+
+    norm_base = normalize_population_scope(base_scope)
+    branches: list[dict[str, Any]] = []
+    seen_scopes: set[str] = set()
+    for clause in clauses:
+        if len(clause) < 10:
+            continue
+        if derived_measure(clause, item_name):
+            return []
+        hits = list(_ABSOLUTE_PATTERN.finditer(clause))
+        if len(hits) != 1:
+            continue
+        j = judge_from_quote(clause, direction, item_name=item_name, item_kind=item_kind)
+        if j.get("kind") != "absolute":
+            return []
+        compact_clause = re.sub(r"\s+", "", unicodedata.normalize("NFKC", clause))
+        if _GENETIC_FAMILY_SCOPE_RE.search(compact_clause):
+            scope = "genetic_family"
+        else:
+            scope = norm_base
+        if scope in seen_scopes:
+            return []
+        seen_scopes.add(scope)
+        branches.append({
+            "population_scope": scope,
+            "evidence_text": clause,
+            "judgment": j,
+        })
+
+    if len(branches) < 2 or "genetic_family" not in seen_scopes:
+        return []
+    return branches
 
 
 def unsafe_measure(quote, item_name, judgment):
@@ -188,7 +347,8 @@ def unsafe_measure(quote, item_name, judgment):
 def standard_requires_context(row):
     raw = row.get("judgment_json") or row.get("judgment") or {}
     judgment = json.loads(raw) if isinstance(raw, str) else raw
-    return unsafe_measure(row.get("evidence_text"), row.get("item_name"), judgment)
+    return (unsafe_measure(row.get("evidence_text"), row.get("item_name"), judgment)
+            or missing_lead_scope(row.get("evidence_text"), row.get("item_name")))
 
 
 def judge_from_quote(
@@ -241,7 +401,9 @@ def judgment_text(judgment: dict[str, Any]) -> str:
     """判定口径 → 人读文本（列表/审核/详情展示的唯一渲染入口）。"""
     kind = str(judgment.get("kind") or "")
     if judgment.get("derived_measure"):
-        return ("Z 值" if judgment["derived_measure"] == "z_score" else "比值") + "（需专用指标，暂停判定）"
+        if judgment["derived_measure"] == "conditional_threshold":
+            return "多种适用条件及阈值（暂停判定）"
+        return {"z_score": "Z 值", "saturation": "饱和度"}.get(judgment["derived_measure"], "比值") + "（需专用指标，暂停判定）"
     if kind == "direction":
         return DIRECTION_LABELS.get(str(judgment.get("direction")), str(judgment.get("direction") or ""))
     if kind == "percentile":
@@ -363,7 +525,7 @@ def standard_quality_flags(
     flat = norm_text(quote)
     kind = str((judgment or {}).get("kind") or "")
     flags: list[str] = []
-    if unsafe_measure(quote, item_name, judgment):
+    if unsafe_measure(quote, item_name, judgment) or missing_lead_scope(quote, item_name):
         flags.append(FLAG_DERIVED_MEASURE)
     elif item_kind == "exam" and kind not in EXAM_ALLOWED_KINDS:
         flags.append(FLAG_JUDGMENT_KIND_MISMATCH)

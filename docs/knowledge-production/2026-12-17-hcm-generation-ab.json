@@ -1,0 +1,1814 @@
+{
+  "model": "deepseek-flash",
+  "temperature": 0,
+  "role": "diagnosis",
+  "model_pairs": [
+    {
+      "doc": "doc_403f7b26e4fc",
+      "chunk_index": 18,
+      "sha256": "59bc0abbf1a79d29981d9a343dfa8412a9a69fa788aab0ead17b5ac0fa20d067",
+      "old": {
+        "prompt_sha256": "e3dc46f1efb8dfa8d7a15a43708c24afdfefb7942762b4a5271440401f043794",
+        "raw": {
+          "symptoms": [],
+          "labs": [
+            "HCM致病基因检测"
+          ],
+          "exams": []
+        },
+        "projected_names": [
+          "基因检测"
+        ],
+        "raw_unwanted": 1,
+        "raw_retained": 0,
+        "projected_unwanted": 1,
+        "projected_retained": 0
+      },
+      "v14": {
+        "prompt_sha256": "9165d9f9ff7690d13a7c01f5e06624fe68d5b48ea2c81eadf99ef21e743daa95",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": []
+        },
+        "projected_names": [],
+        "raw_unwanted": 0,
+        "raw_retained": 0,
+        "projected_unwanted": 0,
+        "projected_retained": 0
+      },
+      "check_unwanted": [
+        "基因检测"
+      ],
+      "check_keep": []
+    },
+    {
+      "doc": "doc_403f7b26e4fc",
+      "chunk_index": 21,
+      "sha256": "b703efd9fbca2abda47b6c75d23601d12ed6902d46cd346fae19f9ae4c64d198",
+      "old": {
+        "prompt_sha256": "e9f5fed799126dbc7ed5e2e91b92661b647d3c40e844839d4b2b3c3a16ef1c25",
+        "raw": {
+          "symptoms": [
+            "呼吸困难",
+            "胸痛",
+            "头晕",
+            "心悸",
+            "晕厥"
+          ],
+          "labs": [],
+          "exams": []
+        },
+        "projected_names": [
+          "呼吸困难",
+          "胸痛",
+          "头晕",
+          "心悸",
+          "晕厥"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 5,
+        "projected_unwanted": 0,
+        "projected_retained": 5
+      },
+      "v14": {
+        "prompt_sha256": "2a3f55343dcafaa17dd6f7aaa75483e90d63ed362ad4b7878effa38f60384142",
+        "raw": {
+          "symptoms": [
+            "呼吸困难",
+            "胸痛",
+            "头晕",
+            "心悸",
+            "晕厥"
+          ],
+          "labs": [],
+          "exams": []
+        },
+        "projected_names": [
+          "呼吸困难",
+          "胸痛",
+          "头晕",
+          "心悸",
+          "晕厥"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 5,
+        "projected_unwanted": 0,
+        "projected_retained": 5
+      },
+      "check_unwanted": [],
+      "check_keep": [
+        "呼吸困难",
+        "胸痛",
+        "头晕",
+        "心悸",
+        "晕厥"
+      ]
+    },
+    {
+      "doc": "doc_403f7b26e4fc",
+      "chunk_index": 27,
+      "sha256": "01b8c2baffc4bd2af6800bd8c6deece3b5f1bae3496411f5cc4fa8371c090f2f",
+      "old": {
+        "prompt_sha256": "fa97ac2bd65685c3fe12f19170085ea215d19206548e48fa9a2c7f57c1c80b1d",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "超声心动图"
+          ]
+        },
+        "projected_names": [
+          "超声心动图"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 0,
+        "projected_unwanted": 0,
+        "projected_retained": 0
+      },
+      "v14": {
+        "prompt_sha256": "a7c44a17447d10b7ca3aa1d46f0462d0e2571133cd9100fcbcf108e9397c427a",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "超声心动图",
+            "超声心动图"
+          ]
+        },
+        "projected_names": [
+          "超声心动图",
+          "超声心动图"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 0,
+        "projected_unwanted": 0,
+        "projected_retained": 0
+      },
+      "check_unwanted": [],
+      "check_keep": []
+    },
+    {
+      "doc": "doc_403f7b26e4fc",
+      "chunk_index": 31,
+      "sha256": "0ffc3bc754b096c823728dbf5073ddfc6a3bb396cafc56b69c2eb0c273f222ca",
+      "old": {
+        "prompt_sha256": "51839444078dd3c351d3d55db459141e3c4525c9739830938ae8a0b9201ca03a",
+        "raw": {
+          "symptoms": [],
+          "labs": [
+            "B型利钠肽",
+            "N端-B型钠尿肽前体",
+            "心肌肌钙蛋白",
+            "肿瘤坏死因子α",
+            "基质金属蛋白酶",
+            "血常规",
+            "血生化指标",
+            "铁代谢指标",
+            "免疫固定电泳",
+            "KAPPA轻链",
+            "LAMDA轻链"
+          ],
+          "exams": []
+        },
+        "projected_names": [
+          "B型利钠肽",
+          "N端-B型钠尿肽前体",
+          "心肌肌钙蛋白",
+          "肿瘤坏死因子α",
+          "基质金属蛋白酶",
+          "血常规",
+          "血生化检查",
+          "铁代谢",
+          "免疫固定电泳",
+          "KAPPA轻链",
+          "LAMDA轻链"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 3,
+        "projected_unwanted": 0,
+        "projected_retained": 3
+      },
+      "v14": {
+        "prompt_sha256": "08e93199e20ec50fdf231d4faa7260c729dceb6a05f5b2fffb30fbfe2a2a206f",
+        "raw": {
+          "symptoms": [],
+          "labs": [
+            "B型利钠肽",
+            "N端-B型钠尿肽前体",
+            "肿瘤坏死因子α",
+            "基质金属蛋白酶",
+            "血常规",
+            "血生化指标",
+            "铁代谢指标",
+            "免疫固定电泳",
+            "KAPPA轻链",
+            "LAMDA轻链"
+          ],
+          "exams": []
+        },
+        "projected_names": [
+          "B型利钠肽",
+          "N端-B型钠尿肽前体",
+          "肿瘤坏死因子α",
+          "基质金属蛋白酶",
+          "血常规",
+          "血生化检查",
+          "铁代谢",
+          "免疫固定电泳",
+          "KAPPA轻链",
+          "LAMDA轻链"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 3,
+        "projected_unwanted": 0,
+        "projected_retained": 3
+      },
+      "check_unwanted": [],
+      "check_keep": [
+        "血常规",
+        "血生化",
+        "铁代谢"
+      ]
+    },
+    {
+      "doc": "doc_403f7b26e4fc",
+      "chunk_index": 32,
+      "sha256": "d7a140f3460afb35eed1248df10bda189c2a69086146502be1ae53ef418dafd3",
+      "old": {
+        "prompt_sha256": "6d92df52137cbf7de8ad955a9e9d8af6d0a01cc8f6d09d36ea9b1474aba0b77d",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "常规心电图",
+            "24~48小时动态心电图"
+          ]
+        },
+        "projected_names": [
+          "常规心电图",
+          "24~48小时动态心电图"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 2,
+        "projected_unwanted": 0,
+        "projected_retained": 2
+      },
+      "v14": {
+        "prompt_sha256": "a8159697227ddda654562e407f1b7ec038b9f492897fe6dcb8e2f359277dc7b0",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "常规心电图",
+            "24~48小时动态心电图"
+          ]
+        },
+        "projected_names": [
+          "常规心电图",
+          "24~48小时动态心电图"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 2,
+        "projected_unwanted": 0,
+        "projected_retained": 2
+      },
+      "check_unwanted": [],
+      "check_keep": [
+        "常规心电图",
+        "24~48小时动态心电图"
+      ]
+    },
+    {
+      "doc": "doc_403f7b26e4fc",
+      "chunk_index": 35,
+      "sha256": "d7f47d01f7c97425887cfc80541cf59ba657124993b1a4c9bb2e196565a6c7f7",
+      "old": {
+        "prompt_sha256": "8fe5141cb3a55218992f514d73b84c32c11f2db3ff4148949c1d3a2b3c9ecbb5",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "经胸超声心动图",
+            "心脏超声造影",
+            "经食道超声心动图",
+            "激发状态超声心动图评估",
+            "多普勒超声心动图",
+            "组织多普勒心肌显像",
+            "斑点追踪成像"
+          ]
+        },
+        "projected_names": [
+          "经胸超声心动图",
+          "心脏超声造影",
+          "经食管超声心动图",
+          "激发状态超声心动图评估",
+          "多普勒超声心动图",
+          "组织多普勒心肌显像",
+          "斑点追踪成像"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 3,
+        "projected_unwanted": 0,
+        "projected_retained": 3
+      },
+      "v14": {
+        "prompt_sha256": "3e184c36d36b463cf8e252bcc95ad48cfdf26311e726b5447da4ec723eb525fe",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "经胸超声心动图",
+            "心脏超声造影",
+            "经食道超声心动图",
+            "激发状态超声心动图评估",
+            "组织多普勒心肌显像和斑点追踪成像"
+          ]
+        },
+        "projected_names": [
+          "经胸超声心动图",
+          "心脏超声造影",
+          "经食管超声心动图",
+          "激发状态超声心动图评估",
+          "组织多普勒心肌显像和斑点追踪成像"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 3,
+        "projected_unwanted": 0,
+        "projected_retained": 3
+      },
+      "check_unwanted": [],
+      "check_keep": [
+        "经胸超声心动图",
+        "心脏超声造影",
+        "经食[道管]超声心动图"
+      ]
+    },
+    {
+      "doc": "doc_403f7b26e4fc",
+      "chunk_index": 39,
+      "sha256": "7bda59e4f4aae12d0519eeaffd6d06ac0b7b6da2f946e2a40667957ad0621a2c",
+      "old": {
+        "prompt_sha256": "bb6500f0e72d8fb0627e91205b4f2bd18648eb62c3afe63e6db5a42cf94be2fb",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "经食道超声心动图",
+            "经食道超声心动图",
+            "经食道超声心动图",
+            "经食道超声心动图",
+            "经食道超声心动图"
+          ]
+        },
+        "projected_names": [
+          "经食管超声心动图",
+          "经食管超声心动图",
+          "经食管超声心动图",
+          "经食管超声心动图",
+          "经食管超声心动图"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 0,
+        "projected_unwanted": 0,
+        "projected_retained": 0
+      },
+      "v14": {
+        "prompt_sha256": "b9f091c139c464d55d78ce6d3be641b33456d1a292ae203b32ff6b357d2b6529",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "经食道超声心动图",
+            "经食道超声心动图",
+            "经食道超声心动图",
+            "经食道超声心动图",
+            "经食道超声心动图"
+          ]
+        },
+        "projected_names": [
+          "经食管超声心动图",
+          "经食管超声心动图",
+          "经食管超声心动图",
+          "经食管超声心动图",
+          "经食管超声心动图"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 0,
+        "projected_unwanted": 0,
+        "projected_retained": 0
+      },
+      "check_unwanted": [],
+      "check_keep": []
+    },
+    {
+      "doc": "doc_403f7b26e4fc",
+      "chunk_index": 80,
+      "sha256": "0b706c1d446de06701e0d36b4e9efd0e186fca7a2399f17ecc40cbaee1d44d98",
+      "old": {
+        "prompt_sha256": "5298438d9a7a7caead491e7d73282070ebb44d90a92f61a8c70eee9f8a38c1e2",
+        "raw": {
+          "symptoms": [
+            "呼吸困难",
+            "胸痛",
+            "乏力",
+            "心悸",
+            "晕厥",
+            "先兆晕厥",
+            "收缩期喷射性杂音"
+          ],
+          "labs": [
+            "基因检测"
+          ],
+          "exams": [
+            "超声心动图",
+            "心脏磁共振成像",
+            "心电图"
+          ]
+        },
+        "projected_names": [
+          "呼吸困难",
+          "胸痛",
+          "乏力",
+          "心悸",
+          "晕厥",
+          "先兆晕厥",
+          "收缩期喷射性杂音",
+          "超声心动图",
+          "心脏磁共振成像",
+          "心电图",
+          "基因检测"
+        ],
+        "raw_unwanted": 2,
+        "raw_retained": 2,
+        "projected_unwanted": 2,
+        "projected_retained": 2
+      },
+      "v14": {
+        "prompt_sha256": "a427bb93eed7c18fc9f225446a3a183771d6a3b38df3785bf6883d81e41e9080",
+        "raw": {
+          "symptoms": [
+            "呼吸困难",
+            "胸痛",
+            "乏力",
+            "心悸",
+            "晕厥",
+            "先兆晕厥",
+            "收缩期喷射性杂音"
+          ],
+          "labs": [],
+          "exams": [
+            "超声心动图",
+            "心脏磁共振成像"
+          ]
+        },
+        "projected_names": [
+          "呼吸困难",
+          "胸痛",
+          "乏力",
+          "心悸",
+          "晕厥",
+          "先兆晕厥",
+          "收缩期喷射性杂音",
+          "超声心动图",
+          "心脏磁共振成像"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 2,
+        "projected_unwanted": 0,
+        "projected_retained": 2
+      },
+      "check_unwanted": [
+        "^心电图$",
+        "基因检测"
+      ],
+      "check_keep": [
+        "超声心动图",
+        "心脏磁共振成像"
+      ]
+    },
+    {
+      "doc": "doc_403f7b26e4fc",
+      "chunk_index": 9,
+      "sha256": "d61cf271320406bc097fd5c57fc8f74d510b78e64a8f596706a0efe2a8773cba",
+      "old": {
+        "prompt_sha256": "e4aafd6e6c0ec14014f49c11d0cbfe455d027d31357a954497e534788545a7f9",
+        "raw": {
+          "symptoms": [],
+          "labs": [
+            "致病基因检测"
+          ],
+          "exams": [
+            "超声心动图",
+            "心脏磁共振成像"
+          ]
+        },
+        "projected_names": [
+          "超声心动图",
+          "心脏磁共振成像",
+          "基因检测"
+        ],
+        "raw_unwanted": 1,
+        "raw_retained": 0,
+        "projected_unwanted": 1,
+        "projected_retained": 0
+      },
+      "v14": {
+        "prompt_sha256": "747d02f153d4555e803ed200537eaa1c4ca788100d167b553cbe2d3e51f3315c",
+        "raw": {
+          "symptoms": [],
+          "labs": [
+            "致病基因检测"
+          ],
+          "exams": [
+            "超声心动图",
+            "心脏磁共振成像"
+          ]
+        },
+        "projected_names": [
+          "超声心动图",
+          "心脏磁共振成像"
+        ],
+        "raw_unwanted": 1,
+        "raw_retained": 0,
+        "projected_unwanted": 0,
+        "projected_retained": 0
+      },
+      "check_unwanted": [
+        "基因检测"
+      ],
+      "check_keep": []
+    },
+    {
+      "doc": "doc_537176b1c853",
+      "chunk_index": 16,
+      "sha256": "f72acd1b66a13e275900a47786dfd723df136654d0ceb0319db74b8255d95bfc",
+      "old": {
+        "prompt_sha256": "2ec4de7461cec5ea7d9135d7ca9d50fe4258acea25901cf8cc6e5bdbbb9058ee",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "Valsalva激发试验",
+            "蹲起激发试验",
+            "运动负荷试验",
+            "多巴酚丁胺负荷试验",
+            "异丙肾上腺素负荷试验",
+            "亚硝酸异戊脂吸入药物负荷试验"
+          ]
+        },
+        "projected_names": [
+          "Valsalva激发试验",
+          "蹲起激发试验",
+          "运动负荷试验",
+          "多巴酚丁胺负荷试验",
+          "异丙肾上腺素负荷试验",
+          "亚硝酸异戊脂吸入药物负荷试验"
+        ],
+        "raw_unwanted": 2,
+        "raw_retained": 1,
+        "projected_unwanted": 2,
+        "projected_retained": 1
+      },
+      "v14": {
+        "prompt_sha256": "8cf6aa82463d9f9edd8c457c950f3e41768e4cba94cc7ceae5a9608c5a798781",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "Valsalva激发试验",
+            "蹲起激发试验",
+            "运动负荷试验",
+            "亚硝酸异戊脂吸入药物负荷试验"
+          ]
+        },
+        "projected_names": [
+          "Valsalva激发试验",
+          "蹲起激发试验",
+          "运动负荷试验",
+          "亚硝酸异戊脂吸入药物负荷试验"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 1,
+        "projected_unwanted": 0,
+        "projected_retained": 1
+      },
+      "check_unwanted": [
+        "多巴酚丁胺",
+        "异丙肾上腺素"
+      ],
+      "check_keep": [
+        "^运动负荷试验$"
+      ]
+    },
+    {
+      "doc": "doc_537176b1c853",
+      "chunk_index": 21,
+      "sha256": "6b109c0978a9677238e689255d8856391fc76b28819ae5b966a264c12eb61e0e",
+      "old": {
+        "prompt_sha256": "ef5028edca435020b44867a0c566de752b54e8fbbbf9add8ade26aafef524080",
+        "raw": {
+          "symptoms": [
+            "胸痛",
+            "晕厥",
+            "视物模糊"
+          ],
+          "labs": [],
+          "exams": [
+            "Valsalva激发试验",
+            "运动负荷试验",
+            "药物负荷试验"
+          ]
+        },
+        "projected_names": [
+          "胸痛",
+          "晕厥",
+          "视物模糊",
+          "Valsalva激发试验",
+          "运动负荷试验",
+          "药物负荷试验"
+        ],
+        "raw_unwanted": 3,
+        "raw_retained": 0,
+        "projected_unwanted": 3,
+        "projected_retained": 0
+      },
+      "v14": {
+        "prompt_sha256": "4ff7a914c054df6c408421d502f729e944d5b3e7b0722366e96a8fa847d9607b",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "心电图",
+            "血压监测"
+          ]
+        },
+        "projected_names": [
+          "心电图",
+          "血压监测"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 0,
+        "projected_unwanted": 0,
+        "projected_retained": 0
+      },
+      "check_unwanted": [
+        "胸痛",
+        "晕厥",
+        "视物模糊"
+      ],
+      "check_keep": []
+    },
+    {
+      "doc": "doc_537176b1c853",
+      "chunk_index": 45,
+      "sha256": "0affbbc26b15a5cd5910705e5208fce2c1c831bb21685e901ff75e0bd27636d9",
+      "old": {
+        "prompt_sha256": "773e6ea6f3ecd293fe337d2900aa1ddb981c4b025f447eb5721af519095cf281",
+        "raw": {
+          "symptoms": [
+            "颜面潮红",
+            "头晕"
+          ],
+          "labs": [],
+          "exams": [
+            "亚硝酸异戊酯负荷试验",
+            "连续波多普勒"
+          ]
+        },
+        "projected_names": [
+          "颜面潮红",
+          "头晕",
+          "亚硝酸异戊酯负荷试验",
+          "连续波多普勒"
+        ],
+        "raw_unwanted": 2,
+        "raw_retained": 0,
+        "projected_unwanted": 2,
+        "projected_retained": 0
+      },
+      "v14": {
+        "prompt_sha256": "f4f819828aa7e3a8db4781fe9124fc40cacf65f5cfaaddf81f095d565440c078",
+        "raw": {
+          "symptoms": [],
+          "labs": [],
+          "exams": [
+            "吸入亚硝酸异戊酯负荷试验",
+            "连续波多普勒测量LVOTG"
+          ]
+        },
+        "projected_names": [
+          "吸入亚硝酸异戊酯负荷试验",
+          "连续波多普勒测量LVOTG"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 0,
+        "projected_unwanted": 0,
+        "projected_retained": 0
+      },
+      "check_unwanted": [
+        "颜面潮红",
+        "头晕"
+      ],
+      "check_keep": []
+    },
+    {
+      "doc": "doc_537176b1c853",
+      "chunk_index": 4,
+      "sha256": "4a9f74d3f370578c660aaf87749f286723603b12ac5a741618c2b3a0c8ce837f",
+      "old": {
+        "prompt_sha256": "01ab7be9cad878f667b4eb53bf1eca9831138932227b6f9f66fcf1b366520f5b",
+        "raw": {
+          "symptoms": [
+            "劳力性呼吸困难",
+            "乏力",
+            "胸痛",
+            "心悸",
+            "晕厥"
+          ],
+          "labs": [
+            "致病基因检测"
+          ],
+          "exams": [
+            "超声心动图",
+            "心脏磁共振成像",
+            "激发/负荷超声心动图"
+          ]
+        },
+        "projected_names": [
+          "劳力性呼吸困难",
+          "乏力",
+          "胸痛",
+          "心悸",
+          "晕厥",
+          "超声心动图",
+          "心脏磁共振成像",
+          "激发/负荷超声心动图",
+          "基因检测"
+        ],
+        "raw_unwanted": 1,
+        "raw_retained": 0,
+        "projected_unwanted": 1,
+        "projected_retained": 0
+      },
+      "v14": {
+        "prompt_sha256": "4464fb3399711817f21b4765c82bc5af8ede15c21c5da42ddc538d2596760ca3",
+        "raw": {
+          "symptoms": [
+            "劳力性呼吸困难",
+            "乏力",
+            "胸痛",
+            "心悸",
+            "晕厥"
+          ],
+          "labs": [],
+          "exams": [
+            "超声心动图",
+            "心脏磁共振成像",
+            "激发/负荷超声心动图",
+            "激发/负荷试验"
+          ]
+        },
+        "projected_names": [
+          "劳力性呼吸困难",
+          "乏力",
+          "胸痛",
+          "心悸",
+          "晕厥",
+          "超声心动图",
+          "心脏磁共振成像",
+          "激发/负荷超声心动图",
+          "激发/负荷试验"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 0,
+        "projected_unwanted": 0,
+        "projected_retained": 0
+      },
+      "check_unwanted": [
+        "基因检测"
+      ],
+      "check_keep": []
+    },
+    {
+      "doc": "doc_a5f9737a935f",
+      "chunk_index": 21,
+      "sha256": "53f1ce50d996121f4863ee969050a67289c418ddf656b8f6c8f321aa12a0c93a",
+      "old": {
+        "prompt_sha256": "92fcf7bea3f9ce45e87326834dfed54d74ef1aed0196b95c1be8430eaf7aa2ad",
+        "raw": {
+          "symptoms": [],
+          "labs": [
+            "HCM遗传病因学筛查",
+            "Sanger测序",
+            "二代测序",
+            "全基因组芯片",
+            "线粒体基因组筛查",
+            "医学外显子筛查",
+            "全基因组筛查"
+          ],
+          "exams": []
+        },
+        "projected_names": [
+          "HCM遗传病因学筛查",
+          "Sanger法一代测序",
+          "二代测序",
+          "全基因组芯片",
+          "线粒体基因组筛查",
+          "医学外显子筛查",
+          "全基因组筛查"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 4,
+        "projected_unwanted": 0,
+        "projected_retained": 4
+      },
+      "v14": {
+        "prompt_sha256": "036e5173cad4219f8d932a942315e48de22779d7444506c14c0d7371f43a4207",
+        "raw": {
+          "symptoms": [],
+          "labs": [
+            "遗传病因学筛查",
+            "线粒体基因组筛查",
+            "医学外显子筛查",
+            "全基因组筛查"
+          ],
+          "exams": []
+        },
+        "projected_names": [
+          "遗传病因学筛查",
+          "线粒体基因组筛查",
+          "医学外显子筛查",
+          "全基因组筛查"
+        ],
+        "raw_unwanted": 0,
+        "raw_retained": 4,
+        "projected_unwanted": 0,
+        "projected_retained": 4
+      },
+      "check_unwanted": [],
+      "check_keep": [
+        "遗传病因学筛查",
+        "线粒体基因组筛查",
+        "医学外显子筛查",
+        "全基因组筛查"
+      ]
+    }
+  ],
+  "cache_pairs": [
+    {
+      "input_sha256": "739ba670857775aa90a8eaeaa30c46ef9d2e18b52303218ff622cc634ccd8a07",
+      "doc": "doc_537176b1c853",
+      "created_at": "2026-12-16T06:21:29Z",
+      "input_claims": 36,
+      "before": {
+        "output_claims": 36,
+        "relations": 23,
+        "tests": 15,
+        "coded_tests": 2
+      },
+      "after": {
+        "output_claims": 32,
+        "relations": 19,
+        "tests": 13,
+        "coded_tests": 1
+      },
+      "removed_claims": [
+        [
+          "HAS_SYMPTOM",
+          "头晕",
+          "98e62566a337"
+        ],
+        [
+          "HAS_SYMPTOM",
+          "颜面潮红",
+          "98e62566a337"
+        ],
+        [
+          "RECOMMEND_CHECK",
+          "多巴酚丁胺负荷试验",
+          "e6bb37ef0c98"
+        ],
+        [
+          "RECOMMEND_LAB_CHECK",
+          "基因检测",
+          "d3425b342b12"
+        ]
+      ],
+      "new_codes": [],
+      "removed_codes": [
+        [
+          "基因检测",
+          "L103389"
+        ]
+      ]
+    },
+    {
+      "input_sha256": "d9488083c1a2b544e6fd7d9d2590e148a2373eb215c7b30e14c6f3090368db20",
+      "doc": "doc_a5f9737a935f",
+      "created_at": "2026-12-16T06:21:44Z",
+      "input_claims": 25,
+      "before": {
+        "output_claims": 25,
+        "relations": 25,
+        "tests": 13,
+        "coded_tests": 2
+      },
+      "after": {
+        "output_claims": 24,
+        "relations": 24,
+        "tests": 12,
+        "coded_tests": 2
+      },
+      "removed_claims": [
+        [
+          "RECOMMEND_LAB_CHECK",
+          "医学全外显子、线粒体基因组或全基因组筛查",
+          "5861fafb69c7"
+        ]
+      ],
+      "new_codes": [],
+      "removed_codes": []
+    },
+    {
+      "input_sha256": "99334b0d3722450ec55ab019886103bcc90b1e7f907a43556926308ee2948bd8",
+      "doc": "doc_403f7b26e4fc",
+      "created_at": "2026-12-16T06:21:46Z",
+      "input_claims": 108,
+      "before": {
+        "output_claims": 108,
+        "relations": 63,
+        "tests": 54,
+        "coded_tests": 9
+      },
+      "after": {
+        "output_claims": 105,
+        "relations": 59,
+        "tests": 50,
+        "coded_tests": 12
+      },
+      "removed_claims": [
+        [
+          "RECOMMEND_LAB_CHECK",
+          "估算肾小球滤过率",
+          "e1fdd89d39c5"
+        ],
+        [
+          "RECOMMEND_LAB_CHECK",
+          "基因变异检测",
+          "5b5ae36c2c8d"
+        ],
+        [
+          "RECOMMEND_LAB_CHECK",
+          "基因检测",
+          "367c5ed32a7c"
+        ]
+      ],
+      "new_codes": [
+        [
+          "N端-B型钠尿肽前体(NT-ProBNP)测定",
+          "L104996"
+        ],
+        [
+          "经食管超声心动图(TEE)",
+          "E100019"
+        ],
+        [
+          "胎儿超声心动图检查",
+          "E491_112230"
+        ]
+      ],
+      "removed_codes": []
+    },
+    {
+      "input_sha256": "dee10402743e51ac2974f00509d836d529278182b72448814899401b06ae9c56",
+      "doc": "doc_537176b1c853",
+      "created_at": "2026-12-16T06:55:04Z",
+      "input_claims": 34,
+      "before": {
+        "output_claims": 34,
+        "relations": 20,
+        "tests": 14,
+        "coded_tests": 2
+      },
+      "after": {
+        "output_claims": 30,
+        "relations": 16,
+        "tests": 12,
+        "coded_tests": 1
+      },
+      "removed_claims": [
+        [
+          "HAS_SYMPTOM",
+          "头晕",
+          "98e62566a337"
+        ],
+        [
+          "HAS_SYMPTOM",
+          "颜面潮红",
+          "98e62566a337"
+        ],
+        [
+          "RECOMMEND_CHECK",
+          "多巴酚丁胺负荷试验",
+          "e6bb37ef0c98"
+        ],
+        [
+          "RECOMMEND_LAB_CHECK",
+          "基因检测",
+          "d3425b342b12"
+        ]
+      ],
+      "new_codes": [],
+      "removed_codes": [
+        [
+          "基因检测",
+          "L103389"
+        ]
+      ]
+    },
+    {
+      "input_sha256": "28ee0414ed3a8a6b27da5bc080ecf8e08992c41bbc004102bd03d4720fbc50a9",
+      "doc": "doc_a5f9737a935f",
+      "created_at": "2026-12-16T06:55:19Z",
+      "input_claims": 25,
+      "before": {
+        "output_claims": 25,
+        "relations": 25,
+        "tests": 13,
+        "coded_tests": 2
+      },
+      "after": {
+        "output_claims": 24,
+        "relations": 24,
+        "tests": 12,
+        "coded_tests": 2
+      },
+      "removed_claims": [
+        [
+          "RECOMMEND_LAB_CHECK",
+          "医学全外显子、线粒体基因组或全基因组筛查",
+          "5861fafb69c7"
+        ]
+      ],
+      "new_codes": [],
+      "removed_codes": []
+    },
+    {
+      "input_sha256": "905bc5137c15682c5dcebf86b4ca8a010a52d9016cf636206af7a52900f856d8",
+      "doc": "doc_403f7b26e4fc",
+      "created_at": "2026-12-16T06:55:26Z",
+      "input_claims": 108,
+      "before": {
+        "output_claims": 108,
+        "relations": 61,
+        "tests": 52,
+        "coded_tests": 10
+      },
+      "after": {
+        "output_claims": 104,
+        "relations": 54,
+        "tests": 45,
+        "coded_tests": 13
+      },
+      "removed_claims": [
+        [
+          "RECOMMEND_CHECK",
+          "心电图",
+          "d2dd628c3f2c"
+        ],
+        [
+          "RECOMMEND_LAB_CHECK",
+          "估算肾小球滤过率",
+          "e1fdd89d39c5"
+        ],
+        [
+          "RECOMMEND_LAB_CHECK",
+          "基因检测",
+          "367c5ed32a7c"
+        ],
+        [
+          "RECOMMEND_LAB_CHECK",
+          "基因检测",
+          "4295eeb1426c"
+        ]
+      ],
+      "new_codes": [
+        [
+          "N端-B型钠尿肽前体(NT-ProBNP)测定",
+          "L104996"
+        ],
+        [
+          "经食管超声心动图(TEE)",
+          "E100019"
+        ],
+        [
+          "胎儿超声心动图检查",
+          "E491_112230"
+        ]
+      ],
+      "removed_codes": []
+    }
+  ],
+  "suspected_rebuilt": [
+    {
+      "id": "kgrule_11bb8cb641b9",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "kgrule_48447f208aaa",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "kgrule_568e20d90715",
+      "before": true,
+      "after": false
+    },
+    {
+      "id": "kgrule_5cb6765de4f7",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "kgrule_7b8384d68635",
+      "before": true,
+      "after": false
+    },
+    {
+      "id": "kgrule_84930673197d",
+      "before": false,
+      "after": false
+    },
+    {
+      "id": "kgrule_942ec1602d73",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "kgrule_dc49419dfe8b",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "kgrule_de5b538efc8b",
+      "before": true,
+      "after": true
+    }
+  ],
+  "differential_checks": [
+    {
+      "id": "kgrule_0e1a2d562c4f",
+      "category": "differential",
+      "inputs": 2,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_15daad86f3a7",
+      "category": "differential",
+      "inputs": 2,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_20c97f280c6f",
+      "category": "differential",
+      "inputs": 1,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_4d0672611a1c",
+      "category": "differential",
+      "inputs": 2,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_56cbdbe0db17",
+      "category": "differential",
+      "inputs": 2,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_59de69dc9d65",
+      "category": "differential",
+      "inputs": 2,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_620e27dd6e91",
+      "category": "differential",
+      "inputs": 2,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_723e1afe1ca7",
+      "category": "differential",
+      "inputs": 8,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_8f8d1adf5343",
+      "category": "differential",
+      "inputs": 3,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_923418080493",
+      "category": "differential",
+      "inputs": 4,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_b4a4c9129a5b",
+      "category": "differential",
+      "inputs": 2,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_ce84f3e4297a",
+      "category": "differential",
+      "inputs": 1,
+      "issues": {
+        "diff_test_performance": 1
+      }
+    },
+    {
+      "id": "kgrule_cfdebae87e27",
+      "category": "differential",
+      "inputs": 2,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_dfaa5913e23a",
+      "category": "differential",
+      "inputs": 1,
+      "issues": {}
+    },
+    {
+      "id": "kgrule_dfb1b2db11e5",
+      "category": "differential",
+      "inputs": 3,
+      "issues": {}
+    }
+  ],
+  "inventory": {
+    "invalid_standards": [
+      "bstd_2665c69911d8",
+      "bstd_3837b670ab34",
+      "bstd_657202a9fef0",
+      "bstd_9e59bcd5d3f3",
+      "bstd_ea5a59f2dc08",
+      "bstd_ecd640e1b413",
+      "bstd_ee6cf659d5e4"
+    ],
+    "rule_checks": {
+      "kgrule_0e1a2d562c4f": {
+        "blocking": [],
+        "review": "diff_separate_findings"
+      },
+      "kgrule_11bb8cb641b9": {
+        "blocking": [],
+        "review": "rule_combination_unverified"
+      },
+      "kgrule_15daad86f3a7": {
+        "blocking": [],
+        "review": ""
+      },
+      "kgrule_20c97f280c6f": {
+        "blocking": [
+          "diff_single_finding"
+        ],
+        "review": ""
+      },
+      "kgrule_48447f208aaa": {
+        "blocking": [
+          "rule_standard_invalid"
+        ],
+        "review": "rule_complex_logic_review"
+      },
+      "kgrule_4d0672611a1c": {
+        "blocking": [],
+        "review": ""
+      },
+      "kgrule_568e20d90715": {
+        "blocking": [
+          "rule_required_group"
+        ],
+        "review": "rule_complex_logic_review"
+      },
+      "kgrule_56cbdbe0db17": {
+        "blocking": [],
+        "review": "diff_separate_findings"
+      },
+      "kgrule_59de69dc9d65": {
+        "blocking": [],
+        "review": ""
+      },
+      "kgrule_5cb6765de4f7": {
+        "blocking": [],
+        "review": "rule_complex_logic_review"
+      },
+      "kgrule_620e27dd6e91": {
+        "blocking": [],
+        "review": ""
+      },
+      "kgrule_723e1afe1ca7": {
+        "blocking": [],
+        "review": "diff_separate_findings"
+      },
+      "kgrule_7b8384d68635": {
+        "blocking": [
+          "rule_population_mismatch",
+          "rule_required_group"
+        ],
+        "review": "rule_complex_logic_review"
+      },
+      "kgrule_84930673197d": {
+        "blocking": [
+          "rule_population_mismatch",
+          "rule_required_group",
+          "rule_standard_invalid"
+        ],
+        "review": "rule_complex_logic_review"
+      },
+      "kgrule_8f8d1adf5343": {
+        "blocking": [],
+        "review": "diff_separate_findings"
+      },
+      "kgrule_923418080493": {
+        "blocking": [],
+        "review": "diff_separate_findings"
+      },
+      "kgrule_942ec1602d73": {
+        "blocking": [],
+        "review": "rule_complex_logic_review"
+      },
+      "kgrule_b4a4c9129a5b": {
+        "blocking": [],
+        "review": ""
+      },
+      "kgrule_ce84f3e4297a": {
+        "blocking": [
+          "diff_single_finding"
+        ],
+        "review": ""
+      },
+      "kgrule_cfdebae87e27": {
+        "blocking": [
+          "diff_reused_phrase"
+        ],
+        "review": "diff_separate_findings"
+      },
+      "kgrule_dc49419dfe8b": {
+        "blocking": [
+          "rule_population_mismatch"
+        ],
+        "review": "rule_combination_unverified"
+      },
+      "kgrule_de5b538efc8b": {
+        "blocking": [],
+        "review": "rule_combination_unverified"
+      },
+      "kgrule_dfaa5913e23a": {
+        "blocking": [
+          "diff_single_finding"
+        ],
+        "review": ""
+      },
+      "kgrule_dfb1b2db11e5": {
+        "blocking": [],
+        "review": "diff_separate_findings"
+      }
+    },
+    "stale_sources": [
+      {
+        "id": "kg_rel_0373843c288b",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 16,
+        "exact_locations": [
+          [
+            31,
+            190,
+            249
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_103e6c989a3e",
+        "doc": "doc_a5f9737a935f",
+        "previous_chunk": 7,
+        "exact_locations": [
+          [
+            11,
+            12,
+            59
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_1e3864c4a9a7",
+        "doc": "doc_537176b1c853",
+        "previous_chunk": 28,
+        "exact_locations": [
+          [
+            45,
+            451,
+            482
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_1f934b9fa956",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 10,
+        "exact_locations": [
+          [
+            18,
+            59,
+            114
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_256e2a28ccea",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 12,
+        "exact_locations": [
+          [
+            22,
+            376,
+            464
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_34db21a84a4d",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 45,
+        "exact_locations": [
+          [
+            68,
+            96,
+            114
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_371e5d54e0c5",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 14,
+        "exact_locations": [
+          [
+            27,
+            766,
+            892
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_41ec06d947ee",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 43,
+        "exact_locations": [
+          [
+            66,
+            10,
+            78
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_4710c01c4c9e",
+        "doc": "doc_537176b1c853",
+        "previous_chunk": 28,
+        "exact_locations": [
+          [
+            45,
+            451,
+            482
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_4abc30487e78",
+        "doc": "doc_537176b1c853",
+        "previous_chunk": 12,
+        "exact_locations": [
+          [
+            16,
+            731,
+            795
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_4ceaa10ae10d",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 6,
+        "exact_locations": [
+          [
+            10,
+            269,
+            317
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_552e520ace7e",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 90,
+        "exact_locations": [
+          [
+            136,
+            196,
+            254
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_628671686842",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 16,
+        "exact_locations": [
+          [
+            31,
+            347,
+            418
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_6bf9650e7065",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 16,
+        "exact_locations": [
+          [
+            31,
+            347,
+            418
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_720ac96b55c2",
+        "doc": "doc_537176b1c853",
+        "previous_chunk": 23,
+        "exact_locations": [
+          [
+            35,
+            212,
+            284
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_86652c8ed34a",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 14,
+        "exact_locations": [
+          [
+            27,
+            498,
+            571
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_867d675bfea9",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 12,
+        "exact_locations": [
+          [
+            22,
+            67,
+            100
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_8e353099dc5c",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 55,
+        "exact_locations": [
+          [
+            85,
+            45,
+            95
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_8fa297a83365",
+        "doc": "doc_a5f9737a935f",
+        "previous_chunk": 9,
+        "exact_locations": [
+          [
+            13,
+            9,
+            57
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_8ffe2cfad2cb",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 36,
+        "exact_locations": [
+          [
+            58,
+            104,
+            167
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_9a48752d285a",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 16,
+        "exact_locations": [
+          [
+            31,
+            190,
+            249
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_a3872dfbe69e",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 16,
+        "exact_locations": [
+          [
+            31,
+            284,
+            347
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_aa5586839b9e",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 24,
+        "exact_locations": [
+          [
+            40,
+            383,
+            423
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_ade32ceac03e",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 71,
+        "exact_locations": [
+          [
+            109,
+            493,
+            573
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_b3b363057358",
+        "doc": "doc_a5f9737a935f",
+        "previous_chunk": 7,
+        "exact_locations": [
+          [
+            11,
+            12,
+            59
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_bb56117ef6e7",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 16,
+        "exact_locations": [
+          [
+            31,
+            347,
+            418
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_c0c6a55cef85",
+        "doc": "doc_a5f9737a935f",
+        "previous_chunk": 20,
+        "exact_locations": [
+          [
+            28,
+            110,
+            129
+          ],
+          [
+            28,
+            583,
+            602
+          ],
+          [
+            28,
+            759,
+            778
+          ],
+          [
+            28,
+            802,
+            821
+          ],
+          [
+            28,
+            930,
+            949
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_c1b66fee1ebf",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 13,
+        "exact_locations": [
+          [
+            26,
+            591,
+            681
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_d6c95ce47e3b",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 17,
+        "exact_locations": [
+          [
+            32,
+            776,
+            846
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_ddda77dd0396",
+        "doc": "doc_537176b1c853",
+        "previous_chunk": 28,
+        "exact_locations": [
+          [
+            45,
+            7,
+            46
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_f2dc3a400780",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 24,
+        "exact_locations": [
+          [
+            40,
+            449,
+            497
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_f8a7e29faa87",
+        "doc": "doc_a5f9737a935f",
+        "previous_chunk": 7,
+        "exact_locations": [
+          [
+            11,
+            96,
+            138
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_f90045d288f1",
+        "doc": "doc_403f7b26e4fc",
+        "previous_chunk": 85,
+        "exact_locations": [
+          [
+            128,
+            451,
+            464
+          ]
+        ]
+      },
+      {
+        "id": "kg_rel_fb646562eb48",
+        "doc": "doc_537176b1c853",
+        "previous_chunk": 12,
+        "exact_locations": [
+          [
+            16,
+            617,
+            690
+          ]
+        ]
+      }
+    ]
+  }
+}

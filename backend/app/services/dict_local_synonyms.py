@@ -28,7 +28,7 @@ TABLE = "dict_synonyms"
 
 _NOISE_RE = re.compile(r"[\s\-_·'\"“”‘’]")
 _SPLIT_RE = re.compile(r"[,，;；、|\n\r]+")
-_VALID_SOURCES = {"manual", "ai"}
+_VALID_SOURCES = {"manual", "ai", "auto"}
 _mutation_seq = 0
 # 同义词页 AI 建议的新词候选没有文档出处：来源记在候选 decision_json 的 origin 里，
 # 删文档清理候选时据此跳过（knowledge_center/assets.py 的 delete_document_cascade）。
@@ -935,6 +935,236 @@ async def ai_suggest_from_pending(
         "scanned_terms": scanned,
         "suggestions": suggestions,
     }
+
+
+# ── Layer 1 确定性文档同义词自动注册（零 LLM、零串码） ─────────────────────────
+_TRAILING_ACRONYM_PAREN_RE = re.compile(
+    r"\s*[（(]\s*[A-Za-z][A-Za-z0-9\-/+]{1,15}\s*[)）]\s*$"
+)
+_PACKAGING_SUFFIX_RE = re.compile(r"(?:测定|检查|检测)$")
+_DOC_ACRONYM_DEF_RE = re.compile(
+    r"([\u4e00-\u9fff][\u4e00-\u9fff0-9A-Za-z\-]{1,18}?)\s*"
+    r"[（(]\s*(?:[A-Za-z][A-Za-z0-9\-\s]{3,80}[，,]\s*)?"
+    r"([A-Z][A-Z0-9\-]{1,11})\s*[)）]"
+)
+_AUTO_ACRONYM_STOPWORDS = frozenset({
+    "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII",
+    "NYHA", "AHA", "ACC", "ESC", "WHO", "FDA", "NMPA", "OR", "HR", "CI", "SD", "SE",
+    "MM", "CM", "ML", "MG", "KG", "MMHG", "BPM", "MS", "HZ", "MV", "ULN",
+    "CLASS", "LEVEL", "GRADE", "TYPE", "STAGE",
+})
+
+
+def _strip_packaging_surface(term: str, category: str) -> list[str]:
+    """从标准词条剥离纯格式包装（末尾英文括号缩写、纯“测定/检查”后缀），生成确定性候选键。"""
+    raw = unicodedata.normalize("NFKC", str(term or "")).strip()
+    if not raw:
+        return []
+    variants: list[str] = []
+    # 1) 仅剥离末尾括号缩写，如「经皮室间隔心肌消融术（PTSMA）」→「经皮室间隔心肌消融术」
+    no_paren = _TRAILING_ACRONYM_PAREN_RE.sub("", raw).strip()
+    if no_paren and no_paren != raw:
+        variants.append(no_paren)
+    # 2) 剥离纯包装后缀「测定 / 检查 / 检测」（如「N端-B型钠尿肽前体(NT-ProBNP)测定」→「N端-B型钠尿肽前体」）
+    if category in {"lab", "lab_subitem", "exam"}:
+        for base in (raw, no_paren):
+            if not base:
+                continue
+            no_tail = _PACKAGING_SUFFIX_RE.sub("", base).strip()
+            no_tail = _TRAILING_ACRONYM_PAREN_RE.sub("", no_tail).strip()
+            if no_tail and no_tail != raw and no_tail not in variants:
+                variants.append(no_tail)
+    out: list[str] = []
+    seen: set[str] = set()
+    raw_norm = normalize_synonym(raw)
+    for v in variants:
+        nv = normalize_synonym(v)
+        if len(nv) >= 3 and nv != raw_norm and nv not in seen:
+            seen.add(nv)
+            out.append(v)
+    return out
+
+
+def auto_register_document_synonyms(
+    db: Any,
+    nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    *,
+    doc_text: str = "",
+    categories: set[str] | None = None,
+) -> dict[str, Any]:
+    """Layer 1 确定性同义词自动注册（source='auto'）。
+
+    仅注册两类零串码风险的确定性映射：
+      1) 纯包装差异唯一命中：节点名与某标准词条剥离末尾英文括号缩写或「测定/检查」包装后缀后
+         精确唯一一致，且无临床限定词冲突（synonym_scope_conflict）；
+      2) 文档显式缩写定义：正文出现「中文全称（ACRONYM）」且中文全称已唯一命中对应字典标准词，
+         将缩写安全注册到该标准码。
+
+    所有冲突、一对多、限定词差异一律跳过，交由 dict/candidates 人工审核。
+    """
+    from app.services import dict_bindings
+    from app.services.dict_matcher import filter_preferred_standard_codes
+
+    ensure_table(db)
+    bindings = dict_bindings.category_map(db)
+
+    # 收集本批待检查的 (category, name) 对
+    wanted_by_cat: dict[str, set[str]] = {}
+    for node in nodes or ():
+        if not isinstance(node, dict):
+            continue
+        label = str(node.get("label") or "").strip()
+        name = str(node.get("name") or "").strip()
+        if not name or len(normalize_synonym(name)) < 2:
+            continue
+        cat = str(node.get("candidate_category") or bindings.get(label) or "").strip()
+        if not cat or (categories and cat not in categories):
+            continue
+        wanted_by_cat.setdefault(cat, set()).add(name)
+
+    # 从文档正文抽取显式「中文全称（ACRONYM）」定义
+    explicit_acronyms: list[tuple[str, str]] = []
+    if doc_text:
+        seen_def: set[tuple[str, str]] = set()
+        for m in _DOC_ACRONYM_DEF_RE.finditer(unicodedata.normalize("NFKC", doc_text[:200_000])):
+            full_name = m.group(1).strip()
+            acr = m.group(2).strip()
+            if (
+                len(full_name) < 3
+                or len(acr) < 2
+                or acr.upper() in _AUTO_ACRONYM_STOPWORDS
+                or not any(ch.isalpha() for ch in acr)
+            ):
+                continue
+            key = (normalize_synonym(full_name), acr.upper())
+            if key not in seen_def:
+                seen_def.add(key)
+                explicit_acronyms.append((full_name, acr))
+
+    if not wanted_by_cat and not explicit_acronyms:
+        return {"registered": 0, "items": []}
+
+    target_cats = set(wanted_by_cat.keys())
+    if explicit_acronyms:
+        for cat in ("disease", "exam", "lab", "lab_subitem", "exam_basis", "procedure", "treatment", "drug"):
+            if not categories or cat in categories:
+                target_cats.add(cat)
+
+    # 单次只读查询拉取相关类别的镜像词条和已有同义词
+    with db.connect() as conn:
+        has_mirror = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nlp_lexicon_terms'"
+        ).fetchone()
+        if not has_mirror:
+            return {"registered": 0, "items": []}
+        ph = ",".join("?" * len(target_cats))
+        mirror_rows = conn.execute(
+            f"SELECT category, code, term, synonyms_json FROM nlp_lexicon_terms WHERE category IN ({ph})",
+            tuple(sorted(target_cats)),
+        ).fetchall()
+        existing_syns: dict[str, dict[str, str]] = {}
+        for r in conn.execute(
+            f"SELECT category, norm_synonym, target_code FROM {TABLE} WHERE category IN ({ph})",
+            tuple(sorted(target_cats)),
+        ).fetchall():
+            existing_syns.setdefault(str(r[0]), {})[str(r[1])] = str(r[2])
+
+    # 按类别构建：精确索引 + 包装剥离索引
+    exact_by_cat: dict[str, dict[str, list[tuple[str, str]]]] = {}
+    stripped_by_cat: dict[str, dict[str, list[tuple[str, str]]]] = {}
+    for r in mirror_rows:
+        cat = str(r[0] or "").strip()
+        code = str(r[1] or "").strip()
+        term = str(r[2] or "").strip()
+        if not cat or not code or not term:
+            continue
+        norm_t = normalize_synonym(term)
+        if norm_t:
+            exact_by_cat.setdefault(cat, {}).setdefault(norm_t, []).append((code, term))
+        try:
+            syns = json.loads(r[3] or "[]")
+        except (TypeError, ValueError):
+            syns = []
+        for s in syns:
+            ns = normalize_synonym(s)
+            if ns and ns != norm_t:
+                exact_by_cat.setdefault(cat, {}).setdefault(ns, []).append((code, term))
+        for variant in _strip_packaging_surface(term, cat):
+            nv = normalize_synonym(variant)
+            stripped_by_cat.setdefault(cat, {}).setdefault(nv, []).append((code, term))
+
+    def _unique_target(cat: str, entries: list[tuple[str, str]]) -> tuple[str, str] | None:
+        if not entries:
+            return None
+        dedup = list({(c, t) for c, t in entries})
+        filtered = filter_preferred_standard_codes(cat, dedup, lambda item: item[0])
+        codes = {c for c, _ in filtered}
+        if len(codes) != 1:
+            return None
+        # 同编码下选最短的标准名作为规范目标
+        filtered.sort(key=lambda item: (len(item[1]), item[1]))
+        return filtered[0]
+
+    proposals: list[tuple[str, str, str, str]] = []  # (cat, code, term, synonym)
+    seen_proposals: set[tuple[str, str]] = set()
+
+    # 1A) 纯包装差异唯一命中
+    for cat, names in wanted_by_cat.items():
+        exact_idx = exact_by_cat.get(cat) or {}
+        strip_idx = stripped_by_cat.get(cat) or {}
+        cat_syns = existing_syns.get(cat) or {}
+        for raw_name in sorted(names):
+            nk = normalize_synonym(raw_name)
+            if not nk or nk in exact_idx or nk in cat_syns or (cat, nk) in seen_proposals:
+                continue
+            target = _unique_target(cat, strip_idx.get(nk) or [])
+            if target is None:
+                continue
+            tcode, tterm = target
+            if synonym_scope_conflict(raw_name, tterm):
+                continue
+            seen_proposals.add((cat, nk))
+            proposals.append((cat, tcode, tterm, raw_name))
+
+    # 1B) 文档显式缩写定义（如「肥厚型心肌病（HCM）」「钆对比剂延迟强化（LGE）」）
+    # 仅当全称在某单一类别中精确唯一命中，且该缩写尚未被该类别任何词条/同义词占用时注册。
+    for full_name, acr in explicit_acronyms:
+        full_norm = normalize_synonym(full_name)
+        acr_norm = normalize_synonym(acr)
+        if not full_norm or not acr_norm:
+            continue
+        for cat in sorted(target_cats):
+            exact_idx = exact_by_cat.get(cat) or {}
+            cat_syns = existing_syns.get(cat) or {}
+            if acr_norm in exact_idx or acr_norm in cat_syns or (cat, acr_norm) in seen_proposals:
+                continue
+            target = _unique_target(cat, exact_idx.get(full_norm) or [])
+            if target is None:
+                continue
+            tcode, tterm = target
+            seen_proposals.add((cat, acr_norm))
+            proposals.append((cat, tcode, tterm, acr))
+
+    registered_items: list[dict[str, Any]] = []
+    for cat, tcode, tterm, syn in proposals:
+        try:
+            res = add_synonyms(
+                db,
+                category=cat,
+                target_code=tcode,
+                target_term=tterm,
+                synonyms=[syn],
+                source="auto",
+                enabled=True,
+            )
+            if res.get("added"):
+                registered_items.extend(res.get("items") or [])
+        except Exception as exc:
+            logger.debug("auto synonym register skipped (%s/%s): %s", cat, syn, exc)
+
+    if registered_items:
+        logger.info("auto-registered %d deterministic document synonym(s)", len(registered_items))
+    return {"registered": len(registered_items), "items": registered_items}
 
 
 def defer_new_term_candidate(db: Any, *, term: str) -> dict[str, Any]:

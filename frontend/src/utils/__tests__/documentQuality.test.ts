@@ -42,6 +42,9 @@ it('derives clear exclusion reasons for both explicit and historical excluded ch
     id: 'c1', doc_id: 'd1', doc_title: 't', content: '正文', chunk_index: 1, page_no: 8, metadata: { extraction_eligible: false }, created_at: '',
   };
   expect(getChunkExclusionReason({ ...base, metadata: { extraction_eligible: false, exclusion_reason: '自定义原因' } })).toBe('自定义原因');
+  for (const [code, label] of [['unrecognized_scan_pages', '扫描页'], ['nested_table_unrecovered', '嵌套表格']]) {
+    expect(getChunkExclusionReason({ ...base, metadata: { extraction_eligible: false, review_reasons: [code] } })).toContain(label);
+  }
   expect(getChunkExclusionReason({ ...base, metadata: { extraction_eligible: false, review_reasons: ['unresolved_table'] } }))
     .toContain('表格行列未验证');
   expect(getChunkExclusionReason({ ...base, content: '[TABLE] 表2 诊治中心', metadata: { extraction_eligible: false, content_type: 'table' } }))

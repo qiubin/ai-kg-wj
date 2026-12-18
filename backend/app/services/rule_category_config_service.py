@@ -180,9 +180,9 @@ DEFAULT_CATEGORY_CONFIGS: dict[str, dict[str, Any]] = {
         },
         "constraints": {
             "min_leaves": 1,
-            "max_leaves": 8,
-            "manual_max_leaves": 8,
-            "max_rules_per_disease": 10,
+            "max_leaves": 4,
+            "manual_max_leaves": 6,
+            "max_rules_per_disease": 20,
             "require_human_review_for_must_rule_out": True,
             "filter_empty_or_self_edges": True,
             "include_suggest_tests": False,
@@ -282,6 +282,10 @@ class RuleCategoryConfigService:
         if cat == "differential":
             # 证据来源仅含检验依据/检查依据/症状，不再绕过配置往规则条件塞检查/检验项目
             constraints["include_suggest_tests"] = False
+            if int(constraints.get("max_rules_per_disease") or 0) <= 10:
+                constraints["max_rules_per_disease"] = 20
+            if int(constraints.get("max_leaves") or 0) > 4:
+                constraints["max_leaves"] = 4
         default_template = "differential" if cat == "differential" else "combination"
         rule_template = str(
             (default.get("role_config") or {}).get("rule_template")
@@ -290,10 +294,13 @@ class RuleCategoryConfigService:
         ).lower()
         if rule_template not in ("combination", "differential"):
             rule_template = default_template
+        desc = row["description"] if row["description"] is not None else default.get("description", "")
+        if cat == "differential" and "区分检查" in str(desc):
+            desc = default.get("description", "")
         return {
             "category": cat,
             "display_name": row["display_name"] or default.get("display_name", cat),
-            "description": row["description"] if row["description"] is not None else default.get("description", ""),
+            "description": desc,
             "is_builtin": cat in BUILTIN_CATEGORIES,
             "rule_template": rule_template,
             "enabled_item_kinds": enabled,

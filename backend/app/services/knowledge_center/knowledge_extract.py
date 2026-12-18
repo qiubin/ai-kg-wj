@@ -191,15 +191,18 @@ class KnowledgeExtractionMixin:
                 stats = {
                     "node_total": len(nodes),
                     "node_active": node_statuses.count("active"),
+                    "node_pending": node_statuses.count("pending"),
                     "node_rejected": node_statuses.count("rejected"),
                     "relationship_total": len(relationships),
                     "relationship_active": rel_statuses.count("active"),
+                    "relationship_pending": rel_statuses.count("pending"),
                     "relationship_rejected": rel_statuses.count("rejected"),
                 }
                 job_msg += (
                     f" nodes={stats['node_total']}(active={stats['node_active']} "
-                    f"rejected={stats['node_rejected']}) "
-                    f"rels={stats['relationship_total']}(active={stats['relationship_active']})"
+                    f"pending={stats['node_pending']} rejected={stats['node_rejected']}) "
+                    f"rels={stats['relationship_total']}(active={stats['relationship_active']} "
+                    f"pending={stats['relationship_pending']})"
                 )
 
             with self.db.connect() as conn:

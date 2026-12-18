@@ -42,7 +42,8 @@ from app.services.knowledge_center_service import KnowledgeCenterService
 from app.services.sys_config_service import SysConfigService
 from app.services.recommendation_evidence import RELATION_REVIEW_FLAGS
 from app.services.judgment import standard_requires_context
-from app.services.rule_evidence import execution_flags
+from app.services.rule_evidence import execution_flags, standard_link_flags
+from app.services.basis_standard_service import invalid_standard_ids
 
 logger = logging.getLogger("zoe-cdss")
 
@@ -2576,7 +2577,8 @@ class BusinessSyncService:
                 title = str(row.pop("doc_title", None) or "").strip()
                 if title and str(row.get("source_name") or "").strip() in ("", "正文", "全文"):
                     row["source_name"] = title
-            return [row for row in rows if not standard_requires_context(row)]
+            invalid = invalid_standard_ids(conn, (row["id"] for row in rows))
+            return [row for row in rows if row["id"] not in invalid and not standard_requires_context(row)]
 
     def _load_active_rules(
         self,
@@ -2616,6 +2618,7 @@ class BusinessSyncService:
                     f"SELECT * FROM basis_standards WHERE id IN ({placeholders})", list(std_ids)
                 ).fetchall():
                     std_rows[r["id"]] = dict(r)
+            invalid = invalid_standard_ids(conn, std_ids)
             referenced = set()
             for row in rows:
                 ids = set(json.loads(row.get("source_edge_ids") or "[]"))
@@ -2632,7 +2635,8 @@ class BusinessSyncService:
             )}
         valid_rows: list[dict[str, Any]] = []
         for row in rows:
-            if row.pop("_edges") & blocked_edges or execution_flags(row):
+            if (row.pop("_edges") & blocked_edges or execution_flags(row)
+                    or standard_link_flags(row, row["condition"], std_rows, invalid)):
                 continue
             leaves = row["condition"].get("leaves", [])
             # 安全门禁：若叶子引用的本地标准存在但已非 active（如被改口径退回待审或被拒绝），拦截该规则外发

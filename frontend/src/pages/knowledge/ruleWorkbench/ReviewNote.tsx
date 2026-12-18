@@ -6,12 +6,13 @@ interface ReviewNoteProps {
   status: string;
   reviewedBy?: string | null;
   blockingReasons?: string[];
+  blocked?: boolean;
   /** 圆角胶囊样式（图谱页内嵌表沿用） */
   pill?: boolean;
 }
 
 /** 紧凑的状态展示：把拦截原因收进悬浮提示与小徽标，防止占宽挤占条件列。 */
-export function ReviewNote({ status, reviewedBy, blockingReasons = [], pill }: ReviewNoteProps) {
+export function ReviewNote({ status, reviewedBy, blockingReasons = [], blocked, pill }: ReviewNoteProps) {
   const source = reviewSource(reviewedBy);
   const tagStyle = pill
     ? { margin: 0, borderRadius: 99, whiteSpace: 'normal' as const, height: 'auto' }
@@ -30,7 +31,7 @@ export function ReviewNote({ status, reviewedBy, blockingReasons = [], pill }: R
         <Tooltip
           title={
             <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-              <div style={{ fontWeight: 600 }}>同步时不会自动通过，需人工确认：</div>
+              <div style={{ fontWeight: 600 }}>{blocked ? '需修正后才能通过或同步' : '同步前需人工确认'}</div>
               {blockingReasons.map((r) => (
                 <div key={r}>• {r}</div>
               ))}
@@ -38,11 +39,11 @@ export function ReviewNote({ status, reviewedBy, blockingReasons = [], pill }: R
           }
         >
           <Tag
-            color="warning"
+            color={blocked ? 'error' : 'warning'}
             icon={<ExclamationCircleOutlined />}
             style={{ ...tagStyle, fontSize: 11, cursor: 'help' }}
           >
-            待确认 ({blockingReasons.length})
+            {blocked ? '已拦截' : '待确认'} ({blockingReasons.length})
           </Tag>
         </Tooltip>
       )}

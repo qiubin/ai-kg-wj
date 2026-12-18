@@ -16,7 +16,7 @@ import {
 import { DifferentialRuleEditModal } from './DifferentialRuleEditModal';
 import { RuleEditModal } from './RuleEditModal';
 import { StandardEditModal } from './StandardEditModal';
-import { errDetail, type JudgmentFormValues } from './shared';
+import { candidateKey, errDetail, type JudgmentFormValues } from './shared';
 
 interface CombinationEditorState {
   isCreate: boolean;
@@ -139,6 +139,7 @@ export function useRuleReviewEditors(
           judgment: lf.judgment,
           evidence_text: lf.evidence_text,
           source_name: lf.source_name,
+          source_phrase: lf.source_phrase,
         })),
       );
       setDiffEditor({
@@ -157,7 +158,7 @@ export function useRuleReviewEditors(
     const edgeBacked = leaves.filter((leaf) => Boolean(leaf.edge_id));
     const inlineLeaves = leaves.filter((leaf) => !leaf.edge_id);
     setEditingRuleOriginalLeaves(edgeBacked);
-    setPickedEdges(edgeBacked.map((leaf) => String(leaf.edge_id)));
+    setPickedEdges(edgeBacked.map(candidateKey));
     setCustomLeaves(
       inlineLeaves.map((lf, idx) => ({
         item_kind: lf.item_kind || 'lab',
@@ -171,7 +172,7 @@ export function useRuleReviewEditors(
     );
     const gMap: Record<string, number> = {};
     edgeBacked.forEach((leaf, i) => {
-      if (leaf.edge_id) gMap[leaf.edge_id] = Number(leaf.group_no || i + 1);
+      if (leaf.edge_id) gMap[candidateKey(leaf)] = Number(leaf.group_no || i + 1);
     });
     setGroupMap(gMap);
     setLogicMode(rule.condition.logic_mode === 'all_groups' ? 'all_groups' : 'k_of_n');
@@ -261,12 +262,12 @@ export function useRuleReviewEditors(
     return () => { cancelled = true; };
   }, [diffEditor]);
 
-  const candidateIds = new Set(candidates.map((candidate) => candidate.edge_id));
+  const candidateMap = new Map(candidates.map((candidate) => [candidateKey(candidate), candidate]));
   const unavailableLeaves = candidatesLoading || !susEditor || susEditor.isCreate
     ? []
     : editingRuleOriginalLeaves.flatMap((leaf) => {
-        const id = leaf.edge_id || leaf.lab_code;
-        return leaf.edge_id && pickedEdges.includes(leaf.edge_id) && !candidateIds.has(leaf.edge_id)
+        const id = candidateKey(leaf);
+        return leaf.edge_id && pickedEdges.includes(id) && !candidateMap.has(id)
           ? [{ id, name: leaf.lab_name || leaf.lab_code }]
           : [];
       });
@@ -278,9 +279,19 @@ export function useRuleReviewEditors(
       message.warning(`${susEditor.categoryDisplayName || '规则'}需要包含 ${susEditor.minLeaves} 至 6 个条件`);
       return;
     }
-    const pickedLeafInputs: RuleLeafSaveInput[] = pickedEdges.map((edge_id, index) => ({
-      edge_id,
-      group_no: logicMode === 'all_groups' ? Number(groupMap[edge_id] || index + 1) : index + 1,
+    const picked = pickedEdges.map((id) => candidateMap.get(id));
+    if (picked.some((item) => !item)) {
+      message.warning('候选标准已变化，请重新选择');
+      return;
+    }
+    if (new Set(picked.map((item) => item?.population_scope).filter(Boolean)).size > 1) {
+      message.warning('所选标准适用人群不同，请分开建规则');
+      return;
+    }
+    const pickedLeafInputs: RuleLeafSaveInput[] = picked.map((item, index) => ({
+      edge_id: item?.edge_id,
+      standard_id: item?.standard_id,
+      group_no: logicMode === 'all_groups' ? Number(groupMap[pickedEdges[index]] || index + 1) : index + 1,
     }));
     const customLeafInputs: RuleLeafSaveInput[] = customLeaves.map((lf, idx) => ({
       ...lf,

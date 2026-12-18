@@ -321,6 +321,7 @@ def collect_document(
     # 阶段 2（纯内存计算，零 SQLite 锁）：建索引、逐节点比对与原文句定位。
     term_index = defaultdict(lambda: defaultdict(list))
     code_index = defaultdict(list)
+    bigram_mirror = defaultdict(list)
     sample_terms = []
     for row in lexicon_rows:
         data = {key: row[key] for key in ("code", "term", "business_id")}
@@ -328,11 +329,63 @@ def collect_document(
         if row["category"] == "lab_sample":
             sample_terms.append(row)
         code_index[(row["category"], row["code"])].append(data)
+        norm_term = _norm(row["term"])
+        if norm_term and row["code"]:
+            grams = {norm_term[i:i + 2] for i in range(len(norm_term) - 1)} if len(norm_term) >= 2 else {norm_term}
+            bigram_mirror[row["category"]].append((data, norm_term, grams))
         for surface in {row["term"], *json.loads(row["synonyms_json"])}:
             term_index[row["category"]][_norm(surface)].append(data)
     for syn in synonym_rows:
         term_index[syn["category"]][_norm(syn["synonym"])].extend(
             code_index[(syn["category"], syn["target_code"])])
+
+    def _recall_similar_options(category: str, raw_term: str, top_k: int = 3) -> list[dict[str, Any]]:
+        """纯内存 2-gram 相似度召回：为未精确命中的候选补齐 Top-K 推荐标准词，减少人工翻字典成本。"""
+        entries = bigram_mirror.get(category)
+        if not entries:
+            return []
+        qnorm = _norm(raw_term)
+        if len(qnorm) < 2:
+            return []
+        qgrams = {qnorm[i:i + 2] for i in range(len(qnorm) - 1)}
+        scored: list[tuple[float, int, dict[str, Any]]] = []
+        for data, tnorm, tgrams in entries:
+            if not tnorm or tnorm == qnorm:
+                continue
+            score = 0.0
+            if qnorm in tnorm or tnorm in qnorm:
+                shorter, longer = min(len(qnorm), len(tnorm)), max(len(qnorm), len(tnorm))
+                if shorter >= 2 and shorter / longer >= 0.4:
+                    score = 0.65 + 0.30 * (shorter / longer)
+            else:
+                inter = len(qgrams & tgrams)
+                if inter:
+                    union = len(qgrams | tgrams)
+                    dice = (2.0 * inter) / max(1, len(qgrams) + len(tgrams))
+                    jaccard = inter / max(1, union)
+                    if dice >= 0.42:
+                        score = 0.55 * dice + 0.45 * jaccard
+            if score >= 0.36:
+                scored.append((score, len(tnorm), data))
+        if not scored:
+            return []
+        scored.sort(key=lambda item: (-item[0], item[1], item[2]["code"]))
+        picked: list[dict[str, Any]] = []
+        seen_codes: set[str] = set()
+        for _score, _tlen, data in scored:
+            if data["code"] in seen_codes:
+                continue
+            seen_codes.add(data["code"])
+            picked.append({
+                "business_id": str(data.get("business_id") or ""),
+                "code": str(data.get("code") or ""),
+                "term": str(data.get("term") or ""),
+                "metadata": {},
+                "suggested": True,
+            })
+            if len(picked) >= top_k:
+                break
+        return picked
 
     conflicts_to_resolve = []
     pending_adds = []
@@ -382,12 +435,14 @@ def collect_document(
                  "term": str(s.get("term") or ""), "metadata": {}, "suggested": True}
                 for s in suggested if isinstance(s, dict) and s.get("code")
             ]
+            if not direct_options and not suggested_options:
+                suggested_options = _recall_similar_options(category, raw, top_k=3)
             options = direct_options or suggested_options
             if code and hits and all(hit["code"] != code for hit in hits):
                 direct_options = [*hits, *code_index[(category, code)]]
                 options = direct_options
-            kind = ("ambiguous" if len(options) > 1 or (code and hits and hits[0]["code"] != code)
-                    else "alias" if code and options and not hits
+            kind = ("ambiguous" if len(direct_options) > 1 or (code and hits and hits[0]["code"] != code)
+                    else "alias" if code and direct_options and not hits
                     else "bind" if direct_options
                     else "suggest" if suggested_options
                     else "missing")

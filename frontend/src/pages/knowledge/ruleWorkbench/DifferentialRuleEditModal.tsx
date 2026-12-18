@@ -302,7 +302,7 @@ export function DifferentialRuleEditModal(props: {
                     onClick={() => addCandidateLeaf(cand, 'SUPPORT_TARGET')}
                     disabled={leaves.length >= 8}
                   >
-                    + {cand.item_name}
+                    + {cand.item_name}{cand.population_scope ? '（' + cand.population_scope_label + '）' : ''}
                   </Button>
                 ))}
               </div>

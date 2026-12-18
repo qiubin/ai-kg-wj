@@ -51,26 +51,37 @@ logger = logging.getLogger("zoe-cdss")
 # the process lifetime; a per-profile lock serialises conversions because the
 # docling pipeline is not documented as thread-safe and the heavy gate keeps
 # effective concurrency at 1 anyway.
-_SHARED_CONVERTERS: dict[tuple[bool, int], Any] = {}
-_SHARED_CONVERTER_LOCKS: dict[tuple[bool, int], threading.Lock] = {}
+_SHARED_CONVERTERS: dict[tuple[bool, bool, int], Any] = {}
+_SHARED_CONVERTER_LOCKS: dict[tuple[bool, bool, int], threading.Lock] = {}
 _CONVERTER_GUARD = threading.Lock()
 
 
-def _converter_lock(key: tuple[bool, int]) -> threading.Lock:
+def _converter_lock(key: tuple[bool, bool, int]) -> threading.Lock:
     with _CONVERTER_GUARD:
         return _SHARED_CONVERTER_LOCKS.setdefault(key, threading.Lock())
 
 
 def _shared_converter(
-    DocumentConverter: Any, ocr: bool, timeout_seconds: int
+    DocumentConverter: Any,
+    ocr: bool,
+    timeout_seconds: int,
+    force_full_page_ocr: bool = False,
 ) -> Any:
     """Return the process-wide converter for this profile, building it once."""
-    key = (bool(ocr), int(timeout_seconds))
+    ocr_enabled = bool(ocr or force_full_page_ocr)
+    full_page = bool(ocr_enabled and force_full_page_ocr)
+    key = (ocr_enabled, full_page, int(timeout_seconds))
     with _converter_lock(key):
         if key not in _SHARED_CONVERTERS:
-            logger.info("docling converter init ocr=%s timeout=%ss", ocr, timeout_seconds)
+            logger.info(
+                "docling converter init ocr=%s force_full_page_ocr=%s timeout=%ss",
+                ocr_enabled, full_page, timeout_seconds,
+            )
             _SHARED_CONVERTERS[key] = DoclingEngine._build_converter(
-                DocumentConverter, ocr, timeout_seconds
+                DocumentConverter,
+                ocr_enabled,
+                timeout_seconds,
+                force_full_page_ocr=full_page,
             )
         return _SHARED_CONVERTERS[key]
 
@@ -95,6 +106,10 @@ def warmup_converters(ocr: bool = False) -> bool:
     return True
 
 
+class EmptyConversionError(RuntimeError):
+    """Docling finished conversion but yielded no readable blocks."""
+
+
 class DoclingEngine(ParseEngine):
     name = "docling"
 
@@ -107,9 +122,11 @@ class DoclingEngine(ParseEngine):
         ocr: bool = False,
         timeout_seconds: int = 300,
         batch_pages: int = 12,
+        force_full_page_ocr: bool = False,
     ):
         super().__init__(file_path, mime_type)
-        self.ocr = ocr
+        self.force_full_page_ocr = bool(force_full_page_ocr)
+        self.ocr = bool(ocr or self.force_full_page_ocr)
         self.timeout_seconds = timeout_seconds
         self.batch_pages = max(1, batch_pages)
         self._doc: Any = None
@@ -125,8 +142,14 @@ class DoclingEngine(ParseEngine):
 
         source_page_count = self._source_page_count(self.file_path)
         empty_pages: list[int] = []
+        lock_key = (self.ocr, self.force_full_page_ocr, self.timeout_seconds)
         try:
-            converter = _shared_converter(DocumentConverter, self.ocr, self.timeout_seconds)
+            converter = _shared_converter(
+                DocumentConverter,
+                self.ocr,
+                self.timeout_seconds,
+                force_full_page_ocr=self.force_full_page_ocr,
+            )
             if source_page_count and source_page_count > self.batch_pages:
                 blocks, processed_page_count, failed_pages, empty_pages = self._parse_batched(
                     converter, source_page_count
@@ -135,7 +158,7 @@ class DoclingEngine(ParseEngine):
                 convert_started = time.perf_counter()
                 # 回归：_converter_lock 原来只保护"构建"不保护"使用"，docling
                 # 管线非线程安全，并发 convert 会互踩。convert 调用也须持锁串行。
-                with _converter_lock((self.ocr, self.timeout_seconds)):
+                with _converter_lock(lock_key):
                     result = converter.convert(str(self.file_path))
                 logger.info(
                     "docling convert file=%s pages=%s elapsed=%.1fs",
@@ -168,7 +191,7 @@ class DoclingEngine(ParseEngine):
             raise self._fail(f"docling conversion failed{mode}: {exc}") from exc
 
         if not blocks:
-            raise self._fail("no extractable content found (empty document)")
+            raise EmptyConversionError(f"{self.name} parse failed: no extractable content found (empty document)")
 
         text = self._blocks_to_text(blocks)
         result = ParseResult(
@@ -183,6 +206,7 @@ class DoclingEngine(ParseEngine):
                 "file_name": self.file_path.name,
                 "parser": self.name,
                 "ocr": self.ocr,
+                **({"force_full_page_ocr": True} if self.force_full_page_ocr else {}),
                 "source_page_count": source_page_count or processed_page_count,
                 "processed_page_count": processed_page_count,
                 "failed_pages": sorted(set(failed_pages)),
@@ -210,7 +234,7 @@ class DoclingEngine(ParseEngine):
             import fitz
         except ImportError:
             # 无 PyMuPDF 时整档单次 convert，同样须持锁（见 parse 内注释）。
-            with _converter_lock((self.ocr, self.timeout_seconds)):
+            with _converter_lock((self.ocr, self.force_full_page_ocr, self.timeout_seconds)):
                 result = converter.convert(str(self.file_path))
             blocks, _ = self._blocks_from_document(result.document, 0, 0, "")
             expected_pages = set(range(1, source_page_count + 1))
@@ -239,7 +263,7 @@ class DoclingEngine(ParseEngine):
                         batch.close()
                     try:
                         convert_started = time.perf_counter()
-                        with _converter_lock((self.ocr, self.timeout_seconds)):
+                        with _converter_lock((self.ocr, self.force_full_page_ocr, self.timeout_seconds)):
                             result = converter.convert(str(batch_path))
                         logger.info(
                             "docling batch %d/%d pages=%d-%d elapsed=%.1fs",
@@ -338,7 +362,12 @@ class DoclingEngine(ParseEngine):
     # ── helpers ──
 
     @staticmethod
-    def _build_converter(DocumentConverter: Any, ocr: bool, timeout_seconds: int) -> Any:
+    def _build_converter(
+        DocumentConverter: Any,
+        ocr: bool,
+        timeout_seconds: int,
+        force_full_page_ocr: bool = False,
+    ) -> Any:
         """Create a DocumentConverter tuned for speed on CPU.
 
         The stock pipeline enables the tableformer table-structure model and
@@ -350,6 +379,9 @@ class DoclingEngine(ParseEngine):
           layout); only the semantic table-structure analysis is skipped,
           which template extraction does not consume.
         - do_ocr=ocr: only scanned pages need OCR.
+        - force_full_page_ocr=True: explicitly sets OcrMode.FULL_PAGE so
+          Docling performs full-page OCR instead of trusting broken text layers
+          or layout-only crops.
         - document_timeout: hard stop for corrupt/oversized files.
         - layout engine: ONNX Runtime when available (2-4x faster on CPU than
           the stock PyTorch engine), otherwise the PyTorch engine.
@@ -364,7 +396,15 @@ class DoclingEngine(ParseEngine):
         from docling.document_converter import PdfFormatOption
 
         pipeline_options = PdfPipelineOptions()
-        pipeline_options.do_ocr = ocr
+        pipeline_options.do_ocr = bool(ocr or force_full_page_ocr)
+        if pipeline_options.do_ocr and force_full_page_ocr:
+            try:
+                from docling.datamodel.pipeline_options import OcrMode
+
+                pipeline_options.ocr_options.mode = OcrMode.FULL_PAGE
+            except (ImportError, AttributeError):
+                if hasattr(pipeline_options.ocr_options, "force_full_page_ocr"):
+                    pipeline_options.ocr_options.force_full_page_ocr = True
         pipeline_options.do_table_structure = False
         pipeline_options.document_timeout = timeout_seconds
         try:
@@ -517,10 +557,20 @@ class DoclingEngine(ParseEngine):
                 df = export(doc=self._doc)
             else:
                 df = export()
-            if df is None or df.empty:
+            if df is None or not len(df.columns):
                 return []
-            return [[str(v) if v is not None else "" for v in row] for row in df.values.tolist()]
+            import pandas as pd
+
+            # Docling moves detected header rows into the column index.
+            # Pandas assigns a RangeIndex to tables without headers.
+            rows = []
+            if not isinstance(df.columns, pd.RangeIndex):
+                rows.append(["" if pd.isna(v) else str(v) for v in df.columns])
+            rows.extend(["" if pd.isna(v) else str(v) for v in row]
+                        for row in df.itertuples(index=False, name=None))
+            return rows
         except Exception:
+            logger.warning("Docling table export failed", exc_info=True)
             return []
 
     @staticmethod

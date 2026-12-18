@@ -24,7 +24,8 @@ from app.db.schema import ensure_once
 from app.services.business_sync_service import BusinessSyncService
 from app.services.clinical_support import support_status
 from app.services.judgment import standard_requires_context
-from app.services.rule_evidence import EVIDENCE_LABELS, execution_flags
+from app.services.rule_evidence import EVIDENCE_LABELS, execution_flags, standard_link_flags
+from app.services.basis_standard_service import invalid_standard_ids
 from app.services.dict_bindings import load_bindings
 from app.services.graph_evidence_screen import REQUIRED_CODED_LABELS
 from app.services.sys_config_service import SysConfigService
@@ -299,12 +300,18 @@ class PublishService:
         active_rules = [r for r in scope["rules"] if str(r.get("status") or "") == "active"]
         pending_rules = [r for r in scope["rules"] if str(r.get("status") or "") != "active"]
 
+        with self.db.connect() as conn:
+            invalid = invalid_standard_ids(conn, set(scope["ref_standards"]) | {s["id"] for s in active_stds})
         for std in active_stds:
+            if std["id"] in invalid:
+                blockers.append({"code": "standard_source_invalid", "entity_type": "basis_standard",
+                                 "local_id": std["id"], "message": EVIDENCE_LABELS["rule_standard_invalid"]})
             if standard_requires_context(std):
                 blockers.append({"code": "derived_measure_requires_context", "entity_type": "basis_standard",
                                  "local_id": std["id"], "message": EVIDENCE_LABELS["rule_derived_measure"]})
         for rule in active_rules:
-            for flag in execution_flags(rule):
+            cond = self.db.json_loads(rule.get("condition_json"), {}) or {}
+            for flag in execution_flags(rule, cond) + standard_link_flags(rule, cond, scope["ref_standards"], invalid):
                 blockers.append({"code": flag, "entity_type": "generated_rule",
                                  "local_id": rule["id"], "message": EVIDENCE_LABELS[flag]})
 

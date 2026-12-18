@@ -29,9 +29,15 @@ export function extractionSummary(doc: DocumentItem) {
 }
 
 const REVIEW_REASON_LABELS: Record<string, string> = {
+  unrecognized_scan_pages: '扫描页未能识别出有效正文',
+  nested_table_unrecovered: '嵌套表格行列未能可靠还原',
   unresolved_table: '表格行列未验证，整表及表注已隔离',
   unresolved_figure: '图示或图注对应关系未验证，已隔离待复核',
   numeric_uncertain: '数字标点、比例或单位存在疑点，需核对原页',
+  prose_conflict: '原解析和文字层的数值、单位或限定条件不一致',
+  image_ocr_uncertain: '图片文字或阅读顺序未能可靠确认',
+  image_overlay_text: '图片与文字层重叠，相关内容已隔离',
+  native_prose_unmatched: '原解析正文与文字层重建结果存在差异',
   suspected_diagram: '疑似流程图，箭头及分支关系未恢复',
   flat_table: '表格已压平，行列对应尚未恢复',
   ragged_table: '表格各行列数不一致',
@@ -56,6 +62,7 @@ const TABLE_ISSUE_CODES = new Set([
   'cell_position_conflict',
   'ambiguous_cell_layout',
   'unresolved_table',
+  'nested_table_unrecovered',
 ]);
 
 export function extractionBadge(doc: DocumentItem): {

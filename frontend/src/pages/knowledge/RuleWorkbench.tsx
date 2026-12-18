@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ApartmentOutlined, BranchesOutlined, CloudUploadOutlined, ExperimentOutlined, ReloadOutlined, TagsOutlined } from '@ant-design/icons';
+import { ApartmentOutlined, BranchesOutlined, CheckOutlined, CloudUploadOutlined, ExperimentOutlined, ReloadOutlined, TagsOutlined } from '@ant-design/icons';
 import { Button, Empty, Modal, Popconfirm, Segmented, Space, Tooltip, Typography, message } from 'antd';
 import type { TableColumnType } from 'antd';
 import {
@@ -9,6 +9,7 @@ import {
   RuleCategory,
   RuleCategoryConfig,
   approveGeneratedRule,
+  batchApproveBasisStandards,
   generateRuleDrafts,
   listBasisStandards,
   listGeneratedRules,
@@ -24,7 +25,7 @@ import { StandardsTab } from './ruleWorkbench/StandardsTab';
 import { buildDifferentialRuleColumns, buildRuleColumns } from './ruleWorkbench/ruleColumns';
 import { buildStdColumns } from './ruleWorkbench/stdColumns';
 import { useRuleReviewEditors } from './ruleWorkbench/useRuleReviewEditors';
-import { DiseaseBucket, errDetail } from './ruleWorkbench/shared';
+import { DiseaseBucket, errDetail, isRuleApprovable, isStandardBlocked } from './ruleWorkbench/shared';
 
 type WorkbenchTab = string;
 
@@ -42,6 +43,7 @@ export default function RuleWorkbench() {
   const [loading, setLoading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [batchApprovingStd, setBatchApprovingStd] = useState(false);
 
   const [rules, setRules] = useState<GeneratedRule[]>([]);
   const [standards, setStandards] = useState<BasisStandard[]>([]);
@@ -105,12 +107,15 @@ export default function RuleWorkbench() {
 
     for (const s of standards) {
       if (s.status === 'rejected') continue;
+      // 审核工作台仅展示可直接审核通过的项，不可执行的系统拦截项不进入人工待审队列
+      if (s.status !== 'active' && isStandardBlocked(s)) continue;
       const b = ensure(s.disease_code, s.disease_name);
       b.standards.push(s);
       if (s.status === 'pending' || s.status === 'stale') b.pendingCount += 1;
     }
     for (const r of rules) {
       if (r.status === 'rejected') continue;
+      if (r.status !== 'active' && !isRuleApprovable(r)) continue;
       const b = ensure(r.disease_code, r.disease_name);
       b.rules.push(r);
       const cat = String(r.rule_category || (r.condition?.logic_mode === 'differential' ? 'differential' : 'suspected')).toLowerCase();
@@ -180,6 +185,22 @@ export default function RuleWorkbench() {
     () => diseaseBuckets.find((b) => b.diseaseCode === selectedDiseaseCode) || null,
     [diseaseBuckets, selectedDiseaseCode],
   );
+
+  // 按当前选中病种刷新「规则证据」统计口径，避免混算全库其他病种数量
+  useEffect(() => {
+    if (!selectedDiseaseCode) return;
+    let cancelled = false;
+    listRuleCategoryConfigs(selectedDiseaseCode)
+      .then((configs) => {
+        if (!cancelled && configs.length) {
+          setCategoryConfigs(configs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDiseaseCode, rules.length, standards.length]);
 
   const detailRule = useMemo(
     () => (detailRuleId ? rules.find((r) => r.id === detailRuleId) || null : null),
@@ -316,7 +337,25 @@ export default function RuleWorkbench() {
     [activeCategoryRules],
   );
 
-  const canAutoGenerateCurrentTab = activeTab === 'suspected' || activeTab === 'differential' || activeTab === 'standards';
+  const isStandardsTab = activeTab === 'standards';
+  const canAutoGenerateCurrentTab = activeTab === 'suspected' || activeTab === 'differential';
+
+  const handleBatchApproveStandards = async (diseaseCode: string) => {
+    setBatchApprovingStd(true);
+    try {
+      const res = await batchApproveBasisStandards({ disease_code: diseaseCode });
+      if (res.blocked?.length) {
+        message.warning(`通过 ${res.approved} 条，拦截 ${res.blocked.length} 条。${res.blocked[0].reason}`);
+      } else {
+        message.success(`已通过 ${res.approved} 条`);
+      }
+      await loadAll();
+    } catch (e) {
+      message.error('批量审核失败：' + errDetail(e));
+    } finally {
+      setBatchApprovingStd(false);
+    }
+  };
 
   return (
     <div className="rule-workspace">
@@ -404,16 +443,32 @@ export default function RuleWorkbench() {
                     {
                       value: 'standards',
                       icon: <ExperimentOutlined />,
-                      label: `单项指标标准 (${currentDisease.standards.length})`,
+                      label: (
+                        <Tooltip
+                          title={`按当前疾病累计统计，包含待审核和历史批次。共 ${currentDisease.standards.length} 条标准，覆盖 ${new Set(currentDisease.standards.map((s) => s.item_code || s.item_name)).size} 项指标。`}
+                        >
+                          单项指标标准 ({currentDisease.standards.length})
+                        </Tooltip>
+                      ),
                     },
                   ]}
                 />
               </Space>
 
-              <Space size={8} wrap>
-                {canAutoGenerateCurrentTab ? (
+              <Space size={8} wrap style={{ marginLeft: 'auto', justifyContent: 'flex-end' }}>
+                {isStandardsTab ? (
+                  pendingStdCount > 0 && (
+                    <Button
+                      icon={<CheckOutlined />}
+                      loading={batchApprovingStd}
+                      onClick={() => void handleBatchApproveStandards(currentDisease.diseaseCode)}
+                    >
+                      批量审核通过 ({pendingStdCount})
+                    </Button>
+                  )
+                ) : canAutoGenerateCurrentTab ? (
                   <Popconfirm
-                    title={`重新根据图谱生成该疾病的${activeTab === 'differential' ? '鉴别诊断规则' : activeTab === 'suspected' ? '疑似疾病规则' : '全部规则'}？`}
+                    title={`重新根据图谱生成该疾病的${activeTab === 'differential' ? '鉴别诊断规则' : '疑似疾病规则'}？`}
                     description="您手工修改并审核通过的内容会被保留，不会被覆盖。"
                     okText="重新生成"
                     cancelText="取消"
@@ -431,7 +486,11 @@ export default function RuleWorkbench() {
                   </Tooltip>
                 )}
                 <Popconfirm
-                  title={`将「${currentDisease.diseaseName}」已通过的规则同步到 CDSS？`}
+                  title={
+                    isStandardsTab
+                      ? `将「${currentDisease.diseaseName}」已通过的单项指标标准同步到 CDSS？`
+                      : `将「${currentDisease.diseaseName}」已通过的规则同步到 CDSS？`
+                  }
                   okText="确定同步"
                   cancelText="取消"
                   onConfirm={() => void handleSync(currentDisease.diseaseCode)}
@@ -443,12 +502,10 @@ export default function RuleWorkbench() {
               </Space>
             </div>
 
-            {activeTab === 'standards' ? (
+            {isStandardsTab ? (
               <StandardsTab
                 currentDisease={currentDisease}
                 stdColumns={stdColumns}
-                pendingStdCount={pendingStdCount}
-                loadAll={loadAll}
               />
             ) : (
               <RulesTab

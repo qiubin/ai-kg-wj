@@ -132,28 +132,131 @@ def table_quote_body(text):
     return text[:m.start()].strip(), _grade(m["grade"]), m["level"]
 
 
-def other_disease_section(chunk, offset, disease, aliases):
+_SUBSECTION_HEADING_RE = re.compile(
+    r"(?m)^\s*(?:"
+    r"\d+(?:\.\d+)+[ \t]+"
+    r"|\d+[.．、][ \t]*"
+    r"|[（(][一二三四五六七八九十\d]+[）)][ \t]*"
+    r"|[一二三四五六七八九十]+、[ \t]*"
+    r")([^\n]{2,48})$"
+)
+_SECTION_TITLE_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"\d+(?:\.\d+)*[.．、]?[ \t]*"
+    r"|[（(][一二三四五六七八九十\d]+[）)][ \t]*"
+    r"|[一二三四五六七八九十]+、[ \t]*"
+    r")"
+)
+_DIFF_SECTION_RE = re.compile(
+    r"(?:鉴别诊断|鉴别要点|需鉴别的疾病|需要鉴别的疾病|鉴别疾病|拟表型|differential\s+diagnosis)",
+    re.IGNORECASE,
+)
+_STANDARD_SECTION_RE = re.compile(
+    r"^(?:摘要|前言|引言|概述|定义|总论|背景|结论|更新要点|推荐意见|参考文献|致谢|附件\d*|"
+    r"流行病学|病因|发病机制|病理|病理生理|分型|分类|临床分型|临床表现|症状|体征|并发症|"
+    r"诊断|诊断标准|诊断流程|辅助检查|检查|检验|实验室检查|基因检测|遗传学检测|遗传筛查|筛查|家系筛查|"
+    r"心电图|动态心电图|超声|超声心动图|经胸超声心动图|心脏磁共振|心脏磁共振成像|影像学|影像学检查|"
+    r"核医学|核素|冠状动脉造影|有创检查|功能检查|运动负荷试验|心肌活检|"
+    r"治疗|治疗原则|药物治疗|介入治疗|手术治疗|外科治疗|器械治疗|非药物治疗|终末期治疗|"
+    r"风险评估|危险分层|风险分层|预后|预防|随访|术后随访|管理|长期管理|康复|生活管理|运动康复|运动处方|饮食|心理|妊娠|多学科|护理|监测)$"
+)
+_DIFF_BODY_CUE_RE = re.compile(
+    r"(?:需与.{0,16}鉴别|应与.{0,16}鉴别|与.{0,16}相?鉴别|区别于|不同于|可模拟|拟表型|"
+    r"停止(?:训练|运动)后.{0,12}(?:减轻|消退|逆转|恢复)|停药后.{0,12}(?:减轻|消退|逆转|恢复))"
+)
+_SUBJECT_SUFFIX_RE = re.compile(r"(?:因素|相关|诱发|所致|引起)$")
+_SUBJECT_PREFIX_RE = re.compile(r"^(?:强化|长期|反复|过度|继发性|原发性|药物性|生理性|特发性|先天性|获得性)")
+
+
+def _extract_heading_title(raw_title: str) -> str:
+    return re.sub(r"\s+", "", _SECTION_TITLE_PREFIX_RE.sub("", str(raw_title or "").strip()))
+
+
+def _is_other_disease_context(
+    content: str,
+    offset: int,
+    quote: str,
+    disease: str,
+    aliases=(),
+    section_title: str = "",
+) -> bool:
+    """Detect when a finding is extracted from a differential/other-disease subsection."""
+    prefix = content[:offset] if content else ""
+    heading_matches = list(_SUBSECTION_HEADING_RE.finditer(prefix))
+    last_heading = heading_matches[-1] if heading_matches else None
+    raw_heading = last_heading.group(1) if last_heading else ""
+    sec_title = str(section_title or "").strip()
+
+    own = {re.sub(r"\s+", "", str(term)).casefold() for term in (disease, *(aliases or ())) if term}
+    compact_quote = re.sub(r"\s+", "", str(quote or ""))
+
+    # 1) Explicit differential section title (covers split chunks whose heading is only in section_title)
+    if sec_title and _DIFF_SECTION_RE.search(sec_title) and not last_heading:
+        if not any(term and term in compact_quote.casefold() for term in own):
+            return True
+
+    title = _extract_heading_title(raw_heading or sec_title)
+    if not title or _STANDARD_SECTION_RE.match(title) or _DIFF_SECTION_RE.search(title):
+        return False
+
+    subject = re.split(r"和|与|及|、", title)[0]
+    if len(subject) < 2:
+        return False
+    subj_low = subject.casefold()
+    if subj_low in own or any(term in subj_low for term in own):
+        return False
+
+    if last_heading is not None:
+        tail = content[last_heading.end():offset] if compact_quote else content[last_heading.end():]
+        section_lead = re.sub(r"\s+", "", tail) + compact_quote
+    else:
+        tail = prefix if compact_quote else content
+        section_lead = re.sub(r"\s+", "", tail) + compact_quote
+    if not section_lead:
+        return False
+
+    subject_forms: list[str] = [subject]
+    stripped_suf = _SUBJECT_SUFFIX_RE.sub("", subject)
+    if stripped_suf and len(stripped_suf) >= 2 and stripped_suf not in subject_forms:
+        subject_forms.append(stripped_suf)
+    stripped_pre = _SUBJECT_PREFIX_RE.sub("", subject)
+    if stripped_pre and len(stripped_pre) >= 2 and stripped_pre not in subject_forms:
+        subject_forms.append(stripped_pre)
+    if subject.endswith(("病", "症")) and len(subject) >= 3:
+        stem = subject[:-1]
+        if stem not in subject_forms:
+            subject_forms.append(stem)
+
+    for form in subject_forms:
+        if re.match(
+            r"(?:长期|反复|过度)?(?:使用|服用|应用|进行)?(?:一些|某些)?"
+            + re.escape(form)
+            + r"(?:[^。；;]{0,30}(?:可以|可|常|多|易)?(?:所致|导致|引起|诱发|可致)|(?:患者|人群|多见|常见|多有|常有|多表现|主要表现|临床表现|中|是|为|指|系))",
+            section_lead,
+        ):
+            return True
+
+    # Non-standard subsection heading + explicit differential/reversibility cue in the same section
+    if _DIFF_BODY_CUE_RE.search(section_lead[:240]) and not any(
+        term and re.match(r"^(?:对|在)?" + re.escape(term), compact_quote.casefold()) for term in own
+    ):
+        return True
+    return False
+
+
+def other_disease_section(chunk, offset, disease, aliases, section_title=""):
     """A numbered subsection that defines another disease changes the subject."""
-    prefix = chunk[:offset]
-    headings = list(re.finditer(r"(?m)^\s*\d+(?:\.\d+)+[ \t]+([^\n]{2,45})\n", prefix))
-    if not headings:
-        return False
-    last = headings[-1]
-    title = re.sub(r"\s+", "", last[1])
-    body = re.sub(r"\s+", "", chunk[last.end():])
-    if not re.match(re.escape(title) + r"(?:是|为|指|系)", body):
-        return False
-    return not any(term and term in title for term in (disease, *aliases))
+    return _is_other_disease_context(chunk or "", offset, "", disease, aliases, section_title=section_title)
 
 
 # These checks depend on the physical source, not on an LLM verdict or score.
 CONTEXT_TYPES = {
     "DISEASE_HAS_IMAGEOLOGY", "DISEASE_HAS_EXAM_BASIS", "DISEASE_HAS_LAB_BASIS",
-    "DISEASE_HAS_COMPLICATION", "RECOMMEND_CHECK", "RECOMMEND_LAB_CHECK",
+    "DISEASE_HAS_COMPLICATION", "RECOMMEND_CHECK", "RECOMMEND_LAB_CHECK", "HAS_SYMPTOM",
 }
 
 
-def source_context_flags(kind, start, end, props, evidence, content="", aliases=()):
+def source_context_flags(kind, start, end, props, evidence, content="", aliases=(), section_title=""):
     if kind not in CONTEXT_TYPES:
         return []
     quote = re.sub(r"\s+", "", str(evidence.get("quote") or props.get("evidence_text") or ""))
@@ -163,51 +266,39 @@ def source_context_flags(kind, start, end, props, evidence, content="", aliases=
     if not isinstance(offset, int) or not 0 <= offset <= len(content):
         offset = max(0, content.find(str(evidence.get("quote") or "")))
     prefix = content[:offset]
+    sec_title = str(section_title or evidence.get("section_title") or "").strip()
     flags = []
     if kind in {"RECOMMEND_CHECK", "RECOMMEND_LAB_CHECK"}:
         label = re.sub(r"\s+", "", end or "")
+        # Only inspect negation within the relevant action, not unrelated advice.
+        for sentence in re.split(r"[。；;！？]", quote):
+            if not label or label not in sentence:
+                continue
+            for clause in re.split(r"[，,]", sentence):
+                if not re.search(r"不推荐|不建议|不应(?:进行|行|采用)|不作为推荐", clause):
+                    continue
+                stem = re.sub(r"(?:负荷试验|激发试验|检测|检查)$", "", label)
+                if label in clause or (len(stem) >= 2 and stem in clause):
+                    flags.append("positive_recommendation_negated")
+            action = re.search(r"(?:应|建议|推荐|需要)(?:进一步)?(?:进行|行|做|采用)", sentence)
+            if (action and label + "异常" in sentence[:action.start()]
+                    and label not in sentence[action.end():]):
+                flags.append("check_is_premise")
         if (quote.rstrip(":：。") == label or quote.endswith(("方法:", "方法：", "结果:", "结果："))
                 or re.search(r"□是□否|□有□无", quote)
                 or re.search(r"能力评价表|诊疗能力[\t ]|设备配置表|报告模板|空白表单", prefix[:220])):
             flags.append("non_clinical_recommendation")
+    elif kind == "HAS_SYMPTOM":
+        if (str(props.get("condition") or "").strip() in ("", "通用")
+                and re.search(r"(?:吸入|注射|服用|给药|用药|负荷试验)[^。；;]{0,30}后[^。；;]{0,45}出现", quote)):
+            flags.append("provoked_symptom")
     elif kind == "DISEASE_HAS_COMPLICATION":
-        headings = re.findall(r"(?m)^\s*\d+(?:\.\d+)+[ \t]+([^\n]{2,48})$", prefix)
-        if re.search(r"(?:手术|术后|介入|治疗|操作)(?:相关|的)?并发症", headings[-1] if headings else ""):
+        headings = _SUBSECTION_HEADING_RE.findall(prefix)
+        heading_text = headings[-1] if headings else sec_title
+        if re.search(r"(?:手术|术后|介入|治疗|操作)(?:相关|的)?并发症", heading_text):
             flags.append("treatment_complication_attribution")
     else:
-        # A comparison may mention the focus disease *after* the finding.
-        # Match its grammatical subject right after the numbered heading (using
-        # match.end(), never rfind() which breaks when the body repeats the heading).
-        heading_matches = list(re.finditer(r"(?m)^\s*\d+(?:\.\d+)+[ \t]+([^\n]{2,48})$", prefix))
-        last_heading = heading_matches[-1] if heading_matches else None
-        title = re.sub(r"\s+", "", last_heading.group(1)) if last_heading else ""
-        subject = re.split(r"和|与|及|、", title)[0]
-        own = {re.sub(r"\s+", "", str(term)).casefold() for term in (start, *aliases) if term}
-        section_lead = (
-            re.sub(r"\s+", "", content[last_heading.end():offset]) + quote
-            if last_heading is not None
-            else quote
-        )
-        subject_forms = [subject]
-        if subject.endswith("因素") and len(subject) >= 4:
-            subject_forms.append(subject[:-2])
-        if subject.startswith("强化") and len(subject) >= 4:
-            subject_forms.append(subject[2:])
-        other_subj_hit = False
-        if (len(subject) >= 2 and subject.casefold() not in own
-                and not any(term in subject.casefold() for term in own)):
-            for form in subject_forms:
-                if not form:
-                    continue
-                if re.match(
-                    r"(?:长期(?:使用|服用|应用)(?:一些|某些)?)?"
-                    + re.escape(form)
-                    + r"(?:[^。；;]{0,30}(?:可以|可|常|多|易)?(?:所致|导致|引起|诱发)|(?:患者|多见|中|常见|是|为|指|系))",
-                    section_lead,
-                ):
-                    other_subj_hit = True
-                    break
-        if other_subj_hit:
+        if _is_other_disease_context(content, offset, quote, start, aliases=aliases, section_title=sec_title):
             flags.append("other_disease_section")
         elif kind == "DISEASE_HAS_IMAGEOLOGY":
             if (re.search(r"而(?:该病|" + re.escape(start or "") + r"|[A-Z]{2,8})患者", quote)
@@ -235,22 +326,31 @@ def live_context_flags(conn, kind, doc_id, start, end, raw, properties):
     if not isinstance(evidence, dict) or not isinstance(props, dict):
         return ["relation_source_missing"]
     content = ""
+    section_title = str(evidence.get("section_title") or "").strip()
     index = evidence.get("chunk_index")
     if isinstance(index, int) and doc_id:
-        row = conn.execute("SELECT content FROM chunks WHERE doc_id=? AND chunk_index=?",
-                           (doc_id, index)).fetchone()
+        try:
+            row = conn.execute("SELECT content, section_title FROM chunks WHERE doc_id=? AND chunk_index=?",
+                               (doc_id, index)).fetchone()
+        except Exception:
+            row = conn.execute("SELECT content FROM chunks WHERE doc_id=? AND chunk_index=?",
+                               (doc_id, index)).fetchone()
         if not row:
             return ["relation_source_missing"]
         content = row[0] or ""
+        if len(row) > 1 and row[1]:
+            section_title = str(row[1]).strip()
         if evidence.get("status") in ("exact", "exact_ws"):
             left, right = evidence.get("start"), evidence.get("end")
             if (not isinstance(left, int) or not isinstance(right, int) or not 0 <= left < right <= len(content)
                     or content[left:right] != evidence.get("quote")):
                 return ["relation_source_missing"]
-    return source_context_flags(kind, start, end, props, evidence, content)
+    return source_context_flags(kind, start, end, props, evidence, content, section_title=section_title)
 
 
 SCOPE_FLAGS = {
+    "check_is_premise": "检查异常是前提，未确认其为推荐对象",
+    "provoked_symptom": "症状发生在干预或试验后，需核对疾病归属",
     "non_clinical_recommendation": "报告字段、能力表或检查名称不能单独证明检查推荐",
     "image_condition_missing": "影像阈值缺少适用人群或遗传背景条件",
     "truncated_source_scope": "引句可能截掉前提、否定或例外，需核对完整原文",

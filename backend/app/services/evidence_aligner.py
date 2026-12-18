@@ -86,21 +86,46 @@ def _compact_with_map(text: str) -> tuple[str, list[int]]:
 _CITATION = re.compile(r"(?<=[\u3400-\u9fffA-Za-z)）])\[\d{1,3}(?:[-,～~]\d{1,3})*\](?=[。,;:、)（(！？])")
 
 
-def _without_references(compact):
+_STANDALONE_REF = re.compile(r"(?<=[\u3400-\u9fff])\[\d{1,3}\](?=[\u3400-\u9fff])")
+
+
+def _without_references(compact, source):
     text, offsets = compact
     if "[" not in text:
         return None
     pieces, mapping = [], []
     start = 0
-    for match in _CITATION.finditer(text):
-        pieces.append(text[start:match.start()])
-        mapping.extend(offsets[start:match.start()])
-        start = match.end()
+    spans = [m.span() for m in _CITATION.finditer(text)]
+    # PDF superscripts may be extracted on a separate line inside a Chinese
+    # word. Never skip a bracketed value next to a number, unit or operator.
+    for match in _STANDALONE_REF.finditer(text):
+        left = source[offsets[match.start()-1]+1:offsets[match.start()]]
+        right = source[offsets[match.end()-1]+1:offsets[match.end()]]
+        if "\n" in left and "\n" in right:
+            spans.append(match.span())
+    for left, right in sorted(spans):
+        pieces.append(text[start:left])
+        mapping.extend(offsets[start:left])
+        start = right
     if not start:
         return None
     pieces.append(text[start:])
     mapping.extend(offsets[start:])
     return "".join(pieces), mapping
+
+
+def literal_action_in(source: str, action: str) -> bool:
+    """Verify an action without accepting a fuzzy or truncated recommendation."""
+    key = _compact_with_map(action)[0]
+    if not key:
+        return False
+    compact = _compact_with_map(source)
+    if _exact_span(source, action, compact, key):
+        return True
+    if len(key) < 12 or "[" in key:
+        return False
+    without_refs = _without_references(compact, source)
+    return bool(without_refs and _exact_span(source, action, without_refs, key))
 
 
 def _bounds_ok(text, start, end):
@@ -301,7 +326,9 @@ class EvidenceAligner:
         self._compact: list[tuple[str, list[int]]] = [
             _compact_with_map(str(chunk.get("content") or "")) for chunk in self._chunks
         ]
-        self._references = [_without_references(c) for c in self._compact]
+        self._references = [
+            _without_references(c, str(chunk["content"])) for c, chunk in zip(self._compact, self._chunks)
+        ]
         self._tokens: list[list[tuple[str, int]]] = [
             _tokenize(str(chunk.get("content") or "")) for chunk in self._chunks
         ]

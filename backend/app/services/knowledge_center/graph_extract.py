@@ -280,7 +280,7 @@ class GraphExtractionMixin:
         g-v6: 关系属性参与抽取与校验。
         """
         base = (
-            f"g-v12:tpl={self._payload_fingerprint(payload)}:"
+            f"g-v17:tpl={self._payload_fingerprint(payload)}:"
             f"bundle={self._get_config('graph_semantic_bundle_chars', 4200)}:"
             f"merge={1 if self._get_config('graph_auto_merge_enabled', True) else 0}:"
             f"minq={self._get_config('graph_min_node_quality', 0.6)}:"
@@ -342,6 +342,11 @@ class GraphExtractionMixin:
         # Persistence canonicalizes nested objects in-place. Never leak a
         # verification decision into an extraction cache or another run.
         parsed = deepcopy(parsed)
+        # Apply the same source check on fresh and cached model output.
+        from app.services.knowledge_center.graph_semantic_extract import recover_exam_alternative
+
+        await asyncio.to_thread(recover_exam_alternative, parsed, self.db,
+                                lambda: self._retrieval_chunks(doc_id, text))
         verifier = str(self._get_config("graph_claim_review_model", "") or "").strip()
         for edge in parsed.get("relationships") or []:
             if not isinstance(edge, dict):

@@ -2,7 +2,7 @@ import { useState, type Dispatch, type SetStateAction } from 'react';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { Alert, Button, Checkbox, Col, Input, InputNumber, Modal, Row, Segmented, Select, Space, Spin, Tag, Typography } from 'antd';
 import type { DiseaseRuleCandidate, RuleLeafSaveInput } from '../../../api/knowledge';
-import { KIND_META, plainJudgmentText } from './shared';
+import { candidateKey, KIND_META, plainJudgmentText } from './shared';
 
 export function RuleEditModal(props: {
   isCreate: boolean;
@@ -186,12 +186,13 @@ export function RuleEditModal(props: {
                 </Typography.Text>
               ) : (
                 candidates.map((cand, idx) => {
-                  const checked = pickedEdges.includes(cand.edge_id);
+                  const key = candidateKey(cand);
+                  const checked = pickedEdges.includes(key);
                   const km = KIND_META[cand.item_kind] || KIND_META.lab;
-                  const gno = groupMap[cand.edge_id] ?? Math.min(4, idx + 1);
+                  const gno = groupMap[key] ?? Math.min(4, idx + 1);
                   return (
                     <div
-                      key={cand.edge_id}
+                      key={key}
                       style={{
                         padding: '6px 0',
                         borderBottom: '1px solid #f5f5f5',
@@ -205,18 +206,19 @@ export function RuleEditModal(props: {
                         checked={checked}
                         onChange={(e) => {
                           if (e.target.checked) {
-                            setPickedEdges((prev) => [...prev, cand.edge_id]);
+                            setPickedEdges((prev) => [...prev, key]);
                             setGroupMap((prev) => ({
                               ...prev,
-                              [cand.edge_id]: prev[cand.edge_id] ?? Math.min(4, pickedEdges.length + customLeaves.length + 1),
+                              [key]: prev[key] ?? Math.min(4, pickedEdges.length + customLeaves.length + 1),
                             }));
                           } else {
-                            setPickedEdges((prev) => prev.filter((id) => id !== cand.edge_id));
+                            setPickedEdges((prev) => prev.filter((id) => id !== key));
                           }
                         }}
                       >
                         <Space size={6} wrap>
                           <Tag color={km.color} style={{ margin: 0 }}>{km.label}</Tag>
+                          {cand.population_scope && <Tag color="purple">{cand.population_scope_label || cand.population_scope}</Tag>}
                           <Typography.Text strong>{cand.item_name}</Typography.Text>
                           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                             （{plainJudgmentText(cand.judgment, cand.item_kind)}）
@@ -227,7 +229,7 @@ export function RuleEditModal(props: {
                         <Select
                           size="small"
                           value={gno}
-                          onChange={(v) => setGroupMap((prev) => ({ ...prev, [cand.edge_id]: Number(v) }))}
+                          onChange={(v) => setGroupMap((prev) => ({ ...prev, [key]: Number(v) }))}
                           style={{ width: 92, flexShrink: 0 }}
                           options={[
                             { value: 1, label: '第 1 组' },

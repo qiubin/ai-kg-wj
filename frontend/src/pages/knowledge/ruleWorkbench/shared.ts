@@ -1,3 +1,4 @@
+import { STRUCTURAL_RULE_BLOCK_FLAGS } from '../../../utils/ruleEvaluator';
 import { BasisStandard, DiffStatus, GeneratedRule, JudgmentKind, LeafRole, StandardJudgment } from '../../../api/knowledge';
 
 export const STATUS_META: Record<string, { color: string; label: string }> = {
@@ -39,6 +40,7 @@ export const DIFF_STATUS_META: Record<DiffStatus, { color: string; label: string
 /** 通俗直白的异常判断描述（去掉“口径/ULN”等晦涩词） */
 export function plainJudgmentText(j?: StandardJudgment, itemKind?: string): string {
   if (!j) return '异常 / 阳性';
+  if (j.derived_measure === 'saturation') return '饱和度待核对';
   if (j.kind === 'review') return j.derived_measure === 'z_score' ? 'Z 值待核对' : '比值待核对';
   if (j.kind === 'direction') {
     const d = String(j.direction || 'POS').toUpperCase();
@@ -83,21 +85,77 @@ export function errDetail(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/**
- * 规则审批的硬阻断标记：命中后 approve 接口必然 400，
- * 只能修上游图谱依据边或重新生成规则，不能靠“通过”按钮绕过。
- */
-const STRUCTURAL_RULE_BLOCK_FLAGS: Record<string, true> = {
-  diff_negative_direction: true,
-  diff_single_finding: true,
-  diff_no_decision: true,
-  rule_derived_measure: true,
-  upstream_edge_missing: true,
-  upstream_edge_inactive: true,
-};
+// A graph edge may have distinct standards for several patient populations.
+export function candidateKey(item: { edge_id?: string | null; standard_id?: string | null }): string {
+  return item.standard_id ? `standard:${item.standard_id}` : String(item.edge_id || '');
+}
 
 export function isRuleApprovable(rule: GeneratedRule): boolean {
   return !(rule.quality_flags || []).some((f) => STRUCTURAL_RULE_BLOCK_FLAGS[f]);
+}
+
+export function canBatchApprove(rule: GeneratedRule): boolean {
+  return isRuleApprovable(rule) && !rule.blocking_reasons?.length && !rule.quality_flags?.length;
+}
+
+export function isStandardBlocked(s: BasisStandard): boolean {
+  return Boolean(
+    s.quality_flags?.some(
+      (f) => f === 'derived_measure_requires_context' || f === 'standard_source_invalid',
+    ),
+  );
+}
+
+export interface StandardFilterState {
+  keyword: string;
+  nameOnly?: boolean;
+  itemKind?: 'lab' | 'exam';
+  populationScope?: string;
+  status?: BasisStandard['status'];
+  blockFilter?: 'normal' | 'blocked' | 'review';
+}
+
+export function filterBasisStandards(
+  standards: BasisStandard[],
+  filter: StandardFilterState,
+): BasisStandard[] {
+  const q = filter.keyword.trim().toLowerCase();
+  return standards.filter((s) => {
+    if (filter.itemKind && s.item_kind !== filter.itemKind) return false;
+    if (filter.populationScope) {
+      const scope = s.population_scope || '__general__';
+      if (scope !== filter.populationScope) return false;
+    }
+    if (filter.status && s.status !== filter.status) return false;
+    if (filter.blockFilter) {
+      const blocked = isStandardBlocked(s);
+      const hasWarning = !blocked && Boolean(s.blocking_reasons?.length);
+      if (filter.blockFilter === 'blocked' && !blocked) return false;
+      if (filter.blockFilter === 'review' && !hasWarning) return false;
+      if (filter.blockFilter === 'normal' && (blocked || hasWarning)) return false;
+    }
+    if (q) {
+      if (filter.nameOnly) {
+        if (!String(s.item_name || '').toLowerCase().includes(q)) return false;
+      } else {
+        const haystack = [
+          s.item_name,
+          s.item_code,
+          s.evidence_text,
+          s.source_name,
+          s.judgment_text,
+          plainJudgmentText(s.judgment, s.item_kind),
+          s.reference_range,
+          s.population_scope_label,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+    }
+    return true;
+  });
 }
 
 export interface DiseaseBucket {

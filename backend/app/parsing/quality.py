@@ -75,6 +75,7 @@ def assess_quality(
     failed_pages: list[int] | None = None,
     dropped_pages: list[int] | None = None,
     image_heavy_pages: list[int] | None = None,
+    blank_pages: list[int] | None = None,
     page_numbers_known: bool | None = None,
     embedded_image_count: int | None = None,
 ) -> dict[str, Any]:
@@ -103,11 +104,17 @@ def assess_quality(
 
     page_nos: set[int] = set()
     pages_with_text: set[int] = set()
+    page_visible_chars: dict[int, int] = {}
     for b in blocks:
         b_pages = _block_pages(b)
         page_nos.update(b_pages)
+        block_text = _text_of([b])
+        block_visible = len(_VISIBLE_PATTERN.findall(block_text))
         if b.text.strip() or (b.type == BLOCK_TABLE and b.table):
             pages_with_text.update(b_pages)
+        if block_visible > 0:
+            for p in b_pages:
+                page_visible_chars[p] = page_visible_chars.get(p, 0) + block_visible
     observed_page_count = max(page_nos, default=0)
     effective_page_count = source_page_count or observed_page_count
     if processed_page_count is None:
@@ -115,8 +122,12 @@ def assess_quality(
     coverage_ratio = round(
         processed_page_count / max(source_page_count, 1), 4
     ) if source_page_count else 1.0
+    content_page_count = len(pages_with_text)
+    content_coverage_ratio = round(
+        content_page_count / max(effective_page_count, 1), 4
+    )
     empty_page_ratio = round(
-        1 - len(pages_with_text) / max(effective_page_count, 1), 4
+        1 - content_page_count / max(effective_page_count, 1), 4
     )
 
     table_count = sum(1 for b in blocks if b.type == BLOCK_TABLE)
@@ -145,6 +156,15 @@ def assess_quality(
     # 有意丢弃页（降级路径）计入有效覆盖：coverage_ratio 保持诚实，
     # effective_coverage_ratio = 覆盖 + 丢弃，用于一票否决豁免与奖励项。
     dropped = sorted({int(p) for p in (dropped_pages or [])})
+    dropped_set = set(dropped)
+    blank = sorted({
+        int(p) for p in (blank_pages or [])
+        if int(p) not in pages_with_text and int(p) not in img_pages
+    })
+    unrecognized_scan_pages = sorted({
+        p for p in img_pages
+        if p not in dropped_set and page_visible_chars.get(p, 0) < 20
+    })
     effective_coverage = coverage_ratio
     if dropped and source_page_count:
         dropped_ratio = min(
@@ -191,10 +211,14 @@ def assess_quality(
         "page_count": effective_page_count,
         "source_page_count": source_page_count or effective_page_count,
         "processed_page_count": processed_page_count,
+        "content_page_count": content_page_count,
         "coverage_ratio": coverage_ratio,
+        "content_coverage_ratio": content_coverage_ratio,
         "effective_coverage_ratio": effective_coverage,
         "dropped_pages": dropped,
         "failed_pages": sorted(set(failed_pages or [])),
+        "blank_pages": blank,
+        "unrecognized_scan_pages": unrecognized_scan_pages,
         "block_count": len(blocks),
         "text_block_count": sum(1 for b in blocks if b.type != BLOCK_TABLE),
         "table_count": table_count,

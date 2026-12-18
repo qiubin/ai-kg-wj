@@ -5,6 +5,7 @@ st段抬高(右胸前导联),ST段抬高(右胸前导联),右胸前导联ST段�
 st段压低,ST段压低,ST段压低|镜像性ST段压低,EXAM,镜像性改变建议用 role=SUPPORT 标注，不单独建节点,SUPPORT,low,st_depression
 st段回落,ST段回落,ST段回落≥50%|抬高的ST段回落,EXAM,溶栓成功判据，role=MONITOR，不是诊断依据,MONITOR,low,st_resolution
 病理性q波,病理性Q波,病理性Q波|异常Q波|Q波,EXAM,,DIAGNOSTIC,low,q_wave
+q波和正向t波同时出现,Q波和正向T波同时出现,Q波和正向T波同时出现,EXAM,保留原文导联限定，不能拆成两个独立所见,SUPPORT,,
 超急性t波,超急性T波,超急性T波|T波高尖,EXAM,早期征象，不并入笼统的T波改变,SUPPORT,high,hyperacute_t
 t波倒置,T波倒置,T波倒置|T波反复动态改变,EXAM,不再折叠笼统的T波改变（含高尖/低平/双向）,SUPPORT,low,t_wave_inversion
 t波深倒置,T波深倒置,T波深倒置|巨大倒置T波|心前区巨大倒置T波,EXAM,心尖肥厚型心肌病等特征性心电图所见,SUPPORT,high,t_wave_inversion
@@ -21,8 +22,18 @@ r波减低,R波减低,R波减低|R波丢失|R波振幅减低,EXAM,,DIAGNOSTIC,lo
 sam征,SAM征,SAM征|SAM现象|二尖瓣前叶收缩期前向运动|二尖瓣前叶收缩期前向运动(SAM征)阳性,EXAM,梗阻性肥厚型心肌病特征性超声所见,DIAGNOSTIC,high,sam_sign
 左心室流出道梗阻,左心室流出道梗阻,左心室流出道梗阻|LVOTO|左心室流出道压力阶差升高|LVOTG升高,EXAM,梗阻性肥厚型心肌病核心血流动力学依据,DIAGNOSTIC,high,lvoto
 钆对比剂延迟强化,钆对比剂延迟强化,钆对比剂延迟强化|LGE阳性|心脏磁共振成像LGE阳性|延迟钆强化,EXAM,心脏磁共振心肌纤维化重要依据,DIAGNOSTIC,high,myocardial_lge
-左心室增大,左心室增大,左心室增大|左心室扩大|左室扩大,EXAM,,SUPPORT,low,chamber_enlargement
+左心室增大,左心室增大,左心室增大|左心室扩大|左室扩大|心腔扩大|心腔扩张|左心室扩张|左心室腔内径增大,EXAM,,SUPPORT,low,chamber_enlargement
 左心房增大,左心房增大,左心房增大|左心房扩大|左房扩大,EXAM,,SUPPORT,low,chamber_enlargement
+左心室收缩功能障碍,左心室收缩功能障碍,左心室收缩功能障碍|收缩功能障碍|收缩功能降低|收缩功能减退|左室收缩功能障碍|左室收缩功能减低,EXAM,超声/CMR心室收缩功能减退所见,SUPPORT,high,systolic_dysfunction
+左心室舒张功能障碍,左心室舒张功能障碍,左心室舒张功能障碍|舒张功能障碍|舒张功能受损|舒张功能减低|左室舒张功能障碍,EXAM,多普勒超声心室舒张功能受损所见,SUPPORT,low,diastolic_dysfunction
+左心室对称性肥厚,左心室对称性肥厚,左心室对称性肥厚|对称性心肌肥厚|对称性肥厚|左心室壁均匀肥厚|均匀性心肌肥厚|左心室壁轻度均匀增厚,EXAM,继发性或对称性心肌肥厚影像鉴别所见,SUPPORT,high,symmetric_hypertrophy
+室壁运动异常,室壁运动异常,室壁运动异常|室壁运动减低|室壁运动减弱|心尖部运动减低,EXAM,超声/CMR室壁运动异常所见,SUPPORT,high,wall_motion_abnormality
+短pr间期,短PR间期,短PR间期|PR间期缩短,EXAM,糖原贮积病/法布里病鉴别心电图所见,SUPPORT,high,short_pr
+肢体导联低电压,肢体导联低电压,肢体导联低电压|心电图低电压|QRS波低电压,EXAM,心脏淀粉样变性鉴别心电图所见,SUPPORT,high,low_voltage
+心室预激,心室预激,心室预激|心室预激波|预激波,EXAM,糖原贮积病/法布里病鉴别心电图所见,SUPPORT,high,preexcitation
+心包积液,心包积液,心包积液|少量心包积液,EXAM,超声/CMR心包积液所见,SUPPORT,low,pericardial_effusion
+心肌颗粒状回声,心肌颗粒状回声,心肌颗粒状回声|心肌斑点状回声|心肌呈斑点或颗粒状回声,EXAM,心脏淀粉样变性特征性超声所见,DIAGNOSTIC,high,amyloid_echo
+主动脉瓣下隔膜,主动脉瓣下隔膜,主动脉瓣下隔膜|瓣下隔膜,EXAM,先天性主动脉瓣下隔膜确诊影像所见,DIAGNOSTIC,high,subaortic_membrane
 
 # 归属校验规则（防错类）,,,,
 1,名称含 ST段 / T波 / Q波 / PR段 / R波 / 导联 的，只能是 ExamBasis，不得是 LabBasis,,RULE,实测出现过 ST段抬高 被归成 LabBasis，必须拦

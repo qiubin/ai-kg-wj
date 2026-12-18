@@ -235,8 +235,21 @@ class GraphPersistMixin:
         dict_text = ""
         matcher: Any = None
         try:
+            from app.services import dict_local_synonyms
             from app.services.dict_matcher import get_dict_matcher
 
+            sections = parsed.get("_document_text") or ""
+            dict_text = str(sections)[:400_000]
+            if bool(self._get_config("dict_auto_register_synonyms", True)):
+                try:
+                    dict_local_synonyms.auto_register_document_synonyms(
+                        self.db,
+                        parsed.get("nodes") or [],
+                        doc_text=dict_text,
+                        categories=set(pack_categories) if pack_categories else None,
+                    )
+                except Exception as exc:
+                    logger.debug("auto document synonym registration skipped: %s", exc)
             matcher = get_dict_matcher(self.db)
             link_targets = [
                 {
@@ -247,8 +260,6 @@ class GraphPersistMixin:
                 for n in (parsed.get("nodes") or [])
                 if str(n.get("name", "")).strip()
             ]
-            sections = parsed.get("_document_text") or ""
-            dict_text = str(sections)[:400_000]
             dict_matches = matcher.match_nodes(
                 link_targets, dict_text,
                 category_whitelist=set(pack_categories) if pack_categories else None,
@@ -786,7 +797,7 @@ class GraphPersistMixin:
                     and node_rel_count == 0
                 )
                 is_multi_item = self._multi_item_node_flag({"label": label, "name": name})
-                if self._looks_like_measurement(name) or self._looks_like_invalid_label_entity(
+                if (label != "Imageology" and self._looks_like_measurement(name)) or self._looks_like_invalid_label_entity(
                     label, name, dict_term_code=dict_term_code, dict_matcher=matcher, props=props,
                 ):
                     # 名字里带阈值+单位（"血肌酐水平>265 μmol/L"）或形态与类别冲突
@@ -1102,8 +1113,11 @@ class GraphPersistMixin:
                 )
                 chunk = (span_aligner.chunk_at(rel_span["chunk_index"]) or {}
                          if span_aligner and rel_span and "chunk_index" in rel_span else {})
+                start_aliases = (node_props_by_name.get(start_name) or {}).get("aliases") or []
                 checks.extend(source_context_flags(
                     rel_type, start_name, end_name, rel_props, rel_evidence_payload, chunk.get("content") or "",
+                    aliases=start_aliases if isinstance(start_aliases, list) else (),
+                    section_title=str(chunk.get("section_title") or ""),
                 ))
                 if therapeutic(rel_type):
                     checks.extend(check_source_scope(span_aligner, rel_span, rel_props, rel_evidence_payload))
@@ -1456,7 +1470,8 @@ class GraphPersistMixin:
                             chunk = span_aligner.chunk_at(rel_span["chunk_index"]) or {}
                             aliases = (node_props_by_name.get(start_name) or {}).get("aliases") or []
                             if other_disease_section(chunk.get("content", ""), rel_span["start"],
-                                                     start_name, aliases if isinstance(aliases, list) else []):
+                                                     start_name, aliases if isinstance(aliases, list) else [],
+                                                     section_title=str(chunk.get("section_title") or "")):
                                 checks.append("other_disease_section")
                             if rel_type in basis_edge_prop:
                                 raw_text = chunk.get("content") or ""
@@ -1614,10 +1629,65 @@ class GraphPersistMixin:
 
             # Pass 3: 入图资格（status）在关系全部落库后统一结算：
             # 根类有出边才算入图，叶子经 active 关系挂到根上才入图。
+            # 若配置了强制标准词典挂码类别（graph_require_dict_code_classes），
+            # 对应类别未命中标准字典的节点不得自动 active，保留 pending 并转入字典补充审核。
+            raw_req_classes = str(self._get_config("graph_require_dict_code_classes", "") or "").strip()
+            require_dict_classes = {
+                c.strip() for c in re.split(r"[,，;；\s]+", raw_req_classes) if c.strip()
+            }
+            uncoded_blocked_ids: set[str] = set()
+            if require_dict_classes:
+                for n in nodes:
+                    if n["status"] == "rejected":
+                        continue
+                    if str(n.get("label") or "") in require_dict_classes and not str(n.get("code") or "").strip():
+                        uncoded_blocked_ids.add(str(n["id"]))
+                        if "dict_code_required" not in (n.get("quality_flags") or []):
+                            n.setdefault("quality_flags", []).append("dict_code_required")
+                if uncoded_blocked_ids:
+                    for n in nodes:
+                        if str(n["id"]) in uncoded_blocked_ids:
+                            flags_json = self.db.json_dumps(n["quality_flags"])
+                            if has_source_tables:
+                                conn.execute(
+                                    "UPDATE kg_node_sources SET status = 'pending', quality_flags = ?, updated_at = ? "
+                                    "WHERE node_id = ? AND doc_id = ?",
+                                    (flags_json, now, n["id"], doc_id),
+                                )
+                                reduce_node(conn, n["id"], doc_meta=doc_meta, now=now)
+                            else:
+                                conn.execute(
+                                    "UPDATE kg_nodes SET status = 'pending', quality_flags = ?, updated_at = ? WHERE id = ?",
+                                    (flags_json, now, n["id"]),
+                                )
+                    for r in relationships:
+                        if r["status"] == "active" and (
+                            str(r["start_node_id"]) in uncoded_blocked_ids
+                            or str(r["end_node_id"]) in uncoded_blocked_ids
+                        ):
+                            r["status"] = "pending"
+                            if "endpoint_no_dict_code" not in (r.get("quality_flags") or []):
+                                r.setdefault("quality_flags", []).append("endpoint_no_dict_code")
+                            rflags_json = self.db.json_dumps(r["quality_flags"])
+                            if has_source_tables:
+                                conn.execute(
+                                    "UPDATE kg_rel_sources SET status = 'pending', quality_flags = ?, updated_at = ? "
+                                    "WHERE rel_id = ? AND doc_id = ?",
+                                    (rflags_json, now, r["id"], doc_id),
+                                )
+                                reduce_rel(conn, r["id"], doc_meta=doc_meta, now=now)
+                            else:
+                                conn.execute(
+                                    "UPDATE kg_relationships SET status = 'pending', quality_flags = ?, updated_at = ? WHERE id = ?",
+                                    (rflags_json, now, r["id"]),
+                                )
+
             attached = self._graph_attached_ids(conn, doc_id, root_classes)
             activate_ids = [
                 n["id"] for n in nodes
-                if n["status"] != "rejected" and n["id"] in attached
+                if n["status"] != "rejected"
+                and n["id"] in attached
+                and str(n["id"]) not in uncoded_blocked_ids
             ]
             if activate_ids:
                 if has_source_tables:
@@ -1637,13 +1707,28 @@ class GraphPersistMixin:
                     )
             for n in nodes:
                 if n["status"] != "rejected":
-                    n["status"] = "active" if n["id"] in attached else "pending"
+                    n["status"] = "active" if (n["id"] in attached and str(n["id"]) not in uncoded_blocked_ids) else "pending"
 
+            basis_review_flags = {
+                "basis_endpoint_no_code",
+                "basis_no_direction",
+                "basis_no_evidence",
+                "basis_evidence_unaligned",
+                "basis_evidence_mismatch",
+                "basis_negation_context",
+                "basis_treatment_context",
+                "basis_direction_contradicts_quote",
+                "table_condition_requires_review",
+                "basis_secondary_condition",
+            }
             counter_evidence_node_ids = {
                 str(nid)
                 for r in relationships
                 if r.get("status") == "pending"
-                and any(flag in (r.get("quality_flags") or []) for flag in RELATION_REVIEW_FLAGS)
+                and any(
+                    flag in RELATION_REVIEW_FLAGS or flag in basis_review_flags
+                    for flag in (r.get("quality_flags") or [])
+                )
                 for nid in (r.get("start_node_id"), r.get("end_node_id"))
                 if nid
             }
@@ -1654,6 +1739,7 @@ class GraphPersistMixin:
                 if n["status"] == "pending"
                 and not (standalone and n.get("evidence"))
                 and "basis_no_dict_code" not in (n.get("quality_flags") or [])
+                and "dict_code_required" not in (n.get("quality_flags") or [])
                 and str(n["id"]) not in counter_evidence_node_ids
             ]
             if detached_nodes:

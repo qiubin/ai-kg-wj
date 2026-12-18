@@ -72,10 +72,29 @@ def test_excluded_page_is_visible_on_old_document_without_altering_snapshot(tmp_
     ("DISEASE_HAS_EXAM_BASIS", "4.4.1 高血压", "高血压导致的心肌肥厚，室间隔与左心室游离壁的厚度比多小于1.3。", "室间隔肥厚", "other_disease_section"),
     ("DISEASE_HAS_IMAGEOLOGY", "4.4.4 强化运动", "运动可诱发生理性心肌肥厚，超声心动图可显示左心室壁轻度均匀增厚。", "左心室壁轻度均匀增厚", "other_disease_section"),
     ("DISEASE_HAS_IMAGEOLOGY", "4.4.6 药物因素", "长期使用一些药物，包括羟氯喹等，可以导致左心室壁肥厚，但室壁厚度很少会超过15 mm。", "室壁厚度很少会超过15mm", "other_disease_section"),
+    ("DISEASE_HAS_EXAM_BASIS", "（二）主动脉夹层", "主动脉夹层患者常表现为突发剧烈撕裂样胸痛，主动脉CTA可见内膜片。", "内膜片", "other_disease_section"),
+    ("DISEASE_HAS_LAB_BASIS", "1. 心脏淀粉样变", "心脏淀粉样变患者多有血清游离轻链异常升高。", "游离轻链", "other_disease_section"),
+    ("DISEASE_HAS_IMAGEOLOGY", "4.4.4 强化运动", "长期剧烈训练可诱发生理性心肌肥厚，停止训练后肥厚减轻。", "左心室壁轻度均匀增厚", "other_disease_section"),
+    ("DISEASE_HAS_EXAM_BASIS", "4.2.1 超声心动图", "超声心动图是诊断丙病的重要检查，左心室壁厚度≥15 mm。", "左心室壁增厚", None),
 ])
 def test_physical_context(kind, heading, quote, end, flag):
     ev = dict(quote=quote, start=len(heading)+1)
     assert source_context_flags(kind, "丙病", end, {}, ev, heading+"\n"+quote) == ([flag] if flag else [])
+
+
+def test_physical_context_uses_section_title_for_split_differential_chunk():
+    quote = "超声显示肥厚心肌为均匀的低回声，一般室壁厚度≤15 mm。"
+    ev = dict(quote=quote, start=0)
+    assert source_context_flags(
+        "DISEASE_HAS_EXAM_BASIS", "肥厚型心肌病", "室壁厚度≤15mm", {}, ev, quote,
+        section_title="4.4 鉴别诊断",
+    ) == ["other_disease_section"]
+    # When the quote explicitly attributes the finding to the focus disease itself, do not false-positive.
+    own_quote = "肥厚型心肌病患者超声多呈非对称性肥厚。"
+    assert source_context_flags(
+        "DISEASE_HAS_EXAM_BASIS", "肥厚型心肌病", "室间隔肥厚", {}, dict(quote=own_quote, start=0), own_quote,
+        section_title="4.4 鉴别诊断",
+    ) == []
 
 
 def test_physical_context_catches_repeated_heading_subject_after_mid_paragraph_offset():
@@ -184,11 +203,80 @@ def test_redraft_does_not_overwrite_scoped_threshold_with_other_document(env):
     with db.connect() as c:
         c.execute("INSERT INTO kg_rel_sources(rel_id,doc_id,properties_json,updated_at) VALUES('r1','child',?,?)",
                   (json.dumps(dict(evidence_text="儿童室壁厚度 Z值＞2")), utc_now()))
+    first = standards.generate_from_edges()
+    assert first["created"] == 2
+    assert standards.generate_from_edges()["skipped"] == 2
+    by_scope = {item["population_scope"]: item for item in standards.list_standards()["items"]}
+    assert set(by_scope) == {"adult", "child"}
+    assert by_scope["child"]["doc_id"] == "child" and by_scope["child"]["blocking_reasons"]
+    assert by_scope["child"]["judgment"]["derived_measure"] == "z_score"
+    assert by_scope["adult"]["doc_id"] == "doc1" and not by_scope["adult"]["blocking_reasons"]
+    assert by_scope["adult"]["judgment"] == dict(kind="absolute", operator=">=", value=15.0, unit="mm")
+
+
+def test_unscoped_threshold_never_bypasses_child_derived_measure_block(env):
+    db, _, standards, _ = env
+    _seed_basis_edge(db, rel_id="r1", evidence="室壁厚度≥15 mm", standard_status=None)
+    with db.connect() as c:
+        c.execute("INSERT INTO kg_rel_sources(rel_id,doc_id,properties_json,updated_at) VALUES('r1','child',?,?)",
+                  (json.dumps(dict(evidence_text="儿童室壁厚度 Z值＞2")), utc_now()))
     standards.generate_from_edges()
-    assert standards.generate_from_edges()["skipped"] == 1
-    item = standards.list_standards()["items"][0]
-    assert item["doc_id"] == "child" and item["blocking_reasons"]
-    assert item["judgment"]["derived_measure"] == "z_score"
+    items = standards.list_standards()["items"]
+    assert len(items) == 1
+    assert items[0]["population_scope"] == "child"
+    assert items[0]["judgment"]["derived_measure"] == "z_score" and items[0]["blocking_reasons"]
+
+
+def test_population_scoped_standards_unblock_adult_rules_and_reject_mixed_scopes(env):
+    import asyncio
+    from tests.test_rule_generation import _FakeLLM
+
+    db, _, standards, _ = env
+    now = utc_now()
+    with db.connect() as c:
+        c.execute("INSERT INTO documents(id,filename,title,file_path,status,created_at,updated_at) "
+                  "VALUES('doc1','adult.pdf','中国成人肥厚型心肌病诊断与治疗指南2023','a.pdf','parsed',?,?)", (now, now))
+        c.execute("INSERT INTO documents(id,filename,title,file_path,status,created_at,updated_at) "
+                  "VALUES('child','child.pdf','中国儿童肥厚型心肌病诊断专家共识2019','c.pdf','parsed',?,?)", (now, now))
+    _seed_basis_edge(db, rel_id="r1", disease_code="I42.2", disease_name="肥厚型心肌病",
+                     lab_code="lvwt", lab_name="左心室壁增厚",
+                     evidence="左心室舒张末期任意部位室壁厚度≥15 mm可确诊", standard_status=None)
+    _seed_basis_edge(db, rel_id="r2", disease_code="I42.2", disease_name="肥厚型心肌病",
+                     lab_code="sam", lab_name="SAM征",
+                     evidence="超声心动图可见SAM征阳性", standard_status=None)
+    with db.connect() as c:
+        c.execute("INSERT INTO kg_rel_sources(rel_id,doc_id,properties_json,updated_at) VALUES('r1','child',?,?)",
+                  (json.dumps(dict(evidence_text="儿童左心室壁厚度Z值>2")), now))
+    standards.generate_from_edges()
+    by_scope = {(s["edge_id"], s["population_scope"]): s for s in standards.list_standards()["items"]}
+    assert ("r1", "adult") in by_scope and ("r1", "child") in by_scope
+    assert by_scope[("r1", "adult")]["judgment"] == dict(kind="absolute", operator=">=", value=15.0, unit="mm")
+    assert by_scope[("r1", "child")]["judgment"]["derived_measure"] == "z_score"
+
+    rules = RuleGenerationService(
+        db, _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2,"tier":"confirm","reason":"成人确诊组合"}]}']),
+    )
+    res = asyncio.run(rules.generate_all(disease_code="I42.2", rule_category="suspected"))
+    assert res["created"] == 1
+    rule = rules.list_rules(disease_code="I42.2")["items"][0]
+    assert rule["population_scope"] == "adult"
+    assert rule["population_scope_label"] == "成人"
+    assert rule["condition_text"].startswith("[成人] ")
+
+    # Hard gate must reject combining conflicting explicit population scopes (adult + child) in one rule.
+    mixed = rules._build_rule(
+        {"disease_code": "I42.2", "disease_name": "肥厚型心肌病"},
+        [
+            {"edge_id": "r1", "doc_id": "doc1", "item_kind": "exam", "lab_code": "a", "lab_name": "甲",
+             "standard_id": "s1", "population_scope": "adult", "evidence_text": "成人甲阳性",
+             "judgment": {"kind": "direction", "direction": "POS"}},
+            {"edge_id": "r2", "doc_id": "child", "item_kind": "exam", "lab_code": "b", "lab_name": "乙",
+             "standard_id": "s2", "population_scope": "child", "evidence_text": "儿童乙阳性",
+             "judgment": {"kind": "direction", "direction": "POS"}},
+        ],
+        [1, 2], 2, "混拼测试",
+    )
+    assert mixed is None
 
 
 @pytest.mark.parametrize("name,direction,role,source", [

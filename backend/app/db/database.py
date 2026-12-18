@@ -12,6 +12,23 @@ def utc_now() -> str:
     return datetime.utcnow().isoformat(timespec="seconds") + "Z"
 
 
+def register_evidence_checks(conn: sqlite3.Connection) -> None:
+    from app.services.clinical_support import eligible
+
+    from app.services.recommendation_evidence import live_context_flags
+
+    def context_issue(raw, kind, doc_id, start, end, props):
+        return bool(live_context_flags(conn, kind, doc_id, start, end, raw, props))
+
+    def supported(raw, kind, doc_id, start, end, props):
+        return eligible(raw, kind) and not context_issue(raw, kind, doc_id, start, end, props)
+
+    conn.create_function("kg_context_issue", 6, context_issue)
+
+    conn.create_function("kg_supported", 2, eligible, deterministic=True)
+    conn.create_function("kg_supported", 6, supported)
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = path
@@ -21,21 +38,8 @@ class Database:
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, timeout=30)
-        from app.services.clinical_support import eligible
-
         conn.row_factory = sqlite3.Row
-        from app.services.recommendation_evidence import live_context_flags
-
-        def context_issue(raw, kind, doc_id, start, end, props):
-            return bool(live_context_flags(conn, kind, doc_id, start, end, raw, props))
-
-        def supported(raw, kind, doc_id, start, end, props):
-            return eligible(raw, kind) and not context_issue(raw, kind, doc_id, start, end, props)
-
-        conn.create_function("kg_context_issue", 6, context_issue)
-
-        conn.create_function("kg_supported", 2, eligible, deterministic=True)
-        conn.create_function("kg_supported", 6, supported)
+        register_evidence_checks(conn)
         try:
             # Match connect(timeout=30): wait up to 30s for concurrent writers
             # instead of clamping back down to 5s.

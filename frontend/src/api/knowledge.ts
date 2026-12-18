@@ -994,13 +994,17 @@ export interface RuleCategoryConfig {
   updated_at?: string;
 }
 
-export async function listRuleCategoryConfigs() {
-  const { data } = await api.get('/knowledge/rule-category-configs');
+export async function listRuleCategoryConfigs(diseaseCode?: string) {
+  const { data } = await api.get('/knowledge/rule-category-configs', {
+    params: diseaseCode ? { disease_code: diseaseCode } : undefined,
+  });
   return (data?.items || []) as RuleCategoryConfig[];
 }
 
-export async function listRuleLeafKinds() {
-  const { data } = await api.get('/knowledge/rule-leaf-kinds');
+export async function listRuleLeafKinds(diseaseCode?: string) {
+  const { data } = await api.get('/knowledge/rule-leaf-kinds', {
+    params: diseaseCode ? { disease_code: diseaseCode } : undefined,
+  });
   return (data?.items || []) as EvidenceSource[];
 }
 
@@ -1018,6 +1022,7 @@ export async function resetRuleCategoryConfig(category: RuleCategory) {
 }
 
 export interface GeneratedRuleLeaf {
+  source_phrase?: string;
   item_kind?: 'lab' | 'exam' | 'symptom';
   lab_code: string;
   lab_name: string;
@@ -1044,6 +1049,8 @@ export interface GeneratedRule {
   target_disease_name?: string;
   priority?: 'MUST_RULE_OUT' | 'COMMON' | '';
   diff_summary?: string;
+  population_scope?: string;
+  population_scope_label?: string;
   condition: {
     type: string;
     logic_mode?: 'k_of_n' | 'all_groups' | 'single' | 'differential';
@@ -1081,6 +1088,8 @@ export interface DiseaseRuleCandidate {
   item_kind: 'lab' | 'exam' | 'symptom';
   item_code: string;
   item_name: string;
+  population_scope?: string;
+  population_scope_label?: string;
   judgment: StandardJudgment;
   judgment_text: string;
   evidence_text: string;
@@ -1088,6 +1097,7 @@ export interface DiseaseRuleCandidate {
 }
 
 export interface RuleLeafSaveInput {
+  source_phrase?: string;
   edge_id?: string;
   group_no?: number;
   leaf_role?: LeafRole;
@@ -1245,7 +1255,7 @@ export type JudgmentKind = 'review' | 'direction' | 'percentile' | 'uln_multipli
 
 export interface StandardJudgment {
   kind: JudgmentKind;
-  derived_measure?: 'z_score' | 'ratio';
+  derived_measure?: 'z_score' | 'ratio' | 'saturation';
   direction?: string;
   percentile?: number;
   multiplier?: number;
@@ -1263,6 +1273,8 @@ export interface BasisStandard {
   item_kind: 'lab' | 'exam';
   item_code: string;
   item_name: string;
+  population_scope?: string;
+  population_scope_label?: string;
   judgment: StandardJudgment;
   judgment_text: string;
   reference_range?: string;

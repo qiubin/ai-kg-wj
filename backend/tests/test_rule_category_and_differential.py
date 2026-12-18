@@ -405,8 +405,7 @@ class RuleCategoryConfigAndDifferentialTest(unittest.IsolatedAsyncioTestCase):
                 json.dumps(
                     {
                         "items": [
-                            {"item_name": "PR段压低", "item_kind": "exam", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
-                            {"item_name": "心包摩擦音", "item_kind": "symptom", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                            {"item_name": "患侧呼吸音减弱", "item_kind": "symptom", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
                         ]
                     },
                     ensure_ascii=False,
@@ -414,7 +413,8 @@ class RuleCategoryConfigAndDifferentialTest(unittest.IsolatedAsyncioTestCase):
                 json.dumps(
                     {
                         "items": [
-                            {"item_name": "患侧呼吸音减弱", "item_kind": "symptom", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                            {"item_name": "PR段压低", "item_kind": "exam", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                            {"item_name": "心包摩擦音", "item_kind": "symptom", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
                         ]
                     },
                     ensure_ascii=False,
@@ -445,11 +445,14 @@ class RuleCategoryConfigAndDifferentialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pneu["priority"], "MUST_RULE_OUT")
         self.assertIn("must_rule_out_requires_human_review", pneu["quality_flags"])
 
-        # Auto-confirm skips MUST_RULE_OUT rule, confirms COMMON rule
+        # Both mandatory workup and descriptive combinations require individual review.
         with self.db.connect() as conn:
             ac = RuleGenerationService.auto_confirm(conn, None, utc_now())
-        self.assertEqual(ac["confirmed"], 1)
-        self.assertEqual(ac["blocked"], 1)
+        self.assertEqual(ac["confirmed"], 0)
+        self.assertEqual(ac["blocked"], 2)
+        self.assertIn("diff_combination_review", peri["quality_flags"])
+        self.assertEqual(peri["min_hit"], 2)
+        self.assertTrue(svc.approve_rule(peri["id"])["ok"])
 
         # Differential simulation
         sim_pos = svc.simulate_rule(
@@ -514,7 +517,7 @@ class RuleCategoryConfigAndDifferentialTest(unittest.IsolatedAsyncioTestCase):
             tgt_code="J93.9", tgt_name="气胸", overlap_points="胸痛", diff_points="患侧呼吸音减弱",
             key_tests="胸部CT", evidence_text="气胸表现为突发胸痛和患侧呼吸音减弱。",
         )
-        svc = RuleGenerationService(self.db, _FakeLLM([]))
+        svc = RuleGenerationService(self.db, llm=None)
         await svc.generate_all(rule_category="differential")
         rule = svc.list_rules(rule_category="differential")["items"][0]
         self.assertEqual(rule["target_disease_code"], "J93.9")
@@ -540,7 +543,7 @@ class RuleCategoryConfigAndDifferentialTest(unittest.IsolatedAsyncioTestCase):
             tgt_code="I35.0", tgt_name="主动脉瓣狭窄", overlap_points="收缩期杂音",
             diff_points="主动脉瓣狭窄、跨瓣压差增大", evidence_text="主动脉瓣狭窄者跨瓣压差增大。",
         )
-        svc = RuleGenerationService(self.db, _FakeLLM([]))
+        svc = RuleGenerationService(self.db, llm=None)
         await svc.generate_all(rule_category="differential")
         by_target = {r["target_disease_name"]: r for r in svc.list_rules(rule_category="differential")["items"]}
         self.assertNotIn("高血压", by_target)
@@ -1075,3 +1078,179 @@ class RuleCategoryConfigAndDifferentialTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(ExamBasisDict.lookup(self.db, "左心室高电压"))
         lvh_rel = next(r for r in rels_out if r["end_node_name"] == "左心室高电压")
         self.assertEqual(lvh_rel["status"], "active")
+
+    async def test_differential_blocks_generic_symptom_truncation_and_supports_thresholds_and_subsection_context(self):
+        """回归（肥厚型心肌病鉴别场景）：
+        - 禁止把「收缩功能障碍」截断错配为通用症状脏词「功能障碍」；
+        - causal overlap_points 不误杀「生长激素」「胰岛素样生长因子I」；
+        - 支持从标准词表候选做语义对码（心腔扩张不能推断具体部位，左心室壁均匀肥厚->左心室对称性肥厚）；
+        - 支持鉴别阈值口径（如主动脉瓣狭窄 室壁厚度≤15 mm -> absolute <= 15 mm）；
+        - 边 diff_points 只有总述空话时，能自动召回指南对应小节（4.4.7 淀粉样变 / 4.2.4 超声）里的真实检查依据。
+        """
+        from app.services import exam_basis_dict
+
+        exam_basis_dict.ExamBasisDict.invalidate()
+        exam_basis_dict.seed_into_mirror(self.db)
+        now = utc_now()
+        with self.db.connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO documents(id, filename, title, mime_type, status, file_path, created_at, updated_at) "
+                "VALUES ('doc1', 'hcm.pdf', 'HCM指南', 'application/pdf', 'parsed', 'hcm.pdf', ?, ?)",
+                (now, now),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO nlp_lexicon_terms(id, code, term, synonyms_json, category, created_at, updated_at) "
+                "VALUES "
+                "('sym_dysfunc', 'Z100810', '功能障碍', '[]', 'symptom', ?, ?),"
+                "('lab_gh', '8313', '生长激素', '[]', 'lab_subitem', ?, ?),"
+                "('lab_igf1', '8303', '胰岛素样生长因子I', '[]', 'lab_subitem', ?, ?)",
+                (now, now, now, now, now, now),
+            )
+            chunks = [
+                (
+                    "ec_1", "doc1", 1,
+                    "4.2.1 心电图\n如果左心室壁增厚伴肢体导联低电压，则倾向诊断心脏淀粉样变。",
+                ),
+                (
+                    "ec_2", "doc1", 2,
+                    "4.2.4 超声心动图\n心肌呈斑点或颗粒状回声、少量心包积液、LVEF轻度减低伴限制性充盈多提示淀粉样变。",
+                ),
+                (
+                    "ec_3", "doc1", 3,
+                    "4.4.2 主动脉瓣狭窄和先天性主动脉瓣下隔膜\n"
+                    "主动脉瓣狭窄中20%~30%合并不对称性心肌肥厚，心肌肥厚的程度通常相对较轻（室壁厚度≤15 mm），"
+                    "主动脉瓣狭窄程度常为中度以上，而HCM患者一般无明显的主动脉瓣病变。",
+                ),
+                (
+                    "ec_4", "doc1", 4,
+                    "4.4.5 内分泌异常\n"
+                    "肢端肥大症时由于生长激素和胰岛素样生长因子-1分泌过多，会刺激肌小节蛋白合成从而导致心肌肥厚，"
+                    "通常为左心室壁均匀肥厚伴有心腔扩张，且较早出现严重的收缩功能障碍，检测生长激素及生长因子水平可以鉴别。",
+                ),
+            ]
+            for cid, did, cidx, content in chunks:
+                conn.execute(
+                    "INSERT INTO chunks(id, doc_id, doc_title, content, page_no, section_title, chunk_index, metadata_json, created_at) "
+                    "VALUES (?, ?, 'HCM指南', ?, ?, '', ?, '{}', ?)",
+                    (cid, did, content, cidx, cidx, now),
+                )
+
+        _seed_diff_edge(
+            self.db,
+            rel_id="rel_hcm_acro",
+            src_code="I42.200",
+            src_name="肥厚型心肌病",
+            tgt_code="E22.001",
+            tgt_name="肢端肥大症",
+            overlap_points="生长激素和胰岛素样生长因子-1分泌过多刺激肌小节蛋白合成导致心肌肥厚",
+            diff_points="通常为左心室壁均匀肥厚伴有心腔扩张，且较早出现严重的收缩功能障碍",
+            evidence_text="肢端肥大症时由于生长激素和胰岛素样生长因子-1分泌过多，会刺激肌小节蛋白合成从而导致心肌肥厚，通常为左心室壁均匀肥厚伴有心腔扩张，且较早出现严重的收缩功能障碍，检测生长激素及生长因子水平可以鉴别。",
+        )
+        _seed_diff_edge(
+            self.db,
+            rel_id="rel_hcm_amyloid",
+            src_code="I42.200",
+            src_name="肥厚型心肌病",
+            tgt_code="E85.900",
+            tgt_name="淀粉样变",
+            overlap_points="可单独导致或伴有左心室壁肥厚",
+            diff_points="代谢性疾病或系统性疾病，在治疗上与HCM存在本质区别",
+            evidence_text="部分代谢性疾病或系统性疾病，包括淀粉样变、糖原贮积病，会单独导致或伴有左心室壁肥厚。",
+        )
+        _seed_diff_edge(
+            self.db,
+            rel_id="rel_hcm_as",
+            src_code="I42.200",
+            src_name="肥厚型心肌病",
+            tgt_code="I35.000",
+            tgt_name="主动脉瓣狭窄",
+            overlap_points="主动脉瓣狭窄中20%~30%合并不对称性心肌肥厚",
+            diff_points="主动脉瓣狭窄心肌肥厚程度通常相对较轻（室壁厚度≤15 mm），主动脉瓣狭窄程度常为中度以上",
+            evidence_text="主动脉瓣狭窄中20%~30%合并不对称性心肌肥厚，心肌肥厚的程度通常相对较轻（室壁厚度≤15 mm），主动脉瓣狭窄程度常为中度以上。",
+        )
+
+        # Ordered by target_disease_name: 主动脉瓣狭窄, 淀粉样变, 肢端肥大症
+        llm = _FakeLLM(
+            [
+                json.dumps(
+                    {
+                        "reason": "主动脉瓣狭窄所致肥厚通常较轻（室壁厚度≤15 mm），可与典型肥厚型心肌病区分。",
+                        "items": [
+                            {
+                                "item_name": "左心室壁增厚",
+                                "source_phrase": "室壁厚度≤15 mm",
+                                "item_kind": "exam",
+                                "leaf_role": "SUPPORT_TARGET",
+                                "direction": "POS",
+                                "operator": "<=",
+                                "value": 15,
+                                "unit": "mm",
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "reason": "肢体导联低电压合并心肌颗粒状回声及心包积液高度提示心脏淀粉样变。",
+                        "items": [
+                            {"item_name": "肢体导联低电压", "source_phrase": "肢体导联低电压", "item_kind": "exam", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                            {"item_name": "心肌颗粒状回声", "source_phrase": "心肌呈斑点或颗粒状回声", "item_kind": "exam", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                            {"item_name": "心包积液", "source_phrase": "少量心包积液", "item_kind": "exam", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "reason": "生长激素与IGF-1升高伴左心室对称性肥厚、增大及收缩功能障碍支持肢端肥大症。",
+                        "items": [
+                            {"item_name": "生长激素", "source_phrase": "生长激素", "item_kind": "lab", "leaf_role": "SUPPORT_TARGET", "direction": "HIGH"},
+                            {"item_name": "胰岛素样生长因子I", "source_phrase": "胰岛素样生长因子-1", "item_kind": "lab", "leaf_role": "SUPPORT_TARGET", "direction": "HIGH"},
+                            {"item_name": "左心室对称性肥厚", "source_phrase": "左心室壁均匀肥厚", "item_kind": "exam", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                            {"item_name": "左心室增大", "source_phrase": "心腔扩张", "item_kind": "exam", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                            {"item_name": "左心室收缩功能障碍", "source_phrase": "收缩功能障碍", "item_kind": "exam", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                            {"item_name": "功能障碍", "source_phrase": "收缩功能障碍", "item_kind": "symptom", "leaf_role": "SUPPORT_TARGET", "direction": "POS"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        svc = RuleGenerationService(self.db, llm)
+        stats = await svc.generate_all(disease_code="I42.200", rule_category="differential")
+        self.assertEqual(stats["created"], 2)
+
+        by_target = {r["target_disease_name"]: r for r in svc.list_rules(disease_code="I42.200", rule_category="differential")["items"]}
+        # 1) 肢端肥大症：绝无「功能障碍」脏词，有完整检验+检查依据，且不卡 diff_single_finding
+        acro = by_target["肢端肥大症"]
+        acro_names = [lf["lab_name"] for lf in acro["condition"]["leaves"]]
+        self.assertNotIn("功能障碍", acro_names)
+        self.assertIn("生长激素", acro_names)
+        self.assertIn("胰岛素样生长因子I", acro_names)
+        self.assertIn("左心室对称性肥厚", acro_names)
+        self.assertNotIn("左心室增大", acro_names)
+        self.assertIn("左心室收缩功能障碍", acro_names)
+        self.assertEqual(acro["quality_flags"], ["diff_combination_review"])
+
+        # 2) 淀粉样变：成功从指南其他小节召回真实检查依据，不卡 diff_single_finding，可人工审核通过
+        amy = by_target["淀粉样变"]
+        amy_names = [lf["lab_name"] for lf in amy["condition"]["leaves"]]
+        # 另一节的低电压有独立前提，不能与本句的超声描述拼接。
+        self.assertNotIn("肢体导联低电压", amy_names)
+        self.assertNotIn("肢体导联低电压", amy["llm_reason"])
+        self.assertIn("diff_combination_review", amy["quality_flags"])
+        self.assertIn("心肌颗粒状回声", amy_names)
+        self.assertIn("心包积液", amy_names)
+        self.assertNotIn("diff_single_finding", amy["quality_flags"])
+        self.assertTrue(svc.approve_rule(amy["id"])["ok"])
+
+        # 单一上界不构成鉴别规则。独立验证阈值解析仍保留比较符、数值和单位。
+        self.assertNotIn("主动脉瓣狭窄", by_target)
+        from app.services.differential_rule_drafter import _build_leaf_judgment
+        threshold = _build_leaf_judgment(
+            "室壁厚度≤15 mm", "左心室壁增厚", "exam", "POS", source_phrase="室壁厚度≤15 mm",
+            raw_entry={"operator": "<=", "value": 15, "unit": "mm"},
+        )
+        self.assertEqual(threshold, {"kind": "absolute", "operator": "<=", "value": 15.0, "unit": "mm"})
+        exam_basis_dict.ExamBasisDict.invalidate()

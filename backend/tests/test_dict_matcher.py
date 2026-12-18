@@ -68,6 +68,33 @@ class DictMatcherTest(unittest.TestCase):
         self.assertEqual(m.term_code, "N18")
         self.assertEqual(m.standard_term, "慢性肾脏病")
 
+    def test_format_completion_requires_one_standard_in_the_correct_dictionary(self):
+        with self.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO nlp_lexicon_terms(id,code,term,category,created_at,updated_at) "
+                "VALUES (?,?,?,?,'','')", [
+                    ("t5", "E1", "经食管超声心动图(TEE)", "exam"),
+                    ("t6", "E2", "经胸超声心动图(TTE)", "exam"),
+                    ("t7", "E3", "经胸超声心动图检查", "exam"),
+                    ("t8", "L1", "N端-B型钠尿肽前体(NT-ProBNP)测定", "lab"),
+                    ("t9", "L2", "N端-B型钠尿肽前体", "lab_subitem"),
+                ],
+            )
+        nodes = [
+            dict(id="a", label="Check", name="经食管超声心动图"),
+            dict(id="b", label="Check", name="经胸超声心动图"),
+            dict(id="c", label="LabCheck", name="N端-B型钠尿肽前体"),
+            dict(id="d", label="LabBasis", name="N端-B型钠尿肽前体"),
+        ]
+        matches = self.matcher.match_nodes(nodes, "")
+        self.assertEqual(matches["a"].term_code, "E1")
+        self.assertTrue(matches["b"].conflict)
+        self.assertFalse(matches["b"].matched)
+        self.assertEqual(matches["c"].term_code, "L1")
+        self.assertEqual(matches["d"].term_code, "L2")
+        limited = self.matcher.match_nodes(nodes, "", category_whitelist={"exam"})
+        self.assertFalse(limited["c"].matched)
+
     def test_exact_name_still_links_when_doc_mentions_it(self):
         m = self._match("高血压", "文中多次出现高血压")
         self.assertTrue(m.matched)

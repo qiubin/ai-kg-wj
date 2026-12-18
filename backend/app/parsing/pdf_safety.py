@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 from io import BytesIO
+import logging
 import re
 
 from app.parsing.table_rec import _row_text, _rule_lines, find_caption_lines
 from app.parsing.vector_graph import arrow_head
+
+
+logger = logging.getLogger("zoe-cdss")
 
 
 def _glyph_kind(font, gid):
@@ -38,6 +42,8 @@ def numeric_marks(page):
                 and max(abs(left[3]-y), abs(right[3]-y)) <= .25*size):
             continue
         key = (name, gid)
+        if key not in kinds and fonts.get(name) is False:
+            kinds[key] = "unknown"
         if key not in kinds:
             try:
                 from fontTools.ttLib import TTFont
@@ -47,8 +53,13 @@ def numeric_marks(page):
                     fonts[name] = (TTFont(BytesIO(page.parent.extract_font(refs.pop())[3]))
                                    if len(refs) == 1 else None)
                 kinds[key] = _glyph_kind(fonts[name], gid) if fonts[name] else "unknown"
-            except Exception:
-                # Unsupported or damaged font: keep the source available for review.
+            except Exception as exc:
+                # Report one failure per font on this page. Keep marking suspect
+                # pairs as uncertain even when the optional font decoder fails.
+                logger.warning(
+                    "PDF numeric glyph verification unavailable (font=%s, %s)", name, type(exc).__name__
+                )
+                fonts[name] = False
                 kinds[key] = "unknown"
         if kinds[key] != "blank":
             marks.append({"x": x, "y": y, "kind": kinds[key], "pair": left[0]+right[0]})
@@ -154,6 +165,10 @@ def review_regions(page, known, rows):
 REVIEW_MESSAGES = {
     "unresolved_table": "表格行列未验证，整表及表注已隔离",
     "unresolved_figure": "图示或图注的对应关系未验证，已隔离待复核",
+    "image_overlay_text": "图片区域重叠文字未自动并入正文，已隔离待复核",
+    "native_prose_unmatched": "原解析正文与原生文字层重建存在差异，已保留并隔离待复核",
+    "prose_conflict": "原解析和文字层的数值、单位或限定条件不一致，冲突内容已隔离",
+    "image_ocr_uncertain": "图片文字或阅读顺序未能可靠确认，已隔离",
     "numeric_uncertain": "数字标点、比例或单位存在疑点，需核对原页",
 }
 
@@ -233,8 +248,9 @@ def check_pdf_chunks(parsed, chunks):
         meta.update(needs_review=True, extraction_eligible=False)
         meta.setdefault("exclusion_reason", REVIEW_MESSAGES[code])
         meta["review_reasons"] = sorted(set(meta.get("review_reasons", [])) | {code})
-        affected.add(chunk.page_no)
-        findings.append({"code": code, "message": REVIEW_MESSAGES[code], "page_no": chunk.page_no,
+        issue_page = meta.get("conflict_page") or chunk.page_no
+        affected.add(issue_page)
+        findings.append({"code": code, "message": REVIEW_MESSAGES[code], "page_no": issue_page,
                          "block_id": meta.get("block_id")})
     if not findings:
         return

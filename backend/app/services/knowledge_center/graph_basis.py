@@ -25,7 +25,7 @@ class GraphBasisMixin:
     )
     _LAB_BASIS_NAME_RE = re.compile(
         r"(肌钙蛋白|cTn|CK|肌酸激酶|肌红蛋白|肌酐|eGFR|LDL|低密度脂蛋白|HbA1c|糖化血红蛋白|"
-        r"血糖|血压|血小板|ACT|SaO2|PaO2|心指数|楔压|LVEF|BNP|钠尿肽|D-二聚体)",
+        r"血糖|血小板|ACT|SaO2|PaO2|BNP|钠尿肽|D-二聚体)",
         re.IGNORECASE,
     )
 
@@ -155,7 +155,7 @@ class GraphBasisMixin:
     # 却被抽成 polarity=POS 的 DIAGNOSTIC 依据。
     _BASIS_NEGATION_RE = re.compile(
         r"(困难|难以|影响.{0,16}(诊断|判断|识别|改变)|鉴别|排除|禁忌|不推荐|不宜|慎用|"
-        r"鉴别诊断|干扰|无法确定|不能确定|(?:通常|一般|多|常)?不合并|不伴有?)"
+        r"鉴别诊断|干扰|无法确定|不能确定|(?<!或者)(?<!或)(?:(?:通常|一般|多|常)?不合并|不伴有?))"
     )
 
     def _looks_like_measurement(self, name: str) -> bool:
@@ -485,7 +485,7 @@ class GraphBasisMixin:
         "Medication": 3, "Treatment": 4, "TreatmentItem": 4,
         "Check": 5, "ExamItem": 5, "LabCheck": 6, "LabItem": 6,
         "Operation": 7, "Procedure": 7, "Alias": 9, "VITAL_SIGNS": 8,
-        "VitalSignItem": 8, "TREATMENT_PALN": 4, "TreatmentPlan": 4,
+        "VitalSignItem": 8, "TREATMENT_PALN": 8, "TreatmentPlan": 8,
     }
 
     def _fold_same_name_nodes(self, parsed_nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -747,8 +747,30 @@ class GraphBasisMixin:
         标成 LabBasis+ExamBasis。`_persist_graph` 的跨类折叠只留一个标签，
         LabCheck 的类别优先级高于 Basis —— 依据标签被吃掉后，依据边变成
         `endpoint_missing` 直接拒掉，依据节点永久 pending。
+
+        注意：已被 `RECOMMEND_LAB_CHECK` / `DISEASE_HAS_IMAGEOLOGY` 明确引用的
+        检验项目/量化影像节点，以及明显带项目后缀（测定/检测/检验/筛查/测序等）的
+        LabCheck，绝不强改成 LabBasis/ExamBasis，否则会触发 direction_mismatch
+        导致常规血液检验推荐整批被杀。
         """
         nodes = data.get("nodes") or []
+        rels = data.get("relationships") or []
+        lab_check_targets = {
+            str(r.get("end") or "").strip()
+            for r in rels
+            if str(r.get("type") or "").strip() == "RECOMMEND_LAB_CHECK"
+        }
+        imageology_targets = {
+            str(r.get("end") or "").strip()
+            for r in rels
+            if str(r.get("type") or "").strip() == "DISEASE_HAS_IMAGEOLOGY"
+        }
+        basis_targets = {
+            str(r.get("end") or "").strip()
+            for r in rels
+            if str(r.get("type") or "").strip() in self.BASIS_EDGE_TYPES.values()
+        }
+        lab_test_suffix_re = re.compile(r"(?:测定|检测|检验|检查|筛查|测序|定量|定性|分析)$")
         family = {"LabBasis", "ExamBasis", "LabCheck", "Check", "Imageology"}
         relabeled: dict[str, str] = {}
         for node in nodes:
@@ -757,6 +779,8 @@ class GraphBasisMixin:
             if not name or label not in family:
                 continue
             if "心肌梗死" in name:  # 疾病名里的 ST 段字样，不是所见
+                continue
+            if label == "Imageology" and name in imageology_targets and name not in basis_targets:
                 continue
             if self._EXAM_BASIS_NAME_RE.search(name):
                 # 项目名也可包含导联等字样。保留检查标签，避免在所见校验时误删。
@@ -768,6 +792,11 @@ class GraphBasisMixin:
                     continue
                 target = "ExamBasis"
             elif self._LAB_BASIS_NAME_RE.search(name):
+                if label == "LabCheck" and (
+                    (name in lab_check_targets and name not in basis_targets)
+                    or lab_test_suffix_re.search(name)
+                ):
+                    continue
                 target = "LabBasis"
             else:
                 continue
@@ -778,7 +807,7 @@ class GraphBasisMixin:
                 node["label"] = target
         if not relabeled:
             return 0
-        for rel in data.get("relationships") or []:
+        for rel in rels:
             rel_type = str(rel.get("type") or "")
             if rel_type not in self.BASIS_EDGE_TYPES.values():
                 continue

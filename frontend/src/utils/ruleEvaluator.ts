@@ -1,5 +1,30 @@
 import type { DiffStatus, GeneratedRule, GeneratedRuleLeaf, StandardJudgment } from '../api/knowledge';
 
+export const STRUCTURAL_RULE_BLOCK_FLAGS: Record<string, true> = {
+  diff_negative_direction: true,
+  diff_single_finding: true,
+  diff_no_decision: true,
+  rule_derived_measure: true,
+  rule_population_mismatch: true,
+  rule_standard_invalid: true,
+  rule_required_group: true,
+  rule_scope_incomplete: true,
+  rule_alternatives_changed: true,
+  diff_reused_phrase: true,
+  diff_duplicate_concept: true,
+  diff_separate_findings: true,
+  diff_test_performance: true,
+  diff_threshold_mismatch: true,
+  diff_unverified_finding: true,
+  diff_scope_mismatch: true,
+  diff_not_reproduced: true,
+  diff_location_unverified: true,
+  leaf_standard_missing: true,
+  leaf_standard_rejected: true,
+  upstream_edge_missing: true,
+  upstream_edge_inactive: true,
+};
+
 export interface SimLeafInput {
   available: boolean;
   dir: string;
@@ -242,6 +267,19 @@ export function evaluateRule(
 ): RuleEvalSummary {
   const leaves = rule.condition.leaves || [];
   const isDiff = rule.rule_category === 'differential' || rule.condition.logic_mode === 'differential';
+  const blocked = (rule.quality_flags || []).find((flag) => STRUCTURAL_RULE_BLOCK_FLAGS[flag]);
+  if (blocked) {
+    const mandatory = isDiff && (rule.priority || rule.condition.priority) === 'MUST_RULE_OUT';
+    return {
+      triggered: mandatory,
+      diffStatus: isDiff ? (mandatory ? 'MUST_RULE_OUT' : 'PENDING_CHECK') : undefined,
+      supports: [], againsts: [], missingTests: [],
+      leafResults: leaves.map(() => ({ matched: null, detail: '待核对依据' })),
+      hitLeaves: 0, unknownLeaves: leaves.length, groupHits: 0,
+      totalGroups: new Set(leaves.map((leaf, index) => leaf.group_no || index + 1)).size,
+      explanation: (mandatory ? '高危必排，' : '') + '暂停判定，请核对规则条件及来源',
+    };
+  }
   if (isDiff) {
     const supports: string[] = [];
     const againsts: string[] = [];
@@ -274,14 +312,27 @@ export function evaluateRule(
       }
       return res;
     });
-    const hitLeaves = leafResults.filter((r) => r.matched === true).length;
+    const hitLeaves = supports.length + ruleOutHits;
     const unknownLeaves = leafResults.filter((r) => r.matched === null).length;
     const targetName = rule.target_disease_name || rule.condition.target_disease_name || rule.disease_name;
     const priority = String(rule.priority || rule.condition.priority || 'COMMON').toUpperCase();
     let diffStatus: DiffStatus;
     let triggered: boolean;
     let explanation: string;
-    if (supports.length > 0 && ruleOutHits === 0) {
+    const required = Math.max(2, leaves.filter((l) => (l.leaf_role || 'SUPPORT_TARGET') === 'SUPPORT_TARGET').length);
+    if (supports.length && ruleOutHits) {
+      triggered = priority === 'MUST_RULE_OUT';
+      diffStatus = triggered ? 'MUST_RULE_OUT' : 'PENDING_CHECK';
+      explanation = '支持和排除依据同时命中，需人工核对。';
+    } else if (supports.length > 0 && supports.length < required) {
+      triggered = priority === 'MUST_RULE_OUT';
+      diffStatus = triggered ? 'MUST_RULE_OUT' : 'PENDING_CHECK';
+      explanation = `已满足 ${supports.length}/${required} 项支持条件，暂不判定。`;
+      if (supports.length === 1) {
+        supports.length = 0;
+        againsts.length = 0;
+      }
+    } else if (supports.length >= required) {
       diffStatus = 'HIGH_SUSPICION';
       triggered = true;
       explanation = `命中支持「${targetName}」依据 ${supports.length} 项，建议重点考虑并鉴别。`;

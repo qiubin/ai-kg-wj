@@ -259,8 +259,9 @@ describe('evaluateRule', () => {
       [leafKey(diffRule.condition.leaves[1], 1)]: mkInput('POS'),
       [leafKey(diffRule.condition.leaves[2], 2)]: mkInput('POS', false),
     });
-    expect(hitRes.diffStatus).toBe('HIGH_SUSPICION');
-    expect(hitRes.supports?.length).toBe(1);
+    expect(hitRes.diffStatus).toBe('MUST_RULE_OUT');
+    expect(hitRes.supports?.length).toBe(0);
+    expect(hitRes.hitLeaves).toBe(1);
     expect(hitRes.missingTests).toEqual(['超声心动图']);
 
     const outRes = evaluateRule(diffRule, {
@@ -269,6 +270,7 @@ describe('evaluateRule', () => {
       [leafKey(diffRule.condition.leaves[2], 2)]: mkInput('POS', true),
     });
     expect(outRes.diffStatus).toBe('LOW_LIKELIHOOD');
+    expect(outRes.hitLeaves).toBe(1);
     expect(outRes.missingTests).toEqual([]);
   });
 

@@ -33,6 +33,60 @@ _LIST_PATTERN = re.compile(r"^(?:List|列表|bullet|number|编号)", re.IGNORECA
 _CN_HEADING_PATTERN = re.compile(r"^(?:第[一二三四五六七八九十百\d]+[章节条部]|[一二三四五六七八九十]+[、．.]|[0-9]+[.、])\s*\S+")
 
 
+def _visible_word_content(root: Any) -> None:
+    """Materialize the accepted revision view in the in-memory XML only."""
+    from docx.oxml.ns import qn
+
+    # A deleted row is marked by a property rather than a wrapper.
+    for node in list(root.iter(qn("w:tr"))):
+        if node.find(f'{qn("w:trPr")}/{qn("w:del")}') is not None:
+            node.getparent().remove(node)
+    for node in list(root.iter(qn("w:del"), qn("w:moveFrom"))):
+        node.getparent().remove(node)
+
+    # Expose blocks inside controls and runs inside links to python-docx.
+    # Process inside-out so nested wrappers preserve their document order.
+    wrappers = ("sdt", "ins", "moveTo", "hyperlink", "smartTag", "customXml")
+    for node in reversed(list(root.iter(*(qn("w:" + name) for name in wrappers)))):
+        content = node.find(qn("w:sdtContent")) if node.tag == qn("w:sdt") else node
+        if content is not None:
+            for child in list(content):
+                node.addprevious(child)
+        node.getparent().remove(node)
+
+
+def _inline_notes(document: Any) -> None:
+    """Attach referenced notes at their anchors, excluding separator and unused notes."""
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import qn
+
+    for kind, rel_type, label in (("footnote", RT.FOOTNOTES, "脚注"), ("endnote", RT.ENDNOTES, "尾注")):
+        references = list(document.element.body.iter(qn(f"w:{kind}Reference")))
+        if not references:
+            continue
+        notes = {}
+        for rel in document.part.rels.values():
+            if rel.reltype != rel_type or rel.is_external:
+                continue
+            root = parse_xml(rel.target_part.blob)
+            _visible_word_content(root)
+            for note in root.iter(qn(f"w:{kind}")):
+                if note.get(qn("w:type"), "normal") != "normal":
+                    continue
+                lines = ["".join(t.text or "" for t in p.iter(qn("w:t"))).strip()
+                         for p in note.iter(qn("w:p"))]
+                notes[note.get(qn("w:id"))] = " ".join(filter(None, lines))
+        for ref in references:
+            note_id = ref.get(qn("w:id"))
+            text = notes.get(note_id)
+            if not text:
+                raise ValueError(f"Word {label} {note_id} 缺少可读取的正文")
+            inline = OxmlElement("w:t")
+            inline.text = f"〔{label}{note_id}：{text}〕"
+            ref.getparent().replace(ref, inline)
+
+
 class DocxEngine(ParseEngine):
     name = "docx"
 
@@ -66,6 +120,8 @@ class DocxEngine(ParseEngine):
         from docx.text.paragraph import Paragraph
 
         body = document.element.body
+        _visible_word_content(body)
+        _inline_notes(document)
         for child in body.iterchildren():
             tag = child.tag.split("}")[-1]
             if tag == "p":
@@ -88,10 +144,18 @@ class DocxEngine(ParseEngine):
                 nested_nodes = child.xpath(".//w:tc//w:tbl")
                 if nested_nodes:
                     nested_table_count += len(nested_nodes)
-                matrix = self._table_matrix(table)
+                matrix, nested_entries, unrecovered_nested = self._table_matrix_with_nested(table)
                 if not matrix:
                     continue
                 order += 1
+                tbl_meta: dict[str, Any] = {"block_id": f"block_{order}", "content_type": "table"}
+                if nested_nodes or nested_entries:
+                    tbl_meta["has_nested_tables"] = True
+                    tbl_meta["nested_table_count"] = len(nested_nodes)
+                    if nested_entries:
+                        tbl_meta["nested_tables"] = nested_entries
+                    if unrecovered_nested or (len(nested_nodes) > len(nested_entries)):
+                        tbl_meta["nested_table_unrecovered"] = True
                 blocks.append(
                     ParseBlock(
                         type=BLOCK_TABLE,
@@ -101,7 +165,7 @@ class DocxEngine(ParseEngine):
                         level=0,
                         order=order,
                         table=matrix,
-                        metadata={"block_id": f"block_{order}", "content_type": "table"},
+                        metadata=tbl_meta,
                     )
                 )
 
@@ -188,12 +252,126 @@ class DocxEngine(ParseEngine):
         )
 
     @staticmethod
-    def _table_matrix(table: Any) -> list[list[str]]:
+    def _extract_paragraph_xml_text(p_el: Any) -> str:
+        return "".join(
+            (node.text or "") if node.tag.endswith("}t")
+            else "\t" if node.tag.endswith("}tab") else "\n"
+            for node in p_el.xpath(".//w:t | .//w:tab | .//w:br")
+        ).strip()
+
+    @classmethod
+    def _format_nested_matrix(cls, rows: list[list[str]]) -> str:
+        rendered_rows = [
+            " | ".join(cell for cell in row if cell)
+            for row in rows
+        ]
+        body = " ; ".join(r for r in rendered_rows if r)
+        return f"[嵌套表] {body}" if body else ""
+
+    @classmethod
+    def _extract_tc_content(
+        cls,
+        tc_el: Any,
+        row_idx: int,
+        col_idx: int,
+        depth: int = 0,
+    ) -> tuple[str, list[dict[str, Any]], bool]:
+        """Recursively extract paragraph and nested table text directly from a w:tc XML node."""
+        parts: list[str] = []
+        nested_entries: list[dict[str, Any]] = []
+        unrecovered = False
+        for child in tc_el.iterchildren():
+            tag = child.tag.split("}")[-1]
+            if tag == "p":
+                p_text = cls._extract_paragraph_xml_text(child)
+                if p_text:
+                    parts.append(p_text.replace("\n", " "))
+            elif tag == "tbl":
+                inner_matrix, sub_nested, sub_unrecovered = cls._tbl_xml_matrix_with_nested(
+                    child, depth=depth + 1
+                )
+                if not inner_matrix:
+                    unrecovered = True
+                    continue
+                inner_widths = {len(r) for r in inner_matrix}
+                if depth + 1 >= 2 or len(inner_widths) > 1 or sub_unrecovered:
+                    unrecovered = True
+                raw_text = cls._format_nested_matrix(inner_matrix)
+                if raw_text:
+                    parts.append(raw_text)
+                nested_entries.append({
+                    "row": row_idx,
+                    "col": col_idx,
+                    "depth": depth + 1,
+                    "rows": inner_matrix,
+                    "raw_text": raw_text,
+                })
+                if sub_nested:
+                    nested_entries.extend(sub_nested)
+        return " ".join(p for p in parts if p).strip(), nested_entries, unrecovered
+
+    @classmethod
+    def _tbl_xml_matrix_with_nested(
+        cls, tbl_el: Any, depth: int = 1
+    ) -> tuple[list[list[str]], list[dict[str, Any]], bool]:
+        """Extract matrix directly from w:tbl XML (works even without w:tblGrid)."""
         matrix: list[list[str]] = []
-        for row in table.rows:
-            cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+        all_nested: list[dict[str, Any]] = []
+        unrecovered = False
+        tr_nodes = [c for c in tbl_el.iterchildren() if c.tag.split("}")[-1] == "tr"]
+        for row_idx, tr in enumerate(tr_nodes):
+            tc_nodes = [c for c in tr.iterchildren() if c.tag.split("}")[-1] == "tc"]
+            cells: list[str] = []
+            for col_idx, tc in enumerate(tc_nodes):
+                cell_text, cell_nested, cell_unrec = cls._extract_tc_content(
+                    tc, row_idx, col_idx, depth=depth
+                )
+                cells.append(cell_text)
+                if cell_nested:
+                    all_nested.extend(cell_nested)
+                if cell_unrec:
+                    unrecovered = True
             if any(cells):
                 matrix.append(cells)
+        return matrix, all_nested, unrecovered
+
+    @classmethod
+    def _table_matrix_with_nested(
+        cls, table: Any, depth: int = 0
+    ) -> tuple[list[list[str]], list[dict[str, Any]], bool]:
+        matrix: list[list[str]] = []
+        all_nested: list[dict[str, Any]] = []
+        unrecovered = False
+        seen_tcs: set[int] = set()
+        for row_idx, row in enumerate(table.rows):
+            cells: list[str] = []
+            row_cells = list(row.cells)
+            if row_cells:
+                tc_iter = [(col_idx, cell._tc, cell) for col_idx, cell in enumerate(row_cells)]
+            else:
+                tc_nodes = [c for c in row._tr.iterchildren() if c.tag.split("}")[-1] == "tc"]
+                tc_iter = [(col_idx, tc, None) for col_idx, tc in enumerate(tc_nodes)]
+            for col_idx, tc, cell in tc_iter:
+                tc_id = id(tc)
+                cell_text, cell_nested, cell_unrec = cls._extract_tc_content(
+                    tc, row_idx, col_idx, depth=depth
+                )
+                if not cell_text and cell is not None:
+                    cell_text = cell.text.strip().replace("\n", " ")
+                cells.append(cell_text)
+                if tc_id not in seen_tcs:
+                    seen_tcs.add(tc_id)
+                    if cell_nested:
+                        all_nested.extend(cell_nested)
+                    if cell_unrec:
+                        unrecovered = True
+            if any(cells):
+                matrix.append(cells)
+        return matrix, all_nested, unrecovered
+
+    @classmethod
+    def _table_matrix(cls, table: Any) -> list[list[str]]:
+        matrix, _, _ = cls._table_matrix_with_nested(table)
         return matrix
 
     @staticmethod

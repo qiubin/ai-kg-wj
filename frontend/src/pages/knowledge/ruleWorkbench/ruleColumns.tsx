@@ -112,9 +112,10 @@ function SuspectedConditionCell({ rule }: { rule: GeneratedRule }) {
           {leaves.map((leaf, idx) => (
             <div key={leafKey(leaf, idx)} style={{ display: 'flex', alignItems: 'flex-start', gap: 6, maxWidth: '100%', minWidth: 0 }}>
               <span style={{ color: '#94a3b8', fontSize: 12, lineHeight: '24px', flexShrink: 0 }}>
-                {idx === 0 ? '•' : '+'}
+                {idx === 0 ? '•' : rule.min_hit === 1 ? '或' : '+'}
               </span>
-              {renderLeafTag(leaf, idx)}
+              {renderLeafTag(rule.condition.type === 'or' && leaf.source_phrase
+                ? { ...leaf, lab_name: leaf.source_phrase } : leaf, idx)}
             </div>
           ))}
         </div>
@@ -122,6 +123,11 @@ function SuspectedConditionCell({ rule }: { rule: GeneratedRule }) {
       {rule.llm_reason && (
         <Typography.Text type="secondary" style={{ fontSize: 13, lineHeight: 1.55, wordBreak: 'break-word' }}>
           说明：{rule.llm_reason}
+        </Typography.Text>
+      )}
+      {rule.quality_flags?.includes('rule_scope_incomplete') && (
+        <Typography.Text type="warning" style={{ fontSize: 12 }}>
+          原文限定尚未完整映射到标准，暂不可执行。
         </Typography.Text>
       )}
     </div>
@@ -144,7 +150,7 @@ function RuleActionCell(props: {
       </Button>
       {(rule.status === 'pending' || rule.status === 'stale') &&
         (blocked ? (
-          <Tooltip title="上游依据边已缺失或未审核通过，需重新生成规则或修复图谱依据边">
+          <Tooltip title={rule.flag_labels?.join('；') || '请先核对条件及来源'}>
             <span>
               <Button size="small" type="primary" icon={<CheckOutlined />} disabled>
                 通过
@@ -232,7 +238,7 @@ export function buildRuleColumns(handlers: {
       key: 'status',
       width: 100,
       render: (st: string, r: GeneratedRule) => (
-        <ReviewNote status={st} reviewedBy={r.reviewed_by} blockingReasons={r.blocking_reasons} />
+        <ReviewNote status={st} reviewedBy={r.reviewed_by} blockingReasons={r.blocking_reasons} blocked={!isRuleApprovable(r)} />
       ),
     },
     {
@@ -283,6 +289,7 @@ export function buildDifferentialRuleColumns(handlers: {
               <Tag color={mustRuleOut ? 'red' : 'default'} style={{ margin: 0, fontSize: 11 }}>
                 {mustRuleOut ? '高危必排' : '常规鉴别'}
               </Tag>
+              {r.population_scope && <Tag color="blue">{r.population_scope_label || r.population_scope}</Tag>}
             </div>
           </div>
         );
@@ -294,12 +301,15 @@ export function buildDifferentialRuleColumns(handlers: {
       render: (_: unknown, r: GeneratedRule) => {
         const leaves = r.condition.leaves || [];
         const roles: LeafRole[] = ['SUPPORT_TARGET', 'RULE_OUT_TARGET', 'SUGGEST_TEST'];
+        const blocked = !isRuleApprovable(r);
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0, width: '100%' }}>
             {roles.map((role) => {
               const items = leaves.filter((lf) => (lf.leaf_role || 'SUPPORT_TARGET') === role);
               if (items.length === 0) return null;
-              const meta = LEAF_ROLE_META[role];
+              const meta = blocked
+                ? { color: '#92400e', bg: '#fffbeb', border: '#fde68a', label: '待核对线索' }
+                : LEAF_ROLE_META[role];
               return (
                 <div
                   key={role}
@@ -316,6 +326,7 @@ export function buildDifferentialRuleColumns(handlers: {
                 >
                   <span style={{ fontSize: 11, fontWeight: 600, color: meta.color }}>
                     {meta.label}（{items.length}）
+                    {!blocked && role === 'SUPPORT_TARGET' && items.length >= 2 && ' · 需联合满足'}
                   </span>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, minWidth: 0 }}>
                     {items.map((leaf, idx) => renderLeafTag(leaf, idx, true))}
@@ -323,7 +334,9 @@ export function buildDifferentialRuleColumns(handlers: {
                 </div>
               );
             })}
-            {r.diff_summary && (
+            {blocked && r.blocking_reasons?.length ? (
+              <Typography.Text type="warning" style={{ fontSize: 12 }}>{r.blocking_reasons.join('；')}</Typography.Text>
+            ) : r.diff_summary && (
               <Typography.Text type="secondary" style={{ fontSize: 12, lineHeight: 1.45, wordBreak: 'break-word' }}>
                 临床鉴别要点：{r.diff_summary}
               </Typography.Text>
@@ -338,7 +351,7 @@ export function buildDifferentialRuleColumns(handlers: {
       key: 'status',
       width: 100,
       render: (st: string, r: GeneratedRule) => (
-        <ReviewNote status={st} reviewedBy={r.reviewed_by} blockingReasons={r.blocking_reasons} />
+        <ReviewNote status={st} reviewedBy={r.reviewed_by} blockingReasons={r.blocking_reasons} blocked={!isRuleApprovable(r)} />
       ),
     },
     {

@@ -9,22 +9,73 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 import uuid
 from typing import Any
 
 from app.db.schema import ensure_once
 from app.services.judgment import (
-    FLAG_DERIVED_MEASURE, STANDARD_FLAG_LABELS, standard_requires_context, derived_measure,
+    FLAG_DERIVED_MEASURE, FLAG_SOURCE_INVALID, STANDARD_FLAG_LABELS, standard_requires_context, derived_measure,
     STANDARD_HARD_FLAGS,
     infer_lab_reference_range,
+    infer_population_scope,
     judge_from_quote,
     judgment_text,
     norm_text,
+    normalize_population_scope,
+    population_scope_label,
     standard_quality_flags,
     validate_judgment,
 )
 
 logger = logging.getLogger("zoe-cdss")
+
+
+def _quote_key(text: str) -> str:
+    # Preserve decimal separators, signs and comparators in quantitative claims.
+    return "".join(unicodedata.normalize("NFKC", text or "").split())
+
+
+def invalid_standard_ids(conn, ids) -> set[str]:
+    """Check current per-document evidence in bulk, including human-locked rows.
+
+    Legacy edges may store only a canonical document. Never borrow another
+    document's quote, or fall back when the actual source was rejected.
+    """
+    ids = set(ids)
+    if not ids:
+        return set()
+    rows = conn.execute(
+        "SELECT b.id, b.evidence_text, r.id AS edge, r.doc_id AS canonical_doc, b.doc_id, "
+        "r.properties_json AS canonical_props, s.rel_id, s.status, s.properties_json, "
+        "kg_supported(s.evidence_json, r.relation_type, s.doc_id, r.start_node_name, "
+        "r.end_node_name, s.properties_json) AS supported "
+        "FROM basis_standards b LEFT JOIN kg_relationships r ON r.id=b.edge_id "
+        "AND r.status='active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, "
+        "r.start_node_name, r.end_node_name, r.properties_json) "
+        "LEFT JOIN kg_rel_sources s ON s.rel_id=r.id AND s.doc_id=b.doc_id "
+        "WHERE b.id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(ids)),)
+    )
+    invalid = set()
+    for row in rows:
+        if not row["edge"]:
+            invalid.add(row["id"])
+            continue
+        if row["rel_id"]:
+            valid = row["status"] == "active" and row["supported"]
+            raw = row["properties_json"]
+        else:
+            valid = row["canonical_doc"] == row["doc_id"]
+            raw = row["canonical_props"]
+        props = json.loads(raw or "{}")
+        row_key = _quote_key(row["evidence_text"])
+        edge_key = _quote_key(props.get("evidence_text"))
+        quote_ok = bool(row_key and edge_key and (
+            row_key == edge_key or (len(row_key) >= 15 and row_key in edge_key)
+        ))
+        if not valid or not quote_ok:
+            invalid.add(row["id"])
+    return invalid
 
 
 def _utc_now() -> str:
@@ -204,7 +255,8 @@ class BasisStandardService:
                 """
                 CREATE TABLE IF NOT EXISTS basis_standards (
                     id TEXT PRIMARY KEY,
-                    edge_id TEXT NOT NULL UNIQUE,
+                    edge_id TEXT NOT NULL,
+                    population_scope TEXT NOT NULL DEFAULT '',
                     doc_id TEXT,
                     disease_code TEXT NOT NULL,
                     disease_name TEXT NOT NULL,
@@ -219,14 +271,20 @@ class BasisStandardService:
                     content_hash TEXT NOT NULL,
                     source_hash TEXT NOT NULL DEFAULT '',
                     human_locked INTEGER NOT NULL DEFAULT 0,
+                    quality_flags TEXT NOT NULL DEFAULT '[]',
+                    reviewed_by TEXT NOT NULL DEFAULT '',
+                    reviewed_at TEXT,
                     reject_reason TEXT,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(edge_id, population_scope)
                 );
                 CREATE INDEX IF NOT EXISTS idx_basis_standards_disease
                     ON basis_standards(disease_code);
                 CREATE INDEX IF NOT EXISTS idx_basis_standards_status
                     ON basis_standards(status);
+                CREATE INDEX IF NOT EXISTS idx_basis_standards_edge
+                    ON basis_standards(edge_id);
                 """
             )
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(basis_standards)").fetchall()}
@@ -237,12 +295,79 @@ class BasisStandardService:
             if "human_locked" not in cols:
                 conn.execute("ALTER TABLE basis_standards ADD COLUMN human_locked INTEGER NOT NULL DEFAULT 0")
             for column, decl in (
+                ("population_scope", "TEXT NOT NULL DEFAULT ''"),
                 ("quality_flags", "TEXT NOT NULL DEFAULT '[]'"),
                 ("reviewed_by", "TEXT NOT NULL DEFAULT ''"),
                 ("reviewed_at", "TEXT"),
             ):
                 if column not in cols:
                     conn.execute(f"ALTER TABLE basis_standards ADD COLUMN {column} {decl}")
+            self._migrate_edge_scope_unique(conn)
+
+    @staticmethod
+    def _migrate_edge_scope_unique(conn: Any) -> None:
+        """Upgrade legacy UNIQUE(edge_id) schema to UNIQUE(edge_id, population_scope) losslessly."""
+        single_edge_unique = False
+        for idx in conn.execute("PRAGMA index_list(basis_standards)").fetchall():
+            if not idx["unique"]:
+                continue
+            idx_cols = [
+                r["name"] for r in conn.execute(f"PRAGMA index_info('{idx['name']}')").fetchall()
+            ]
+            if idx_cols == ["edge_id"]:
+                single_edge_unique = True
+                break
+        if not single_edge_unique:
+            return
+        conn.executescript(
+            """
+            CREATE TABLE basis_standards_v2 (
+                id TEXT PRIMARY KEY,
+                edge_id TEXT NOT NULL,
+                population_scope TEXT NOT NULL DEFAULT '',
+                doc_id TEXT,
+                disease_code TEXT NOT NULL,
+                disease_name TEXT NOT NULL,
+                item_kind TEXT NOT NULL,
+                item_code TEXT NOT NULL,
+                item_name TEXT NOT NULL,
+                judgment_json TEXT NOT NULL,
+                reference_range TEXT NOT NULL DEFAULT '',
+                evidence_text TEXT,
+                source_name TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                content_hash TEXT NOT NULL,
+                source_hash TEXT NOT NULL DEFAULT '',
+                human_locked INTEGER NOT NULL DEFAULT 0,
+                quality_flags TEXT NOT NULL DEFAULT '[]',
+                reviewed_by TEXT NOT NULL DEFAULT '',
+                reviewed_at TEXT,
+                reject_reason TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(edge_id, population_scope)
+            );
+            INSERT INTO basis_standards_v2(
+                id, edge_id, population_scope, doc_id, disease_code, disease_name,
+                item_kind, item_code, item_name, judgment_json, reference_range,
+                evidence_text, source_name, status, content_hash, source_hash,
+                human_locked, quality_flags, reviewed_by, reviewed_at,
+                reject_reason, created_at, updated_at
+            )
+            SELECT
+                id, edge_id, COALESCE(population_scope, ''), doc_id, disease_code, disease_name,
+                item_kind, item_code, item_name, judgment_json, COALESCE(reference_range, ''),
+                evidence_text, source_name, status, content_hash, COALESCE(source_hash, ''),
+                COALESCE(human_locked, 0), COALESCE(quality_flags, '[]'), COALESCE(reviewed_by, ''),
+                reviewed_at, reject_reason, created_at, updated_at
+            FROM basis_standards;
+            DROP TABLE basis_standards;
+            ALTER TABLE basis_standards_v2 RENAME TO basis_standards;
+            CREATE INDEX IF NOT EXISTS idx_basis_standards_disease ON basis_standards(disease_code);
+            CREATE INDEX IF NOT EXISTS idx_basis_standards_status ON basis_standards(status);
+            CREATE INDEX IF NOT EXISTS idx_basis_standards_edge ON basis_standards(edge_id);
+            """
+        )
 
     # ── 口径识别（引句 → 判定口径）────────────────────────────────────
 
@@ -430,138 +555,286 @@ class BasisStandardService:
         now = _utc_now()
         with self.db.connect() as conn:
             lexicon = _DiseaseLexicon(conn)
-            # A canonical edge has one standard slot. A later adult/general
-            # source must never silently turn a scoped draft into a raw threshold.
-            scoped_sources = {}
-            if edges and conn.execute("SELECT 1 FROM sqlite_master WHERE name='kg_rel_sources'").fetchone():
+            has_docs = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'").fetchone())
+            doc_titles: dict[str, str] = {}
+            if has_docs:
+                for drow in conn.execute("SELECT id, title, filename FROM documents"):
+                    doc_titles[str(drow["id"])] = f"{drow['title'] or ''} {drow['filename'] or ''}".strip()
+
+            sources_by_edge: dict[str, list[dict[str, Any]]] = {}
+            if (
+                edges
+                and not local_only
+                and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_rel_sources'").fetchone()
+            ):
                 for source in conn.execute(
-                    "SELECT rel_id,doc_id,properties_json FROM kg_rel_sources WHERE status='active' "
-                    "AND rel_id IN (SELECT value FROM json_each(?)) AND kg_supported(evidence_json,'') "
-                    "ORDER BY doc_id", (json.dumps([e["edge_id"] for e in edges]),)
+                    "SELECT rel_id, doc_id, properties_json FROM kg_rel_sources WHERE status = 'active' "
+                    "AND rel_id IN (SELECT value FROM json_each(?)) AND kg_supported(evidence_json, '') "
+                    "ORDER BY doc_id",
+                    (json.dumps([e["edge_id"] for e in edges]),),
                 ):
                     props = json.loads(source["properties_json"] or "{}")
-                    text = props.get("evidence_text") or ""
-                    if derived_measure(text):
-                        scoped_sources.setdefault(source["rel_id"], (source["doc_id"], text, props.get("source_name")))
-            for e in edges:
-                if e["edge_id"] in scoped_sources:
-                    doc, text, source = scoped_sources[e["edge_id"]]
-                    e = {**e, "doc_id": doc, "evidence_text": text, "source_name": source or ""}
-                is_lab = e.get("relation_type", "").endswith("LAB_BASIS")
-                item_kind = "lab" if is_lab else "exam"
-                judgment = self._judge_from_quote({**e, "item_kind": item_kind})
-                quote = str(e.get("evidence_text") or "").strip()
-                ref_range = str(e.get("reference_range") or "").strip()
-                if is_lab and not ref_range:
-                    ref_range = infer_lab_reference_range(e.get("lab_name") or "", quote)
-                flags_json = json.dumps(standard_quality_flags(
-                    quote, e.get("lab_name") or "", judgment, item_kind,
-                    disease_name=e.get("disease_name") or "",
-                    item_aliases=e.get("item_aliases") or (),
-                    disease_aliases=e.get("disease_aliases") or (),
-                    own_diseases=lexicon.own(
-                        e.get("disease_name") or "", e.get("disease_code") or "", e.get("disease_aliases") or (),
-                    ),
-                    known_diseases=lexicon.surfaces,
-                ), ensure_ascii=False)
-                content = _judgment_hash(judgment, quote)
-                src_hash = _source_hash(quote, e.get("direction") or "")
-                existing = conn.execute(
-                    "SELECT * FROM basis_standards WHERE edge_id = ?", (e["edge_id"],)
-                ).fetchone()
-                if existing:
-                    row = dict(existing)
-                    old_judgment = json.loads(row.get("judgment_json") or "{}")
-                    old_quote = str(row.get("evidence_text") or "")
-                    old_ref = str(row.get("reference_range") or "")
-                    old_src = str(row.get("source_hash") or "")
-                    code_drifted = (
-                        str(row.get("disease_code") or "") != str(e["disease_code"] or "")
-                        or str(row.get("item_code") or "") != str(e["lab_code"] or "")
+                    sources_by_edge.setdefault(str(source["rel_id"]), []).append(
+                        {
+                            "doc_id": str(source["doc_id"] or ""),
+                            "evidence_text": str(props.get("evidence_text") or "").strip(),
+                            "source_name": str(props.get("source_name") or "").strip(),
+                            "reference_range": str(props.get("reference_range") or "").strip(),
+                        }
                     )
-                    if row.get("human_locked"):
-                        # 人工定过口径：起草只校正编码、刷新出处，不改人工的判定和引句。
-                        # 原文变了且自动识别出不同口径，才把已生效的退回待审（锁保留，等人重新确认）。
-                        locked_flags = json.dumps(standard_quality_flags(
-                            old_quote, row.get("item_name") or "", old_judgment, row.get("item_kind"),
-                            disease_name=row.get("disease_name") or "",
-                            own_diseases=lexicon.own(row.get("disease_name") or "", row.get("disease_code") or ""),
-                            known_diseases=lexicon.surfaces,
-                        ), ensure_ascii=False)
-                        backfill = _backfill_fields(row, src_hash, ref_range, locked_flags)
-                        if code_drifted:
-                            conn.execute(
-                                "UPDATE basis_standards SET disease_code = ?, disease_name = ?, "
-                                "item_code = ?, item_name = ? WHERE id = ?",
-                                (e["disease_code"], e["disease_name"], e["lab_code"], e["lab_name"], row["id"]),
-                            )
-                        _apply_backfill(conn, row["id"], backfill)
-                        source_changed = bool(old_src) and old_src != src_hash and old_judgment != judgment
-                        if source_changed and row["status"] == "active":
-                            conn.execute(
-                                "UPDATE basis_standards SET status = 'stale', updated_at = ? WHERE id = ?",
-                                (now, row["id"]),
-                            )
-                            self._cascade_to_rules(conn, row["id"], None, mark_stale=True)
-                            result["staled"] += 1
-                        else:
-                            result["skipped"] += 1
-                        continue
-                    backfill = _backfill_fields(row, src_hash, ref_range, flags_json)
-                    if (
-                        not code_drifted
-                        and old_judgment == judgment
-                        and (old_quote or not quote)
-                        and row["status"] in ("pending", "active")
+
+            # Rebind only if the previously selected source actually disappeared.
+            existing_ids = [r[0] for r in conn.execute(
+                "SELECT id FROM basis_standards WHERE edge_id IN (SELECT value FROM json_each(?))",
+                (json.dumps([edge["edge_id"] for edge in edges]),)
+            )]
+            invalid = invalid_standard_ids(conn, existing_ids)
+            for base_edge in edges:
+                raw_sources = list(sources_by_edge.get(base_edge["edge_id"]) or [])
+                seen_docs = {s["doc_id"] for s in raw_sources if s.get("doc_id")}
+                base_doc = str(base_edge.get("doc_id") or "")
+                if not raw_sources or (base_doc and base_doc not in seen_docs and base_edge.get("evidence_text")):
+                    raw_sources.append(
+                        {
+                            "doc_id": base_doc,
+                            "evidence_text": str(base_edge.get("evidence_text") or "").strip(),
+                            "source_name": str(base_edge.get("source_name") or "").strip(),
+                            "reference_range": str(base_edge.get("reference_range") or "").strip(),
+                        }
+                    )
+
+                by_scope: dict[str, list[dict[str, Any]]] = {}
+                for src in raw_sources:
+                    scope = infer_population_scope(
+                        src["evidence_text"],
+                        doc_title=doc_titles.get(src["doc_id"], ""),
+                        source_name=src["source_name"],
+                    )
+                    by_scope.setdefault(scope, []).append(src)
+
+                chosen_by_scope: dict[str, dict[str, Any]] = {}
+                derived_scopes: set[str] = set()
+                for scope, items in by_scope.items():
+                    derived_item = next(
+                        (it for it in items if derived_measure(it["evidence_text"], base_edge.get("lab_name") or "")),
+                        None,
+                    )
+                    if derived_item is not None:
+                        chosen_by_scope[scope] = derived_item
+                        derived_scopes.add(scope)
+                    else:
+                        canonical_match = next((it for it in items if it["doc_id"] == base_doc), None)
+                        chosen_by_scope[scope] = canonical_match or items[0]
+
+                # 尝试将「同句多人群条件阈值」（如成人 ≥15 mm + 基因阳性/家系成员 ≥13 mm）
+                # 确定性拆分为各自保留完整原句分句与人群作用域的可执行标准；
+                # 安全守卫：若存在其他人群的派生指标（如儿童 Z 值），未限定人群 '' 绝不拆出通用阈值。
+                from app.services.judgment import split_conditional_thresholds
+
+                expanded_by_scope: dict[str, dict[str, Any]] = {}
+                for scope, item in chosen_by_scope.items():
+                    dm = derived_measure(item["evidence_text"], base_edge.get("lab_name") or "")
+                    can_split = dm == "conditional_threshold" and (
+                        bool(scope) or not (derived_scopes - {""})
+                    )
+                    branches = (
+                        split_conditional_thresholds(
+                            item["evidence_text"],
+                            base_edge.get("lab_name") or "",
+                            base_edge.get("direction") or "",
+                            item_kind="lab" if str(base_edge.get("relation_type") or "").endswith("LAB_BASIS") else "exam",
+                            base_scope=scope,
+                        )
+                        if can_split
+                        else []
+                    )
+                    if len(branches) >= 2:
+                        derived_scopes.discard(scope)
+                        for br in branches:
+                            br_scope = br["population_scope"]
+                            if br_scope not in expanded_by_scope:
+                                expanded_by_scope[br_scope] = {
+                                    **item,
+                                    "evidence_text": br["evidence_text"],
+                                }
+                    else:
+                        expanded_by_scope[scope] = item
+                chosen_by_scope = expanded_by_scope
+
+                # Safety guard: if any specific population uses a derived measure (e.g. child Z-score),
+                # an unscoped ('') raw threshold would overlap with that population and must not be
+                # emitted separately as a general standard. Explicit disjoint scopes (e.g. adult vs child)
+                # are safely isolated in their own slots.
+                if derived_scopes and "" in chosen_by_scope and "" not in derived_scopes:
+                    chosen_by_scope.pop("")
+                # 若同边已有明确人群（如 adult）拆分出可执行绝对值，丢弃来自未标人群文档的重复未拆 review 壳
+                if "" in chosen_by_scope and "" in derived_scopes and len(chosen_by_scope) > 1:
+                    unscoped_dm = derived_measure(
+                        chosen_by_scope[""]["evidence_text"], base_edge.get("lab_name") or ""
+                    )
+                    if unscoped_dm == "conditional_threshold" and any(
+                        s not in ("", "child") and s not in derived_scopes for s in chosen_by_scope
                     ):
-                        # 口径没变：只是另一篇文档的引句后到，保留原引句，不反复置 stale。
-                        _apply_backfill(conn, row["id"], backfill)
-                        result["skipped"] += 1
+                        chosen_by_scope.pop("")
+
+                ordered_scopes = sorted(chosen_by_scope.keys())
+                legacy_unscoped = None
+                if "" not in chosen_by_scope:
+                    legacy_row = conn.execute(
+                        "SELECT * FROM basis_standards WHERE edge_id = ? AND population_scope = ''",
+                        (base_edge["edge_id"],),
+                    ).fetchone()
+                    if legacy_row is not None:
+                        legacy_unscoped = dict(legacy_row)
+
+                for scope in ordered_scopes:
+                    picked = chosen_by_scope[scope]
+                    e = {
+                        **base_edge,
+                        "doc_id": picked["doc_id"] or base_edge.get("doc_id"),
+                        "evidence_text": picked["evidence_text"],
+                        "source_name": picked["source_name"],
+                        "reference_range": picked["reference_range"] or base_edge.get("reference_range") or "",
+                        "population_scope": scope,
+                    }
+                    is_lab = e.get("relation_type", "").endswith("LAB_BASIS")
+                    item_kind = "lab" if is_lab else "exam"
+                    judgment = self._judge_from_quote({**e, "item_kind": item_kind})
+                    quote = str(e.get("evidence_text") or "").strip()
+                    ref_range = str(e.get("reference_range") or "").strip()
+                    if is_lab and not ref_range:
+                        ref_range = infer_lab_reference_range(e.get("lab_name") or "", quote)
+                    flags_json = json.dumps(standard_quality_flags(
+                        quote, e.get("lab_name") or "", judgment, item_kind,
+                        disease_name=e.get("disease_name") or "",
+                        item_aliases=e.get("item_aliases") or (),
+                        disease_aliases=e.get("disease_aliases") or (),
+                        own_diseases=lexicon.own(
+                            e.get("disease_name") or "", e.get("disease_code") or "", e.get("disease_aliases") or (),
+                        ),
+                        known_diseases=lexicon.surfaces,
+                    ), ensure_ascii=False)
+                    content = _judgment_hash(judgment, quote)
+                    src_hash = _source_hash(quote, e.get("direction") or "")
+                    existing = conn.execute(
+                        "SELECT * FROM basis_standards WHERE edge_id = ? AND population_scope = ?",
+                        (e["edge_id"], scope),
+                    ).fetchone()
+                    migrating_legacy = False
+                    if existing is None and legacy_unscoped is not None:
+                        if len(ordered_scopes) == 1 or str(legacy_unscoped.get("doc_id") or "") == str(e.get("doc_id") or ""):
+                            existing = legacy_unscoped
+                            legacy_unscoped = None
+                            migrating_legacy = True
+                    if existing:
+                        row = dict(existing)
+                        old_judgment = json.loads(row.get("judgment_json") or "{}")
+                        old_quote = str(row.get("evidence_text") or "")
+                        old_ref = str(row.get("reference_range") or "")
+                        old_src = str(row.get("source_hash") or "")
+                        code_drifted = (
+                            str(row.get("disease_code") or "") != str(e["disease_code"] or "")
+                            or str(row.get("item_code") or "") != str(e["lab_code"] or "")
+                        )
+                        if migrating_legacy:
+                            conn.execute(
+                                "UPDATE basis_standards SET population_scope = ? WHERE id = ?",
+                                (scope, row["id"]),
+                            )
+                        if row.get("human_locked"):
+                            # 保留人工判定。原文变化后刷新同文献引文，重新审核。
+                            refresh_quote = row.get("doc_id") == e["doc_id"] and quote and old_quote != quote
+                            if refresh_quote:
+                                conn.execute(
+                                    "UPDATE basis_standards SET evidence_text=?, content_hash=? WHERE id=?",
+                                    (quote, _judgment_hash(old_judgment, quote), row["id"]),
+                                )
+                                old_quote = quote
+
+                            locked_flags = json.dumps(standard_quality_flags(
+                                old_quote, row.get("item_name") or "", old_judgment, row.get("item_kind"),
+                                disease_name=row.get("disease_name") or "",
+                                own_diseases=lexicon.own(row.get("disease_name") or "", row.get("disease_code") or ""),
+                                known_diseases=lexicon.surfaces,
+                            ), ensure_ascii=False)
+                            backfill = _backfill_fields(row, src_hash, ref_range, locked_flags)
+                            if code_drifted:
+                                conn.execute(
+                                    "UPDATE basis_standards SET disease_code = ?, disease_name = ?, "
+                                    "item_code = ?, item_name = ? WHERE id = ?",
+                                    (e["disease_code"], e["disease_name"], e["lab_code"], e["lab_name"], row["id"]),
+                                )
+                            _apply_backfill(conn, row["id"], backfill)
+                            source_changed = refresh_quote or row["id"] in invalid
+                            if source_changed and row["status"] == "active":
+                                conn.execute(
+                                    "UPDATE basis_standards SET status = 'stale', updated_at = ? WHERE id = ?",
+                                    (now, row["id"]),
+                                )
+                                self._cascade_to_rules(conn, row["id"], None, mark_stale=True)
+                                result["staled"] += 1
+                            else:
+                                result["skipped"] += 1
+                            continue
+                        backfill = _backfill_fields(row, src_hash, ref_range, flags_json)
+                        if (
+                            not code_drifted
+                            and old_judgment == judgment
+                            and (old_quote or not quote)
+                            and (row["id"] not in invalid or (
+                                row.get("doc_id") == e["doc_id"] and old_quote and old_quote in quote
+                            ))
+                            and row["status"] in ("pending", "active")
+                        ):
+                            # 口径没变：只是另一篇文档的引句后到，保留原引句，不反复置 stale。
+                            _apply_backfill(conn, row["id"], backfill)
+                            result["skipped"] += 1
+                            continue
+                        next_status = "pending" if row["status"] == "pending" else "stale"
+                        conn.execute(
+                            "UPDATE basis_standards SET disease_code = ?, disease_name = ?, "
+                            "item_code = ?, item_name = ?, population_scope = ?, judgment_json = ?, reference_range = ?, "
+                            "evidence_text = ?, source_name = ?, doc_id = ?, status = ?, content_hash = ?, "
+                            "source_hash = ?, human_locked = 0, quality_flags = ?, "
+                            "reviewed_by = CASE WHEN ? = 'stale' THEN '' ELSE reviewed_by END, "
+                            "updated_at = ? WHERE id = ?",
+                            (
+                                e["disease_code"],
+                                e["disease_name"],
+                                e["lab_code"],
+                                e["lab_name"],
+                                scope,
+                                json.dumps(judgment, ensure_ascii=False),
+                                ref_range or old_ref,
+                                quote,
+                                e.get("source_name") or "",
+                                e["doc_id"],
+                                next_status,
+                                content, src_hash, flags_json, next_status, now, row["id"],
+                            ),
+                        )
+                        self._cascade_to_rules(
+                            conn, row["id"], judgment, mark_stale=True, new_item_code=e["lab_code"]
+                        )
+                        result["staled"] += 1
                         continue
-                    next_status = "pending" if row["status"] == "pending" else "stale"
                     conn.execute(
-                        "UPDATE basis_standards SET disease_code = ?, disease_name = ?, "
-                        "item_code = ?, item_name = ?, judgment_json = ?, reference_range = ?, "
-                        "evidence_text = ?, source_name = ?, doc_id = ?, status = ?, content_hash = ?, "
-                        "source_hash = ?, human_locked = 0, quality_flags = ?, "
-                        "reviewed_by = CASE WHEN ? = 'stale' THEN '' ELSE reviewed_by END, "
-                        "updated_at = ? WHERE edge_id = ?",
+                        "INSERT INTO basis_standards(id, edge_id, population_scope, doc_id, disease_code, disease_name, "
+                        "item_kind, item_code, item_name, judgment_json, reference_range, evidence_text, source_name, "
+                        "status, content_hash, source_hash, human_locked, quality_flags, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?)",
                         (
-                            e["disease_code"],
-                            e["disease_name"],
-                            e["lab_code"],
-                            e["lab_name"],
+                            f"bstd_{uuid.uuid4().hex[:12]}", e["edge_id"], scope, e.get("doc_id"),
+                            e["disease_code"], e["disease_name"],
+                            item_kind,
+                            e["lab_code"], e["lab_name"],
                             json.dumps(judgment, ensure_ascii=False),
-                            ref_range or old_ref,
-                            quote,
-                            e.get("source_name") or "",
-                            e["doc_id"],
-                            next_status,
-                            content, src_hash, flags_json, next_status, now, e["edge_id"],
+                            ref_range,
+                            quote, e.get("source_name") or "",
+                            content, src_hash, flags_json, now, now,
                         ),
                     )
-                    self._cascade_to_rules(
-                        conn, row["id"], judgment, mark_stale=True, new_item_code=e["lab_code"]
-                    )
-                    result["staled"] += 1
-                    continue
-                conn.execute(
-                    "INSERT INTO basis_standards(id, edge_id, doc_id, disease_code, disease_name, "
-                    "item_kind, item_code, item_name, judgment_json, reference_range, evidence_text, source_name, "
-                    "status, content_hash, source_hash, human_locked, quality_flags, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?)",
-                    (
-                        f"bstd_{uuid.uuid4().hex[:12]}", e["edge_id"], e.get("doc_id"),
-                        e["disease_code"], e["disease_name"],
-                        item_kind,
-                        e["lab_code"], e["lab_name"],
-                        json.dumps(judgment, ensure_ascii=False),
-                        ref_range,
-                        quote, e.get("source_name") or "",
-                        content, src_hash, flags_json, now, now,
-                    ),
-                )
-                result["created"] += 1
+                    result["created"] += 1
             if doc_id is None and edge_ids is None and not focus_diseases:
                 has_rels = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_relationships'"
@@ -709,16 +982,21 @@ class BasisStandardService:
             ).fetchall()
         with self.db.connect() as conn:
             lexicon = _DiseaseLexicon(conn)
+            invalid = invalid_standard_ids(conn, (r["id"] for r in rows))
         items = []
         for r in rows:
             item = dict(r)
             item["judgment"] = json.loads(item.pop("judgment_json") or "{}")
             item["judgment_text"] = judgment_text(item["judgment"])
+            item["population_scope"] = normalize_population_scope(item.get("population_scope"))
+            item["population_scope_label"] = population_scope_label(item["population_scope"])
             ref_r = str(item.get("reference_range") or "").strip()
             if not ref_r and item.get("item_kind") == "lab":
                 ref_r = infer_lab_reference_range(item.get("item_name") or "", item.get("evidence_text") or "")
             item["reference_range"] = ref_r
             item["quality_flags"] = self.effective_flags(item, lexicon)
+            if item["id"] in invalid:
+                item["quality_flags"].append(FLAG_SOURCE_INVALID)
             item["flag_labels"] = [STANDARD_FLAG_LABELS.get(flag, flag) for flag in item["quality_flags"]]
             item["blocking_reasons"] = [
                 STANDARD_FLAG_LABELS[flag] for flag in STANDARD_HARD_FLAGS if flag in item["quality_flags"]
@@ -737,6 +1015,7 @@ class BasisStandardService:
     ) -> dict[str, Any]:
         """人工编辑判定口径与参考区间；口径类型必须与指标类型相符。"""
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT edge_id, disease_code, item_kind, item_name, disease_name, evidence_text, source_hash, "
                 "reference_range FROM basis_standards WHERE id = ?",
@@ -744,6 +1023,8 @@ class BasisStandardService:
             ).fetchone()
             if not row:
                 return {"ok": False, "error": "标准条目未找到"}
+            if approve_immediately and invalid_standard_ids(conn, [standard_id]):
+                return {"ok": False, "error": STANDARD_FLAG_LABELS[FLAG_SOURCE_INVALID]}
             err = self._validate_judgment(judgment, row["item_kind"])
             if err:
                 return {"ok": False, "error": err}
@@ -819,7 +1100,12 @@ class BasisStandardService:
         blocked, approved = [], []
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            for row in conn.execute(f"SELECT * FROM basis_standards WHERE {' AND '.join(where)}", params):
+            rows = conn.execute(f"SELECT * FROM basis_standards WHERE {' AND '.join(where)}", params).fetchall()
+            invalid = invalid_standard_ids(conn, (r["id"] for r in rows))
+            for row in rows:
+                if row["id"] in invalid:
+                    blocked.append({"id": row["id"], "reason": STANDARD_FLAG_LABELS[FLAG_SOURCE_INVALID]})
+                    continue
                 if standard_requires_context(dict(row)):
                     blocked.append({"id": row["id"], "reason": STANDARD_FLAG_LABELS[FLAG_DERIVED_MEASURE]})
                 else:
@@ -892,9 +1178,12 @@ class BasisStandardService:
         rows = conn.execute(
             f"SELECT * FROM basis_standards WHERE human_locked = 0{scope_sql}", params
         ).fetchall()
+        invalid = invalid_standard_ids(conn, (r["id"] for r in rows))
         confirmed = blocked = revoked = 0
         for row in rows:
             reasons = cls.blocking_reasons(dict(row), lexicon)
+            if row["id"] in invalid:
+                reasons.append(FLAG_SOURCE_INVALID)
             status = str(row["status"] or "")
             if status in ("pending", "stale"):
                 if reasons:

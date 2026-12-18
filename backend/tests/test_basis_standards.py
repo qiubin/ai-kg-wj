@@ -289,6 +289,56 @@ class StandardQualityGateTest(unittest.TestCase):
         self.assertEqual((item["status"], item["evidence_text"], item["reviewed_by"]),
                          ("active", "肌钙蛋白升高", "auto"))
 
+    def test_legacy_single_edge_unique_table_migrates_losslessly(self):
+        """旧库 UNIQUE(edge_id) 表自动升级为 UNIQUE(edge_id, population_scope) 且保留存量行。"""
+        with self.db.connect() as conn:
+            conn.executescript(
+                """
+                DROP TABLE basis_standards;
+                CREATE TABLE basis_standards (
+                    id TEXT PRIMARY KEY,
+                    edge_id TEXT NOT NULL UNIQUE,
+                    doc_id TEXT,
+                    disease_code TEXT NOT NULL,
+                    disease_name TEXT NOT NULL,
+                    item_kind TEXT NOT NULL,
+                    item_code TEXT NOT NULL,
+                    item_name TEXT NOT NULL,
+                    judgment_json TEXT NOT NULL,
+                    evidence_text TEXT,
+                    source_name TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    content_hash TEXT NOT NULL,
+                    reject_reason TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO basis_standards(
+                    id, edge_id, doc_id, disease_code, disease_name, item_kind,
+                    item_code, item_name, judgment_json, evidence_text, source_name,
+                    status, content_hash, created_at, updated_at
+                ) VALUES (
+                    'bstd_legacy1', 'r_old', 'doc1', 'I42.2', '肥厚型心肌病', 'exam',
+                    'lvwt', '左心室壁增厚', '{"kind":"direction","direction":"POS"}',
+                    '旧引句', '旧指南', 'active', 'hash1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                );
+                """
+            )
+        self.svc._create_tables()
+        items = self.svc.list_standards()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "bstd_legacy1")
+        self.assertEqual(items[0]["population_scope"], "")
+        with self.db.connect() as conn:
+            # Now inserting a second scope on the same edge_id must succeed.
+            conn.execute(
+                "INSERT INTO basis_standards(id, edge_id, population_scope, doc_id, disease_code, disease_name, "
+                "item_kind, item_code, item_name, judgment_json, evidence_text, source_name, status, content_hash, created_at, updated_at) "
+                "VALUES ('bstd_legacy2', 'r_old', 'child', 'doc2', 'I42.2', '肥厚型心肌病', 'exam', "
+                "'lvwt', '左心室壁增厚', '{\"kind\":\"review\",\"derived_measure\":\"z_score\"}', '儿童Z值>2', '儿童共识', 'pending', 'hash2', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+        self.assertEqual(self.svc.list_standards()["total"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 ﻿import asyncio
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -12,6 +13,8 @@ from app.parsing.diagnostics import annotate_parse_issues, attach_source_evidenc
 from app.parsing.quality import assess_quality, explain_low_quality
 from app.parsing.router import ParseRouter
 from app.parsing.worker import get_subprocess_parse_runner
+
+logger = logging.getLogger("zoe-cdss")
 
 
 def _bounded_gate(limit: int) -> threading.BoundedSemaphore:
@@ -66,6 +69,14 @@ class ParserClient:
         parse_mode: str = "auto",
     ) -> dict[str, Any]:
         if self.settings.parser_api_url:
+            if parse_mode in {"docling", "force_ocr"}:
+                logger.info(
+                    "explicit local parse_mode=%s overrides cloud parser for file=%s",
+                    parse_mode, file_path.name,
+                )
+                return await self._parse_local(
+                    file_path, mime_type, force_reparse=force_reparse, parse_mode=parse_mode
+                )
             return await self._parse_with_cloud(
                 file_path, mime_type, force_reparse=force_reparse, parse_mode=parse_mode
             )
@@ -83,14 +94,19 @@ class ParserClient:
     ) -> dict[str, Any]:
         if parse_mode and parse_mode != "auto":
             logger.warning(
-                "cloud parser ignores local parse_mode=%s for file=%s",
+                "cloud parser received non-auto parse_mode=%s for file=%s",
                 parse_mode, file_path.name,
             )
         # 云端解析同样走内容哈希缓存与质量门禁，避免重复付费或接收乱码/空结果。
         cloud_profile = f"cloud|{self.CONTRACT_VERSION}|{self.settings.parser_api_url}"
+        if parse_mode and parse_mode != "auto":
+            cloud_profile += f"|mode={parse_mode}"
         if file_path.suffix.lower() == ".pdf":
             from app.parsing.router import pdf_code_version
-            cloud_profile += "|pdf_code=" + pdf_code_version()
+            cloud_profile += f"|pdf_code={pdf_code_version()}|ocr={self.settings.parser_ocr_enabled}"
+        elif file_path.suffix.lower() == ".docx":
+            from app.parsing.router import docx_code_version
+            cloud_profile += f"|docx_code={docx_code_version()}"
         cache_key = self.router.cache.cache_key(file_path, cloud_profile)
         if not force_reparse:
             cached = self.router.cache.get(cache_key)
@@ -103,8 +119,12 @@ class ParserClient:
 
         with file_path.open("rb") as f:
             files = {"file": (file_path.name, f, mime_type or "application/octet-stream")}
+            form_data = {"parse_mode": parse_mode} if parse_mode and parse_mode != "auto" else None
             async with httpx.AsyncClient(timeout=self.settings.parser_timeout_seconds) as client:
-                response = await client.post(self.settings.parser_api_url, headers=headers, files=files)
+                post_kwargs: dict[str, Any] = {"headers": headers, "files": files}
+                if form_data:
+                    post_kwargs["data"] = form_data
+                response = await client.post(self.settings.parser_api_url, **post_kwargs)
                 response.raise_for_status()
                 data = response.json()
 
@@ -130,7 +150,12 @@ class ParserClient:
         low_reasons = explain_low_quality(quality, self.settings.parser_quality_threshold)
         if low_reasons:
             raise RuntimeError(f"云端文档解析质量不达标：{'；'.join(low_reasons)}")
-        attach_source_evidence(normalized, file_path)
+
+        def attach_evidence() -> None:
+            with self.heavy_gate:
+                attach_source_evidence(normalized, file_path, image_ocr=self.settings.parser_ocr_enabled)
+
+        await asyncio.to_thread(attach_evidence)
         annotate_parse_issues(normalized)
         self.router.cache.put(cache_key, normalized)
         return normalized

@@ -815,6 +815,25 @@ class DictMatcher:
 
                 # 1) 名称本身就是标准名或别名（两侧去空白比对）
                 _try_exact_or_alias(key)
+                # 仅补全检查标准名的格式。不得按子串猜测部位、时长或方法；
+                # 只查询标准名，不能串联两次别名，冲突交给字典审核。
+                if not match.matched and not match.conflict and want_category in {"exam", "lab"}:
+                    variants = []
+                    if want_category == "exam" and key.endswith(("超声心动图", "心电图", "造影")):
+                        acronym = {"经食管超声心动图": "TEE", "经胸超声心动图": "TTE"}.get(key)
+                        variants.append(key + "检查")
+                        if acronym:
+                            variants.append(_norm(f"{key}({acronym})"))
+                    elif want_category == "lab" and key == _norm("N端-B型钠尿肽前体"):
+                        variants.append(_norm("N端-B型钠尿肽前体(NT-ProBNP)测定"))
+                    hits = [variant for variant in variants if any(
+                        _accept(i) and _norm(self._terms[i].term) == variant
+                        for i in self._alias_to_idx.get(variant, [])
+                    )]
+                    if len(hits) == 1:
+                        _try_exact_or_alias(hits[0])
+                    elif hits:
+                        match.conflict = True
                 # 1b) 检验依据名称带方向尾巴时（如"血清肌钙蛋白增高"），剥离方向词再精确/别名匹配
                 if not match.matched and not match.conflict and want_category == "lab_subitem":
                     stripped = _strip_lab_direction_suffix(name)

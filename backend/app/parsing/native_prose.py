@@ -137,16 +137,58 @@ def native_reading_blocks(page, tables, *, source=None):
     if text.count("\ufffd") / max(1, len(text)) > .01:
         return []
     table_regions = [fitz.Rect(box) for box in tables]
-    regions = list(table_regions)
-    regions.extend(fitz.Rect(info["bbox"]) for info in page.get_image_info())
+    image_regions = [fitz.Rect(info["bbox"]) for info in page.get_image_info()]
+    regions = [*table_regions, *image_regions]
     selected = []
+    image_overlay_rows = []
     for row in rows:
         rect = fitz.Rect(row["x0"], row["y0"], row["x1"], row["y1"])
-        if any((rect & region).get_area() > 0 for region in regions):
+        if any((rect & region).get_area() > 0 for region in table_regions):
+            continue
+        if any((rect & region).get_area() > 0 for region in image_regions):
+            image_overlay_rows.append(row)
             continue
         if rect.y0 > page.rect.height * .85 and "@" in _row_text(row):
             continue
         selected.append(row)
+    # Preserve text overlaid on images as isolated review regions whenever
+    # native prose will replace this page's engine blocks, so exception notes
+    # or callout text placed on background images are never silently dropped.
+    if source is not None and selected and image_overlay_rows:
+        overlay_groups: list[tuple[Any, list[dict]]] = []
+        used_indices: set[int] = set()
+        for img_rect in image_regions:
+            group_rows = []
+            for idx, row in enumerate(image_overlay_rows):
+                if idx in used_indices:
+                    continue
+                row_rect = fitz.Rect(row["x0"], row["y0"], row["x1"], row["y1"])
+                if (row_rect & img_rect).get_area() > 0:
+                    used_indices.add(idx)
+                    group_rows.append(row)
+            if group_rows:
+                overlay_groups.append((img_rect, group_rows))
+        existing_review = list(source.get("review_regions") or [])
+        for _, group_rows in overlay_groups:
+            group_rows.sort(key=lambda r: (r["y0"], r["x0"]))
+            overlay_text = "\n".join(
+                normalize_noise(_row_text(r)) for r in group_rows if _row_text(r).strip()
+            ).strip()
+            if not overlay_text:
+                continue
+            bbox = [
+                min(r["x0"] for r in group_rows),
+                min(r["y0"] for r in group_rows),
+                max(r["x1"] for r in group_rows),
+                max(r["y1"] for r in group_rows),
+            ]
+            existing_review.append({
+                "bbox": bbox,
+                "code": "image_overlay_text",
+                "caption": "图片区域重叠文字",
+                "text": overlay_text,
+            })
+        source["review_regions"] = existing_review
     selected = _restore_inline_glyphs(selected)
     mid = page.rect.width / 2
     left = sum(row["x1"] < mid + 5 for row in selected)

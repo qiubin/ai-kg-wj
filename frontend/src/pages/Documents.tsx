@@ -581,7 +581,7 @@ export function Documents() {
       const status = parseStatus(value);
       return <Tag color={status.color}>{status.text}</Tag>;
     } },
-    { title: '可抽状态', width: 136, key: 'extraction_badge', render: (_, record) => {
+    /*{ title: '可抽状态', width: 136, key: 'extraction_badge', render: (_, record) => {
       const badge = extractionBadge(record);
       if (!badge) return <Typography.Text type="secondary">-</Typography.Text>;
       return (
@@ -595,7 +595,7 @@ export function Documents() {
           </Tag>
         </Tooltip>
       );
-    } },
+    } },*/
     { title: '分块数', dataIndex: 'chunk_count', width: 90, render: (v: number, record) => (
         v > 0 ? (
           <Tooltip title="查看切片">

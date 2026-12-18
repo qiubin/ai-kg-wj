@@ -7,15 +7,18 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.db.database import register_evidence_checks
+from app.services.basis_standard_service import invalid_standard_ids
 from app.services.clinical_support import eligible
 from app.services.judgment import FLAG_DERIVED_MEASURE, standard_requires_context
 from app.services.recommendation_evidence import live_context_flags
-from app.services.rule_evidence import execution_flags
+from app.services.rule_evidence import execution_flags, standard_link_flags
 
 
 def audit(database: Path):
     conn = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    register_evidence_checks(conn)
     findings = []
     counts = {}
 
@@ -37,8 +40,13 @@ def audit(database: Path):
                 usable_edges.add(row["id"])
             record("kg_relationships", row, flags)
         usable_standards = set()
-        for row in conn.execute("SELECT * FROM basis_standards WHERE status!='rejected' ORDER BY id"):
+        standards = {r["id"]: r for r in conn.execute(
+            "SELECT * FROM basis_standards WHERE status!='rejected' ORDER BY id")}
+        invalid = invalid_standard_ids(conn, standards)
+        for row in standards.values():
             flags = [FLAG_DERIVED_MEASURE] if standard_requires_context(dict(row)) else []
+            if row["id"] in invalid:
+                flags.append("standard_source_invalid")
             if row["edge_id"] not in usable_edges:
                 flags.append("upstream_edge_inactive")
             if row["status"] == "active" and not flags:
@@ -46,7 +54,7 @@ def audit(database: Path):
             record("basis_standards", row, flags)
         for row in conn.execute("SELECT * FROM generated_rules WHERE status!='rejected' ORDER BY id"):
             condition = json.loads(row["condition_json"])
-            flags = execution_flags(dict(row), condition)
+            flags = execution_flags(dict(row), condition) + standard_link_flags(dict(row), condition, standards, invalid)
             edges = set(json.loads(row["source_edge_ids"] or "[]"))
             for leaf in condition.get("leaves", []):
                 if leaf.get("edge_id"):

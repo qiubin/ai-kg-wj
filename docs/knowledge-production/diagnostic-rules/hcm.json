@@ -1,0 +1,56 @@
+{
+  "mode": "review_only",
+  "source": {"document": "doc_bc549ed44209", "title": "中国成人肥厚型心肌病诊断与治疗指南2023"},
+  "population": "adult",
+  "focus": "HCM",
+  "evidence": {
+    "entry": [80, 12, 0, 145, "536e5dd0f885677d"],
+    "ecg": [32, 5, 529, 585, "e33d18411b0c059b"],
+    "storage": [32, 5, 586, 620, "e33d18411b0c059b"],
+    "amyloid": [32, 5, 621, 654, "e33d18411b0c059b"],
+    "common_voltage": [71, 11, 336, 394, "2dfe1ffe64143aa0"],
+    "iron": [78, 12, 182, 282, "d1cc5c2507eb6de4"],
+    "thickness": [80, 12, 153, 218, "536e5dd0f885677d"],
+    "borderline": [80, 12, 218, 267, "536e5dd0f885677d"],
+    "fabry": [72, 11, 299, 383, "3c6d755d04c51a9c"],
+    "membrane": [65, 10, 117, 170, "d903cd5886ce41fc"],
+    "hypertension": [64, 10, 129, 187, "b9a2dce3dea5707e"],
+    "cad": [66, 10, 0, 81, "f35c2932cf59c09b"],
+    "echo_order": [37, 6, 0, 49, "738090d66889904a"]
+  },
+  "drafts": [
+    {
+      "id": "S01", "kind": "suspected", "effect": "evaluate", "target": ["HCM"],
+      "policy_gate": "cardiomyopathy_assessment", "source": ["entry"],
+      "when": {"any": ["hcm_family_history", "unexplained_relevant_symptom", "ejection_systolic_murmur", "abnormal_ecg"]},
+      "message": "具备进一步评估 HCM 的线索。请查看已完成的检查。"
+    },
+    {
+      "id": "S02", "kind": "suspected", "effect": "supports_focus", "target": ["HCM"],
+      "policy_gate": "hcm_differential_open", "source": ["ecg"],
+      "when": {"any": [{"exists": "ecg_leads", "where": {"all": ["q_wave", "upright_t"]}},
+                       {"exists": "ecg_leads", "where": {"all": ["anterolateral", "giant_inverted_t"]}}]},
+      "message": "当前鉴别中有倾向 HCM 的心电图线索，需结合其他证据。"
+    },
+    {
+      "id": "D01", "kind": "differential", "effect": "consider_alternative", "target": ["心脏淀粉样变"],
+      "policy_gate": "hcm_differential_open", "source": ["amyloid"], "caveats": ["common_voltage", "iron"],
+      "when": {"all": ["lv_wall_thickening", "limb_lead_low_voltage"]},
+      "message": "存在支持鉴别心脏淀粉样变的组合线索。该组合不具有排他性。"
+    },
+    {
+      "id": "D02", "kind": "differential", "effect": "consider_group", "target": ["糖原贮积病", "法布雷病"],
+      "policy_gate": "hcm_differential_open", "source": ["storage"],
+      "when": {"any": ["short_pr", "ventricular_preexcitation_wave"]},
+      "message": "提示关注糖原贮积病或法布雷病。此处不能区分二者。"
+    }
+  ],
+  "review_queue": [
+    {"id":"T01","source":["thickness","borderline","entry"],"reason":"临床诊断标准，保留测量时相、病因审查、阈值分支及遗传条件，不能直接改作筛查。"},
+    {"id":"D03","source":["fabry"],"reason":"需核实“及”是并列特征还是联合触发。分离短 PR 不伴预激综合征的描述，不能把缺失当阴性。"},
+    {"id":"D04","source":["membrane"],"reason":"单一结构所见具备鉴别价值。核对两种影像方法的逻辑及报告字段后再编译。"},
+    {"id":"K01","source":["hypertension"],"reason":"可能并存，禁止按高血压病史排除 HCM。"},
+    {"id":"K02","source":["cad"],"reason":"易混淆表现归入共同特征，不能反转为支持冠心病的充分条件。"},
+    {"id":"A01","source":["echo_order"],"reason":"疑似后的检查建议，不能从开了超声逆推疑似。"}
+  ]
+}

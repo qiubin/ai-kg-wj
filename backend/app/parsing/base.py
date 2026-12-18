@@ -43,11 +43,18 @@ _CJK_SPACE_RE = re.compile(
 )
 
 
+_CAPTION_PREFIX = re.compile(r"(?:[图表]|\b(?:table|fig(?:ure)?\.?))[ \t]*$", re.I)
+
+
 def _collapse_kerned_digits(match: re.Match[str]) -> str:
     run = match.group(1)
     if ". ." in run or run.endswith("."):
         return run
-    return run.replace(" ", "")
+    # A caption number and the leading number in its title are independent.
+    # Keep this boundary even if another pass joins two wrapped lines.
+    if _CAPTION_PREFIX.search(match.string[max(0, match.start() - 32):match.start()]):
+        return run
+    return run.replace(" ", "").replace("\n", "")
 
 
 def normalize_noise(text: str) -> str:
@@ -55,7 +62,7 @@ def normalize_noise(text: str) -> str:
     text = str(text).replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[ \t]{2,}", " ", text)
     text = _KERNED_DIGIT_SPACE_RE.sub(_collapse_kerned_digits, text)
-    text = _KERNED_DIGIT_NEWLINE_RE.sub(lambda m: m.group(1).replace("\n", ""), text)
+    text = _KERNED_DIGIT_NEWLINE_RE.sub(_collapse_kerned_digits, text)
     text = _CJK_SPACE_RE.sub("", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
