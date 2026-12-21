@@ -112,6 +112,30 @@ function ResultTabs({ data, nodeLabels }: { data: ExtractionResult; nodeLabels: 
           { title: '原文依据', dataIndex: 'evidence_texts', render: (quotes: string[]) => quotes.join('；') || '—' },
         ]} />,
       },
+      ...(data.criteria_review?.length ? [{
+        key: 'criteria-review',
+        label: `诊断原文复核 (${data.criteria_review.length})`,
+        children: (
+          <Space orientation="vertical" style={{ width: '100%' }}>
+            <Alert type="info" showIcon title="仅供核对当前文档，不参与规则计分与同步"
+              description="请核对指南版本、诊断对象及适用人群。摘录按文档展示，不代表当前聚焦病种满足这些条件。" />
+            {data.criteria_review.map((passage, index) => (
+              <Descriptions bordered column={1} size="small" styles={{ label: { width: 104 } }}
+                key={`${passage.chunk_index}-${index}`}
+                title={`第 ${passage.page_no || '—'}${passage.page_end && passage.page_end !== passage.page_no ? `–${passage.page_end}` : ''} 页 · 切片 ${passage.chunk_index}`}>
+                <Descriptions.Item label="类型">
+                  {passage.kind === 'blocked' ? <Tag color="orange">隔离或句子不完整，请查阅原文</Tag>
+                    : passage.kind === 'count' ? <Tag>原文要求 {passage.items.length} 项中至少 {passage.minimum} 项</Tag>
+                    : <Tag>诊断依据描述</Tag>}
+                </Descriptions.Item>
+                <Descriptions.Item label={passage.kind === 'blocked' ? '定位片段' : '原文摘录'}>
+                  {passage.quote}{passage.kind === 'blocked' ? '…' : ''}
+                </Descriptions.Item>
+              </Descriptions>
+            ))}
+          </Space>
+        ),
+      }] : []),
     ]} />
   );
 }
@@ -300,7 +324,7 @@ export function ExtractionHistory() {
                   {resultDocId && <Link to={{
                     pathname: '/knowledge-data/graph',
                     search: new URLSearchParams({ doc_id: resultDocId }).toString(),
-                  }}>前往图谱节点实例查看该文档数据</Link>}
+                  }}>前往知识图谱查看该文档数据</Link>}
                   {resultDocId && <DictionaryCandidateLink jobId={selectedJob.id} docId={resultDocId} />}
                   <Link to="/rules">前往规则中心审核与试算</Link>
                   {selectedJob.focus_diseases?.length ? (

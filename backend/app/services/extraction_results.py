@@ -2,6 +2,7 @@ from sqlite3 import Connection
 from typing import Any
 
 from app.db.database import Database
+from app.services.criteria_review import document_criteria_review
 from app.services.judgment import judgment_text
 from app.services.rule_generation_service import format_condition_text
 
@@ -113,4 +114,7 @@ def document_extraction_results(
             )
         item["condition_text"] = format_condition_text(cond, item)
         item["evidence_texts"] = db.json_loads(item["evidence_texts"], []) or []
+    review = document_criteria_review(conn, doc_id)
+    if review:
+        results["criteria_review"] = review
     return results

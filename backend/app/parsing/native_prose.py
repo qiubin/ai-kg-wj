@@ -1,4 +1,6 @@
 """Native PDF prose in geometric reading order, with table and image regions excluded."""
+from bisect import bisect_left, bisect_right
+
 from app.parsing.base import normalize_noise
 from app.parsing.table_rec import _visual_rows, _row_text
 
@@ -121,6 +123,35 @@ def _split_gutter_rows(rows, mid):
         yield {**row, "parts": parts[cut:], "part_ends": ends[cut:], "x0": parts[cut][0]}
 
 
+def _column_start(rows, mid):
+    """Find a two-column run below full-width text in top-to-bottom rows."""
+    right = [r for r in rows if r["x0"] > mid - 5]
+    tops = [r["y0"] for r in right]
+    min_width = 2 * mid * .18
+    start = None
+    pairs = 0
+    for left in rows:
+        if left["x1"] >= mid + 5:
+            continue
+        y = left["y0"]
+        tolerance = .4 * max(left["y1"] - y, 1)
+        for i in range(bisect_left(tops, y - tolerance), bisect_right(tops, y + tolerance)):
+            other = right[i]
+            if other["x0"] - left["x1"] <= 10:
+                continue
+            widths = left["x1"] - left["x0"], other["x1"] - other["x0"]
+            # A short opening line can mark the start, but only substantial
+            # lines on both sides count towards confirming the layout.
+            if start is None and min(widths) > 12 and max(widths) > min_width:
+                start = min(y, other["y0"])
+            if min(widths) > min_width:
+                pairs += 1
+                if pairs >= 5:
+                    return start
+                break
+    return None
+
+
 def native_reading_blocks(page, tables, *, source=None):
     import fitz
     from app.parsing.pdf_safety import numeric_marks, review_regions
@@ -200,19 +231,29 @@ def native_reading_blocks(page, tables, *, source=None):
         and min(a.y1, b.y1) - max(a.y0, b.y0) >= min(a.height, b.height) * .7
         for a in table_regions for b in table_regions
     )
-    two_columns = (((left >= 5 and right >= 5) or (parallel and left > 0 and right > 0))
-                   and (left + right) >= len(selected) * .7)
+    column_start = _column_start(selected, mid) if left >= 5 and right >= 5 else None
+    whole_columns = (
+        ((left >= 5 and right >= 5) or (parallel and left > 0 and right > 0))
+        and (left + right) >= len(selected) * .7
+    )
+    two_columns = whole_columns or column_start is not None
     if two_columns:
         selected = list(_split_gutter_rows(selected, mid))
     # Full-width titles interrupt the two-column flow. Each band is read
     # down the left column before continuing down the right column.
     wide = [r for r in selected if r["x0"] < mid - 5 and r["x1"] > mid + 5]
-    barriers = sorted({r["y0"] for r in wide} | {r["y1"] for r in wide} |
-                      {region.y1 for region in regions if region.x0 < mid - 5 and region.x1 > mid + 5})
+    boundaries = {r["y0"] for r in wide} | {r["y1"] for r in wide}
+    boundaries.update(region.y1 for region in regions if region.x0 < mid - 5 and region.x1 > mid + 5)
+    # Keep a right-aligned citation with the introduction even on a page
+    # dominated by columns. Leave staggered starts on pure column pages alone.
+    if column_start is not None and any(r["y1"] <= column_start for r in wide):
+        boundaries.add(column_start)
+    barriers = sorted(boundaries)
+
     def order(row):
         if not two_columns:
             return row["y0"], row["x0"]
-        band = sum(y <= row["y0"] for y in barriers)
+        band = bisect_right(barriers, row["y0"])
         col = 1 if row["x0"] > mid - 5 else 0
         return band, col, row["y0"], row["x0"]
     selected.sort(key=order)

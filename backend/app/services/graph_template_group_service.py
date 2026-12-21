@@ -51,6 +51,7 @@ class GraphTemplateGroupService:
                 ('dict_sources_json', "ALTER TABLE graph_template_groups ADD COLUMN dict_sources_json TEXT NOT NULL DEFAULT '[]'"),
                 ('default_template_id', 'ALTER TABLE graph_template_groups ADD COLUMN default_template_id TEXT'),
                 ('description', "ALTER TABLE graph_template_groups ADD COLUMN description TEXT NOT NULL DEFAULT ''"),
+                ('enabled_rule_categories_json', "ALTER TABLE graph_template_groups ADD COLUMN enabled_rule_categories_json TEXT NOT NULL DEFAULT '[]'"),
             ):
                 if col not in cols:
                     conn.execute(ddl)
@@ -66,6 +67,11 @@ class GraphTemplateGroupService:
                     ('shared', '公共', 30, '[]', '[]', '纯编辑分组，不参与抽取'),
                 ],
             )
+            if 'enabled_rule_categories_json' not in cols:
+                conn.execute(
+                    "UPDATE graph_template_groups SET enabled_rule_categories_json = ? WHERE id = 'disease'",
+                    (json.dumps(['suspected', 'differential']),),
+                )
             # 已存在的种子行（旧库）补上包配置，用户自建分组不动。
             conn.execute(
                 "UPDATE graph_template_groups SET categories_json = ?, dict_sources_json = ? "
@@ -112,6 +118,7 @@ class GraphTemplateGroupService:
             'dict_sources': _loads(row['dict_sources_json'], []),
             'default_template_id': row['default_template_id'] or '',
             'description': row['description'] or '',
+            'enabled_rule_categories': _loads(row['enabled_rule_categories_json'], []),
             'is_builtin': row['id'] in ('disease', 'tcm', 'shared'),
         }
 
@@ -154,6 +161,7 @@ class GraphTemplateGroupService:
 
     def create_group(self, name, config: dict | None = None):
         name = self._name(name)
+        rule_categories = self._rule_categories((config or {}).get('enabled_rule_categories', []))
         categories, sources, default_template, description = self._pack_config(config)
         self._check_default_template(default_template)
         group_id = f'group_{uuid.uuid4().hex[:12]}'
@@ -161,14 +169,20 @@ class GraphTemplateGroupService:
             with self.db.connect() as conn:
                 conn.execute(
                     'INSERT INTO graph_template_groups'
-                    '(id, name, sort_order, categories_json, dict_sources_json, default_template_id, description) '
-                    'SELECT ?, ?, COALESCE(MAX(sort_order), 0) + 10, ?, ?, ?, ? FROM graph_template_groups',
+                    '(id, name, sort_order, categories_json, dict_sources_json, default_template_id, description, enabled_rule_categories_json) '
+                    'SELECT ?, ?, COALESCE(MAX(sort_order), 0) + 10, ?, ?, ?, ?, ? FROM graph_template_groups',
                     (group_id, name, json.dumps(categories), json.dumps(sources),
-                     default_template or None, description),
+                     default_template or None, description, json.dumps(rule_categories)),
                 )
         except sqlite3.IntegrityError as exc:
             raise ValueError('该分类名称已存在') from exc
         return self.get_group(group_id)
+
+    @staticmethod
+    def _rule_categories(value) -> list[str]:
+        if not isinstance(value, list) or any(c not in ('suspected', 'differential') for c in value):
+            raise ValueError('规则类型仅支持疑似疾病（suspected）和鉴别诊断（differential）')
+        return list(dict.fromkeys(value))
 
     def _check_default_template(self, default_template: str) -> None:
         """回归背景：default_template_id 悬空引用会让抽取入口按包取默认模板时 404。"""
@@ -196,6 +210,9 @@ class GraphTemplateGroupService:
             sets.append('name = ?')
             params.append(self._name(name))
         if config is not None:
+            if 'enabled_rule_categories' in config:
+                sets.append('enabled_rule_categories_json = ?')
+                params.append(json.dumps(self._rule_categories(config['enabled_rule_categories'])))
             merged_cfg = {
                 'categories': config['categories'] if 'categories' in config else existing['categories'],
                 'dict_sources': config['dict_sources'] if 'dict_sources' in config else existing['dict_sources'],

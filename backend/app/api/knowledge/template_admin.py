@@ -17,6 +17,7 @@ router = APIRouter()
 
 class TemplateGroupRequest(BaseModel):
     name: str
+    enabled_rule_categories: list[str] = []
     categories: list[str] | None = None
     dict_sources: list[str] | None = None
     default_template_id: str | None = None
@@ -27,6 +28,7 @@ class TemplateGroupUpdateRequest(BaseModel):
     """局部更新知识包：仅显式传入的字段会生效，未传字段保持原值。"""
 
     name: str | None = None
+    enabled_rule_categories: list[str] | None = None
     categories: list[str] | None = None
     dict_sources: list[str] | None = None
     default_template_id: str | None = None
@@ -56,9 +58,11 @@ def update_template_group(
         provided = payload.model_fields_set
         name = payload.name if ('name' in provided and payload.name is not None and payload.name.strip()) else None
         config: dict[str, Any] | None = None
-        config_keys = ('categories', 'dict_sources', 'default_template_id', 'description')
+        config_keys = ('categories', 'dict_sources', 'default_template_id', 'description', 'enabled_rule_categories')
         if any(k in provided for k in config_keys):
             config = {}
+            if 'enabled_rule_categories' in provided:
+                config['enabled_rule_categories'] = payload.enabled_rule_categories
             if 'categories' in provided:
                 config['categories'] = payload.categories or []
             if 'dict_sources' in provided:

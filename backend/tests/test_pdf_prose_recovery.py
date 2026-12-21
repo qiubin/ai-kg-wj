@@ -97,3 +97,30 @@ def test_recover_only_independently_grounded_missing_paragraph():
     chunks = ChunkService(Settings()).build_chunks(doc, "sample")
     assert sum(extra in c.content and c.metadata.get("extraction_eligible") is not False for c in chunks) == 1
     assert sum(surviving in c.content for c in chunks) == 1
+
+
+@pytest.mark.parametrize("intro_lines,right_offset,short_first", [
+    (10, 0, False),
+    (10, -1, False),
+    (10, 0, True),
+    (4, 0, False),
+])
+def test_mixed_page_preserves_intro_then_column_order(intro_lines, right_offset, short_first):
+    from app.parsing.native_prose import native_reading_blocks
+
+    intro = [f"Introduction {i} long text covering the full width of the page for context."
+             for i in range(intro_lines)]
+    left = [f"Left {i} clinical details and treatment context." for i in range(6)]
+    right = [f"Right {i} important update and clinical context." for i in range(6)]
+    if short_first:
+        right[0] = "Right 0"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=600, height=800)
+        for i, line in enumerate(intro):
+            page.insert_text((35, 40 + i * 18), line)
+        page.insert_text((340, 250), "Prior citation")
+        for i in range(6):
+            page.insert_text((35, 300 + i * 18), left[i])
+            page.insert_text((330, 300 + i * 18 + right_offset), right[i])
+        blocks = native_reading_blocks(page, [], source={})
+    assert [b["text"] for b in blocks] == [*intro, "Prior citation", *left, *right]

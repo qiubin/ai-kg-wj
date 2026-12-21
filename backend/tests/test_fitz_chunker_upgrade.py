@@ -354,7 +354,7 @@ class RunningHeaderTest(unittest.TestCase):
             blocks.append({"type": "text", "text": body, "page_no": page})
         drafts = self.chunker.build_chunks({"blocks": blocks}, doc_title="指南")
         contents = "".join(d.content for d in drafts)
-        self.assertNotIn("内部资料 第三版", contents)
+        self.assertNotIn("内部资料第三版", "".join(contents.split()))
         self.assertIn("联合用药可提高血压达标率", contents)
 
     def test_journal_running_head_variants_are_decorative(self):

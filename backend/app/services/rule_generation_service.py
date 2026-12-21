@@ -157,6 +157,25 @@ def _json_list(value: Any) -> list[Any]:
     return loaded if isinstance(loaded, list) else []
 
 
+def _typical_danger_symptom(disease, aliases, symptom, quote, condition):
+    """危险信号只有明确写成本病典型症状时才可供起草。保留原始症状全称。"""
+    if condition not in ("", "通用") or not symptom or not disease:
+        return False
+    names = [disease, *(aliases if isinstance(aliases, list) else [])]
+    compact = re.sub(r"\s+", "", quote)
+    # 只认句首主语，不能把合并症、观察清单或检查适应证当成本病症状。
+    for name in names:
+        anchor = re.sub(r"\s+", "", str(name or ""))
+        if not anchor or not compact.startswith(anchor):
+            continue
+        clause = re.split(r"[。；;，,]", compact[len(anchor):], 1)[0]
+        if (re.match(r"^(?:患者)?(?:的)?典型(?:的)?[^。；;]{0,16}(?:为|是|表现为)", clause)
+                and re.sub(r"\s+", "", symptom) in clause
+                and not re.search(r"不|并非|未|无|有否|是否|除外|合并|并发|鉴别", clause)):
+            return True
+    return False
+
+
 def _alt_stem(name: str) -> str:
     stem = re.sub(r"[\s\-_·（）()\"'“”]+", "", unicodedata.normalize("NFKC", str(name or "")).lower())
     return _SUFFIX_WORDS.sub("", stem)
@@ -229,6 +248,14 @@ def _dedup_key(
     tgt = str(target_disease_code or "").strip()
     scope = normalize_population_scope(population_scope)
     if cat == "suspected" and not tgt:
+        # A guideline may acquire a new graph ID on re-extraction. Keep one draft
+        # per document and refresh its citation through the normal replay path.
+        if leaves and all(leaf.get("source_role") == "guideline" for leaf in leaves):
+            sources = {leaf.get("source_doc_id") for leaf in leaves}
+            if len(sources) == 1 and all(sources):
+                kinds = sorted(leaf["judgment"]["kind"] for leaf in leaves)
+                raw = json.dumps([disease_code, "guideline", next(iter(sources)), kinds, scope])
+                return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
         parts = sorted(
             f"{leaf.get('lab_code')}|{leaf.get('edge_id')}" for leaf in leaves
         )
@@ -302,6 +329,9 @@ def _leaf_label(leaf: dict[str, Any]) -> str:
 def format_condition_text(condition: dict[str, Any], row_meta: dict[str, Any] | None = None) -> str:
     """渲染组合条件文本：支持鉴别诊断分角色摘要、两层分组（组间 AND、组内 OR）与扁平 K-of-N。"""
     leaves = condition.get("leaves") or []
+    if any((leaf.get("judgment") or {}).get("kind") == "structured_ecg" for leaf in leaves):
+        return "仅供审核 · 持续性心肌缺血症状 且 " + next(
+            leaf["evidence_text"] for leaf in leaves if (leaf.get("judgment") or {}).get("kind") == "structured_ecg")
     is_diff = (
         str((row_meta or {}).get("rule_category") or "").lower() == "differential"
         or condition.get("logic_mode") == "differential"
@@ -434,6 +464,7 @@ class RuleGenerationService:
         local_only: bool = False,
         enabled_item_kinds: set[str] | None = None,
         filters: dict[str, Any] | None = None,
+        rule_category: str = "suspected",
     ) -> list[dict[str, Any]]:
         """加载疾病的检验/检查依据标准边（及可选的有原句核心症状边）。
 
@@ -446,6 +477,10 @@ class RuleGenerationService:
         - include_symptoms=True：将带指南引句的 HAS_SYMPTOM 纳入跨模态候选（如胸痛+ST抬高）。
         """
         if edge_ids is not None and not edge_ids:
+            return []
+        from app.services.pack_rule_policy import PackRulePolicy
+        pack_policy = PackRulePolicy(self.db)
+        if doc_id and not pack_policy.allows(doc_id, rule_category):
             return []
         if enabled_item_kinds is None:
             cfg = self.category_configs.get_config("suspected")
@@ -515,6 +550,8 @@ class RuleGenerationService:
                     rel = dict(r)
                     # A shared edge may carry a different role or direction per guideline.
                     source_doc = rel["standard_doc_id"] or rel["doc_id"]
+                    if not pack_policy.allows(source_doc, rule_category):
+                        continue
                     if has_rel_sources and (local_only or source_doc != rel["doc_id"]):
                         source = conn.execute(source_sql, (rel["edge_id"], source_doc)).fetchone()
                         if source is not None:
@@ -597,7 +634,7 @@ class RuleGenerationService:
 
             if include_symptoms and ("symptom" in enabled_item_kinds) and (not symptom_needs_basis or diseases_with_basis or disease_code_filter):
                 sym_sql = (
-                    "SELECT r.id AS edge_id, r.doc_id, r.properties_json, r.evidence_json, "
+                    "SELECT r.id AS edge_id, r.doc_id, r.relation_type, r.properties_json, r.evidence_json, "
                     "       s.name AS disease_name, s.code AS disease_code, s.dict_term_code AS disease_dict_code, "
                     "       s.properties_json AS sprops, "
                     "       e.name AS sym_name, e.code AS sym_code, e.dict_term_code AS sym_dict_code, "
@@ -605,7 +642,7 @@ class RuleGenerationService:
                     "FROM kg_relationships r "
                     "JOIN kg_nodes s ON s.id = r.start_node_id "
                     "JOIN kg_nodes e ON e.id = r.end_node_id "
-                    "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json) AND UPPER(r.relation_type) = 'HAS_SYMPTOM'"
+                    "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json) AND UPPER(r.relation_type) IN ('HAS_SYMPTOM','DISEASE_HAS_DANGER_SYMPTOM') "
                 )
                 sym_params: list[Any] = []
                 if doc_id:
@@ -618,9 +655,12 @@ class RuleGenerationService:
                 if edge_ids is not None:
                     sym_sql += " AND r.id IN (SELECT value FROM json_each(?))"
                     sym_params.append(json.dumps(sorted(edge_ids)))
+                sym_sql += " ORDER BY CASE WHEN UPPER(r.relation_type) = 'DISEASE_HAS_DANGER_SYMPTOM' THEN 0 ELSE 1 END"
                 per_disease_sym: dict[str, int] = {}
                 for sr in conn.execute(sym_sql, sym_params).fetchall():
                     srel = dict(sr)
+                    if not pack_policy.allows(doc_id if local_only else srel['doc_id'], rule_category):
+                        continue
                     if local_only and has_rel_sources:
                         source = conn.execute(source_sql, (srel["edge_id"], doc_id)).fetchone()
                         if source is not None:
@@ -650,6 +690,18 @@ class RuleGenerationService:
                     quote = str(
                         rprops.get("evidence_text") or ev_obj.get("quote") or ""
                     ).strip()
+                    typical = str(srel["relation_type"]).upper() == "DISEASE_HAS_DANGER_SYMPTOM"
+                    if typical:
+                        # Original punctuation can differ from the normalized quote.
+                        original = str(ev_obj.get("quote") or "")
+                        if (unicodedata.normalize("NFKC", "".join(quote.split()))
+                                != unicodedata.normalize("NFKC", "".join(original.split()))):
+                            continue
+                        if not _typical_danger_symptom(
+                            srel.get("disease_name"), sprops.get("aliases"), srel.get("sym_name"), quote,
+                            str(rprops.get("condition") or "").strip(),
+                        ):
+                            continue
                     if symptom_needs_quote and not quote:
                         continue
                     if symptom_limit and not disease_code_filter and per_disease_sym.get(d_code, 0) >= symptom_limit:
@@ -679,6 +731,7 @@ class RuleGenerationService:
                                 f"{rprops.get('condition') or ''} {quote}"
                             ),
                             "strength": float(rprops.get("strength") or 0.75),
+                            "explicit_typical": typical,
                             "evidence_text": quote,
                             "source_name": str(rprops.get("source_name") or "").strip(),
                             "standard_id": None,
@@ -1037,6 +1090,9 @@ class RuleGenerationService:
         now = _utc_now()
         leaves = rule["leaves"]
         rule_category = str(rule.get("rule_category") or "suspected").strip().lower()
+        from app.services.pack_rule_policy import PackRulePolicy
+        if not PackRulePolicy(self.db).allows_rule(rule, rule_category):
+            return 'skipped'
         target_code = str(rule.get("target_disease_code") or "").strip()
         target_name = str(rule.get("target_disease_name") or "").strip()
         priority = str(rule.get("priority") or "").strip()
@@ -1049,7 +1105,7 @@ class RuleGenerationService:
             ),
             "logic_mode": logic_mode,
             "tier": rule.get("tier") or "confirm",
-            "boost_score": int(rule.get("boost_score") or 35),
+            "boost_score": 0 if "rule_structured_ecg_review" in (rule.get("quality_flags") or []) else int(rule.get("boost_score") or 35),
             "leaves": leaves,
             "min_hit": rule["min_hit"],
         }
@@ -1184,6 +1240,20 @@ class RuleGenerationService:
 
     # ── 对外入口 ──────────────────────────────────────────────────────
 
+    def _add_guideline_drafts(self, stats, diseases_seen, *, docs=None, codes=None, edge_ids_by_doc=None):
+        from app.services.ecg_criteria import guideline_drafts
+        from app.services.pack_rule_policy import PackRulePolicy
+        policy = PackRulePolicy(self.db)
+
+        # Complete the read before opening a write connection in _persist.
+        for rule in list(guideline_drafts(self.db, docs, codes, edge_ids_by_doc)):
+            if not policy.allows_rule(rule, 'suspected'):
+                continue
+            diseases_seen.add(rule["disease_code"])
+            action = self._persist(rule)
+            stats["candidates"] += 1
+            stats[action] = stats.get(action, 0) + 1
+
     async def generate_for_doc(
         self,
         doc_id: str,
@@ -1195,14 +1265,17 @@ class RuleGenerationService:
         cat = str(rule_category).strip().lower() if rule_category else None
         result = {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
         diseases_seen: set[str] = set()
-        if cat in (None, "suspected"):
+        from app.services.pack_rule_policy import PackRulePolicy
+        pack_policy = PackRulePolicy(self.db)
+        if cat in (None, "suspected") and pack_policy.allows(doc_id, 'suspected'):
             edges = self._load_basis_edges(
                 doc_id, include_pending_standards=True, include_symptoms=True, local_only=local_only,
             )
             res = await self._generate(edges, diseases_out=diseases_seen)
+            self._add_guideline_drafts(res, diseases_seen, docs=[doc_id])
             for k in ("candidates", "created", "staled", "skipped"):
                 result[k] = result.get(k, 0) + res.get(k, 0)
-        if cat in (None, "differential"):
+        if cat in (None, "differential") and pack_policy.allows(doc_id, 'differential'):
             diff_res = await self._generate_differential(
                 doc_id=doc_id, local_only=local_only, diseases_out=diseases_seen,
             )
@@ -1292,6 +1365,14 @@ class RuleGenerationService:
         if not touched:
             return {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
 
+        from app.services.pack_rule_policy import PackRulePolicy
+        policy = PackRulePolicy(self.db)
+        category_diseases = {
+            category: set(self._touched_diseases_for_docs([
+                doc for doc in doc_ids if policy.allows(doc, category)
+            ])) & set(touched)
+            for category in ('suspected', 'differential')
+        }
         result = {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
         diseases_seen: set[str] = set()
 
@@ -1299,7 +1380,7 @@ class RuleGenerationService:
             combined: list[dict[str, Any]] = []
             seen_edges: set[tuple] = set()
             sources = doc_ids if edge_ids_by_doc is not None else [None]
-            for disease_code in sorted(touched):
+            for disease_code in sorted(category_diseases['suspected']):
                 for doc_id in sources:
                     edge_ids = edge_ids_by_doc.get(doc_id, set()) if edge_ids_by_doc is not None else None
                     for edge in self._load_basis_edges(
@@ -1317,6 +1398,8 @@ class RuleGenerationService:
                             seen_edges.add(key)
                         combined.append(edge)
             sus_res = await self._generate(combined, diseases_out=diseases_seen, allow_cross_doc_review=True)
+            self._add_guideline_drafts(sus_res, diseases_seen, docs=doc_ids, codes=category_diseases['suspected'],
+                                       edge_ids_by_doc=edge_ids_by_doc)
             for k in ("candidates", "created", "staled", "skipped"):
                 result[k] = result.get(k, 0) + sus_res.get(k, 0)
 
@@ -1330,7 +1413,7 @@ class RuleGenerationService:
                     if eid
                 }
             diff_created = 0
-            for disease_code in sorted(touched):
+            for disease_code in sorted(category_diseases['differential']):
                 diff_res = await self._generate_differential(
                     disease_code=disease_code,
                     edge_ids=batch_edge_ids,
@@ -1360,6 +1443,7 @@ class RuleGenerationService:
                 disease_code_filter=disease_code,
             )
             res = await self._generate(edges, diseases_out=diseases_seen)
+            self._add_guideline_drafts(res, diseases_seen, codes={disease_code} if disease_code else None)
             for k in ("candidates", "created", "staled", "skipped"):
                 result[k] = result.get(k, 0) + res.get(k, 0)
         if cat in (None, "differential"):
@@ -1546,7 +1630,7 @@ class RuleGenerationService:
             )
             symptom_edges = sorted(
                 [e for e in disease["edges"] if e.get("item_kind") == "symptom"],
-                key=lambda x: (-x["strength"], x["lab_code"]),
+                key=lambda x: (not x.get("explicit_typical"), -x["strength"], x["lab_code"]),
             )
             # One request per disease. Only show items with enough compatible
             # partners in their own document, keeping document blocks together.
@@ -1659,6 +1743,7 @@ class RuleGenerationService:
                 include_symptoms=("symptom" in basis_kinds),
                 disease_code_filter=disease_code,
                 enabled_item_kinds=basis_kinds,
+                rule_category=cat,
             )
             if basis_kinds
             else []
@@ -1709,6 +1794,7 @@ class RuleGenerationService:
             include_symptoms="symptom" in enabled_kinds,
             disease_code_filter=clean_disease,
             enabled_item_kinds=enabled_kinds,
+            rule_category=rule_category or 'suspected',
         )
         counts: dict[str, int] = {key: 0 for key in EVIDENCE_SOURCES}
         for e in edges:
@@ -1730,11 +1816,13 @@ class RuleGenerationService:
         edges_active = 0
         eligible_pairs: set[tuple[str, str]] = set()
         rules_count = 0
+        from app.services.pack_rule_policy import PackRulePolicy
+        policy = PackRulePolicy(self.db)
         with self.db.connect() as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "kg_relationships" in tables and "kg_nodes" in tables:
                 rows = conn.execute(
-                    "SELECT CASE WHEN kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json) THEN r.status ELSE 'pending' END AS status, r.properties_json, "
+                    "SELECT r.doc_id, CASE WHEN kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json) THEN r.status ELSE 'pending' END AS status, r.properties_json, "
                     "       s.name AS s_name, s.code AS s_code, s.dict_term_code AS s_dict, s.properties_json AS sprops, "
                     "       t.name AS t_name, t.code AS t_code, t.dict_term_code AS t_dict, t.properties_json AS tprops "
                     "FROM kg_relationships r "
@@ -1752,6 +1840,8 @@ class RuleGenerationService:
                     if str(r["status"] or "") != "active":
                         continue
                     edges_active += 1
+                    if not policy.allows(r['doc_id'], 'differential'):
+                        continue
                     props = _json_object(r["properties_json"])
                     tprops = _json_object(r["tprops"])
                     d_name = str(r["s_name"] or d_code).strip()
@@ -1794,13 +1884,17 @@ class RuleGenerationService:
             if not has_rel:
                 return out
             rows = conn.execute(
-                "SELECT r.id AS edge_id, r.properties_json, s.code AS s_code, s.dict_term_code AS s_dict, "
+                "SELECT r.id AS edge_id, r.doc_id, r.properties_json, s.code AS s_code, s.dict_term_code AS s_dict, "
                 "       s.properties_json AS sprops "
                 "FROM kg_relationships r "
                 "JOIN kg_nodes s ON s.id = r.start_node_id "
                 "WHERE r.status = 'active' AND kg_supported(r.evidence_json, r.relation_type, r.doc_id, r.start_node_name, r.end_node_name, r.properties_json) AND r.relation_type = 'DISEASE_HAS_DIFFERENTIAL'"
             ).fetchall()
+        from app.services.pack_rule_policy import PackRulePolicy
+        policy = PackRulePolicy(self.db)
         for r in rows:
+            if not policy.allows(r['doc_id'], 'differential'):
+                continue
             sp = json.loads(r["sprops"] or "{}")
             d_code = str(r["s_dict"] or r["s_code"] or sp.get("code") or sp.get("dictTermCode") or sp.get("icd10") or "").strip()
             if d_code != disease_code:
@@ -1818,6 +1912,7 @@ class RuleGenerationService:
                 out.append(
                     {
                         "edge_id": "",
+                        "source_doc_id": r['doc_id'],
                         "standard_id": None,
                         "standard_status": "active",
                         "item_kind": "exam",
@@ -2613,6 +2708,9 @@ class RuleGenerationService:
         built_leaves: list[dict[str, Any]],
         approve_now: bool,
     ) -> dict[str, Any]:
+        from app.services.pack_rule_policy import PackRulePolicy
+        if not PackRulePolicy(self.db).allows_rule({'leaves': built_leaves}, rule_category):
+            return {'ok': False, 'error': '证据所属知识包未启用此规则类型，请先在知识包配置中启用'}
         now = _utc_now()
         target_status = "active" if approve_now else "pending"
         with self.db.connect() as conn:

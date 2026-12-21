@@ -416,6 +416,16 @@ def judgment_text(judgment: dict[str, Any]) -> str:
     return kind
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def validate_judgment(judgment: dict[str, Any], item_kind: str | None = None) -> str | None:
     """校验并就地归一化判定口径；返回错误文案（None=通过）。
 
@@ -432,28 +442,25 @@ def validate_judgment(judgment: dict[str, Any], item_kind: str | None = None) ->
             return f"方向必须是 {'/'.join(sorted(DIRECTIONS))}"
         judgment["direction"] = direction
     elif kind == "percentile":
-        try:
-            p = int(judgment.get("percentile") or 0)
-        except (TypeError, ValueError):
+        p = _finite_number(judgment.get("percentile"))
+        if p is None or not p.is_integer():
             return "百分位必须是整数"
         if not (50 <= p <= 99):
             return "百分位范围 50-99"
-        judgment["percentile"] = p
+        judgment["percentile"] = int(p)
     elif kind == "uln_multiplier":
-        try:
-            n = int(judgment.get("multiplier") or 0)
-        except (TypeError, ValueError):
+        n = _finite_number(judgment.get("multiplier"))
+        if n is None or not n.is_integer():
             return "倍数必须是整数"
         if n not in ULN_RANGE:
             return "倍数范围 2-10"
-        judgment["multiplier"] = n
+        judgment["multiplier"] = int(n)
     elif kind == "absolute":
         if str(judgment.get("operator") or "") not in OPERATORS:
             return f"操作符仅支持 {'/'.join(sorted(OPERATORS))}"
-        try:
-            v = float(judgment.get("value"))
-        except (TypeError, ValueError):
-            return "数值必填"
+        v = _finite_number(judgment.get("value"))
+        if v is None:
+            return "数值必填且必须有限"
         if v <= 0:
             return "数值必须为正数"
         judgment["value"] = v
@@ -556,56 +563,43 @@ def evaluate_judgment(judgment: dict[str, Any], finding: dict[str, Any] | None) 
         expected, actual_unit = unit(judgment.get("unit")), unit(finding.get("unit"))
         if expected != actual_unit:
             return {"matched": None, "detail": "实测单位与规则不一致，需核实换算"}
-    for value in (finding.get("value") if kind != "direction" else None,
-                  judgment.get("value") if kind == "absolute" else None):
-        if value is not None:
-            try:
-                if isinstance(value, bool) or not math.isfinite(float(value)):
-                    return {"matched": None, "detail": "数值无效"}
-            except (TypeError, ValueError, OverflowError):
-                return {"matched": None, "detail": "缺少定量实测值"}
+    val = _finite_number(finding.get("value"))
     if kind == "direction":
         target = str(judgment.get("direction") or "").upper()
-        # 回归：direction+lab 且带回参考区间时按数值判定（与前端试算沙盒语义一致），
-        # 缺参考上限 = 待查（matched=None），禁止默认数值兜底。
-        try:
-            ref_u = float(finding.get("ref_upper") or 0)
-            ref_l = float(finding.get("ref_lower") or 0)
-        except (TypeError, ValueError):
-            ref_u, ref_l = 0.0, 0.0
-        if target in ("HIGH", "LOW") and ref_u > 0:
-            try:
-                val = float(finding["value"])
-            except (KeyError, TypeError, ValueError):
-                return {"matched": None, "detail": "缺少定量实测值"}
-            matched = val > ref_u if target == "HIGH" else val < ref_l
-            op = ">" if target == "HIGH" else "<"
-            bound = ref_u if target == "HIGH" else ref_l
-            return {"matched": matched, "detail": f"{val:g} {op} {bound:g}"}
+        # 优先用相应方向的实测边界。未提供该边界时保留 LIS 方向比对。
+        key = "ref_upper" if target == "HIGH" else "ref_lower"
+        if target in ("HIGH", "LOW") and finding.get(key) not in (None, ""):
+            bound = _finite_number(finding[key])
+            if bound is None:
+                return {"matched": None, "detail": "参考范围无效"}
+            if target == "LOW" or bound > 0:
+                if val is None:
+                    return {"matched": None, "detail": "缺少定量实测值"}
+                matched = val > bound if target == "HIGH" else val < bound
+                op = ">" if target == "HIGH" else "<"
+                return {"matched": matched, "detail": f"{val:g} {op} {bound:g}"}
         actual = str(finding.get("dir") or finding.get("direction") or "").upper()
         matched = bool(target and actual == target)
         return {"matched": matched, "detail": f"当前 {DIRECTION_LABELS.get(actual, actual or '未知')}"}
-    try:
-        val = float(finding["value"])
-    except (KeyError, TypeError, ValueError):
+    if val is None:
         return {"matched": None, "detail": "缺少定量实测值"}
-    if kind == "percentile":
-        ref_u = float(finding.get("ref_upper") or 0)
-        if ref_u <= 0:
-            return {"matched": None, "detail": "缺少参考上限"}
-        return {"matched": val > ref_u, "detail": f"{val:g} vs 第{judgment.get('percentile')}百分位上限 {ref_u:g}"}
-    if kind == "uln_multiplier":
-        ref_u = float(finding.get("ref_upper") or 0)
-        mult = int(judgment.get("multiplier") or 1)
-        if ref_u <= 0:
-            return {"matched": None, "detail": "缺少参考上限"}
+    if kind in ("percentile", "uln_multiplier"):
+        ref_u = _finite_number(finding.get("ref_upper"))
+        if ref_u is None or ref_u <= 0:
+            return {"matched": None, "detail": "缺少有效参考上限"}
+        if kind == "percentile":
+            return {"matched": val > ref_u, "detail": f"{val:g} vs 第{judgment.get('percentile')}百分位上限 {ref_u:g}"}
+        mult = _finite_number(judgment.get("multiplier"))
+        if mult not in ULN_RANGE:
+            return {"matched": None, "detail": "参考上限倍数无效"}
+        mult = int(mult)
         cutoff = mult * ref_u
         return {"matched": val > cutoff, "detail": f"{val:g} ({val / ref_u:.1f}×) vs {mult}×上限({cutoff:g})"}
     if kind == "absolute":
         op = str(judgment.get("operator") or ">")
-        if judgment.get("value") is None or judgment.get("operator") not in {">", ">=", "<", "<="}:
+        thr = _finite_number(judgment.get("value"))
+        if thr is None or judgment.get("operator") not in {">", ">=", "<", "<="}:
             return {"matched": None, "detail": "阈值或比较符缺失"}
-        thr = float(judgment["value"])
         ops = {">": val > thr, ">=": val >= thr, "<": val < thr, "<=": val <= thr}
         return {"matched": bool(ops.get(op, False)), "detail": f"{val:g} {op} {thr:g}"}
     return {"matched": False, "detail": "未知判定口径"}

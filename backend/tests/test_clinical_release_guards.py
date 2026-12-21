@@ -310,3 +310,24 @@ def test_legacy_differential_cannot_be_released_even_with_a_human_lock(env):
     with db.connect() as c:
         c.execute("UPDATE generated_rules SET status='active',human_locked=1")
     assert not sync._load_active_rules()
+
+@pytest.mark.parametrize("kind,owner,target,quote,expected", [
+    ("DISEASE_HAS_EXAM_BASIS", "急性ST段抬高型心肌梗死", "PR段压低",
+     "急性心包炎表现为发热，心电图表现PR段压低。", "other_disease_section"),
+    ("DISEASE_HAS_EXAM_BASIS", "肥厚型心肌病", "SAM征",
+     "但冠心病患者超声心动图通常不出现明显的室壁肥厚或SAM征。", "other_disease_section"),
+    ("DISEASE_HAS_EXAM_BASIS", "肥厚型心肌病", "SAM征",
+     "超声心动图未见明显的室壁肥厚或SAM征。", "positive_exam_negated"),
+    ("HAS_SYMPTOM", "急性ST段抬高型心肌梗死", "心包摩擦音",
+     "STEMI后心包炎的诊断标准与急性心包炎相同，患者可出现心包摩擦音。", "other_disease_section"),
+    ("HAS_SYMPTOM", "急性ST段抬高型心肌梗死", "烦躁不安", "观察患者有无烦躁不安。", "symptom_checklist"),
+    ("DISEASE_HAS_DIFFERENTIAL", "急性ST段抬高型心肌梗死", "急性心包炎",
+     "急性心包炎表现为发热，心电图表现PR段压低。", None),
+    ("DISEASE_HAS_EXAM_BASIS", "急性心包炎", "PR段压低", "急性心包炎表现为发热，心电图表现PR段压低。", None),
+    ("HAS_SYMPTOM", "肥厚型心肌病", "胸痛", "成人肥厚型心肌病患者可有胸痛。", None),
+])
+def test_finding_owner_without_section_heading(kind, owner, target, quote, expected):
+    content = "上段。"+quote+"其他段落还提到"+owner+"。"
+    ev = {"quote": quote, "start": 3}
+    flags = source_context_flags(kind, owner, target, {"polarity": "POS"}, ev, content)
+    assert flags == ([expected] if expected else [])

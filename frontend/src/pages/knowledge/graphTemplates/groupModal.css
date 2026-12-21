@@ -1,0 +1,16 @@
+.pack-config-modal .pack-config-intro { color: #5d7185; margin: 4px 0 18px; }
+.pack-config-modal .pack-config-section { border: 1px solid #e2e9ef; border-radius: 10px; padding: 18px 20px 0; margin-bottom: 18px; min-width: 0; }
+.pack-config-modal .pack-config-section h3 { margin: 0 0 18px; font-size: 15px; color: #172b3a; }
+.pack-config-basics { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.pack-config-columns { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; }
+.pack-config-modal .ant-form-item { margin-bottom: 20px; }
+.pack-config-modal .ant-form-item-extra { margin-top: 6px; font-size: 12px; }
+.pack-rule-options { display: flex; flex-direction: column; gap: 14px; width: 100%; }
+.pack-rule-options .ant-checkbox-wrapper { padding: 12px; border: 1px solid #e2e9ef; border-radius: 8px; margin: 0; }
+.pack-rule-options .ant-checkbox-wrapper-checked { background: #f0f9fb; border-color: #0e7490; }
+.pack-config-note { background: #f4f7fa; border-radius: 8px; padding: 12px; color: #5d7185; font-size: 12px; line-height: 1.7; }
+.pack-config-rule-link { font-size: 12px; color: #5d7185; margin: 12px 0 18px; }
+@media (max-width: 760px) {
+  .pack-config-basics, .pack-config-columns { grid-template-columns: 1fr; gap: 0; }
+  .pack-config-modal .pack-config-section { padding: 14px 14px 0; }
+}

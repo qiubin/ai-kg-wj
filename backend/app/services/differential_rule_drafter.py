@@ -1638,6 +1638,10 @@ async def generate_differential_drafts(
     if edge_ids is not None and not edge_ids:
         return stats
     local_only = bool(doc_id and (local_only or edge_ids is not None))
+    from app.services.pack_rule_policy import PackRulePolicy
+    pack_policy = PackRulePolicy(service.db)
+    if doc_id and not pack_policy.allows(doc_id, 'differential'):
+        return stats
     with service.db.connect() as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if "kg_relationships" not in tables or "kg_nodes" not in tables:
@@ -1689,6 +1693,8 @@ async def generate_differential_drafts(
                 elif r["doc_id"] != doc_id:
                     continue
                 row_doc_id = doc_id
+            if not pack_policy.allows(row_doc_id, 'differential'):
+                continue
             props = _json_obj(rel_props_raw)
             sprops = _json_obj(r["sprops"])
             tprops = _json_obj(r["tprops"])

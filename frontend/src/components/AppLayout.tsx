@@ -18,7 +18,10 @@ const menuItems = [
   entry('/documents', '文档管理', CloudUploadOutlined),
   {
     key: 'templates', label: '模板管理', icon: <AppstoreOutlined />,
-    children: [entry('/templates/graph', '图谱模板', ShareAltOutlined)],
+    children: [
+      entry('/templates/graph', '图谱模板', ShareAltOutlined),
+      entry('/rules/categories', '规则配置', SettingOutlined),
+    ],
   },
   {
     key: 'dict', label: '字典管理', icon: <BookOutlined />,
@@ -31,9 +34,8 @@ const menuItems = [
   {
     key: 'knowledge-data', label: '知识资产库', icon: <DatabaseOutlined />,
     children: [
-      entry('/knowledge-data/graph', '图谱节点实例', NodeIndexOutlined),
+      entry('/knowledge-data/graph', '知识图谱', NodeIndexOutlined),
       entry('/rules', '规则中心', ThunderboltOutlined),
-      entry('/rules/categories', '规则分类与证据来源', SettingOutlined),
     ],
   },
   entry('/extraction-history', '抽取记录', HistoryOutlined),

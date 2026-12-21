@@ -166,6 +166,7 @@ REVIEW_MESSAGES = {
     "unresolved_table": "表格行列未验证，整表及表注已隔离",
     "unresolved_figure": "图示或图注的对应关系未验证，已隔离待复核",
     "image_overlay_text": "图片区域重叠文字未自动并入正文，已隔离待复核",
+    "chart_footer": "图表坐标轴及图注，已从跨页正文中单独隔离",
     "native_prose_unmatched": "原解析正文与原生文字层重建存在差异，已保留并隔离待复核",
     "prose_conflict": "原解析和文字层的数值、单位或限定条件不一致，冲突内容已隔离",
     "image_ocr_uncertain": "图片文字或阅读顺序未能可靠确认，已隔离",

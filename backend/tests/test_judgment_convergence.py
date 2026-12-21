@@ -20,7 +20,7 @@ from pathlib import Path
 
 from app.core.config import Settings
 from app.db.database import Database, utc_now
-from app.services.judgment import evaluate_judgment
+from app.services.judgment import evaluate_judgment, validate_judgment
 from app.services.rule_generation_service import RuleGenerationService
 
 
@@ -79,6 +79,29 @@ def _lab_leaf(code: str, name: str, direction: str = "HIGH", group_no: int = 1) 
         "group_no": group_no,
         "judgment": {"kind": "direction", "direction": direction},
     }
+
+
+class CardiacJudgmentTest(unittest.TestCase):
+    def test_ami_troponin_invalid_upper_limit_is_unknown(self):
+        for rule in ({"kind": "percentile", "percentile": 99}, {"kind": "uln_multiplier", "multiplier": 5}):
+            for upper in (None, True, "NaN", "inf", "男≤0.034，女≤0.016", 0, -1):
+                result = evaluate_judgment(rule, {"value": 0.042, "ref_upper": upper})
+                self.assertIsNone(result["matched"], (rule, upper))
+        finding = {"value": 0.042, "ref_upper": 0.026}
+        self.assertTrue(evaluate_judgment({"kind": "percentile", "percentile": 99}, finding)["matched"])
+        self.assertFalse(evaluate_judgment({"kind": "uln_multiplier", "multiplier": 5}, finding)["matched"])
+        for value in (None, 2.5, "inf", 0):
+            rule = {"kind": "uln_multiplier", "multiplier": value}
+            self.assertIsNotNone(validate_judgment(rule))
+            self.assertIsNone(evaluate_judgment(rule, finding)["matched"])
+
+    def test_hcm_wall_measurement_requires_finite_values_and_matching_units(self):
+        rule = {"kind": "absolute", "operator": ">=", "value": 15, "unit": "mm"}
+        for value, unit, expected in [(14, "mm", False), (15, "mm", True), (15, "cm", None),
+                                      ("NaN", "mm", None), (True, "mm", None)]:
+            self.assertIs(evaluate_judgment(rule, {"value": value, "unit": unit})["matched"], expected)
+        for value in ("inf", "NaN", True):
+            self.assertIsNotNone(validate_judgment({**rule, "value": value}, "exam"))
 
 
 class EvaluateJudgmentDirectionNumericTest(unittest.TestCase):

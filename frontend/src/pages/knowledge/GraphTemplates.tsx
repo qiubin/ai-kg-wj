@@ -285,6 +285,7 @@ export function GraphTemplates() {
       name: mode === 'edit' ? target?.name : '',
       default_template_id: mode === 'edit' ? (target?.default_template_id || undefined) : undefined,
       dict_sources: mode === 'edit' ? (target?.dict_sources || []) : [],
+      enabled_rule_categories: mode === 'edit' ? (target?.enabled_rule_categories || []) : [],
       include_exam_basis: mode === 'edit' ? Boolean(target?.categories?.includes('exam_basis')) : false,
       description: mode === 'edit' ? (target?.description || '') : '',
     });
@@ -315,6 +316,7 @@ export function GraphTemplates() {
           name: String(values.name).trim(),
           categories: deriveCategories(selectedSources, includeExamBasis, current?.categories || []),
           dict_sources: selectedSources,
+          enabled_rule_categories: values.enabled_rule_categories || [],
           default_template_id: values.default_template_id || '',
           description: String(values.description || '').trim(),
         });
@@ -324,6 +326,7 @@ export function GraphTemplates() {
       } else {
         const saved = await createTemplateGroup(String(values.name).trim(), {
           dict_sources: selectedSources,
+          enabled_rule_categories: values.enabled_rule_categories || [],
           categories: deriveCategories(selectedSources, includeExamBasis, []),
           default_template_id: values.default_template_id || '',
           description: String(values.description || '').trim(),

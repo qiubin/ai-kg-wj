@@ -11,6 +11,7 @@ from app.services.explicit_diagnosis import missing_lead_scope, statement
 
 
 EVIDENCE_LABELS = {
+    "rule_structured_ecg_review": "仅供审核，当前执行端不能验证持续性症状、同次相邻导联及分层阈值",
     "rule_derived_measure": "指标或阈值缺少必要条件，请核对原文和适用范围",
     "rule_population_mismatch": "规则适用人群与引用标准不一致，请分人群重建",
     "rule_standard_invalid": "引用标准或其来源已失效，请核对原文后重新选取",
@@ -247,6 +248,9 @@ def execution_flags(rule, condition=None):
         condition = rule.get("condition") or json.loads(rule.get("condition_json") or "{}")
     leaves = condition.get("leaves") or []
     flags = []
+    if any((leaf.get("judgment") or {}).get("kind") in ("structured_ecg", "persistent_ischemia")
+           or leaf.get("source_role") == "guideline" for leaf in leaves):
+        flags.append("rule_structured_ecg_review")
     if any(unsafe_measure(l.get("evidence_text"), l.get("lab_name"), l.get("judgment") or {}) for l in leaves):
         flags.append("rule_derived_measure")
     if rule.get("rule_category") != "differential" and condition.get("logic_mode") != "differential":

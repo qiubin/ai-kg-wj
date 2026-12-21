@@ -16,6 +16,8 @@ export interface GraphTemplateGroup {
   categories: string[];
   /** 可从业务库一键导入的字典源枚举名（dict_sources.py 口径） */
   dict_sources: string[];
+  /** 仅控制后续规则生成，不改变图谱抽取范围 */
+  enabled_rule_categories: ('suspected' | 'differential')[];
   /** 抽取入口选包时的默认图谱模板；空则要求显式选模板 */
   default_template_id: string;
   description: string;
@@ -70,7 +72,7 @@ export async function listTemplateGroups(): Promise<GraphTemplateGroup[]> {
 
 export async function createTemplateGroup(
   name: string,
-  config?: Partial<Pick<GraphTemplateGroup, 'categories' | 'dict_sources' | 'default_template_id' | 'description'>>,
+  config?: Partial<Pick<GraphTemplateGroup, 'categories' | 'dict_sources' | 'default_template_id' | 'description' | 'enabled_rule_categories'>>,
 ): Promise<GraphTemplateGroup> {
   const { data } = await api.post('/knowledge/template-groups', { name, ...config });
   return data;
@@ -78,7 +80,7 @@ export async function createTemplateGroup(
 
 export async function updateTemplateGroup(
   id: string,
-  payload: { name?: string } & Partial<Pick<GraphTemplateGroup, 'categories' | 'dict_sources' | 'default_template_id' | 'description'>>,
+  payload: { name?: string } & Partial<Pick<GraphTemplateGroup, 'categories' | 'dict_sources' | 'default_template_id' | 'description' | 'enabled_rule_categories'>>,
 ): Promise<GraphTemplateGroup> {
   const { data } = await api.put(`/knowledge/template-groups/${id}`, payload);
   return data;
@@ -178,6 +180,16 @@ interface ExtractionResultItem {
 }
 
 export interface ExtractionResult {
+  criteria_review?: {
+    kind: 'count' | 'context' | 'blocked'
+    quote: string
+    minimum: number | null
+    items: string[]
+    chunk_index: number
+    page_no: number | null
+    page_end?: number
+    review_only: true
+  }[];
   kind: 'snapshot' | 'current';
   nodes: (ExtractionResultItem & { name: string; label: string })[];
   relations: (ExtractionResultItem & {

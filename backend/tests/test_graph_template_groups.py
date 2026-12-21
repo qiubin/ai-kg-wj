@@ -101,6 +101,15 @@ def test_category_and_model_http_roundtrip(service):
         response = client.post('/api/knowledge/template-groups', json={'name': '测试分类'})
         assert response.status_code == 200
         group = response.json()
+        assert group['enabled_rule_categories'] == []
+        configured = client.put('/api/knowledge/template-groups/' + group['id'], json={
+            'enabled_rule_categories': ['differential'],
+        })
+        assert configured.status_code == 200
+        assert configured.json()['enabled_rule_categories'] == ['differential']
+        assert client.put('/api/knowledge/template-groups/' + group['id'], json={
+            'enabled_rule_categories': ['unknown'],
+        }).status_code == 400
         model = {'name': '测试模型', 'template_type': 'graph', 'payload': {
             'management_group': group['id'],
             'node_classes': [{'classCode': 'TestNode', 'className': '测试模型', 'properties': []}],
@@ -112,6 +121,7 @@ def test_category_and_model_http_roundtrip(service):
         renamed = client.put('/api/knowledge/template-groups/' + group['id'], json={'name': '重命名分类'})
         assert renamed.status_code == 200
         assert renamed.json()['id'] == group['id']
+        assert renamed.json()['enabled_rule_categories'] == ['differential']
         listing = client.get('/api/knowledge/templates?template_type=graph').json()
         saved = next(item for item in listing if item['id'] == model_id)
         assert saved['payload']['management_group'] == group['id']

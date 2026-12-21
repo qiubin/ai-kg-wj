@@ -10,7 +10,7 @@ import { CategoryConfigDrawer } from './CategoryConfigDrawer';
 import { errDetail } from '../ruleWorkbench/shared';
 
 /**
- * 规则分类与证据来源的独立配置页。
+ * 规则配置页：维护规则分类与证据来源。
  * 分类固定为内置的疑似疾病 / 鉴别诊断；每个分类勾选「用疾病的哪些关系当证据」。
  */
 export default function RuleCategoryConfigPage() {
@@ -136,7 +136,7 @@ export default function RuleCategoryConfigPage() {
     <div className="tpl-main">
       <div className="tpl-main-header">
         <div>
-          <h2 className="tpl-main-title">规则分类与证据来源</h2>
+          <h2 className="tpl-main-title">规则配置</h2>
           <div className="tpl-meta-row">
             <span>共 {configs.length} 个内置分类</span>
             <span>证据来源 = 疾病在图谱里的关系，已接入引擎：检验依据 / 检查依据 / 症状</span>

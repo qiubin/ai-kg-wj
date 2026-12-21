@@ -155,15 +155,66 @@ class ChunkMergeTest(unittest.TestCase):
         self.assertEqual(len(chunks), 1)
         self.assertNotIn("证", chunks[0].content)
 
-    def test_running_header_footer_removed(self):
+    def test_repeated_body_blocks_preserved(self):
         blocks = [
-            block(99, "text", "中国高血压防治指南页眉文字", page_no=page)
-            for page in range(1, 6)
+            block(1, "text", "剂量10mg", 1),
+            block(2, "text", "剂量20mg", 2),
+            block(3, "text", "其他正文内容", 3),
         ]
-        blocks.append(block(100, "text", "这是唯一的正文内容，长度必须足够才能成为分块。", page_no=1))
+        self.assertEqual(self.chunker._drop_running_headers(blocks), blocks)
+        repeated = [block(i, "text", "这是跨页重复但仍有意义的正文。", i) for i in range(1, 4)]
+        self.assertEqual(self.chunker._drop_running_headers(repeated), repeated)
+
+    def test_unlabeled_repeated_header_is_preserved(self):
+        header = "中国高血压防治指南页眉文字"
+        blocks = []
+        for page in range(1, 6):
+            blocks.append(block(2 * page, "text", header, page))
+            blocks.append(block(2 * page + 1, "text", f"这是第{page}页的正文内容，长度必须足够才能成功分块。", page))
+        self.assertEqual(self.chunker._drop_running_headers(blocks), blocks)
         chunks = self.chunker.build_chunks({"blocks": blocks}, "指南")
-        self.assertEqual(len(chunks), 1)
-        self.assertNotIn("中国高血压防治指南页眉文字", chunks[0].content)
+        self.assertEqual(" ".join(c.content for c in chunks).count(header), 5)
+
+    def test_doi_banner_does_not_start_reference_filtering(self):
+        banner = "Annual review (Journal of Medicine, 2026, doi: 10.1234/jmed.123)"
+        bodies = [f"Section {name} contains essential information for the reader."
+                  for name in ("One", "Two", "Three", "Four", "Five", "Six")]
+        blocks = []
+        for page, body in enumerate(bodies, 1):
+            blocks.append(block(2 * page, "text", banner, page))
+            blocks.append(block(2 * page + 1, "text", body, page))
+        chunks = self.chunker.build_chunks({"blocks": blocks}, "Guide")
+        content = " ".join(c.content for c in chunks)
+        self.assertNotIn("Journal of Medicine", content)
+        for body in bodies:
+            self.assertIn(body, content)
+
+    def test_only_matching_page_edges_are_removed(self):
+        blocks = []
+        expected = []
+        for page in range(1, 5):
+            banner = f"·{page}·指南内部资料"
+            body = [
+                block(4 * page, "text", f"第一段剂量{page}mg", page),
+                block(4 * page + 1, "text", banner, page),
+                block(4 * page + 2, "text", f"第二段剂量{page}mg", page),
+            ]
+            footer = block(100 + page, "text", f"文献汇编·{page}·", page)
+            blocks.extend([block(4 * page - 1, "text", banner, page), *body, footer])
+            expected.extend(body)
+        self.assertEqual(self.chunker._drop_running_headers(blocks), expected)
+
+    def test_numeric_body_survives_chunking(self):
+        body = "本段治疗方案规定剂量{}mg，每日一次，疗程和随访按原文执行。"
+        blocks = []
+        for page in range(1, 4):
+            blocks.append(block(2 * page, "text", f"·{page}·" + body.format(page * 10), page))
+            blocks.append(block(2 * page + 1, "text", "每页都需要保留的说明文字。", page))
+        chunks = self.chunker.build_chunks({"blocks": blocks}, "测试")
+        content = " ".join(c.content for c in chunks)
+        self.assertIn("10mg", content)
+        self.assertIn("20mg", content)
+        self.assertIn("30mg", content)
 
     def test_inline_heading_reanchors_section(self):
         parsed = {

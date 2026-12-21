@@ -256,6 +256,49 @@ CONTEXT_TYPES = {
 }
 
 
+# 切片可能从上一段末尾开始，没有“鉴别诊断”标题。只看引句开头的明确主语，
+# 不因同一切片后文提到了当前病种就把鉴别对象的表现转给主病。
+_FINDING_SUBJECT = re.compile(
+    r"^(?:但|而|对于)?(?P<subject>[\u4e00-\u9fffA-Za-z0-9]{2,22}?(?:炎|病|综合征|栓塞|夹层|心肌梗死|气胸))"
+    r"(?:患者|患儿|(?:可|常|多|主要|可以)?表现为|的诊断标准)"
+)
+
+
+def _finding_scope_issue(quote, disease, aliases):
+    if not disease:
+        return False  # 实体清洗阶段尚未绑定主病，待关系构建时再检查归属。
+    match = _FINDING_SUBJECT.match(quote)
+    if not match:
+        return False
+    subject = match["subject"].casefold()
+    names = {re.sub(r"\s+", "", str(s)).casefold() for s in (disease, *aliases) if s}
+    return subject not in names and not any(subject.endswith(s) for s in names if s)
+
+
+def _stemi_finding_flags(kind, disease, finding, quote, prefix):
+    if not re.search(r"ST段抬高型心肌梗死|^STEMI$", disease or "", re.I) or "非ST" in disease:
+        return []
+    def norm(s):
+        return "".join(unicodedata.normalize("NFKC", s).split())
+
+    text, label = norm(quote), norm(finding or "")
+    # A subtype heading does not change the subject of a definition in its body.
+    sentence = re.split(r"[。！？]", norm(prefix[-350:]))[-1] + text
+    if re.search(r"(?<!型)心肌梗死(?:是指|定义为)|(?<![A-Za-z])AMI是指|有助于心肌梗死的诊断", sentence):
+        return ["general_mi_definition"]
+    if kind == "DISEASE_HAS_EXAM_BASIS":
+        if "弓背向上" in label and "弓背向上" not in text:
+            return ["ecg_morphology_missing"]
+        if "ST段抬高" in label and "相邻" in sentence and re.search(r"≥[0-9.]+m[mV]", sentence):
+            return ["ecg_lead_scope"]
+        for token in ("病理性Q波", "R波", "Q波"):
+            if token in label and token in sentence and re.search(
+                r"伴或不伴[^。，；;]*" + token + "|" + token + r"[^。，；;]*非必需", sentence
+            ):
+                return ["optional_ecg_finding"]
+    return []
+
+
 def source_context_flags(kind, start, end, props, evidence, content="", aliases=(), section_title=""):
     if kind not in CONTEXT_TYPES:
         return []
@@ -268,6 +311,25 @@ def source_context_flags(kind, start, end, props, evidence, content="", aliases=
     prefix = content[:offset]
     sec_title = str(section_title or evidence.get("section_title") or "").strip()
     flags = []
+    if kind in {"HAS_SYMPTOM", "DISEASE_HAS_EXAM_BASIS", "DISEASE_HAS_LAB_BASIS"}:
+        if _finding_scope_issue(quote, start, aliases or ()):
+            return ["other_disease_section"]
+        if kind == "HAS_SYMPTOM" and re.search(r"(?:观察|询问|评估|检查)[^。；;]{0,25}有无", quote):
+            return ["symptom_checklist"]
+        if kind in {"DISEASE_HAS_EXAM_BASIS", "DISEASE_HAS_LAB_BASIS"}:
+            issues = _stemi_finding_flags(kind, start, end, quote, prefix)
+            if issues:
+                return issues
+            # “敏感性高于其他指标”不是检测值偏高。只拦截没有独立判定信息的性能描述。
+            if (re.search(r"特异[性度]|敏感[性度]|灵敏度", quote)
+                    and not re.search(r"阳性|升高|增高|降低|下降|超过|高于(?:正常|参考)|[≥≤><]|诊断标准为", quote)):
+                return ["test_performance_only"]
+            if re.search(r"^.{2,22}(?:破裂|穿孔)引起.{1,30}时.{0,30}临床表现为", quote):
+                return ["complication_finding"]
+        if kind == "DISEASE_HAS_EXAM_BASIS" and str(props.get("polarity") or "").upper() == "POS":
+            label = re.sub(r"\s+", "", end or "")
+            if label and re.search(r"(?:不出现|未见|未发现|不存在)[^。；;，,]{0,48}" + re.escape(label), quote):
+                return ["positive_exam_negated"]
     if kind in {"RECOMMEND_CHECK", "RECOMMEND_LAB_CHECK"}:
         label = re.sub(r"\s+", "", end or "")
         # Only inspect negation within the relevant action, not unrelated advice.
@@ -349,6 +411,14 @@ def live_context_flags(conn, kind, doc_id, start, end, raw, properties):
 
 
 SCOPE_FLAGS = {
+    "general_mi_definition": "通用心梗定义未指明当前分型，需复核依据归属",
+    "optional_ecg_finding": "原文说明该表现可缺如，不能作为独立触发条件",
+    "ecg_morphology_missing": "原文未明确支持映射后的心电图形态",
+    "ecg_lead_scope": "需保留相邻导联及分层阈值，不能按单项阳性执行",
+    "test_performance_only": "引文描述检测性能，未给出本项判定依据",
+    "complication_finding": "引文描述并发情形，需核实能否用于主病判断",
+    "symptom_checklist": "原文要求核对有无该表现，需核实症状归属",
+    "positive_exam_negated": "引句否定了检查所见，不能直接作为阳性依据",
     "check_is_premise": "检查异常是前提，未确认其为推荐对象",
     "provoked_symptom": "症状发生在干预或试验后，需核对疾病归属",
     "non_clinical_recommendation": "报告字段、能力表或检查名称不能单独证明检查推荐",

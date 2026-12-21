@@ -1,4 +1,6 @@
-import { Form, Input, Modal, Select, Switch } from 'antd';
+import { Checkbox, Form, Input, Modal, Select, Switch } from 'antd';
+import { Link } from 'react-router-dom';
+import './groupModal.css';
 import type { FormInstance } from 'antd';
 import type { DictSourceMeta, KnowledgeTemplate } from '../../../api/knowledge';
 import { DICT_SOURCES } from '../../settings/DictManager';
@@ -47,32 +49,39 @@ export function GroupModal({
 
   return (
     <Modal
-      title={groupModalMode === 'edit' ? '配置知识包' : '新建知识包'}
+      title={groupModalMode === 'edit' ? '配置知识模板' : '新建知识模板'}
       open={groupModalMode !== null}
       onOk={onOk}
       onCancel={onCancel}
       confirmLoading={groupSaving}
       okText="保存"
       cancelText="取消"
-      width={600}
+      width={1040}
+      className="pack-config-modal"
+      centered
+      styles={{ body: { maxHeight: 'calc(100dvh - 180px)', overflowY: 'auto', paddingRight: 4 } }}
       destroyOnClose
     >
       <Form form={groupForm} layout="vertical">
+        <p className="pack-config-intro">配置此知识模板的抽取入口、字典范围和规则用途。</p>
+        <section className="pack-config-section">
+          <h3>基本信息</h3>
+          <div className="pack-config-basics">
         <Form.Item
           name="name"
-          label="知识包名称"
+          label="知识模板名称"
           rules={[
-            { required: true, whitespace: true, message: '请输入知识包名称' },
+            { required: true, whitespace: true, message: '请输入知识模板名称' },
             { max: 40, message: '最多 40 个字符' },
           ]}
         >
-          <Input maxLength={40} placeholder="如：西医-疾病知识包、中医-方剂知识包、康复专科" />
+          <Input maxLength={40} placeholder="如：疾病知识模板、中医知识模板、康复知识模板" />
         </Form.Item>
 
         <Form.Item
           name="default_template_id"
           label="默认抽取入口模型"
-          tooltip="文档按此知识包抽取时，系统从此模型出发并按关系自动闭包展开全部关联类。"
+          tooltip="文档按此知识模板抽取时，系统从此模型出发，沿关系展开关联节点类。"
         >
           <Select
             allowClear
@@ -83,15 +92,21 @@ export function GroupModal({
           />
         </Form.Item>
 
+          </div>
+        </section>
+        <div className="pack-config-columns">
+        <section className="pack-config-section">
+          <h3>抽取与字典</h3>
         <Form.Item
           name="dict_sources"
-          label="业务库字典源（决定本包可导入的字典与 AC 自动机白名单）"
+          label="业务库字典源"
           extra="抽取时仅允许在所选源对应的字典类别内挂码，防止中西医跨字典串码。"
         >
           <Select
             mode="multiple"
+            showSearch
             options={sourceOptions}
-            placeholder="选择该知识包绑定的业务库字典/知识源"
+            placeholder="选择此知识模板使用的业务库字典/知识源"
             allowClear
             optionFilterProp="label"
           />
@@ -99,15 +114,34 @@ export function GroupModal({
 
         <Form.Item
           name="include_exam_basis"
-          label="启用本地检查所见词典（exam_basis）"
+          label="启用本地检查所见词典"
           valuePropName="checked"
-          extra="开启后本包抽取 ExamBasis 检查依据节点时启用本地所见标准词典归一化与码域闸。"
+          extra="将抽取到的检查所见匹配到本地标准词典。"
         >
           <Switch />
         </Form.Item>
+        </section>
+        <section className="pack-config-section">
+          <h3>规则生成</h3>
+          <Form.Item
+            name="enabled_rule_categories"
+            label="启用的规则类型"
+            extra="不勾选时，此知识模板仅抽取图谱知识，不生成这两类规则。"
+          >
+            <Checkbox.Group className="pack-rule-options">
+              <Checkbox value="suspected">疑似疾病规则</Checkbox>
+              <Checkbox value="differential">鉴别诊断规则</Checkbox>
+            </Checkbox.Group>
+          </Form.Item>
+          <div className="pack-config-note">
+            仅影响后续自动生成和手工组装规则的可用证据，不改变图谱抽取范围，也不删除已有规则。
+          </div>
+          <p className="pack-config-rule-link">各类规则的证据来源在 <Link to="/rules/categories" onClick={onCancel}>规则配置</Link> 中维护。</p>
+        </section>
+        </div>
 
         <Form.Item name="description" label="说明">
-          <Input.TextArea rows={2} maxLength={200} placeholder="可选：说明适用文献范围、抽取口径" />
+          <Input.TextArea rows={2} maxLength={200} showCount placeholder="可选：说明适用文献范围、抽取口径" />
         </Form.Item>
       </Form>
     </Modal>

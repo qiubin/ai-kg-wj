@@ -104,7 +104,7 @@ const EMPTY_COUNTS: KgNodesCounts = {
 };
 
 /**
- * 图谱节点实例：全链路后端真分页 + 全宽分层审核工作台。
+ * 知识图谱：全链路后端真分页 + 全宽分层审核工作台。
  * - 主列表按页查询（GET /kg/nodes），仅拉取当前页节点及统计数；
  * - 点「审核」进入全宽工作台，默认显示待处理问题；
  * - 关联节点与关联关系均走后端分页紧凑表格，支持就地审核、批量合并与 AI 审核。
@@ -1153,7 +1153,7 @@ export function GraphData() {
         <div className="tpl-main node-list">
           <div className="tpl-main-header">
             <div style={{ minWidth: 0 }}>
-              <h2 className="tpl-main-title">图谱节点实例</h2>
+              <h2 className="tpl-main-title">知识图谱</h2>
               <div className="tpl-meta-row">
                 <span>节点 {counts.all} · 关系 {counts.relationships}</span>
                 {counts.pending > 0 && (

@@ -5,6 +5,7 @@ from typing import Any
 from app.core.config import Settings
 from app.parsing.diagnostics import set_chunk_extraction_scope
 from app.services.prose_reconciliation import reconcile_prose
+from app.services.page_continuation import split_chart_footer
 from app.parsing.markdown_tables import split_markdown_tables
 from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401  (re-exported for callers)
 
@@ -21,7 +22,11 @@ from app.parsing.base import infer_heading_level, normalize_noise  # noqa: F401 
 #      after dual-column appendices, and orphan heading-only chunks; allow
 #      geometry-clipped native_prose chunks with normal figure/table citations.
 # v25: Reconcile PDF text per page before mixing engine and native chunks.
-CHUNKER_VERSION = 25
+# v26: Preserve ambiguous repeated blocks instead of deleting them as page furniture.
+# v27: Order mixed full-width and two-column native pages.
+# v28: Filter confirmed page banners and preserve mixed-page column starts.
+# v29: Separate verified chart footers from cross-page diagnostic criteria.
+CHUNKER_VERSION = 29
 
 
 @dataclass
@@ -145,21 +150,19 @@ _JOURNAL_HEADER_RE = re.compile(
 )
 # Bare page-number lines ("944", "·944·", "— 944 —").
 _PAGE_NUMBER_RE = re.compile(r"^[-—·•]?\s*\d{1,4}\s*[-—·•]?$")
-# Blocks at most this long can be a running header/footer.
-_MAX_RUNNING_LEN = 40
-# Longer English/bilingual journal banners (e.g. 115-char EHJ slide header)
-# still qualify when repeated verbatim across >=50% of pages (>=3 pages).
-_MAX_LONG_RUNNING_LEN = 180
+_EDGE_PAGE_MARKER_RE = re.compile(r"^[·•]\s*\d{1,4}\s*[·•]|[·•]\s*\d{1,4}\s*[·•]$")
+_BANNER_DOI_RE = re.compile(r"\bdoi\s*[:：]?\s*10\.\d{4,9}/\S+$", re.IGNORECASE)
 
 
-def _running_head_key(text: str) -> str:
-    """Page-number- and whitespace-insensitive identity of a running head.
-
-    Running heads differ per page only by their page number (and where it
-    sits: "·603·中华高血压杂志…" vs "中华高血压杂志…·603·"), so exact string
-    matching never collapsed them and every page's copy reached the chunks.
-    """
-    return re.sub(r"\s+", "", re.sub(r"\d+", "#", text))
+def _running_head_key(text: str) -> str | None:
+    """Require a marked page number or a trailing DOI. Keep all other digits."""
+    text = text.strip()
+    if not text or "\n" in text or len(text) > 180:
+        return None
+    title = _EDGE_PAGE_MARKER_RE.sub("", text).strip()
+    if title == text and not _BANNER_DOI_RE.search(text):
+        return None
+    return " ".join(title.split()) or None
 
 
 def is_noise(text: str) -> bool:
@@ -304,6 +307,18 @@ class ChunkService:
                    if isinstance(entry, dict) and entry.get("title")}
             native = [dict(b, outline_title=toc.get((b["page_no"], heading_key(b["text"]))))
                       for b in native if not duplicate_caption(b)]
+            native, footers = split_chart_footer(native, body.get("blocks") or [])
+            for group in footers:
+                retained.append(ChunkDraft(
+                    "\n".join(row["text"] for row in group), group[0]["page_no"], None,
+                    metadata={"doc_title": doc_title, "block_id": group[0]["id"],
+                              "block_ids": [row["id"] for row in group],
+                              "page_no": group[0]["page_no"], "chunker_version": CHUNKER_VERSION,
+                              "needs_review": True, "review_region": "chart_footer",
+                              "extraction_eligible": False,
+                              "bboxes": [box for row in group
+                                         for box in self._extract_block_bboxes(row, row["page_no"])]},
+                ))
             prose = self._chunks_from_blocks(native, doc_title, body["metadata"])
             unmatched_retained = reconcile_prose(
                 replaced_candidates,
@@ -819,8 +834,7 @@ class ChunkService:
                 continue
             cleaned.append({**block, "type": block_type, "text": text})
 
-        # Pass 2: drop running headers/footers (short text repeated across
-        # most pages — chapter running heads, page banners, footnotes).
+        # Pass 2: remove confirmed page banners before DOI/reference handling.
         cleaned = self._drop_running_headers(cleaned)
         source_ranges = {
             b.get("id"): (b.get("metadata") or {}).get("page_range")
@@ -1093,6 +1107,8 @@ class ChunkService:
                 continue
 
             text = block["text"]
+            if block.get("paragraph_start"):
+                flush()
             if block.get("outline_title") and (block.get("metadata") or {}).get("native_prose"):
                 flush()
                 push_heading(block["outline_title"])
@@ -1148,41 +1164,33 @@ class ChunkService:
 
     @staticmethod
     def _drop_running_headers(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        pages = {
-            int(b.get("page_no") or b.get("page") or 0)
-            for b in blocks
-            if b.get("page_no") or b.get("page")
-        }
-        if len(pages) < 3:
+        """Only suppress recurring banners at the same edge of distinct pages."""
+        edges: dict[int, tuple[int, int]] = {}
+        for i, block in enumerate(blocks):
+            page = int(block.get("page_no") or block.get("page") or 0)
+            if page > 0:
+                edges[page] = (edges.get(page, (i, i))[0], i)
+        if len(edges) < 3:
             return blocks
-        seen_short: dict[str, set[int]] = {}
-        seen_long: dict[str, set[int]] = {}
-        for block in blocks:
-            if block.get("type") not in ("text", "list"):
+
+        occurrences: dict[tuple[int, str], list[int]] = {}
+        for first, last in edges.values():
+            if first == last:
                 continue
-            text = block.get("text") or ""
-            length = len(text)
-            page_no = int(block.get("page_no") or block.get("page") or 0)
-            if 0 < length <= _MAX_RUNNING_LEN:
-                seen_short.setdefault(_running_head_key(text), set()).add(page_no)
-            elif _MAX_RUNNING_LEN < length <= _MAX_LONG_RUNNING_LEN:
-                seen_long.setdefault(_running_head_key(text), set()).add(page_no)
-        repeating = {
-            key for key, page_set in seen_short.items() if len(page_set) > 0.4 * len(pages)
-        } | {
-            key
-            for key, page_set in seen_long.items()
-            if len(page_set) >= 3 and len(page_set) >= 0.5 * len(pages)
+            for edge, i in enumerate((first, last)):
+                block = blocks[i]
+                if block.get("type") != "text":
+                    continue
+                key = _running_head_key(block.get("text") or "")
+                if key:
+                    occurrences.setdefault((edge, key), []).append(i)
+        drop = {
+            i
+            for indices in occurrences.values()
+            if len(indices) >= 3 and len(indices) * 2 >= len(edges)
+            for i in indices
         }
-        if not repeating:
-            return blocks
-        return [
-            b for b in blocks
-            if not (
-                b.get("type") in ("text", "list")
-                and _running_head_key(b.get("text") or "") in repeating
-            )
-        ]
+        return [block for i, block in enumerate(blocks) if i not in drop]
 
     # ── fallback paths (no structured blocks) ──
 
