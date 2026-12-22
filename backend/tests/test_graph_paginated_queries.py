@@ -205,11 +205,16 @@ class GraphPaginatedQueriesTests(unittest.TestCase):
             )
             self.assertEqual(json.loads(incomplete["quality_flags"]), missing + unresolved)
 
+            with self.assertRaisesRegex(ValueError, "心电图形态"):
+                service.update_kg_relationship(
+                    "r1", properties={"role": "DIAGNOSTIC", "polarity": "POS", "evidence_text": "测试指南引句"},
+                    status="active",
+                )
             custom_name = "人工核对的检查依据"
             saved = service.update_kg_relationship(
                 "r1",
                 relation_name=custom_name,
-                properties={"role": "DIAGNOSTIC", "polarity": "POS", "evidence_text": "测试指南引句"},
+                properties={"role": "DIAGNOSTIC", "polarity": "POS", "evidence_text": "心电图可见ST段弓背向上型抬高。"},
                 status="active",
             )
             self.assertEqual(json.loads(saved["quality_flags"]), unresolved)

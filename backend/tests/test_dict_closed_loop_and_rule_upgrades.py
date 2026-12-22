@@ -1,5 +1,5 @@
 """Tests for dictionary closed-loop (auto-synonyms, candidate recall, dict gate)
-and rule center upgrades (conditional threshold splitting, single-threshold rules,
+and rule center upgrades (conditional threshold splitting, combination-only drafting,
 per-disease evidence stats, and differential unlocalized-leaf pruning).
 """
 from __future__ import annotations
@@ -133,7 +133,7 @@ def test_dict_candidates_recalls_similar_options_for_unmatched_terms(tmp_path):
     assert rows["玛伐凯泰"][1] == []
 
 
-def test_split_conditional_thresholds_and_single_threshold_rule(tmp_path):
+def test_split_conditional_thresholds_remain_standards_only(tmp_path):
     settings = _settings(tmp_path)
     db = Database(settings.sqlite_path)
     KnowledgeCenterService(db, settings)
@@ -193,20 +193,11 @@ def test_split_conditional_thresholds_and_single_threshold_rule(tmp_path):
         invalid = invalid_standard_ids(conn, [s["id"] for s in items.values()])
     assert not invalid
 
-    # Single-criterion explicit threshold rules drafted even when LLM returns empty candidates
+    # Population-specific thresholds are individual standards, not combinations.
     rule_svc = RuleGenerationService(db, _FakeLLM(['{"candidates":[]}']))
     gen = asyncio.run(rule_svc.generate_all(disease_code="I42.200", rule_category="suspected"))
-    assert gen["created"] == 2
-    rules = rule_svc.list_rules(disease_code="I42.200")["items"]
-    assert len(rules) == 2
-    for r in rules:
-        assert r["min_hit"] == 1
-        assert len(r["condition"]["leaves"]) == 1
-        assert not execution_flags(r, r["condition"])
-        assert rule_svc.approve_rule(r["id"])["ok"]
-    for active in rule_svc.list_rules(disease_code="I42.200")["items"]:
-        assert active["status"] == "active"
-        assert active["min_hit"] == active["condition"]["min_hit"] == 1
+    assert gen["created"] == 0
+    assert not rule_svc.list_rules(disease_code="I42.200")["items"]
 
     # Per-disease stats only count the requested disease
     _seed_basis_edge(

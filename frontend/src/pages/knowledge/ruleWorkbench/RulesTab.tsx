@@ -5,6 +5,7 @@ import { SeqTable } from '../../../components/SeqTable';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../../utils/tablePagination';
 import { GeneratedRule, RuleCategory, RuleCategoryConfig, approveGeneratedRule } from '../../../api/knowledge';
 import { DiseaseBucket, canBatchApprove, errDetail } from './shared';
+import { EvidenceReview } from './EvidenceReview';
 
 export function RulesTab(props: {
   ruleCategory: RuleCategory;
@@ -72,10 +73,10 @@ export function RulesTab(props: {
           </Typography.Text>
           {isDiff && categoryConfig?.differential_stats && (
             <Tooltip
-              title={`全库鉴别关系 ${categoryConfig.differential_stats.edges_total} 条，已入图 ${categoryConfig.differential_stats.edges_active} 条。候选病种对仍需核对原文和区分依据。`}
+              title={`鉴别关系 ${categoryConfig.differential_stats.edges_total} 条，已入图 ${categoryConfig.differential_stats.edges_active} 条。候选病种对仍需核对原文和区分依据。`}
             >
               <Tag color="cyan" style={{ margin: 0 }}>
-                全库候选病种对 {categoryConfig.differential_stats.eligible}
+                候选病种对 {categoryConfig.differential_stats.eligible}
               </Tag>
             </Tooltip>
           )}
@@ -111,6 +112,7 @@ export function RulesTab(props: {
           )}
         </Space>
         <Space size={8} wrap style={{ marginLeft: 'auto', justifyContent: 'flex-end' }}>
+          <EvidenceReview key={currentDisease.diseaseCode + ruleCategory} disease={currentDisease} category={ruleCategory} rules={rules} />
           <Tooltip title="证据来源的启用在独立配置页维护；入选规则为内置质量门槛">
             <Button size="small" icon={<SettingOutlined />} onClick={onManageCategoryConfig}>
               依据配置

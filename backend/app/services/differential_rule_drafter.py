@@ -1503,6 +1503,39 @@ def _explicit_pair(quote: str, target: str, vocab: dict[str, Any]) -> list[dict[
     return out if out[0]["lab_code"] != out[1]["lab_code"] else []
 
 
+def _local_symptom_exam_pair(quote: str, target: str, vocab: dict[str, Any]) -> list[dict[str, Any]]:
+    """Resolve a symptom synonym inside the target statement, never in a complication section."""
+    # The guideline lists manifestations, not mandatory criteria. Keep the
+    # original phrase and require individual combination review downstream.
+    if target != "急性心包炎":
+        return []
+    sentence = re.sub(r"\s+", "", unicodedata.normalize("NFKC", quote))
+    # Parse only affirmative lists from one named subject. Do not search
+    # the surrounding document for the canonical synonym (e.g. post-MI cases).
+    clauses = [part for part in differential_clauses(sentence) if part]
+    if len(clauses) != 1:
+        return []
+    head, *parts = clauses[0].split(",")
+    onset = re.fullmatch(re.escape(target) + r"(?:患者)?(?:常)?表现为(.+)", head)
+    if not onset or re.search(r"未|无|不|或|可|否|疑|若|伴|除", head):
+        return []
+    pain = next((term for term in onset[1].split("、") if term in {"胸膜刺激性疼痛", "胸膜性胸痛"}), "")
+    ecg = next((i for i, part in enumerate(parts) if re.match(
+        r"心电图(?:表现为?|显示|示)PR段压低(?:、|$)", part)), None)
+    if not pain or ecg is None or any(not re.fullmatch(
+            r"向肩部放射|前倾坐位时减轻|部分患者可闻及心包摩擦音", part) for part in parts[:ecg]):
+        return []
+    leaves = []
+    for kind, name, phrase in (("symptom", "胸膜性胸痛", pain), ("exam", "PR段压低", "PR段压低")):
+        hit = vocab.get("basis", {}).get(_norm_code(name))
+        if not hit or hit[0] != kind or not hit[1] or _norm_code(hit[2]) != _norm_code(name):
+            return []
+        leaves.append(dict(item_kind=kind, lab_code=hit[1], lab_name=hit[2], source_phrase=phrase,
+                           leaf_role="SUPPORT_TARGET", evidence_text=quote,
+                           judgment={"kind": "direction", "direction": "POS"}))
+    return leaves
+
+
 def _coherent_decisions(leaves: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Choose one locally evidenced set. Keep exclusions separate from positive evidence."""
     exclusions = [lf for lf in leaves if lf["leaf_role"] == "RULE_OUT_TARGET"]
@@ -1849,7 +1882,8 @@ async def generate_differential_drafts(
         # A complete statement with two exact dictionary hits has its own
         # extraction path. It never depends on an empty or failed model call.
         explicit = _explicit_pair(merged_ev, bucket["target_disease_name"], vocab)
-        llm_leaves = explicit or await _extract_diff_leaves_via_llm(
+        local_pair = _local_symptom_exam_pair(merged_ev, bucket["target_disease_name"], vocab) if doc_texts else []
+        llm_leaves = explicit or local_pair or await _extract_diff_leaves_via_llm(
             service.llm,
             bucket["disease_name"],
             bucket["target_disease_name"],
@@ -1871,7 +1905,7 @@ async def generate_differential_drafts(
             stats["skipped"] += 1
             continue
         det_leaves: list[dict[str, Any]] = []
-        if service.llm is None and not explicit:
+        if service.llm is None and not explicit and not local_pair:
             det_leaves = _extract_diff_leaves_deterministic(
                 merged_diff,
                 vocab,
@@ -2050,7 +2084,7 @@ async def generate_differential_drafts(
                 seen_phrases.add(pk)
             refined_decisions.append(lf)
         dedup_decisions = refined_decisions
-        if explicit and len(refined_decisions) != 2:
+        if (explicit or local_pair) and len(refined_decisions) != 2:
             stats["skipped"] += 1
             continue
         if doc_texts or llm_leaves:
@@ -2115,7 +2149,7 @@ async def generate_differential_drafts(
         has_explicit_rule_out = any(
             lf.get("leaf_role") == "RULE_OUT_TARGET" for lf in picked_decisions
         )
-        diff_tier = "confirm" if (len(picked_decisions) >= 2 or has_explicit_rule_out) else "early"
+        diff_tier = "confirm" if not local_pair and (len(picked_decisions) >= 2 or has_explicit_rule_out) else "early"
         diff_boost = 25 if diff_tier == "confirm" else 15
 
         # Derive the explanation from the selected items. A model rationale

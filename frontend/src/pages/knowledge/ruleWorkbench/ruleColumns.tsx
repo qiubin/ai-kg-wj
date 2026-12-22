@@ -77,6 +77,7 @@ function SuspectedConditionCell({ rule }: { rule: GeneratedRule }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0, width: '100%' }}>
+      {rule.population_scope && <div><Tag color="blue">{rule.population_scope_label || rule.population_scope}</Tag></div>}
       {isAllGroups ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
           {grouped.map(([gno, items], gIdx) => (

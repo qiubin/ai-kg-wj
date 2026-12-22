@@ -9,6 +9,43 @@ from app.services.knowledge_center.graph_semantic_extract import (
 from app.services.rule_generation_service import RuleGenerationService
 
 
+def test_stemi_early_draft_requires_same_document_typical_symptom_and_anchored_exam():
+    from app.services.ecg_criteria import DISEASE, early_ecg_candidates
+    symptom = dict(doc_id="d", item_kind="symptom", explicit_typical=True, direction="POS",
+                   lab_name="缺血性胸痛", evidence_text="STEMI典型的缺血性胸痛为胸骨后压榨性疼痛。")
+    exam = dict(doc_id="d", item_kind="exam", concept_family="hyperacute_t", specificity="high",
+                lab_name="超急性T波", standard_id="s", direction="POS",
+                judgment={"kind": "direction", "direction": "POS"}, evidence_text="STEMI早期表现为超急性T波。")
+    rule, = early_ecg_candidates(DISEASE, [symptom, exam])
+    assert rule["basis"] == "inferred" and rule["min_hit"] == 2 and rule["groups"] == [1, 2]
+    for change in (dict(doc_id="other"), dict(associated_only=True), dict(explicit_typical=False)):
+        assert not list(early_ecg_candidates(DISEASE, [exam, {**symptom, **change}]))
+    for change in (dict(standard_id=None), dict(specificity="low"), dict(direction="NEG"),
+                   dict(evidence_text="STEMI早期未见超急性T波。")):
+        assert not list(early_ecg_candidates(DISEASE, [symptom, {**exam, **change}]))
+    assert not list(early_ecg_candidates("心肌梗死", [symptom, exam]))
+
+
+def test_differential_synonym_is_local_and_individually_reviewed():
+    from app.services.differential_rule_drafter import _local_symptom_exam_pair, _coherent_decisions
+    vocab = {"basis": {"胸膜性胸痛": ("symptom", "s", "胸膜性胸痛", 4),
+                       "pr段压低": ("exam", "e", "PR段压低", 3)}}
+    text = "急性心包炎表现为发热、胸膜刺激性疼痛，部分患者可闻及心包摩擦音，心电图表现PR段压低。"
+    target = "急性心包炎"
+    pair = _local_symptom_exam_pair(text, target, vocab)
+    assert [leaf["lab_name"] for leaf in _coherent_decisions(pair)] == ["胸膜性胸痛", "PR段压低"]
+    assert pair[0]["source_phrase"] == "胸膜刺激性疼痛"
+    assert all(leaf["evidence_text"] == text for leaf in pair)
+    cond = {"logic_mode": "differential", "leaves": pair, "min_hit": 2}
+    assert "diff_combination_review" in RuleGenerationService.own_flags(
+        {"rule_category": "differential", "condition": cond})
+    for bad in ("STEMI后心包炎的诊断标准与" + text, text.replace("表现PR", "未见PR"),
+                text.replace("胸膜刺激性疼痛", "胸痛"), text.replace("，心电图", "。心电图")):
+        assert not _local_symptom_exam_pair(bad, target, vocab)
+    assert not _local_symptom_exam_pair(text, "肺栓塞", vocab)
+    assert not _local_symptom_exam_pair(text, target, {})
+
+
 @pytest.mark.parametrize("label,name", [
     ("Symptom", "胸部不适"), ("Symptom", "意识丧失"),
     ("Check", "动态心电图(24小时)"), ("Check", "磁共振(增强)"),
@@ -121,3 +158,46 @@ def test_model_combination_quote_must_exist_in_every_source():
     edges[-1]["evidence_text"] = "单独的引句"
     candidates = asyncio.run(service._draft_via_llm("A", "病", edges))
     assert [item["leaf_indexes"] for item in candidates] == [[1, 2]]
+
+
+def test_inferred_drafts_need_independent_sources_and_mandatory_groups():
+    import asyncio
+
+    class Fake:
+        async def chat_json(self, *args, **kwargs):
+            valid = dict(basis="inferred", leaf_indexes=[1, 2, 3], groups=[1, 1, 2],
+                         min_hit=2, reason="甲或乙须联合丙", combination_quote="")
+            return {"candidates": [
+                dict(valid, groups=[1, 2, 3]), dict(valid, combination_quote="虚构原文"),
+                dict(valid, leaf_indexes=[1, 2, 4]), valid,
+            ]}
+
+    service = object.__new__(RuleGenerationService)
+    service.llm = Fake()
+    edges = rule_edges()
+    edges[-1]["evidence_text"] = "单独的引句"
+    accepted = asyncio.run(service._draft_via_llm("A", "病", edges))
+    assert len(accepted) == 1
+    assert accepted[0]["groups"] == [1, 1, 2]
+    edges[-1]["evidence_text"] = ""
+    assert not asyncio.run(service._draft_via_llm("A", "病", edges))
+
+
+def test_recheck_legacy_threshold_and_differential_scope():
+    from app.services.rule_evidence import differential_finding_issue, execution_flags, subtype_only
+    quote = "部分患者可进展至HCM终末期，表现为严重左心室收缩功能障碍，主要诊断标准是LVEF≤50%"
+    row = {"llm_reason": "指南原文明确给出单条件定量判定标准：" + quote}
+    assert set(execution_flags(row, {"leaves": [{"evidence_text": quote}]})) == {
+        "rule_non_initial", "rule_single_threshold",
+    }
+    assert subtype_only("压差≥30mmHg，判断为梗阻性肥厚型心肌病", "肥厚型心肌病")
+    assert not subtype_only("压差≥30mmHg，判断为梗阻性肥厚型心肌病", "梗阻性肥厚型心肌病")
+    for name, phrase, issue in [
+        ("右心室壁肥厚", "双心室壁肥厚", "diff_location_unverified"),
+        ("右心室流出道梗阻", "双心室流出道梗阻", "diff_location_unverified"),
+        ("左心室增大", "可合并左心室腔内径增大", "diff_optional_finding"),
+        ("心包摩擦音", "部分患者可闻及心包摩擦音", "diff_optional_finding"),
+        ("肢体导联低电压", "肢体导联低电压", ""),
+    ]:
+        assert differential_finding_issue(dict(leaf_role="SUPPORT_TARGET", lab_name=name,
+                                               source_phrase=phrase, evidence_text=phrase)) == issue

@@ -143,6 +143,7 @@ class RuleSimulateFinding(BaseModel):
 
 
 class RuleSimulateRequest(BaseModel):
+    population_scope: str = ""
     rule_id: str
     findings: list[RuleSimulateFinding]
 
@@ -177,6 +178,14 @@ async def generate_rule_drafts(
         return {**rule_stats, "standards_created": std_stats.get("created", 0), "standards_staled": std_stats.get("staled", 0)}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"规则起草失败: {exc}") from exc
+
+
+@router.get("/generated-rules/unused-evidence")
+def list_unused_evidence(disease_code: str, rule_category: str, service=Depends(get_rule_generation_service)):
+    from app.services.rule_coverage import unused_evidence
+    if not disease_code.strip() or rule_category not in {"suspected", "differential"}:
+        raise HTTPException(status_code=422, detail="请指定病种和规则分类")
+    return {"items": unused_evidence(service, disease_code.strip(), rule_category)}
 
 
 @router.get("/generated-rules/candidates")
@@ -265,7 +274,7 @@ def reject_rule_draft(
 def simulate_rule_draft(payload: RuleSimulateRequest, service=Depends(get_rule_generation_service)):
     """规则试算：逐叶 {matched,detail} + 汇总；求值全部走 judgment.evaluate_judgment。"""
     result = service.simulate_rule(
-        payload.rule_id, [f.model_dump() for f in payload.findings]
+        payload.rule_id, [f.model_dump() for f in payload.findings], population_scope=payload.population_scope
     )
     if result is None:
         raise HTTPException(status_code=404, detail="规则不存在")

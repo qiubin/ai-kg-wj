@@ -123,6 +123,21 @@ describe('evaluateRule', () => {
     expect(run(30).triggered).toBe(true);
   });
 
+  it('未确认人群及有结构性错误的规则在本地预览也不能触发', () => {
+    const r = rule([mkLeaf('POS'), mkLeaf('NEG')], 2);
+    r.population_scope = 'adult';
+    const inputs = {
+      [leafKey(r.condition.leaves[0], 0)]: mkInput('POS'),
+      [leafKey(r.condition.leaves[1], 1)]: mkInput('NEG'),
+    };
+    expect(evaluateRule(r, inputs).triggered).toBe(false);
+    expect(evaluateRule(r, inputs, 'child').triggered).toBe(false);
+    expect(evaluateRule(r, inputs, 'adult').triggered).toBe(true);
+    for (const flag of ['rule_single_threshold', 'rule_non_initial', 'rule_structured_ecg_review', 'diff_optional_finding']) {
+      expect(evaluateRule({ ...r, quality_flags: [flag] }, inputs, 'adult').triggered).toBe(false);
+    }
+  });
+
   it('多项规则默认至少 2 项，单条命中不触发', () => {
     const r = rule([mkLeaf('POS'), mkLeaf('NEG')]);
     const res = evaluateRule(r, { [leafKey(r.condition.leaves[0], 0)]: mkInput('POS') });

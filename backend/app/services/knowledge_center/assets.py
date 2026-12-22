@@ -1508,6 +1508,14 @@ class AssetsMixin:
                     snapshot["support_status"] = "UNVERIFIED"
                     raw_evidence = self.db.json_dumps(snapshot)
             if new_status == "active":
+                if new_type == "DISEASE_HAS_DIFFERENTIAL" and "diff_endpoint_no_code" in curr_flags:
+                    target = conn.execute(
+                        "SELECT dict_term_code FROM kg_nodes WHERE id=? AND status!='rejected'",
+                        (row["end_node_id"],),
+                    ).fetchone()
+                    if not target or not str(target["dict_term_code"] or "").strip():
+                        raise ValueError("请先核对并绑定鉴别疾病标准编码")
+                    resolved_flags.add("diff_endpoint_no_code")
                 risks = live_context_flags(conn, new_type, selected_doc, row["start_node_name"],
                                            row["end_node_name"], raw_evidence, curr_props)
                 if risks:

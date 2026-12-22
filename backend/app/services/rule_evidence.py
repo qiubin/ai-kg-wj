@@ -11,8 +11,14 @@ from app.services.explicit_diagnosis import missing_lead_scope, statement
 
 
 EVIDENCE_LABELS = {
+    "rule_inferred_review": "跨段推导组合，需人工核对联合依据、分组及人群后再启用",
+    "rule_single_threshold": "旧版自动单指标草稿，请保留单项标准并重新生成组合规则",
+    "rule_subtype_only": "证据用于特定分型，不能直接反推原病",
+    "rule_non_initial": "证据用于分期、疗效或预后评估，不能用于本病初诊",
+    "diff_optional_finding": "原文仅描述可能伴随的表现，不能作为必选条件",
     "rule_structured_ecg_review": "仅供审核，当前执行端不能验证持续性症状、同次相邻导联及分层阈值",
     "rule_derived_measure": "指标或阈值缺少必要条件，请核对原文和适用范围",
+    "rule_population_unconfirmed": "需确认模拟患者符合适用人群",
     "rule_population_mismatch": "规则适用人群与引用标准不一致，请分人群重建",
     "rule_standard_invalid": "引用标准或其来源已失效，请核对原文后重新选取",
     "rule_required_group": "说明中有必需项，当前命中数量允许跳过它，请改用分组条件",
@@ -84,6 +90,28 @@ def differential_measure(leaf: dict) -> dict | None:
     return None
 
 
+def non_initial_evidence(quote: object) -> bool:
+    """Check the cited finding itself, even if the section is just 正文."""
+    return bool(re.search(
+        r"进展至.{0,16}终末期|终末期.{0,45}(?:诊断标准|表现为|移植指征)|"
+        r"(?:溶栓|再灌注)(?:治疗)?成功的(?:标志|标准)|峰值提前至|"
+        r"(?:术后|治疗后).{0,12}(?:疗效判定|疗效评价)|(?:预测|评估).{0,8}(?:死亡率|死亡风险|预后)",
+        _compact(quote),
+    ))
+
+
+def subtype_only(quote: object, disease: str) -> bool:
+    """Keep a threshold for a named subtype out of its parent disease."""
+    target = _compact(disease)
+    if not target:
+        return False
+    text = _compact(quote)
+    return bool(re.search(
+        r"(?:判断为|诊断为|确诊为|判定为)[\u4e00-\u9fffA-Za-z0-9]{1,12}(?:型|性)"
+        + re.escape(target) + r"(?:$|[;,。(\[])", text,
+    ))
+
+
 def differential_finding_issue(leaf: dict) -> str:
     """Shared by drafting and release, including saved rules from older models."""
     source = _compact(leaf.get("evidence_text"))
@@ -98,6 +126,17 @@ def differential_finding_issue(leaf: dict) -> str:
     if leaf.get("leaf_role") == "SUPPORT_TARGET":
         name = _compact(leaf.get("lab_name")).casefold()
         phrase = _compact(leaf.get("source_phrase")).casefold()
+        # A source phrase can pass lexical matching and still lose laterality.
+        local = phrase or name
+        for side in ("心室", "心房"):
+            if "双" + side in local and any(k + side in name for k in ("左", "右")):
+                return "diff_location_unverified"
+            if any(a + side in local and b + side in name for a, b in (("左", "右"), ("右", "左"))):
+                return "diff_location_unverified"
+        if local and (re.search(r"可(?:合并|伴有?)|部分患者可", local)
+                      or re.search(r"(?:可合并|可伴有?|部分患者可(?:闻及|出现|见)?)"
+                                   r"[^,;。]{0,10}" + re.escape(local), source.casefold())):
+            return "diff_optional_finding"
         if (re.search(r"伴(?:有)?[^,;。]{2,20}(?:多提示|则倾向|时提示|时支持)", phrase)
                 and "伴" not in name):
             return "diff_scope_mismatch"
@@ -254,6 +293,17 @@ def execution_flags(rule, condition=None):
     if any(unsafe_measure(l.get("evidence_text"), l.get("lab_name"), l.get("judgment") or {}) for l in leaves):
         flags.append("rule_derived_measure")
     if rule.get("rule_category") != "differential" and condition.get("logic_mode") != "differential":
+        if len(leaves) == 1 and "指南原文明确给出单条件定量判定标准" in str(rule.get("llm_reason") or ""):
+            flags.append("rule_single_threshold")
+        if any(subtype_only(l.get("evidence_text"), rule.get("disease_name")) for l in leaves):
+            flags.append("rule_subtype_only")
+        if any(non_initial_evidence(l.get("evidence_text")) for l in leaves):
+            flags.append("rule_non_initial")
+        if condition.get("basis") == "inferred":
+            groups = {leaf.get("group_no") for leaf in leaves}
+            required = len(groups) if condition.get("logic_mode") == "all_groups" else len(leaves)
+            if required < 2 or int(condition.get("min_hit") or 0) != required:
+                flags.append("rule_required_group")
         if any(missing_lead_scope(l.get("evidence_text"), l.get("lab_name")) for l in leaves):
             flags.append("rule_scope_incomplete")
         if len(leaves) == 2 and all(l.get("item_kind") == "exam" for l in leaves):
@@ -307,7 +357,8 @@ def execution_flags(rule, condition=None):
         if len(decisions) == 1 and not (exclude and explicit) and not flags:
             flags.append("diff_single_finding")
         issue = differential_finding_issue(leaf)
-        if issue:
+        # A single support is already blocked. Optionality is a combination error.
+        if issue and not (issue == "diff_optional_finding" and len(decisions) == 1):
             flags.append(issue)
     # An attached graph quote is not interchangeable with an unrelated sentence
     # elsewhere in the same document. Keep legacy free-form manual rules separate.

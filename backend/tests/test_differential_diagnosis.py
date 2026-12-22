@@ -132,6 +132,39 @@ class DifferentialTemplateMigrationTest(unittest.TestCase):
 
 
 class DifferentialExtractionAndGatesTest(unittest.IsolatedAsyncioTestCase):
+    async def test_uncoded_named_differential_keeps_source_without_activation(self):
+        from app.services.rule_coverage import unused_evidence
+        from app.services.rule_generation_service import RuleGenerationService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp))
+            db = Database(settings.sqlite_path)
+            service = KnowledgeCenterService(db, settings)
+            root = "急性ST段抬高型心肌梗死"
+            _seed_icd10_dict(db, [("root", "I21.300x004", root)])
+            quote = "出现撕裂样胸痛时，必须在排除主动脉夹层后方可启动治疗。"
+            _seed_doc(db, "guide", "指南", [("鉴别诊断", quote)])
+            parsed = {
+                "_document_text": quote,
+                "nodes": [{"label": "Disease", "name": root, "properties": {"icd10": "I21.300x004"}},
+                          {"label": "Disease", "name": "主动脉夹层", "_differential_ref": True, "properties": {}}],
+                "relationships": [{"start": root, "end": "主动脉夹层", "type": DIFFERENTIAL_RELATION_CODE,
+                                   "evidence": quote, "properties": {"diff_points": "撕裂样胸痛", "evidence_text": quote}}],
+            }
+            service._persist_graph("guide", parsed,
+                                   [{"classCode": "Disease", "properties": [{"code": "icd10"}]}],
+                                   [make_differential_rel()])
+            rules = RuleGenerationService(db)
+            item, = unused_evidence(rules, "I21.300x004", "differential")
+            self.assertTrue(item["urgent"])
+            self.assertEqual(item["status"], "pending")
+            self.assertIn("编码", item["reason"])
+            self.assertEqual(item["sources"][0]["quote"], quote)
+            with self.assertRaisesRegex(ValueError, "标准编码"):
+                service.update_kg_relationship(item["edge_id"], status="active", clear_review_flags=True)
+            self.assertEqual(unused_evidence(rules, "other", "differential"), [])
+            self.assertEqual((await rules._generate_differential(disease_code="I21.300x004"))["created"], 0)
+
     async def test_extract_differential_creates_lightweight_ref_and_scopes_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = _make_settings(Path(tmp))

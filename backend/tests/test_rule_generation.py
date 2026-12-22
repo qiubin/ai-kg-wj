@@ -284,6 +284,35 @@ class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
         with self.db.connect() as conn:
             return RuleGenerationService.auto_confirm(conn, None, utc_now())
 
+    async def test_inferred_groups_are_scoped_review_only_and_require_ecg(self):
+        for key, name, direction in (("A", "肌钙蛋白", "HIGH"), ("B", "肌酸激酶同工酶", "HIGH"),
+                                     ("C", "ST段抬高", "POS")):
+            _seed_basis_edge(self.db, rel_id=key, lab_code=key, lab_name=name, direction=direction,
+                             evidence=name + ("升高" if direction == "HIGH" else "阳性"))
+        with self.db.connect() as conn:
+            conn.execute("UPDATE basis_standards SET population_scope='adult'")
+        candidate = dict(basis="inferred", leaf_indexes=[1, 2, 3], groups=[1, 1, 2],
+                         tier="confirm", reason="标志物任一异常且心电图异常", combination_quote="", min_hit=2)
+        llm = _FakeLLM([json.dumps({"candidates": [candidate]})])
+        service = RuleGenerationService(self.db, llm)
+        self.assertEqual((await service.generate_all())["created"], 1)
+        item = self._rule(service)
+        self.assertEqual(item["condition"]["tier"], "early")
+        self.assertIn("rule_inferred_review", item["quality_flags"])
+        self.assertEqual(self._auto_confirm()["confirmed"], 0)
+        self.assertFalse(service.approve_rule(item["id"], drop_leaf_index=2)["ok"])
+        findings = [dict(code=k, dir="HIGH") for k in "AB"]
+        ecg = dict(code="C", dir="POS")
+        def run(inputs, scope="adult"):
+            return service.simulate_rule(item["id"], inputs, scope)["triggered"]
+        self.assertFalse(run(findings))
+        self.assertFalse(run(findings + [dict(code="C", dir="NEG")]))
+        self.assertFalse(run(findings + [ecg], "child"))
+        self.assertFalse(run(findings + [ecg], ""))
+        self.assertTrue(run(findings[:1] + [ecg]))
+        self.assertTrue(service.approve_rule(item["id"])["ok"])
+        self.assertNotIn("rule_inferred_review", self._rule(service)["quality_flags"])
+
     async def test_alternative_indicators_are_grouped_as_or(self):
         """肌钙蛋白 / I / T 是互替指标：归到同一组（组内 OR），规则不再要求三项同时升高。"""
         _seed_basis_edge(self.db, rel_id="ctn", lab_code="CTN", lab_name="肌钙蛋白", evidence="肌钙蛋白升高")
@@ -363,6 +392,21 @@ class RuleGroupingAndGateTest(unittest.IsolatedAsyncioTestCase):
             conn.execute("UPDATE basis_standards SET doc_id='doc2' WHERE edge_id='乙项'")
         self.assertEqual(self._auto_confirm()["revoked"], 1)
         self.assertIn("rule_mixed_documents", self._rule(service)["quality_flags"])
+
+    async def test_role_is_checked_in_the_cited_document(self):
+        for name in ("甲项", "乙项"):
+            _seed_basis_edge(self.db, rel_id=name, lab_code=name, lab_name=name, evidence=name + "升高")
+        with self.db.connect() as conn:
+            conn.execute("INSERT INTO kg_rel_sources(rel_id,doc_id,properties_json,updated_at) "
+                         "SELECT id,'child',properties_json,updated_at FROM kg_relationships")
+            conn.execute("UPDATE kg_relationships SET properties_json=json_set(properties_json,'$.role','SUPPORT')")
+            conn.execute("UPDATE basis_standards SET doc_id='child'")
+        service = RuleGenerationService(self.db, _FakeLLM(['{"candidates":[{"leaf_indexes":[1,2],"min_hit":2}]}']))
+        self.assertEqual((await service.generate_all())["created"], 1)
+        self.assertNotIn("upstream_edge_not_diagnostic", self._rule(service)["quality_flags"])
+        with self.db.connect() as conn:
+            conn.execute("UPDATE kg_rel_sources SET properties_json=json_set(properties_json,'$.role','MONITOR')")
+        self.assertIn("upstream_edge_not_diagnostic", self._rule(service)["quality_flags"])
 
     async def test_gate_checks_upstream_edges_and_records_auto_lineage(self):
         # 合成对照需要明确的共同引句，才能单独测试上游状态变化。

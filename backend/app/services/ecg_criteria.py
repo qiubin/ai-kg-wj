@@ -18,6 +18,33 @@ ECG = re.compile(
 )
 
 
+def early_ecg_candidates(disease_name, edges):
+    """Source-bound review proposals. Neither morphology substitutes for lead thresholds."""
+    if disease_name != DISEASE:
+        return
+    patterns = {
+        "st_elevation_ami": ("ST段抬高(弓背向上)", r"^STEMI的特征性心电图表现为ST段弓背向上型抬高"),
+        "hyperacute_t": ("超急性T波", r"^(?:但)?STEMI早期(?:多不出现这种特征性改变,而)?表现为超急性T波"),
+    }
+    for i, exam in enumerate(edges, 1):
+        pattern = patterns.get(exam.get("concept_family"))
+        if (not pattern or exam.get("item_kind") != "exam" or not exam.get("standard_id")
+                or exam.get("specificity") != "high" or exam.get("direction") != "POS"
+                or exam.get("judgment") != {"kind": "direction", "direction": "POS"}
+                or compact(exam["lab_name"]) != pattern[0] or not exam.get("doc_id")
+                or not re.match(pattern[1], compact(exam.get("evidence_text") or ""))):
+            continue
+        for j, symptom in enumerate(edges, 1):
+            if (symptom.get("item_kind") == "symptom" and symptom.get("explicit_typical")
+                    and symptom.get("doc_id") == exam["doc_id"] and not symptom.get("associated_only")
+                    and symptom.get("lab_name") == "缺血性胸痛" and symptom.get("direction") == "POS"
+                    and re.match(r"^STEMI典型的缺血性胸痛为", compact(symptom.get("evidence_text") or ""))):
+                yield dict(leaf_indexes=[i, j], groups=[1, 2], min_hit=2, basis="inferred",
+                           reason=f"同一文献分别描述缺血性胸痛和{exam['lab_name']}。仅供早期线索复核，"
+                                  "需核对时相、适用人群及完整心电图标准。")
+                break
+
+
 def _pair(rows):
     matches = []
     for row in rows:

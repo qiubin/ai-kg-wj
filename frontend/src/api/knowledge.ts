@@ -1033,6 +1033,24 @@ export async function resetRuleCategoryConfig(category: RuleCategory) {
   return data as RuleCategoryConfig;
 }
 
+export interface UnusedRuleEvidence {
+  edge_id: string;
+  name: string;
+  kind: string;
+  status: 'active' | 'pending';
+  urgent: boolean;
+  sources: { quote: string; title: string }[];
+  reason: string;
+}
+
+export async function listUnusedRuleEvidence(disease_code: string, rule_category: RuleCategory) {
+  const { data } = await api.get('/knowledge/generated-rules/unused-evidence', {
+    params: { disease_code, rule_category },
+  });
+  if (!Array.isArray(data?.items)) throw new Error('当前服务未提供依据列表，请确认后端已更新并重启。');
+  return data.items as UnusedRuleEvidence[];
+}
+
 export interface GeneratedRuleLeaf {
   source_phrase?: string;
   item_kind?: 'lab' | 'exam' | 'symptom';
@@ -1226,9 +1244,10 @@ export interface RuleSimulateResult {
   explanation: string;
 }
 
-export async function simulateGeneratedRule(ruleId: string, findings: RuleSimulateFinding[]) {
+export async function simulateGeneratedRule(ruleId: string, findings: RuleSimulateFinding[], populationScope = '') {
   const { data } = await api.post('/knowledge/generated-rules/simulate', {
     rule_id: ruleId,
+    population_scope: populationScope,
     findings,
   });
   return data as RuleSimulateResult;

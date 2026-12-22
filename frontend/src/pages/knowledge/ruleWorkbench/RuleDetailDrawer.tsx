@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CheckOutlined, EditOutlined } from '@ant-design/icons';
-import { Button, Col, Divider, Drawer, Row, Segmented, Slider, Space, Switch, Tag, Typography } from 'antd';
+import { Button, Col, Divider, Drawer, InputNumber, Row, Segmented, Slider, Space, Switch, Tag, Typography } from 'antd';
 import { GeneratedRule, GeneratedRuleLeaf } from '../../../api/knowledge';
 import {
   RuleEvalSummary,
@@ -14,7 +14,8 @@ import {
 // 复查实报：本地试算与后端 judgment.py 在"缺参考区间"等边界仍有分叉，
 // 页面改为以后端 simulate 结果为准（防抖异步），本地仅作即时预览兜底。
 import { simulateGeneratedRule } from '../../../api/knowledge';
-import { DIFF_STATUS_META, KIND_META, LEAF_ROLE_META, STATUS_META, WireItem, plainJudgmentText } from './shared';
+import { EcgReview } from './EcgReview';
+import { DIFF_STATUS_META, KIND_META, LEAF_ROLE_META, STATUS_META, WireItem, plainJudgmentText, isRuleApprovable } from './shared';
 
 export function RuleDetailDrawer(props: {
   detailRule: GeneratedRule | null;
@@ -26,6 +27,10 @@ export function RuleDetailDrawer(props: {
 }) {
   const { detailRule, onClose, handleApproveRule, handleRejectRule, openEditRule, openEditStandardById } = props;
   const [simInputs, setSimInputs] = useState<Record<string, SimLeafInput>>({});
+  const ecgReview = !!detailRule?.quality_flags?.includes('rule_structured_ecg_review');
+
+  const [scopeConfirmed, setScopeConfirmed] = useState(false);
+  const populationScope = scopeConfirmed ? detailRule?.population_scope || '' : '';
 
   // 详情抽屉内图形连线测量 Refs
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -35,6 +40,7 @@ export function RuleDetailDrawer(props: {
   const [wires, setWires] = useState<WireItem[]>([]);
 
   useEffect(() => {
+    setScopeConfirmed(false);
     if (!detailRule) {
       setSimInputs({});
       return;
@@ -50,7 +56,7 @@ export function RuleDetailDrawer(props: {
 
   useEffect(() => {
     setRemoteEval(null);
-    if (!detailRule) return;
+    if (!detailRule || ecgReview) return;
     const leaves = detailRule.condition.leaves || [];
     const seq = ++simSeqRef.current;
     const timer = setTimeout(() => {
@@ -72,7 +78,7 @@ export function RuleDetailDrawer(props: {
           unit: inp?.unit || '',
         };
       });
-      simulateGeneratedRule(detailRule.id, findings)
+      simulateGeneratedRule(detailRule.id, findings, populationScope)
         .then((r) => {
           if (seq !== simSeqRef.current) return; // 旧响应晚到：丢弃
           const groupCount = new Set(leaves.map((l, i) => l.group_no ?? i + 1)).size;
@@ -94,12 +100,12 @@ export function RuleDetailDrawer(props: {
     }, 400);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [detailRule?.id, detailRule?.updated_at, simInputs]);
+  }, [detailRule?.id, detailRule?.updated_at, simInputs, populationScope, ecgReview]);
 
   const simEval = useMemo<RuleEvalSummary | null>(() => {
-    if (!detailRule) return null;
-    return remoteEval ?? evaluateRule(detailRule, simInputs);
-  }, [detailRule, simInputs, remoteEval]);
+    if (!detailRule || ecgReview) return null;
+    return remoteEval ?? evaluateRule(detailRule, simInputs, populationScope);
+  }, [detailRule, simInputs, remoteEval, populationScope, ecgReview]);
 
   // 详情抽屉内绘制左→中→右贝塞尔图形连线
   const recomputeWires = useCallback(() => {
@@ -182,7 +188,7 @@ export function RuleDetailDrawer(props: {
         detailRule && (
           <Space>
             {(detailRule.status === 'pending' || detailRule.status === 'stale') && (
-              <Button type="primary" icon={<CheckOutlined />} onClick={() => void handleApproveRule(detailRule)}>
+              <Button type="primary" disabled={!isRuleApprovable(detailRule)} icon={<CheckOutlined />} onClick={() => void handleApproveRule(detailRule)}>
                 审核通过
               </Button>
             )}
@@ -196,8 +202,13 @@ export function RuleDetailDrawer(props: {
         )
       }
     >
+      {detailRule && ecgReview && <EcgReview rule={detailRule} key={detailRule.id + detailRule.updated_at} />}
       {detailRule && simEval && (
         <Space orientation="vertical" size={20} style={{ width: '100%' }}>
+          {!isRuleApprovable(detailRule) && (
+            <Typography.Text type="warning">{detailRule.flag_labels?.join('；') || '请先核对规则条件及来源'}</Typography.Text>
+          )}
+          {detailRule.llm_reason && <Typography.Text type="secondary">{detailRule.llm_reason}</Typography.Text>}
           {/* 第 1 块：可视化规则逻辑流图（左指标 → 中条件 → 右推荐疾病） */}
           <div>
             <Typography.Text strong style={{ fontSize: 14, display: 'block', marginBottom: 12 }}>
@@ -289,6 +300,11 @@ export function RuleDetailDrawer(props: {
                         <div style={{ marginTop: 4, fontSize: 12, color: '#0f766e', fontWeight: 600 }}>
                           {leaf.leaf_role === 'SUGGEST_TEST' ? '需确认是否已完成该检查' : plainJudgmentText(leaf.judgment, leaf.item_kind)}
                         </div>
+                        {simEval.leafResults[idx]?.detail && (
+                          <div style={{ marginTop: 2, fontSize: 12, color: '#475569' }}>
+                            {simEval.leafResults[idx].detail}
+                          </div>
+                        )}
                         {leaf.reference_range && (
                           <div style={{ marginTop: 2, fontSize: 12, color: '#64748b' }}>
                             参考区间：{leaf.reference_range}
@@ -324,6 +340,13 @@ export function RuleDetailDrawer(props: {
                         ? '全部同时满足'
                         : `${(detailRule.condition.leaves || []).length} 项满足 ${detailRule.min_hit} 项`}
                     </div>
+                    {detailRule.rule_category !== 'differential' && (
+                      <div style={{ marginTop: 4, color: '#475569', fontSize: 12 }}>
+                        {detailRule.condition.logic_mode === 'all_groups'
+                          ? `当前命中 ${simEval.groupHits}/${simEval.totalGroups} 组`
+                          : `当前命中 ${simEval.hitLeaves}/${detailRule.condition.leaves.length} 项`}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -338,7 +361,7 @@ export function RuleDetailDrawer(props: {
                       border: `2px solid ${simEval.triggered ? '#16a34a' : '#cbd5e1'}`,
                     }}
                   >
-                    <div style={{ fontSize: 12, color: '#64748b' }}>CDSS 医生端显示</div>
+                    <div style={{ fontSize: 12, color: '#64748b' }}>CDSS 推荐预览</div>
                     {detailRule.rule_category === 'differential' || detailRule.condition.logic_mode === 'differential' ? (
                       <>
                         <div style={{ fontSize: 12, color: '#475569', marginTop: 2 }}>
@@ -358,6 +381,14 @@ export function RuleDetailDrawer(props: {
                         <div style={{ fontSize: 15, fontWeight: 700, color: '#0f172a', marginTop: 4 }}>
                           疑似：{detailRule.disease_name}
                         </div>
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>{detailRule.disease_code}</Typography.Text>
+                        {isRuleApprovable(detailRule) && detailRule.condition.boost_score != null && (
+                          <div style={{ marginTop: 6 }}>
+                            <Tag color="blue">
+                              {detailRule.condition.tier === 'early' ? '早期疑似' : '强信号'} +{detailRule.condition.boost_score}
+                            </Tag>
+                          </div>
+                        )}
                         <div style={{ marginTop: 6 }}>
                           <Tag color={simEval.triggered ? 'success' : 'default'}>
                             {simEval.triggered ? '✓ 当前模拟已触发' : '当前模拟未触发'}
@@ -388,6 +419,12 @@ export function RuleDetailDrawer(props: {
                 </Button>
                 <Button
                   size="small"
+                  onClick={() => setSimInputs(buildPresetInputs(detailRule.condition.leaves || [], 'missing_lab'))}
+                >
+                  填入缺项示例
+                </Button>
+                <Button
+                  size="small"
                   onClick={() => setSimInputs(buildPresetInputs(detailRule.condition.leaves || [], 'negative'))}
                 >
                   填入未达标示例
@@ -395,6 +432,17 @@ export function RuleDetailDrawer(props: {
               </Space>
             </div>
 
+            {detailRule.population_scope && (
+              <Space style={{ marginBottom: 12 }}>
+                模拟患者符合适用人群（{detailRule.population_scope_label || detailRule.population_scope}）
+                <Switch
+                  checked={scopeConfirmed}
+                  onChange={(value) => { setRemoteEval(null); setScopeConfirmed(value); }}
+                  checkedChildren="符合"
+                  unCheckedChildren="未确认"
+                />
+              </Space>
+            )}
             <Row gutter={[12, 12]}>
               {(detailRule.condition.leaves || []).map((leaf, idx) => {
                 const k = leafKey(leaf, idx);
@@ -413,7 +461,7 @@ export function RuleDetailDrawer(props: {
                     : leaf.judgment?.kind === 'uln_multiplier'
                     ? Number(inp.refUpper || 1) * (Number(leaf.judgment.multiplier || 2) + 2)
                     : Number(inp.refUpper || 1) * 3.5;
-                const sliderMax = Number(Math.max(0.1, baseMax).toPrecision(3));
+                const sliderMax = Number(Math.max(0.1, baseMax, inp.value).toPrecision(3));
                 const sliderStep = sliderMax <= 0.5 ? 0.005 : sliderMax <= 5 ? 0.05 : sliderMax <= 50 ? 0.5 : 1;
                 return (
                   <Col span={12} key={k}>
@@ -430,8 +478,8 @@ export function RuleDetailDrawer(props: {
                         <Switch
                           size="small"
                           checked={inp.available}
-                          checkedChildren={leaf.leaf_role === 'SUGGEST_TEST' ? '已查' : '已查'}
-                          unCheckedChildren={leaf.leaf_role === 'SUGGEST_TEST' ? '未做' : '未查'}
+                          checkedChildren={leaf.item_kind === 'symptom' ? '已问' : '已查'}
+                          unCheckedChildren={leaf.item_kind === 'symptom' ? '未问' : '未查'}
                           onChange={(c) => setSimInputs((p) => ({ ...p, [k]: { ...inp, available: c } }))}
                         />
                       </div>
@@ -442,6 +490,18 @@ export function RuleDetailDrawer(props: {
                           </Typography.Text>
                         ) : isQuant ? (
                           <>
+                            {(leaf.judgment?.kind === 'percentile' || leaf.judgment?.kind === 'uln_multiplier') && (
+                              <Space size={6}>
+                                <Typography.Text type="secondary">模拟参考上限</Typography.Text>
+                                <InputNumber
+                                  size="small"
+                                  min={0}
+                                  value={inp.refUpper}
+                                  onChange={(v) => setSimInputs((p) => ({ ...p, [k]: { ...inp, refUpper: v ?? 0, refText: '' } }))}
+                                />
+                                {inp.unit}
+                              </Space>
+                            )}
                             <Slider
                               min={0}
                               max={sliderMax}
@@ -480,7 +540,7 @@ export function RuleDetailDrawer(props: {
                         )
                       ) : (
                         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                          模拟患者尚未做该项检查
+                          {leaf.item_kind === 'symptom' ? '模拟患者尚未询问该症状' : '模拟患者尚未做该项检查'}
                         </Typography.Text>
                       )}
                     </div>

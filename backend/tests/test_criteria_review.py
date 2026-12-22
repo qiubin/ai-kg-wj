@@ -49,6 +49,8 @@ def test_typical_symptom_keeps_long_form_and_does_not_admit_all_danger_signs():
     quote = "STEMI典型的缺血性胸痛为胸骨后或心前区剧烈的压榨性疼痛，常伴恶心。"
     assert _typical_danger_symptom("急性ST段抬高型心肌梗死", ["STEMI"],
                                    "胸骨后或心前区剧烈的压榨性疼痛", quote, "通用")
+    assert _typical_danger_symptom("STEMI", [], "缺血性胸痛", quote, "成人")
+    assert not _typical_danger_symptom("STEMI", [], "缺血性胸痛", quote, "成人合并休克")
     assert not _typical_danger_symptom("其他疾病", [], "缺血性胸痛", quote, "")
     assert not _typical_danger_symptom("STEMI", [], "恶心", quote, "")
     assert not _typical_danger_symptom("STEMI", [], "缺血性胸痛", quote, "合并室间隔穿孔")

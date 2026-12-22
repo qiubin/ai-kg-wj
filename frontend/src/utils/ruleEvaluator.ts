@@ -5,6 +5,11 @@ export const STRUCTURAL_RULE_BLOCK_FLAGS: Record<string, true> = {
   diff_single_finding: true,
   diff_no_decision: true,
   rule_derived_measure: true,
+  rule_structured_ecg_review: true,
+  rule_non_initial: true,
+  rule_subtype_only: true,
+  rule_single_threshold: true,
+  diff_optional_finding: true,
   rule_population_mismatch: true,
   rule_standard_invalid: true,
   rule_required_group: true,
@@ -264,11 +269,13 @@ export function evaluateLeaf(
 export function evaluateRule(
   rule: GeneratedRule,
   inputs: Record<string, SimLeafInput>,
+  populationScope = '',
 ): RuleEvalSummary {
   const leaves = rule.condition.leaves || [];
   const isDiff = rule.rule_category === 'differential' || rule.condition.logic_mode === 'differential';
   const blocked = (rule.quality_flags || []).find((flag) => STRUCTURAL_RULE_BLOCK_FLAGS[flag]);
-  if (blocked) {
+  const unconfirmed = rule.population_scope && rule.population_scope !== populationScope;
+  if (blocked || unconfirmed) {
     const mandatory = isDiff && (rule.priority || rule.condition.priority) === 'MUST_RULE_OUT';
     return {
       triggered: mandatory,
@@ -277,7 +284,9 @@ export function evaluateRule(
       leafResults: leaves.map(() => ({ matched: null, detail: '待核对依据' })),
       hitLeaves: 0, unknownLeaves: leaves.length, groupHits: 0,
       totalGroups: new Set(leaves.map((leaf, index) => leaf.group_no || index + 1)).size,
-      explanation: (mandatory ? '高危必排，' : '') + '暂停判定，请核对规则条件及来源',
+      explanation: (mandatory ? '高危必排，' : '') + (blocked
+        ? '暂停判定，请核对规则条件及来源'
+        : '暂停判定，需确认模拟患者符合适用人群'),
     };
   }
   if (isDiff) {

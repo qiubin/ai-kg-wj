@@ -1205,7 +1205,9 @@ class GraphPersistMixin:
                     # 产生的 MONITOR 已在 _repoint_basis_start 里写好，不覆盖。
                     role = str(rel_props.get("role") or "").strip().upper() or self._classify_basis_role(end_name)
                     section_for_role = str(rel_props.get("source_name") or node_section_by_name.get(end_name) or "")
-                    if section_for_role and self._SURGICAL_OR_ENDSTAGE_SECTION_RE.search(section_for_role):
+                    from app.services.rule_evidence import non_initial_evidence
+                    if (self._SURGICAL_OR_ENDSTAGE_SECTION_RE.search(section_for_role)
+                            or non_initial_evidence(rel_props.get("evidence_text"))):
                         role = "MONITOR"
                     rel_props["role"] = role
                     if not str(rel_props.get("strength") or "").strip():
@@ -1331,7 +1333,7 @@ class GraphPersistMixin:
                     elif str(rel_type) == "DISEASE_HAS_DIFFERENTIAL":
                         # 鉴别诊断关系准确性硬闸：
                         # - 禁止自环（含同 ICD10 标准码指向自身）-> rejected；
-                        # - 终点缺标准码 / 缺原文依据 / 原文未对齐 / 缺鉴别要点与检查 -> pending 待审。
+                        # - 仅缺编码且原文可定位的鉴别目标保留待审，其余无依据的空壳仍拒绝。
                         prio = str(rel_props.get("priority") or "").strip().upper()
                         rel_props["priority"] = prio if prio in {"MUST_RULE_OUT", "COMMON"} else "COMMON"
                         if rel_evidence and not str(rel_props.get("evidence_text") or "").strip():
@@ -1378,7 +1380,16 @@ class GraphPersistMixin:
                             except Exception:
                                 pass
                             if diff_gate_flags:
-                                rel_status = "rejected"
+                                # A named target in an aligned quote is reviewable even when
+                                # the dictionary contains several competing subtype codes.
+                                aligned = _evidence_entry(quote_for_check) if span_aligner is not None else None
+                                recoverable = (
+                                    diff_gate_flags == ["diff_endpoint_no_code"]
+                                    and aligned and aligned.get("status") in {"exact", "exact_ws"}
+                                    and end_name and end_name in re.sub(r"\s+", "", aligned.get("quote") or "")
+                                    and rel_evidence == quote_for_check
+                                )
+                                rel_status = "pending" if recoverable else "rejected"
                                 for flag in diff_gate_flags:
                                     if flag not in rel_flags:
                                         rel_flags.append(flag)
@@ -1732,8 +1743,7 @@ class GraphPersistMixin:
                 for nid in (r.get("start_node_id"), r.get("end_node_id"))
                 if nid
             }
-            # 未通过鉴别质量闸的空壳病种（differential_ref_node）不再豁免，
-            # 随未挂接清理一并剔除，避免堆积无人审核的待审病种。
+            # 保留有可复核关系的端点，其余未挂接的空壳病种仍清理。
             detached_nodes = [
                 n for n in nodes
                 if n["status"] == "pending"

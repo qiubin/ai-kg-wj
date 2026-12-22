@@ -467,7 +467,7 @@ RELATION_REVIEW_FLAGS = frozenset({
     "grade_not_in_quote", "other_disease_section", "treatment_complication_attribution",
     "contraindication_not_explicit", "image_value_not_in_quote",
     "basis_secondary_condition", "plan_population_unverified",
-    "table_condition_requires_review",
+    "table_condition_requires_review", "diff_endpoint_no_code",
 })
 
 
