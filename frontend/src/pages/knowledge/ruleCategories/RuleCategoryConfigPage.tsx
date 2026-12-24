@@ -144,6 +144,7 @@ export default function RuleCategoryConfigPage() {
         </div>
 
         <Space size={8} wrap>
+          <Button onClick={()=>navigate('/rules/hcm-templates')}>预研 · HCM 扩展模板</Button>
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/rules')}>
             返回规则中心
           </Button>

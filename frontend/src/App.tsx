@@ -1,3 +1,4 @@
+import { ResearchSwitch } from './pages/hcm/ResearchSwitch';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { AppLayout } from './components/AppLayout';
 import { Dashboard } from './pages/Dashboard';
@@ -15,11 +16,17 @@ import RuleCategoryConfigPage from './pages/knowledge/ruleCategories/RuleCategor
 
 import { SystemSettings } from './pages/settings/SystemSettings';
 
+import {lazy, Suspense} from 'react';
+const Profiles=lazy(()=>import('./pages/hcm/Profiles'));
+const Mapping = lazy(() => import('./pages/hcm/Mapping'));
+const HcmLab = lazy(() => import('./pages/hcm/Lab'));
+
 export default function App() {
   return (
     <Routes>
       <Route path="/" element={<AppLayout />}>
         <Route index element={<Navigate to="/dashboard" replace />} />
+        <Route path="hcm-lab" element={<Suspense fallback="预研工作台加载中…"><HcmLab /></Suspense>} />
         <Route path="dashboard" element={<Dashboard />} />
         
         {/* 文档与解析 */}
@@ -31,6 +38,7 @@ export default function App() {
           <Route index element={<Navigate to="graph" replace />} />
           <Route path="knowledge" element={<Navigate to="/templates/graph" replace />} />
           <Route path="graph" element={<GraphTemplates />} />
+          <Route path="graph/hcm" element={<Suspense fallback="加载专病模板…"><Mapping /></Suspense>} />
           {/* 旧路由兼容重定向到字典管理 */}
           <Route path="dict-bindings" element={<Navigate to="/dict/bindings" replace />} />
           <Route path="synonyms" element={<Navigate to="/dict/synonyms" replace />} />
@@ -48,12 +56,13 @@ export default function App() {
         <Route path="knowledge-data">
           <Route index element={<Navigate to="graph" replace />} />
           <Route path="structured" element={<Navigate to="/knowledge-data/graph" replace />} />
-          <Route path="graph" element={<GraphData />} />
+          <Route path="graph" element={<ResearchSwitch mode="graph"><GraphData /></ResearchSwitch>} />
         </Route>
 
         {/* 规则中心：单指标依据标准 + 多指标组合规则统一图形工作台 */}
         <Route path="rules">
-          <Route index element={<RuleWorkbench />} />
+          <Route index element={<ResearchSwitch mode="rules"><RuleWorkbench /></ResearchSwitch>} />
+          <Route path="hcm-templates" element={<Suspense fallback="加载规则模板…"><Profiles/></Suspense>} />
           <Route path="categories" element={<RuleCategoryConfigPage />} />
           <Route path="drafts" element={<Navigate to="/rules" replace />} />
           <Route path="standards" element={<Navigate to="/rules" replace />} />

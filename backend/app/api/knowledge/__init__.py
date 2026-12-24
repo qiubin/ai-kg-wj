@@ -16,6 +16,7 @@ from app.api.knowledge.providers import (
     get_rule_source_service,
     get_template_group_service,
 )
+from app.api.knowledge.hcm_lab import router as hcm_router
 from app.api.knowledge.assets import get_disease_knowledge
 from app.api.deps import get_rule_generation_service  # noqa: F401  既有调用方从本包导入
 from app.api.knowledge.assets import router as assets_router
@@ -27,6 +28,7 @@ from app.api.knowledge.rules import router as rules_router
 from app.api.knowledge.template_admin import router as template_admin_router
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
+router.include_router(hcm_router)
 router.include_router(template_admin_router)
 router.include_router(extraction_router)
 router.include_router(assets_router)

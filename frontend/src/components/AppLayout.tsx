@@ -2,7 +2,7 @@ import {
   AppstoreOutlined, DashboardOutlined, HistoryOutlined, SettingOutlined,
   DatabaseOutlined, NodeIndexOutlined, ThunderboltOutlined, CloudUploadOutlined,
   ShareAltOutlined, SwapOutlined, MenuFoldOutlined, MenuUnfoldOutlined, AuditOutlined,
-  TableOutlined, ReadOutlined, BookOutlined,
+  ExperimentOutlined, TableOutlined, ReadOutlined, BookOutlined,
 } from '@ant-design/icons';
 import { Button, Layout, Menu, type MenuProps } from 'antd';
 import { useEffect, useState } from 'react';
@@ -15,6 +15,7 @@ function entry(path: string, name: string, Icon: typeof DashboardOutlined) {
 
 const menuItems = [
   entry('/dashboard', '仪表盘', DashboardOutlined),
+  entry('/hcm-lab', 'HCM 专病预研', ExperimentOutlined),
   entry('/documents', '文档管理', CloudUploadOutlined),
   {
     key: 'templates', label: '模板管理', icon: <AppstoreOutlined />,

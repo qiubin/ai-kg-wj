@@ -858,7 +858,7 @@ export function GraphData() {
         } else if (!res.total_nodes && !res.total_relationships) {
           message.info('没有符合条件的已生效数据，请核对审核状态和证据');
         } else {
-          message.success(`同步完成，${parts.join('，')}`);
+          message.success(`业务库写入完成，CDSS 消费待核实，${parts.join('，')}`);
         }
         setSelectedMap({});
         bumpAllRefresh();
@@ -1297,6 +1297,7 @@ export function GraphData() {
                   撤销驳回 ({selectedNodes.length})
                 </Button>
               )}
+              <Button href="/hcm-lab?page=publish&mode=graph">预研 · HCM 图谱演练</Button>
               <Tooltip title={filters.status === 'rejected'
                 ? '已驳回的条目不能同步；先撤销驳回'
                 : '仅同步已生效且通过校验的数据，待审项保留原状态'}>

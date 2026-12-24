@@ -661,6 +661,7 @@ export function Documents() {
     <div className="tpl-main">
       <PageHeader title="文档管理" count={visibleDocs.length}>
         <Space wrap>
+          <Button href="/hcm-lab?page=sources">预研 · HCM 补证</Button>
           <Button icon={<ReloadOutlined />} onClick={refresh} loading={loading}>刷新</Button>
           <Upload
             multiple

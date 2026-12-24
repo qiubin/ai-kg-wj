@@ -57,7 +57,7 @@ export function ItemModal({
             <Row gutter={16}>
               <Col span={12}>
                 <Form.Item name="name" label="实体名称 (如: 疾病)" rules={[{ required: true }]}>
-                  <Input placeholder="输入中文名称，无需加「 图谱模型」" />
+                  <Input placeholder="输入中文名称，无需添加后缀" />
                 </Form.Item>
               </Col>
               <Col span={12}>
@@ -68,7 +68,7 @@ export function ItemModal({
             </Row>
 
             <Collapse defaultActiveKey={[]} ghost style={{ marginTop: 16 }}>
-              <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#1677ff' }}>节点属性</Typography.Text>} key="1" style={{ border: '1px solid #e8e8e8', borderRadius: 8, marginBottom: 16, background: '#fafafa' }}>
+              <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#1677ff' }}>实体属性</Typography.Text>} key="1" style={{ border: '1px solid #e8e8e8', borderRadius: 8, marginBottom: 16, background: '#fafafa' }}>
                 <Row gutter={8} style={{ paddingBottom: 8, marginBottom: 8, borderBottom: '1px solid #f0f0f0', fontWeight: 500, color: '#666' }}>
                   <Col span={5}>名称</Col>
                   <Col span={6}>字段编号 (Code)</Col>
@@ -120,7 +120,7 @@ export function ItemModal({
                         </Row>
                       ))}
                       <Button type="dashed" onClick={onOpenAddProperty} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
-                        添加节点属性
+                        添加实体属性
                       </Button>
                       <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 6 }}>
                         从现有属性中选择会自动回填编码/类型；输入新名称则编码留空，保存前需补齐。
@@ -130,12 +130,12 @@ export function ItemModal({
                 </Form.List>
               </Collapse.Panel>
 
-              <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#52c41a' }}>节点关系</Typography.Text>} key="2" style={{ border: '1px solid #e8e8e8', borderRadius: 8, background: '#fafafa' }}>
+              <Collapse.Panel header={<Typography.Text strong style={{ fontSize: 16, color: '#52c41a' }}>关系</Typography.Text>} key="2" style={{ border: '1px solid #e8e8e8', borderRadius: 8, background: '#fafafa' }}>
                 <Row gutter={8} style={{ paddingBottom: 8, marginBottom: 8, borderBottom: '1px solid #f0f0f0', fontWeight: 500, color: '#666' }}>
                   <Col span={4}>名称</Col>
                   <Col span={5}>字段编号 (Code)</Col>
                   <Col span={3}>顺序</Col>
-                  <Col span={7}>目标类型</Col>
+                  <Col span={7}>目标实体类型</Col>
                   <Col span={4}>属性</Col>
                   <Col span={1}></Col>
                 </Row>
@@ -165,7 +165,7 @@ export function ItemModal({
                                 allowClear
                                 showSearch
                                 optionFilterProp="label"
-                                placeholder="选择目标类型（留空=不限）"
+                                placeholder="选择目标实体类型（留空=不限）"
                                 options={classOptions}
                               />
                             </Form.Item>
@@ -179,10 +179,10 @@ export function ItemModal({
                         </Row>
                       ))}
                       <Button type="dashed" onClick={onOpenAddRelation} block icon={<PlusOutlined />} style={{ marginTop: 8 }}>
-                        添加节点关系
+                        添加关系
                       </Button>
                       <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 6 }}>
-                        添加时选择目标节点类型，关系名/编码自动生成；保存前可在本行调整。
+                        添加时选择目标实体类型，关系名/编码自动生成；保存前可在本行调整。
                       </Typography.Text>
                     </>
                   )}
@@ -196,7 +196,7 @@ export function ItemModal({
                 </Typography.Paragraph>
                 <Typography.Paragraph type="secondary" style={{ marginBottom: 16, padding: '8px 12px', background: '#fff7e6', border: '1px solid #ffe7ba', borderRadius: 6 }}>
                   覆盖范围：<b>属性 / 关系抽取</b>的系统指令与抽取指令。实体识别的类型判定规则由模板结构
-                  （节点类型 + 关系类型）自动生成，无需在此配置；「文档内容」「实体类型定义」「关系类型定义」
+                  （实体类型 + 关系类型）自动生成，无需在此配置；「文档内容」「实体类型定义」「关系类型定义」
                   也由系统自动拼接，删掉也不影响。
                 </Typography.Paragraph>
                 <Form.Item
@@ -258,14 +258,14 @@ export function ItemModal({
                 {editingItem?.type === 'relation' ? (
                   <Form.Item
                     name="targetClassCode"
-                    label="目标类型"
-                    tooltip="关系指向的节点类型编码，如 Symptom / Drug / Check；留空表示不限"
+                    label="目标实体类型"
+                    tooltip="关系指向的实体类型编码，如 Symptom / Drug / Check；留空表示不限"
                   >
                     <Select
                       allowClear
                       showSearch
                       optionFilterProp="label"
-                      placeholder="选择目标类型（留空=不限）"
+                      placeholder="选择目标实体类型（留空=不限）"
                       options={classOptions}
                     />
                   </Form.Item>

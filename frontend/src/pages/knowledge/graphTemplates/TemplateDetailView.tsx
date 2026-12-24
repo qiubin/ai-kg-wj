@@ -132,16 +132,16 @@ export function TemplateDetailView({
           value={viewMode}
           onChange={(v) => setViewMode(v as 'schema' | 'closure')}
           options={[
-            { value: 'schema', label: `本类结构（${propRows.length} 属性 / ${relatedClassCount} 关联节点类 / ${relationCount} 关系）` },
+            { value: 'schema', label: `实体与关系（${propRows.length} 属性 / ${relatedClassCount} 关联实体类型 / ${relationCount} 关系）` },
             {
               value: 'closure',
-              label: `抽取闭包${closure ? `（${closure.class_count} 类 / ${closure.relation_count} 关系）` : ''}`,
+              label: `关联范围${closure ? `（${closure.class_count} 类 / ${closure.relation_count} 关系）` : ''}`,
             },
           ]}
         />
         {viewMode === 'closure' && closure && (
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-            以此类为入口抽取时，沿关系自动展开的全部关联类与字典覆盖状态
+            以此实体类型为入口抽取时，沿关系自动展开的全部关联实体类型与字典覆盖状态
           </Typography.Text>
         )}
       </div>
@@ -160,7 +160,7 @@ export function TemplateDetailView({
           <Space direction="vertical" size={20} style={{ width: '100%' }}>
             <div>
               <div style={{ fontSize: 13.5, fontWeight: 600, color: '#334155', marginBottom: 8 }}>
-                节点属性（{propRows.length}）
+                实体属性（{propRows.length}）
               </div>
               <SeqTable<IndexedRow>
                 className="borderless-table"
@@ -205,13 +205,13 @@ export function TemplateDetailView({
                     ),
                   },
                 ]}
-                locale={{ emptyText: <Typography.Text type="secondary">该节点类未声明属性</Typography.Text> }}
+                locale={{ emptyText: <Typography.Text type="secondary">该实体类型未声明属性</Typography.Text> }}
               />
             </div>
 
             <div>
               <div style={{ fontSize: 13.5, fontWeight: 600, color: '#334155', marginBottom: 8 }}>
-                出边关系（起点为 {pageModel?.code}，共 {relRows.length} 条）
+                三元组（起点为 {pageModel?.code}，共 {relRows.length} 条）
               </div>
               <SeqTable<IndexedRow>
                 className="borderless-table"
@@ -220,7 +220,8 @@ export function TemplateDetailView({
                 pagination={{ pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
                 dataSource={relRows}
                 columns={[
-                  { title: '关系名称', dataIndex: 'name', width: 200 },
+                  { title: '起始实体', render: () => stripModelSuffix(selectedTemplate.name) },
+                  { title: '关系', dataIndex: 'name', width: 150 },
                   {
                     title: '关系编码',
                     dataIndex: 'code',
@@ -228,13 +229,13 @@ export function TemplateDetailView({
                     render: (v: string) => <span className="tpl-code">{v}</span>,
                   },
                   {
-                    title: '目标类',
+                    title: '目标实体',
                     dataIndex: 'targetClassCode',
                     width: 170,
                     render: (v: string) => v ? <span className="tpl-pill">{v}</span> : <span style={{ color: '#94a3b8' }}>不限</span>,
                   },
                   {
-                    title: '边属性',
+                    title: '关系属性',
                     width: 85,
                     align: 'right' as const,
                     render: (_: unknown, r) => (
@@ -262,7 +263,7 @@ export function TemplateDetailView({
                     ),
                   },
                 ]}
-                locale={{ emptyText: <Typography.Text type="secondary">该节点类暂无出边关系</Typography.Text> }}
+                locale={{ emptyText: <Typography.Text type="secondary">该实体类型暂无三元组</Typography.Text> }}
               />
             </div>
           </Space>
@@ -277,7 +278,7 @@ export function TemplateDetailView({
             dataSource={closure.classes}
             columns={[
               {
-                title: '节点类',
+                title: '实体类型',
                 render: (_: unknown, r) => (
                   <div>
                     <Space size={8}>

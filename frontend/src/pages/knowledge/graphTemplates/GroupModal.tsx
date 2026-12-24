@@ -49,7 +49,7 @@ export function GroupModal({
 
   return (
     <Modal
-      title={groupModalMode === 'edit' ? '配置知识模板' : '新建知识模板'}
+      title={groupModalMode === 'edit' ? '配置图谱分组' : '新建图谱分组'}
       open={groupModalMode !== null}
       onOk={onOk}
       onCancel={onCancel}
@@ -63,32 +63,32 @@ export function GroupModal({
       destroyOnClose
     >
       <Form form={groupForm} layout="vertical">
-        <p className="pack-config-intro">配置此知识模板的抽取入口、字典范围和规则用途。</p>
+        <p className="pack-config-intro">配置此图谱分组的抽取入口、字典范围和规则用途。</p>
         <section className="pack-config-section">
           <h3>基本信息</h3>
           <div className="pack-config-basics">
         <Form.Item
           name="name"
-          label="知识模板名称"
+          label="图谱分组名称"
           rules={[
-            { required: true, whitespace: true, message: '请输入知识模板名称' },
+            { required: true, whitespace: true, message: '请输入图谱分组名称' },
             { max: 40, message: '最多 40 个字符' },
           ]}
         >
-          <Input maxLength={40} placeholder="如：疾病知识模板、中医知识模板、康复知识模板" />
+          <Input maxLength={40} placeholder="如：疾病图谱分组、中医图谱分组、康复图谱分组" />
         </Form.Item>
 
         <Form.Item
           name="default_template_id"
-          label="默认抽取入口模型"
-          tooltip="文档按此知识模板抽取时，系统从此模型出发，沿关系展开关联节点类。"
+          label="默认起始实体"
+          tooltip="文档按此图谱分组抽取时，系统从此实体类型出发，沿关系展开关联实体类型。"
         >
           <Select
             allowClear
             showSearch
             optionFilterProp="label"
             options={templateOptions}
-            placeholder="选择默认图谱模型（如 疾病 / 中药处方）"
+            placeholder="选择默认实体类型（如 疾病 / 中药处方）"
           />
         </Form.Item>
 
@@ -106,7 +106,7 @@ export function GroupModal({
             mode="multiple"
             showSearch
             options={sourceOptions}
-            placeholder="选择此知识模板使用的业务库字典/知识源"
+            placeholder="选择此图谱分组使用的业务库字典/知识源"
             allowClear
             optionFilterProp="label"
           />
@@ -126,7 +126,7 @@ export function GroupModal({
           <Form.Item
             name="enabled_rule_categories"
             label="启用的规则类型"
-            extra="不勾选时，此知识模板仅抽取图谱知识，不生成这两类规则。"
+            extra="不勾选时，此图谱分组仅抽取图谱知识，不生成这两类规则。"
           >
             <Checkbox.Group className="pack-rule-options">
               <Checkbox value="suspected">疑似疾病规则</Checkbox>

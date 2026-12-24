@@ -248,7 +248,7 @@ export default function RuleWorkbench() {
             ? `（已按业务库为准跳过业务已改项：标准 ${skippedStd} 条、规则 ${skippedRule} 条）`
             : '';
         message.success(
-          `同步成功：单项标准新增 ${stdRes.inserted || 0} / 更新 ${stdRes.updated || 0}，规则新增 ${ruleRes.inserted || 0} / 更新 ${ruleRes.updated || 0}${skipHint}`,
+          `业务库写入完成，CDSS 消费待核实。单项标准新增 ${stdRes.inserted || 0} / 更新 ${stdRes.updated || 0}，规则新增 ${ruleRes.inserted || 0} / 更新 ${ruleRes.updated || 0}${skipHint}`,
         );
       }
     } catch (e) {
@@ -485,12 +485,13 @@ export default function RuleWorkbench() {
                     </Button>
                   </Tooltip>
                 )}
+                {['I42.200','I42.200x002'].includes(currentDisease.diseaseCode) &&
+                <Button onClick={() => navigate('/hcm-lab?page=publish&mode=rules&code=' + encodeURIComponent(currentDisease.diseaseCode))}>
+                  预研 · HCM 规则演练
+                </Button>}
                 <Popconfirm
-                  title={
-                    isStandardsTab
-                      ? `将「${currentDisease.diseaseName}」已通过的单项指标标准同步到 CDSS？`
-                      : `将「${currentDisease.diseaseName}」已通过的规则同步到 CDSS？`
-                  }
+                  title={`将「${currentDisease.diseaseName}」已通过的单项标准和各类规则写入 CDSS 业务库？`}
+                  description="真实写入，可能停用范围内已移除的平台数据。运行状态需另行验证。"
                   okText="确定同步"
                   cancelText="取消"
                   onConfirm={() => void handleSync(currentDisease.diseaseCode)}

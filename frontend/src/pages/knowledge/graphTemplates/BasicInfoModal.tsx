@@ -13,7 +13,7 @@ interface BasicInfoModalProps {
 export function BasicInfoModal({ basicMode, open, basicForm, groupOptions, onOk, onCancel }: BasicInfoModalProps) {
   return (
     <Modal
-      title={basicMode === 'add' ? "新增实体模型基本信息" : "修改实体模型基本信息"}
+      title={basicMode === 'add' ? "新增实体类型基本信息" : "修改实体类型基本信息"}
       open={open}
       onOk={onOk}
       onCancel={onCancel}
@@ -29,13 +29,13 @@ export function BasicInfoModal({ basicMode, open, basicForm, groupOptions, onOk,
         wrapperCol={{ flex: 1 }}
         colon={false}
       >
-        <Form.Item name="management_group" label="所属分类" rules={[{ required: true, message: '请选择所属分类' }]}>
+        <Form.Item name="management_group" label="所属图谱分组" rules={[{ required: true, message: '请选择所属图谱分组' }]}>
           <Select options={groupOptions} />
         </Form.Item>
         <Row gutter={24}>
           <Col span={12}>
             <Form.Item name="name" label="实体名称" rules={[{ required: true }]}>
-              <Input placeholder="如：疾病（无需加「 图谱模型」）" />
+              <Input placeholder="如：疾病（无需添加后缀）" />
             </Form.Item>
           </Col>
           <Col span={12}>

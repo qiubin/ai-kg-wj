@@ -1,3 +1,4 @@
+import LayeredSchema from './graphTemplates/LayeredSchema';
 import { QueryBar, useQueryDraft } from '../../components/QueryBar';
 import {
   ArrowLeftOutlined,
@@ -20,7 +21,7 @@ import {
   message,
 } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { DEFAULT_TABLE_PAGE_SIZE } from '../../utils/tablePagination';
 import { SeqTable } from '../../components/SeqTable';
 import {
@@ -75,7 +76,8 @@ import {
 } from './graphTemplates/saveHelpers';
 import { TemplateDetailView } from './graphTemplates/TemplateDetailView';
 
-const modelRelationsHint = '关联节点类按直接关系的目标类去重，关系按模型中定义的条数统计';
+const groupLabel = (name: string) => name.replace(/知识标准模板|知识模板/g, '图谱');
+const modelRelationsHint = '关联实体类型按直接关系的目标实体类型去重，关系按实体类型中定义的条数统计';
 
 function countDictTerms(readiness: PackReadiness) {
   return readiness.categories.reduce((total, category) => total + category.rows, 0);
@@ -83,12 +85,13 @@ function countDictTerms(readiness: PackReadiness) {
 
 /**
  * 图谱模板：经典三层全宽下钻列表（无 Tab、无次级左侧栏）
- * 第 1 层：知识模板列表（西医-疾病知识模板 / 中医-知识模板 …，自动隐藏空「公共」分组）
- * 第 2 层：该知识模板下的图谱模型列表
+ * 第 1 层：图谱分组列表（西医-疾病图谱分组 / 中医-图谱分组 …，自动隐藏空「公共」分组）
+ * 第 2 层：该图谱分组下的实体类型列表
  * 第 3 层：模型结构与抽取闭包详情
  */
 export function GraphTemplates() {
   const [templates, setTemplates] = useState<KnowledgeTemplate[]>([]);
+  const [params] = useSearchParams();
   const [groups, setGroups] = useState<GraphTemplateGroup[]>(GRAPH_TEMPLATE_GROUPS);
   const [dictBindings, setDictBindings] = useState<DictBindingRow[]>([]);
   const [dictSources, setDictSources] = useState<DictSourceMeta[]>([]);
@@ -96,7 +99,7 @@ export function GraphTemplates() {
   const [packReadiness, setPackReadiness] = useState<Record<string, PackReadiness>>({});
   const [loading, setLoading] = useState(false);
 
-  // 三层下钻状态：空 = 第 1 层知识模板列表；有 activePackId = 第 2 层模型列表；有 selectedTemplate = 第 3 层详情
+  // 三层下钻状态：空 = 第 1 层图谱分组列表；有 activePackId = 第 2 层模型列表；有 selectedTemplate = 第 3 层详情
   const [activePackId, setActivePackId] = useState<string>('');
   const [selectedTemplate, setSelectedTemplate] = useState<KnowledgeTemplate | null>(null);
   const [packQuery, setPackQuery] = useState('');
@@ -114,7 +117,7 @@ export function GraphTemplates() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [dictPack, setDictPack] = useState<GraphTemplateGroup | null>(null);
 
-  // 知识模板配置弹窗
+  // 图谱分组配置弹窗
   const [groupModalMode, setGroupModalMode] = useState<'add' | 'edit' | null>(null);
   const [editingGroupId, setEditingGroupId] = useState('');
   const [groupSaving, setGroupSaving] = useState(false);
@@ -141,7 +144,7 @@ export function GraphTemplates() {
   const [addRelOpen, setAddRelOpen] = useState(false);
   const [addRelTargets, setAddRelTargets] = useState<string[]>([]);
 
-  const groupNameMap = useMemo(() => Object.fromEntries(groups.map((g) => [g.id, g.name])), [groups]);
+  const groupNameMap = useMemo(() => Object.fromEntries(groups.map((g) => [g.id, groupLabel(g.name)])), [groups]);
   const dictBindingMap = useMemo(
     () => Object.fromEntries(dictBindings.map((b) => [b.class_code, b])),
     [dictBindings],
@@ -171,7 +174,7 @@ export function GraphTemplates() {
     [groups, groupCounts],
   );
   const groupOptions = useMemo(
-    () => visiblePacks.map((g) => ({ value: g.id, label: g.name })),
+    () => visiblePacks.map((g) => ({ value: g.id, label: groupLabel(g.name) })),
     [visiblePacks],
   );
 
@@ -244,9 +247,12 @@ export function GraphTemplates() {
     const q = packQuery.trim().toLowerCase();
     if (!q) return visiblePacks;
     return visiblePacks.filter(
-      (g) => g.name.toLowerCase().includes(q) || (g.description || '').toLowerCase().includes(q),
+      (g) => (g.name + groupLabel(g.name)).toLowerCase().includes(q) || (g.description || '').toLowerCase().includes(q),
     );
   }, [visiblePacks, packQuery]);
+
+  const entityNames = useMemo(() => new Map(templates.map(t =>
+    [toPageModel(t.payload).code, stripModelSuffix(t.name)] as const)), [templates]);
 
   const packModelRows = useMemo(() => {
     if (!activePackId) return [];
@@ -275,7 +281,7 @@ export function GraphTemplates() {
     return max > 0 ? max + 10 : 1000;
   };
 
-  // ── 知识模板（包）操作 ──────────────────────────────────────────────────
+  // ── 图谱分组（包）操作 ──────────────────────────────────────────────────
 
   const openGroupModal = (mode: 'add' | 'edit', groupId?: string) => {
     const target = groups.find((g) => g.id === groupId);
@@ -322,7 +328,7 @@ export function GraphTemplates() {
         });
         setGroups((prev) => prev.map((g) => (g.id === saved.id ? saved : g)));
         loadPackReadiness([saved]);
-        message.success('知识模板配置已保存');
+        message.success('图谱分组配置已保存');
       } else {
         const saved = await createTemplateGroup(String(values.name).trim(), {
           dict_sources: selectedSources,
@@ -333,7 +339,7 @@ export function GraphTemplates() {
         });
         setGroups((prev) => [...prev, saved]);
         loadPackReadiness([saved]);
-        message.success(`已新建知识模板「${saved.name}」`);
+        message.success(`已新建图谱分组「${saved.name}」`);
       }
       setGroupModalMode(null);
     } catch (error: any) {
@@ -346,7 +352,7 @@ export function GraphTemplates() {
   const handleDeleteGroup = async (group: GraphTemplateGroup) => {
     try {
       await deleteTemplateGroup(group.id);
-      message.success(`已删除知识模板「${group.name}」`);
+      message.success(`已删除图谱分组「${group.name}」`);
       if (activePackId === group.id) setActivePackId('');
       await fetchAll();
     } catch (error: any) {
@@ -363,7 +369,7 @@ export function GraphTemplates() {
         default_template_id: template.id,
       });
       setGroups((prev) => prev.map((g) => (g.id === saved.id ? saved : g)));
-      message.success(`已将「${stripModelSuffix(template.name)}」设为默认抽取模型`);
+      message.success(`已将「${stripModelSuffix(template.name)}」设为默认起始实体`);
     } catch (error: any) {
       message.error(error?.response?.data?.detail || '设置默认失败');
     } finally {
@@ -421,7 +427,7 @@ export function GraphTemplates() {
           relation_templates: [],
         };
         const created = await saveKnowledgeTemplate(stripModelSuffix(values.name), 'graph', payload);
-        message.success('已新增图谱模型');
+        message.success('已新增实体类型');
         setIsBasicModalOpen(false);
         await fetchAll(created.id);
       } else if (editingBasicTemplate) {
@@ -529,11 +535,11 @@ export function GraphTemplates() {
       String(pageModel?.code || '').trim(),
     );
     if (nextList.length === current.length) {
-      message.warning('没有可添加的关系：所选目标类型已存在关系');
+      message.warning('没有可添加的关系：所选目标实体类型已存在关系');
       return;
     }
     itemForm.setFieldValue('node_relations', nextList);
-    message.success(`已添加 ${nextList.length - current.length} 条关系` + (skipped ? `，跳过 ${skipped} 个已存在目标类型` : ''));
+    message.success(`已添加 ${nextList.length - current.length} 条关系` + (skipped ? `，跳过 ${skipped} 个已存在目标实体类型` : ''));
     setAddRelOpen(false);
     setAddRelTargets([]);
   };
@@ -560,7 +566,7 @@ export function GraphTemplates() {
         const classCodes = new Set(classOptions.map((option) => option.value));
         const badTarget = findBadTarget(model.relations, classCodes);
         if (badTarget) {
-          message.error(`目标类型不存在：${badTarget.targetClassCode}（请先在某个模板里定义该类）`);
+          message.error(`目标实体类型不存在：${badTarget.targetClassCode}（请先在某个模板里定义该实体类型）`);
           return;
         }
         payloadToSave = toPayload(currentPayload, model, true);
@@ -577,7 +583,7 @@ export function GraphTemplates() {
         if (editingItem.type === 'relation') {
           const target = String(values.targetClassCode || '').trim();
           if (target && !classOptions.some((option) => option.value === target)) {
-            message.error(`目标类型不存在：${target}（请先在某个模板里定义该类）`);
+            message.error(`目标实体类型不存在：${target}（请先在某个模板里定义该实体类型）`);
             return;
           }
           const old = model.relations[editingItem.index] || {};
@@ -704,7 +710,14 @@ export function GraphTemplates() {
     );
   }
 
-  // ── 第 2 层：某知识模板下的图谱模型列表 ──────────────────────────────────
+  // ── 第 2 层：某图谱分组下的实体类型列表 ──────────────────────────────────
+
+  if (params.get('schema') === 'disease') {
+    return <LayeredSchema openBase={id => {
+      if (templateById[id]) setSelectedTemplate(templateById[id]);
+      else message.warning('请刷新图谱模板列表');
+    }} />;
+  }
 
   if (activePack) {
     const activeReadiness = packReadiness[activePack.id];
@@ -713,7 +726,7 @@ export function GraphTemplates() {
 
     const modelColumns = [
       {
-        title: '图谱模型',
+        title: '实体类型',
         dataIndex: 'name',
         render: (name: string, r: (typeof packModelRows)[number]) => (
           <div>
@@ -763,7 +776,7 @@ export function GraphTemplates() {
         },
       },
       {
-        title: <Tooltip title={modelRelationsHint}>属性 / 关联节点类 / 关系</Tooltip>,
+        title: <Tooltip title={modelRelationsHint}>属性 / 关联实体类型 / 关系</Tooltip>,
         width: 185,
         align: 'right' as const,
         render: (_: unknown, r: (typeof packModelRows)[number]) => (
@@ -791,7 +804,7 @@ export function GraphTemplates() {
               </Button>
             )}
             <Popconfirm
-              title={`删除模型「${r.name}」？`}
+              title={`删除实体类型「${r.name}」？`}
               description="已抽取的图谱数据不受影响；如被设为默认入口将自动清空引用。"
               okText="删除"
               okType="danger"
@@ -821,7 +834,8 @@ export function GraphTemplates() {
                   图谱模板
                 </Button>
                 <span style={{ color: '#cbd5e1' }}>/</span>
-                <h2 className="tpl-main-title">{activePack.name}</h2>
+                <h2 className="tpl-main-title">{groupLabel(activePack.name)}</h2>
+                {activePack.id === "disease" && <Link to="/templates/graph?schema=disease">通用 / 心血管 / HCM 分层管理</Link>}
               </div>
               <div className="tpl-meta-row" style={{ paddingLeft: 6 }}>
                 <span className="tpl-meta-item">
@@ -857,19 +871,19 @@ export function GraphTemplates() {
                 配置
               </Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={openBasicAdd}>
-                新建模型
+                新建实体类型
               </Button>
             </Space>
           </div>
 
           <div className="tpl-toolbar">
             <QueryBar {...modelsSearch.bar}>
-              <Input allowClear placeholder="搜索模型名称、类编码或备注" value={modelsSearch.draft.text}
+              <Input allowClear placeholder="搜索实体名称、编码或备注" value={modelsSearch.draft.text}
                 onChange={e => modelsSearch.update({ text: e.target.value })} style={{ width: 280 }} />
             </QueryBar>
             <Space size={10}>
               <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-                共 {packModelRows.length} 个模型
+                共 {packModelRows.length} 个实体类型
               </Typography.Text>
               <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => void fetchAll()}>
                 刷新
@@ -885,9 +899,25 @@ export function GraphTemplates() {
               loading={loading}
               columns={modelColumns}
               dataSource={packModelRows}
+              expandable={{
+                expandedRowRender: (row: (typeof packModelRows)[number]) => {
+                  const schema = toPageModel(row.template.payload);
+                  return <div style={{ padding: 12 }}>
+                    <b>实体属性　</b>{schema.properties.map(p => p.name || p.code).join('、') || '暂无'}
+                    <h4>起始实体 → 关系 → 目标实体</h4>
+                    {schema.relations.length === 0 && '暂无关系'}
+                    {schema.relations.map((rel, index) => (
+                      <div key={index} style={{ paddingBlock: 6, borderTop: '1px solid #e4e9ef' }}>
+                        {row.name} → <strong>{rel.name || rel.code}</strong> → {entityNames.get(rel.targetClassCode || '') || rel.targetClassCode || '不限'}
+                        <div style={{ color: '#526879' }}>关系属性　{rel.rel_properties?.map(p => p.name || p.code).join('、') || '暂无'}</div>
+                      </div>
+                    ))}
+                  </div>;
+                },
+              }}
               pagination={{ current: modelPage, onChange: setModelPage, pageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
               onRow={(r) => ({ onDoubleClick: () => setSelectedTemplate(r.template), style: { cursor: 'pointer' } })}
-              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该知识模板下暂无图谱模型" /> }}
+              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该图谱分组下暂无实体类型" /> }}
             />
           </div>
         </div>
@@ -896,15 +926,15 @@ export function GraphTemplates() {
     );
   }
 
-  // ── 第 1 层：知识模板列表 ────────────────────────────────────────────────
+  // ── 第 1 层：图谱分组列表 ────────────────────────────────────────────────
 
   const packColumns = [
     {
-      title: '知识模板',
+      title: '图谱分组',
       dataIndex: 'name',
       render: (name: string, g: GraphTemplateGroup) => (
         <div>
-          <span style={{ fontWeight: 500, color: '#0f172a', fontSize: 14 }}>{name}</span>
+          <span style={{ fontWeight: 500, color: '#0f172a', fontSize: 14 }}>{groupLabel(name)}</span>
           {g.description && (
             <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>{g.description}</div>
           )}
@@ -912,7 +942,7 @@ export function GraphTemplates() {
       ),
     },
     {
-      title: '模型数',
+      title: '实体类型数',
       width: 90,
       align: 'right' as const,
       render: (_: unknown, g: GraphTemplateGroup) => (
@@ -922,17 +952,14 @@ export function GraphTemplates() {
       ),
     },
     {
-      title: <Tooltip title={modelRelationsHint}>节点类 / 关系</Tooltip>,
-      width: 145,
+      title: <Tooltip title="统计分组内所有实体类型的定义，按声明次数累计">关系 / 实体属性 / 关系属性</Tooltip>,
+      width: 215,
       align: 'right' as const,
       render: (_: unknown, g: GraphTemplateGroup) => {
-        const template = templateById[g.default_template_id];
-        const counts = template ? countModelRelations(toPageModel(template.payload).relations) : undefined;
-        return (
-          <span style={{ fontVariantNumeric: 'tabular-nums', color: '#475569' }}>
-            {counts ? `${counts.relatedClassCount} / ${counts.relationCount}` : '—'}
-          </span>
-        );
+        const schemas = templates.filter(t => templateGroup(t) === g.id).map(t => toPageModel(t.payload));
+        const relations = schemas.flatMap(m => m.relations);
+        return [relations.length, schemas.reduce((n,m) => n + m.properties.length, 0),
+          relations.reduce((n,r) => n + (r.rel_properties?.length || 0), 0)].join(' / ');
       },
     },
     {
@@ -954,7 +981,7 @@ export function GraphTemplates() {
       },
     },
     {
-      title: '默认抽取模型',
+      title: '默认起始实体',
       width: 142,
       render: (_: unknown, g: GraphTemplateGroup) => {
         const defTpl = g.default_template_id ? templateById[g.default_template_id] : undefined;
@@ -980,8 +1007,9 @@ export function GraphTemplates() {
       align: 'right' as const,
       render: (_: unknown, g: GraphTemplateGroup) => (
         <Space size={2} wrap>
+          {g.id === "disease" && <Link to="/templates/graph?schema=disease">分层管理</Link>}
           <Button type="link" size="small" onClick={() => setActivePackId(g.id)}>
-            图谱模型
+            实体类型
           </Button>
           <Button
             type="link"
@@ -996,8 +1024,8 @@ export function GraphTemplates() {
           </Button>
           {!g.is_builtin && (
             <Popconfirm
-              title={`删除知识模板「${g.name}」？`}
-              description="需先清空该模板下的图谱模型后方可删除"
+              title={`删除图谱分组「${g.name}」？`}
+              description="需先清空该模板下的实体类型后方可删除"
               okText="删除"
               okType="danger"
               cancelText="取消"
@@ -1018,26 +1046,27 @@ export function GraphTemplates() {
           <div>
             <h2 className="tpl-main-title">图谱模板</h2>
             <div className="tpl-meta-row">
-              <span>管理默认抽取模型、字典域和图谱结构。</span>
+              <span>选择分组，展开实体类型查看三元组、实体属性和关系属性。</span>
             </div>
           </div>
           <Space size={8}>
+            <Link to="/templates/graph?schema=disease">疾病图谱 · 通用 / 心血管 / HCM 分层管理</Link>
             <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void fetchAll()}>
               刷新
             </Button>
             <Button type="primary" icon={<PlusOutlined />} onClick={() => openGroupModal('add')}>
-              新建知识模板
+              新建图谱分组
             </Button>
           </Space>
         </div>
 
         <div className="tpl-toolbar">
           <QueryBar {...packsSearch.bar}>
-            <Input allowClear placeholder="搜索知识模板名称或说明" value={packsSearch.draft.text}
+            <Input allowClear placeholder="搜索图谱分组名称或说明" value={packsSearch.draft.text}
               onChange={e => packsSearch.update({ text: e.target.value })} style={{ width: 280 }} />
           </QueryBar>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-            共 {filteredPacks.length} 个知识模板
+            共 {filteredPacks.length} 个图谱分组
           </Typography.Text>
         </div>
 
@@ -1053,7 +1082,7 @@ export function GraphTemplates() {
             dataSource={filteredPacks}
             pagination={{ current: packPage, onChange: setPackPage, defaultPageSize: DEFAULT_TABLE_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
             onRow={(g) => ({ onDoubleClick: () => setActivePackId(g.id), style: { cursor: 'pointer' } })}
-            locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无知识模板" /> }}
+            locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无图谱分组" /> }}
           />
         </div>
       </div>

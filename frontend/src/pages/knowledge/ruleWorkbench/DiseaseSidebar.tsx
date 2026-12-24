@@ -123,8 +123,8 @@ export function DiseaseSidebar(props: {
 
       <div style={{ padding: 12, borderTop: '1px solid #f0f0f0', background: '#fafafa' }}>
         <Popconfirm
-          title="将所有「已通过」的规则同步到 CDSS？"
-          description="同步后医生端疑似疾病推荐立即生效。"
+          title="将全库已通过的标准和规则写入 CDSS 业务库？"
+          description="真实写入，可能停用已移除的平台数据。运行状态需另行验证。"
           okText="立即同步"
           cancelText="取消"
           onConfirm={() => void handleSync()}

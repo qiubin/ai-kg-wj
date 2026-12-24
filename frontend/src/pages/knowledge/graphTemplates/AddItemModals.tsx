@@ -10,11 +10,11 @@ interface AddPropertyModalProps {
   onCancel: () => void;
 }
 
-/** 添加节点属性：多选现有定义，或输入新名称 */
+/** 添加实体属性：多选现有定义，或输入新名称 */
 export function AddPropertyModal({ open, values, propertyLibrary, onChange, onOk, onCancel }: AddPropertyModalProps) {
   return (
     <Modal
-      title="添加节点属性"
+      title="添加实体属性"
       open={open}
       onOk={onOk}
       onCancel={onCancel}
@@ -51,11 +51,11 @@ interface AddRelationModalProps {
   onCancel: () => void;
 }
 
-/** 添加节点关系：选择要关联的目标节点类型 */
+/** 添加关系：选择要关联的目标实体类型 */
 export function AddRelationModal({ open, targets, classOptions, onChange, onOk, onCancel }: AddRelationModalProps) {
   return (
     <Modal
-      title="添加节点关系"
+      title="添加关系"
       open={open}
       onOk={onOk}
       onCancel={onCancel}
@@ -63,9 +63,9 @@ export function AddRelationModal({ open, targets, classOptions, onChange, onOk, 
       destroyOnClose
     >
       <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-        选择要关联的节点类型（可多选）。关系名称默认取目标类名，编码按
-        「当前类_HAS_目标类」生成，排序自动接在末尾；添加后仍可在表格里改名/改编码。
-        已有该目标类型关系的关系会自动跳过。
+        选择要关联的实体类型（可多选）。关系名称默认取目标实体类型名，编码按
+        「当前类_HAS_目标实体类型」生成，排序自动接在末尾；添加后仍可在表格里改名/改编码。
+        已有该目标实体类型关系的关系会自动跳过。
       </Typography.Paragraph>
       <Select
         mode="multiple"
@@ -73,7 +73,7 @@ export function AddRelationModal({ open, targets, classOptions, onChange, onOk, 
         value={targets}
         onChange={(selected) => onChange(selected as string[])}
         options={classOptions}
-        placeholder="选择目标节点类型，如 Symptom / Drug / Check"
+        placeholder="选择目标实体类型，如 Symptom / Drug / Check"
         optionFilterProp="label"
         allowClear
       />
