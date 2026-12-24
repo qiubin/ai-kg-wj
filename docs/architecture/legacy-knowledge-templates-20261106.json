@@ -1,0 +1,757 @@
+{
+  "note": "2026-11-06 迁移前导出的知识模板（template_type=knowledge）。项目已改为只保留图谱模板（tpl_biz_*，来自 192.0.2.3/hiscdss）。恢复方式：把 payload 按原 id 重新 INSERT 回 knowledge_templates，template_type='knowledge'。",
+  "source_db": "E:\\work\\zoe-cdss-knowledge\\backend\\data\\sqlite\\zoe_cdss_knowledge.db",
+  "templates": [
+    {
+      "id": "069eec9e-2af8-426b-bb5d-6f8952f2bbfa",
+      "name": "手术知识",
+      "template_type": "knowledge",
+      "payload": {
+        "comment": "手术知识",
+        "properties": [],
+        "catalog": [
+          {
+            "id": "summary",
+            "label": "概述"
+          },
+          {
+            "id": "principle",
+            "label": "原理"
+          },
+          {
+            "id": "preoperativePreCareful",
+            "label": "术前准备及术前注意"
+          },
+          {
+            "id": "preoperativePre",
+            "label": "术前准备"
+          },
+          {
+            "id": "anaesthesiaPre",
+            "label": "麻醉前准备"
+          },
+          {
+            "id": "anaesthesiaWayPre",
+            "label": "麻醉方式及术前准备"
+          },
+          {
+            "id": "anaesthesiaWay",
+            "label": "麻醉方式"
+          },
+          {
+            "id": "anaesthesiaRisk",
+            "label": "麻醉风险"
+          },
+          {
+            "id": "operativeSteps",
+            "label": "手术步骤"
+          },
+          {
+            "id": "advantage",
+            "label": "优点"
+          },
+          {
+            "id": "optimumOpeTime",
+            "label": "最佳手术时间"
+          },
+          {
+            "id": "commonWay",
+            "label": "常用方法"
+          },
+          {
+            "id": "contraindication",
+            "label": "禁忌症"
+          },
+          {
+            "id": "complication",
+            "label": "并发症"
+          },
+          {
+            "id": "indications",
+            "label": "适应症"
+          },
+          {
+            "id": "opeImpact",
+            "label": "手术影响"
+          },
+          {
+            "id": "afterOpeDiet",
+            "label": "术后饮食"
+          },
+          {
+            "id": "afterOpeCare",
+            "label": "术后护理"
+          },
+          {
+            "id": "mattersNeedAttention",
+            "label": "注意事项"
+          },
+          {
+            "id": "laiyuan",
+            "label": "来源"
+          }
+        ],
+        "content": {}
+      },
+      "created_at": "2026-07-03T09:57:37.686607Z",
+      "updated_at": "2026-07-03T09:57:37.686607Z"
+    },
+    {
+      "id": "c5b60c15-c123-4c8b-ae0b-5ad88c6ab17f",
+      "name": "检验检查说明书-检查",
+      "template_type": "knowledge",
+      "payload": {
+        "comment": "检验检查说明书-检查",
+        "properties": [
+          {
+            "id": "examName",
+            "label": "检查名称"
+          },
+          {
+            "id": "subjectClass",
+            "label": "专科分类"
+          },
+          {
+            "id": "depts",
+            "label": "所属科室"
+          },
+          {
+            "id": "emptyStomach",
+            "label": "是否空腹",
+            "type": "select",
+            "dictName": "YES_NOT_DICT"
+          }
+        ],
+        "catalog": [
+          {
+            "id": "summary",
+            "label": "概述"
+          },
+          {
+            "id": "examPart",
+            "label": "检查部位"
+          },
+          {
+            "id": "examMethod",
+            "label": "检查方法"
+          },
+          {
+            "id": "normalValue",
+            "label": "正常值"
+          },
+          {
+            "id": "clinicalMean",
+            "label": "临床意义"
+          },
+          {
+            "id": "disableContent",
+            "label": "禁用内容"
+          },
+          {
+            "id": "mattersNeedAttention",
+            "label": "注意事项"
+          },
+          {
+            "id": "indications",
+            "label": "适应症"
+          },
+          {
+            "id": "examProcess",
+            "label": "检查过程"
+          },
+          {
+            "id": "criticalKeyword",
+            "label": "不良反应与风险"
+          },
+          {
+            "id": "diseases",
+            "label": "相关疾病"
+          },
+          {
+            "id": "symptom",
+            "label": "相关症状"
+          },
+          {
+            "id": "examPrepare",
+            "label": "检查前准备"
+          },
+          {
+            "id": "laiyuan",
+            "label": "来源"
+          }
+        ],
+        "content": {},
+        "item_key": "examName"
+      },
+      "created_at": "2026-07-03T09:57:37.687137Z",
+      "updated_at": "2026-08-19T04:15:17Z"
+    },
+    {
+      "id": "695557cc-a812-4177-815d-c6178408dbe4",
+      "name": "检验检查说明书-检验",
+      "template_type": "knowledge",
+      "payload": {
+        "comment": "检验检查说明书-检验",
+        "properties": [
+          {
+            "id": "itemName",
+            "label": "检验项目名称"
+          },
+          {
+            "id": "engName",
+            "label": "英文缩写"
+          },
+          {
+            "id": "sexLimit",
+            "label": "性别限制",
+            "type": "select",
+            "dictName": "SEX_LIMIT"
+          },
+          {
+            "id": "resultClass",
+            "label": "结果类型",
+            "type": "select",
+            "dictName": "RESULT_CLASS_DICT"
+          }
+        ],
+        "catalog": [
+          {
+            "id": "summary",
+            "label": "概述",
+            "required": true
+          },
+          {
+            "id": "sampleGather",
+            "label": "标本采集",
+            "required": true
+          },
+          {
+            "id": "referenceScope",
+            "label": "参考范围"
+          },
+          {
+            "id": "mattersNeedAttention",
+            "label": "注意事项",
+            "required": true
+          },
+          {
+            "id": "clinicalMean",
+            "label": "临床意义"
+          },
+          {
+            "id": "indications",
+            "label": "适应症",
+            "required": true
+          },
+          {
+            "id": "effect",
+            "label": "作用"
+          },
+          {
+            "id": "contraindication",
+            "label": "禁忌症"
+          },
+          {
+            "id": "disableContent",
+            "label": "禁用内容"
+          },
+          {
+            "id": "influenceFactor",
+            "label": "影响因素"
+          },
+          {
+            "id": "instrumentReagent",
+            "label": "相关仪器试剂"
+          },
+          {
+            "id": "diseases",
+            "label": "相关疾病"
+          },
+          {
+            "id": "symptom",
+            "label": "相关症状"
+          },
+          {
+            "id": "laiyuan",
+            "label": "来源",
+            "required": true
+          }
+        ],
+        "content": {},
+        "item_key": "itemName"
+      },
+      "created_at": "2026-07-03T09:57:37.687137Z",
+      "updated_at": "2026-08-19T04:15:17Z"
+    },
+    {
+      "id": "2c45b0a0-883b-4fc8-a9d4-735ca4950d75",
+      "name": "治疗知识",
+      "template_type": "knowledge",
+      "payload": {
+        "comment": "治疗知识",
+        "properties": [],
+        "catalog": [
+          {
+            "id": "objective",
+            "label": "目的"
+          },
+          {
+            "id": "preparationOfMaterials",
+            "label": "用物准备"
+          },
+          {
+            "id": "operatingProcedures",
+            "label": "操作程序"
+          },
+          {
+            "id": "mattersNeedAttention",
+            "label": "注意事项"
+          },
+          {
+            "id": "laiyuan",
+            "label": "来源"
+          }
+        ],
+        "content": {}
+      },
+      "created_at": "2026-07-03T09:57:37.686607Z",
+      "updated_at": "2026-07-03T09:57:37.686607Z"
+    },
+    {
+      "id": "786d47f4-4471-4037-abd3-4207fff9bfd4",
+      "name": "疾病知识",
+      "template_type": "knowledge",
+      "payload": {
+        "comment": "疾病知识",
+        "properties": [
+          {
+            "id": "diseaseName",
+            "label": "疾病名称"
+          },
+          {
+            "id": "alias",
+            "label": "别名"
+          },
+          {
+            "id": "engName",
+            "label": "英文名"
+          },
+          {
+            "id": "commonPathogeny",
+            "label": "常见病因"
+          },
+          {
+            "id": "commonSymptom",
+            "label": "常见症状"
+          },
+          {
+            "id": "frequentCrowd",
+            "label": "多发群体"
+          },
+          {
+            "id": "diseasePosition",
+            "label": "常见发病部位"
+          },
+          {
+            "id": "heredity",
+            "label": "是否遗传",
+            "type": "select",
+            "dictName": "YES_NOT_DICT"
+          },
+          {
+            "id": "contagion",
+            "label": "是否传染",
+            "type": "select",
+            "dictName": "YES_NOT_DICT"
+          },
+          {
+            "id": "spreadChannel",
+            "label": "传播途径"
+          }
+        ],
+        "catalog": [
+          {
+            "id": "summary",
+            "label": "概述"
+          },
+          {
+            "id": "concurrentDisease",
+            "label": "并发疾病"
+          },
+          {
+            "id": "symptom",
+            "label": "症状"
+          },
+          {
+            "id": "pathogeny",
+            "label": "病因"
+          },
+          {
+            "id": "examine",
+            "label": "检查"
+          },
+          {
+            "id": "diagnostic",
+            "label": "诊断"
+          },
+          {
+            "id": "diagnosticIdentify",
+            "label": "鉴别诊断"
+          },
+          {
+            "id": "treatment",
+            "label": "治疗"
+          },
+          {
+            "id": "prognosis",
+            "label": "预后"
+          },
+          {
+            "id": "prevention",
+            "label": "预防"
+          },
+          {
+            "id": "clinicalFeatures",
+            "label": "临床表现"
+          },
+          {
+            "id": "reference",
+            "label": "参考文献"
+          },
+          {
+            "id": "laiyuan",
+            "label": "来源"
+          }
+        ],
+        "content": {},
+        "item_key": "diseaseName"
+      },
+      "created_at": "2026-07-03T09:57:37.683976Z",
+      "updated_at": "2026-08-11T05:57:19Z"
+    },
+    {
+      "id": "b1c28485-fc80-4886-90c2-0737a4965e9a",
+      "name": "症状知识",
+      "template_type": "knowledge",
+      "payload": {
+        "comment": "症状知识",
+        "catalog": [
+          {
+            "id": "summary",
+            "label": "概述"
+          },
+          {
+            "id": "pathogeny",
+            "label": "病因"
+          },
+          {
+            "id": "commonDisease",
+            "label": "常见疾病"
+          },
+          {
+            "id": "examine",
+            "label": "检查"
+          },
+          {
+            "id": "diagnosticIdentify",
+            "label": "鉴别诊断"
+          },
+          {
+            "id": "mitigationMethods",
+            "label": "缓解方法"
+          },
+          {
+            "id": "possibleDiseases",
+            "label": "可能疾病"
+          },
+          {
+            "id": "concomitantSymp",
+            "label": "伴随症状"
+          },
+          {
+            "id": "symptomaticDrugs",
+            "label": "对症药品"
+          },
+          {
+            "id": "curePrinciple",
+            "label": "治疗原则"
+          },
+          {
+            "id": "clinicalFeatures",
+            "label": "临床表现"
+          },
+          {
+            "id": "diagnostic",
+            "label": "诊断"
+          },
+          {
+            "id": "prevention",
+            "label": "预防"
+          },
+          {
+            "id": "prognosis",
+            "label": "预后"
+          },
+          {
+            "id": "treatment",
+            "label": "治疗"
+          },
+          {
+            "id": "complication",
+            "label": "并发症"
+          },
+          {
+            "id": "laiyuan",
+            "label": "来源"
+          }
+        ],
+        "content": {}
+      },
+      "created_at": "2026-07-03T09:57:37.686607Z",
+      "updated_at": "2026-07-03T09:57:37.686607Z"
+    },
+    {
+      "id": "14ba1f4a-3a5a-4c14-990d-154698338a50",
+      "name": "药品说明书",
+      "template_type": "knowledge",
+      "payload": {
+        "comment": "药品说明书",
+        "properties": [
+          {
+            "id": "engName",
+            "label": "英文名"
+          },
+          {
+            "id": "genericName",
+            "label": "通用名"
+          },
+          {
+            "id": "productName",
+            "label": "商品名"
+          },
+          {
+            "id": "otcFlag",
+            "label": "是否OTC"
+          },
+          {
+            "id": "bestBeforeDate",
+            "label": "有效期"
+          }
+        ],
+        "catalog": [
+          {
+            "id": "summary",
+            "label": "概述",
+            "required": true
+          },
+          {
+            "id": "mainIngredients",
+            "label": "成份"
+          },
+          {
+            "id": "shapeProperty",
+            "label": "性状"
+          },
+          {
+            "id": "usageDosage",
+            "label": "用法用量"
+          },
+          {
+            "id": "drugSpec",
+            "label": "规格"
+          },
+          {
+            "id": "packSpec",
+            "label": "包装"
+          },
+          {
+            "id": "indications",
+            "label": "适应",
+            "required": true
+          },
+          {
+            "id": "contraindication",
+            "label": "禁忌",
+            "required": true
+          },
+          {
+            "id": "untowardEffect",
+            "label": "不良反应"
+          },
+          {
+            "id": "mattersNeedAttention",
+            "label": "注意事项",
+            "required": true
+          },
+          {
+            "id": "instructionsForUse",
+            "label": "用药须知"
+          },
+          {
+            "id": "medicalAdviceAndEating",
+            "label": "服药与进食"
+          },
+          {
+            "id": "theWarnings",
+            "label": "警告"
+          },
+          {
+            "id": "drugPictures",
+            "label": "药品图片"
+          },
+          {
+            "id": "chemicalComposition",
+            "label": "化学成份"
+          },
+          {
+            "id": "clinicalTrials",
+            "label": "临床试验"
+          },
+          {
+            "id": "pregnantUseDrug",
+            "label": "孕妇及哺乳期妇女用药"
+          },
+          {
+            "id": "childrenUseDrug",
+            "label": "儿童用药"
+          },
+          {
+            "id": "oldManUseDrug",
+            "label": "老人用药"
+          },
+          {
+            "id": "drugInteraction",
+            "label": "药物相互作用"
+          },
+          {
+            "id": "drugOverdose",
+            "label": "药物过量"
+          },
+          {
+            "id": "drugPharmacology",
+            "label": "药理作用"
+          },
+          {
+            "id": "drugToxicology",
+            "label": "药物毒理"
+          },
+          {
+            "id": "drugRegulatoryHierarchy",
+            "label": "药品监管分级"
+          },
+          {
+            "id": "pharmacokinetics",
+            "label": "药代动力学"
+          },
+          {
+            "id": "treatmentDisease",
+            "label": "治疗疾病"
+          },
+          {
+            "id": "storage",
+            "label": "贮藏"
+          },
+          {
+            "id": "executionStandard",
+            "label": "执行标准"
+          },
+          {
+            "id": "approvalNumber",
+            "label": "执行文号"
+          },
+          {
+            "id": "manufacturer",
+            "label": "生产企业"
+          },
+          {
+            "id": "laiyuan",
+            "label": "来源",
+            "required": true
+          }
+        ],
+        "content": {}
+      },
+      "created_at": "2026-07-03T09:57:37.686607Z",
+      "updated_at": "2026-07-03T09:57:37.686607Z"
+    },
+    {
+      "id": "9c27175a-4b10-4551-bf70-5cfdd0cd46f9",
+      "name": "通用知识模板",
+      "template_type": "knowledge",
+      "payload": {
+        "comment": "通用知识模板",
+        "properties": [
+          {
+            "id": "guideType",
+            "label": "分类"
+          },
+          {
+            "id": "guideAuthor",
+            "label": "作者"
+          },
+          {
+            "id": "publishTime",
+            "label": "发布时间"
+          }
+        ],
+        "catalog": [
+          {
+            "id": "abstract",
+            "label": "摘要"
+          },
+          {
+            "id": "keyWord",
+            "label": "关键词"
+          },
+          {
+            "id": "organ",
+            "label": "发布机构"
+          },
+          {
+            "id": "summary",
+            "label": "概述"
+          },
+          {
+            "id": "mainBody",
+            "label": "正文"
+          },
+          {
+            "id": "references",
+            "label": "参考文献"
+          },
+          {
+            "id": "indication",
+            "label": "适应证"
+          },
+          {
+            "id": "contraindication",
+            "label": "禁忌证"
+          },
+          {
+            "id": "operatingProceduresAndMethods",
+            "label": "操作程序及方法"
+          },
+          {
+            "id": "clinicalFeatures",
+            "label": "临床表现"
+          },
+          {
+            "id": "essentialsDiagnosis",
+            "label": "诊断要点"
+          },
+          {
+            "id": "treatmentPrincipleAndPlan",
+            "label": "治疗原则及方案"
+          },
+          {
+            "id": "laiyuan",
+            "label": "来源"
+          }
+        ],
+        "content": {}
+      },
+      "created_at": "2026-07-03T09:57:37.686607Z",
+      "updated_at": "2026-07-03T09:57:37.686607Z"
+    }
+  ]
+}

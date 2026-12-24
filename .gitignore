@@ -1,0 +1,27 @@
+**/.env
+**/.venv
+**/node_modules
+backend/data
+# Generated parser artifacts when launched from the repository root.
+/data/parsed/
+backend/dist
+frontend/dist
+frontend/tsconfig.tsbuildinfo
+*.db-shm
+*.db-wal
+__pycache__
+.pytest_cache
+.DS_Store
+.deploy-tools/
+# Docling 离线模型缓存（163MB，本地下载后随部署包上传，不提交 git）
+hf_cache/
+.tmp/
+# 运行/调试日志（后台服务 stdout/stderr、回归脚本落盘日志）
+*.log
+
+/data/
+/outputs/
+/tmp/
+*.ses
+*.db
+.idea/

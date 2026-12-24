@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="medGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </linearGradient>
+  </defs>
+
+  <!-- 柔和明快蓝圆角底色（75% 黄金比例） -->
+  <rect width="100" height="100" rx="21" fill="url(#medGrad)" />
+  
+  <!-- 打开的书本（白色纯净描边与填充） -->
+  <path d="M 12.5 22 C 28 15 42 18 50 24 V 78 C 42 72 28 69 12.5 76 Z" fill="#FFFFFF" />
+  <path d="M 87.5 22 C 72 15 58 18 50 24 V 78 C 58 72 72 69 87.5 76 Z" fill="#FFFFFF" />
+  <path d="M 50 24 V 78" stroke="#0284C7" stroke-width="4.2" stroke-linecap="round" />
+  
+  <!-- 右下角生产齿轮（底色避让遮罩 + 白色齿轮） -->
+  <circle cx="71.5" cy="70" r="20.5" fill="url(#medGrad)" />
+  <circle cx="71.5" cy="70" r="13" fill="#FFFFFF" />
+  <circle cx="71.5" cy="70" r="4.5" fill="#0284C7" />
+  
+  <!-- 齿轮凸齿（纯白） -->
+  <path d="M 71.5 51.5 V 56 M 71.5 84 V 88.5 M 53 70 H 57.5 M 85.5 70 H 90 M 58.4 56.9 L 61.6 60.1 M 81.4 79.9 L 84.6 83.1 M 58.4 83.1 L 61.6 79.9 M 81.4 60.1 L 84.6 56.9" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round" />
+</svg>

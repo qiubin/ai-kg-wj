@@ -1,0 +1,32 @@
+﻿surface,target_code,target_term,category,confidence,note,applied,oracle_row_id
+STEMI,I21.300x004,急性ST段抬高型心肌梗死,disease,high,缩写→全称；文档脚注明确定义,yes,9f8823663f5a4837bf253e72e41bab3b
+ST段抬高型心肌梗死,I21.300x004,急性ST段抬高型心肌梗死,disease,high,全称省略“急性”，同一实体,yes,9f8823663f5a4837bf253e72e41bab3b
+NSTEMI,I21.401,急性非ST段抬高型心肌梗死,disease,high,通用缩写（本文档未出现，预防性）,yes,7437f4c616674904ad26a8037e5a0bd5
+室性早搏,I49.300x002,室性期前收缩,disease,high,旧称/口称→心电图规范名,yes,d5d1cc8cd782402e836170028d91deb1
+尖端扭转型室速,I47.200x001,尖端扭转型室性心动过速,disease,high,简称→全称,yes,485d8b478add4b61898718afcdf660ed
+持续性室速,I47.203,持续性室性心动过速,disease,high,简称→全称,yes,d1a9aafb4c7d4918bdeccf1cdeea72f3
+呼吸加快,Z101018,呼吸急促,symptom,high,口语→规范名“呼吸急促”,yes,ee77e0133a6f488fb899371e28d869e2
+意识状态变化,Z103363,意识障碍,symptom,medium,描述性说法→“意识障碍”,yes,dfe3bd6818324d729d4550c1059deb47
+反复晕厥,Z103231,晕厥,symptom,high,限定词“反复”不影响实体,yes,926555b5bb10478c98f524c51bdb55ff
+替格瑞洛,D110032,替格瑞洛片,drug,high,通用名→片剂品名,yes,134b4745e0e34287bcb6aeec9587e337
+艾司洛尔,D121605,注射用艾司洛尔,drug,high,通用名→注射用品名,yes,4f3ead2440d64aad98e3ea1a74220f7d
+异丙肾上腺素,D122944,盐酸异丙肾上腺素,drug,high,通用名→盐酸盐品名,yes,d25563c9b3fd4300a5fe64bb7bf391f7
+多巴胺,D125920,盐酸多巴胺,drug,high,通用名→盐酸盐品名,yes,409b53fc21854ec0bdae84b0556d613a
+普通肝素,D121787,肝素钠,drug,medium,普通肝素=肝素钠（未分级肝素）,yes,c9a7f846263c425989ba94a03b0b052b
+r-tPA,D115787,重组组织型纤溶酶原激活剂（rt-PA）,drug,high,缩写，字典品名内含 rt-PA,yes,b0ce0a499e2f4595b7c3d4fc95f2a141
+rt-PA,D115787,重组组织型纤溶酶原激活剂（rt-PA）,drug,high,同一缩写去连字符写法,yes,b0ce0a499e2f4595b7c3d4fc95f2a141
+TNK-tPA,D114301,注射用替奈普酶,drug,high,替奈普酶缩写,yes,3df8d275b37b49bd871f23c3deb9baac
+r-SAK,D114495,注射用重组葡激酶,drug,high,重组葡激酶缩写,yes,f9929183e8694a8ebb8e7b2569586f49
+溶栓,99.1000,血栓溶解药的注射或输注,treatment,high,泛称→血栓溶解药注射/输注,yes,a9deea21de7b41e285247b161b551840
+溶栓治疗,99.1000,血栓溶解药的注射或输注,treatment,high,泛称+治疗后缀,yes,a9deea21de7b41e285247b161b551840
+院前溶栓治疗,99.1000,血栓溶解药的注射或输注,treatment,medium,泛化：不含“院前”场景限定,yes,a9deea21de7b41e285247b161b551840
+电复律,ZL120858,心脏电复律术,treatment,high,简称→心脏电复律术,yes,7caedca916ef40269c46dbf44bf5268c
+电除颤,ZL120608,心脏电除颤术,treatment,high,简称→心脏电除颤术,yes,7ef25ee9227f42b9aff784bc4f873678
+非同步直流电除颤,ZL120608,心脏电除颤术,treatment,high,电除颤本身即非同步,yes,7ef25ee9227f42b9aff784bc4f873678
+主动脉内球囊反搏,ZL101577,主动脉内球囊反搏术,treatment,high,简称→…反搏术,yes,c9852cf661e74bf9aa7e4dc16829fbce
+植入临时起搏器,ZL120841,临时起搏器应用,treatment,high,术式说法→临时起搏器应用,yes,existing-row(skipped)
+PCI,ZL100645,经皮冠状动脉介入治疗,treatment,high,缩写（本文档未成节点，预防性）,yes,2dafc9738b4146de97780d23ce039ad5
+B型脑钠肽,L104995,B型钠尿肽(BNP)测定,lab,high,脑钠肽=钠尿肽,yes,cda7c7d8f519419c9273f34df37a8529
+N末端B型脑钠肽前体,L104996,N端-B型钠尿肽前体(NT-ProBNP)测定,lab,high,NT-proBNP 中文写法差异,yes,6192d4f0b0804facab9e46db72358c44
+D二聚体,L104828,血浆D-二聚体测定(D-Dimer),lab,high,漏连字符写法,yes,7b57457a55c64a6a8cad0efb9d5a97f9
+多层螺旋CT,E100161,CT检查,exam,medium,泛化：MSCT→CT检查,yes,f3819c036e774f1e8aacf7f165f337b3

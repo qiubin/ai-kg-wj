@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Zoe CDSS Knowledge · 文档解析到知识抽取架构",
+    "output": "zoe-cdss-knowledge-architecture.html",
+    "quality_profile": "showcase",
+    "locale": "zh-CN",
+    "views": [
+      {
+        "id": "parse-path",
+        "label": "解析链路",
+        "focus": ["docs", "parser", "chunker", "sqlite"],
+        "note": "PDF 先体检再分流：文字层走 PyMuPDF 快车道，双栏/表格/扫描页交给 Docling 与 OCR 页级修复，质检不过硬失败。"
+      },
+      {
+        "id": "extract-path",
+        "label": "检索式抽取",
+        "focus": ["api", "sqlite", "retriever", "extractor", "llm"],
+        "note": "带问题翻卡片：字段分组填空、实体识别、图谱两阶段关系确认，块是证据库而不是处理单元。"
+      },
+      {
+        "id": "grounding",
+        "label": "证据溯源",
+        "focus": ["extractor", "aligner", "sqlite"],
+        "note": "每个抽取出的字段值回链到 chunk 的字符级 span，审核界面可看到事实的原文出处。"
+      },
+      {
+        "id": "review-sync",
+        "label": "审核与同步",
+        "focus": ["frontend", "api", "sqlite", "business"],
+        "note": "三档质量门禁（active/pending/rejected）→ 人机审核 → 审核通过后同步业务库。"
+      }
+    ]
+  },
+  "components": [
+    { "id": "docs", "type": "external", "label": "医疗文档", "sublabel": "PDF / DOCX / TXT", "pos": [20, 320], "size": [110, 50] },
+    { "id": "parser", "type": "backend", "label": "解析路由", "sublabel": "PyMuPDF / Docling / OCR", "tag": "质量门禁 + 内容哈希缓存", "pos": [190, 300], "size": [170, 74] },
+    { "id": "chunker", "type": "backend", "label": "切片服务", "sublabel": "900 字语义切片", "tag": "light 模型标题复核", "pos": [470, 300], "size": [160, 74] },
+    { "id": "sqlite", "type": "database", "label": "SQLite 库", "sublabel": "chunks / 知识 / 图谱", "tag": "FTS5 全文索引", "pos": [740, 305], "size": [140, 62] },
+    { "id": "retriever", "type": "backend", "label": "证据检索", "sublabel": "BM25 词法 Top-K", "pos": [950, 310], "size": [120, 62] },
+    { "id": "extractor", "type": "backend", "label": "抽取引擎", "sublabel": "知识 ∥ 实体 ∥ 图谱", "tag": "三档质量门禁 + 组级 checkpoint", "pos": [1145, 295], "size": [160, 82] },
+    { "id": "llm", "type": "cloud", "label": "LLM 服务", "sublabel": "主抽取 / 修复 / light", "pos": [1160, 115], "size": [170, 58] },
+    { "id": "api", "type": "backend", "label": "后端服务", "sublabel": "FastAPI · TaskService", "pos": [400, 115], "size": [170, 60] },
+    { "id": "frontend", "type": "frontend", "label": "控制台", "sublabel": "React · 审核工作台", "pos": [140, 117], "size": [160, 56] },
+    { "id": "business", "type": "database", "label": "业务知识库", "sublabel": "审核通过后同步", "pos": [660, 117], "size": [170, 58] },
+    { "id": "aligner", "type": "backend", "label": "证据对齐", "sublabel": "字符级 span 溯源", "pos": [950, 500], "size": [160, 58] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "本地文档处理", "wraps": ["parser", "chunker"] },
+    { "kind": "region", "label": "检索式抽取运行时", "wraps": ["retriever", "extractor", "aligner"] }
+  ],
+  "connections": [
+    { "id": "docs-to-parser", "from": "docs", "to": "parser", "label": "上传" },
+    { "id": "api-to-parser", "from": "api", "to": "parser", "label": "解析调度" },
+    { "id": "parser-to-chunker", "from": "parser", "to": "chunker", "label": "ParseResult 结构树", "labelDy": 24 },
+    { "id": "chunker-to-sqlite", "from": "chunker", "to": "sqlite", "label": "chunks + FTS 索引" },
+    { "id": "frontend-to-api", "from": "frontend", "to": "api", "label": "REST / WebSocket" },
+    { "id": "api-to-extractor", "from": "api", "to": "extractor", "label": "后台抽取任务", "fromSide": "bottom", "toSide": "left", "via": [[485, 237], [1105, 237], [1105, 336]] },
+    { "id": "extractor-to-llm", "from": "extractor", "to": "llm", "label": "LLM 调用", "fromSide": "right", "toSide": "bottom", "via": [[1345, 336], [1345, 240], [1245, 240], [1245, 173]] },
+    { "id": "sqlite-to-retriever", "from": "sqlite", "to": "retriever", "label": "读取切片" },
+    { "id": "retriever-to-extractor", "from": "retriever", "to": "extractor", "label": "Top-K 证据", "labelAt": [1000, 270] },
+    { "id": "extractor-to-aligner", "from": "extractor", "to": "aligner", "label": "字段值回链" },
+    { "id": "aligner-to-sqlite", "from": "aligner", "to": "sqlite", "label": "evidence_spans 溯源" },
+    { "id": "extractor-to-sqlite", "from": "extractor", "to": "sqlite", "label": "知识 / 图谱落库", "fromSide": "bottom", "toSide": "bottom", "via": [[1225, 445], [810, 445]] },
+    { "id": "api-to-business", "from": "api", "to": "business", "label": "active 数据同步" }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "解析",
+      "items": [
+        "文字层 PDF 走 PyMuPDF 快车道（秒级）",
+        "双栏 / 表格 / 扫描页由 Docling 页级修复，OCR 只在需要时启用",
+        "质检不达标硬失败，绝不降级输出"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "抽取",
+      "items": [
+        "本地 BM25 检索 Top-K 证据，6 字段一组调用 LLM",
+        "实体证据过滤 + 覆盖率预门槛，砍掉无效调用",
+        "关系候选本地生成，LLM 只做确认不能编造端点"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "可信",
+      "items": [
+        "字符级 evidence_spans 溯源到原文页码与段落",
+        "active / pending / rejected 三档质量门禁 + 人机审核",
+        "组级 checkpoint，失败重试只补缺口"
+      ]
+    }
+  ]
+}
