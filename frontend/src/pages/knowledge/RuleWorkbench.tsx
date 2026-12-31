@@ -485,10 +485,16 @@ export default function RuleWorkbench() {
                     </Button>
                   </Tooltip>
                 )}
-                {['I42.200','I42.200x002'].includes(currentDisease.diseaseCode) &&
-                <Button onClick={() => navigate('/hcm-lab?page=publish&mode=rules&code=' + encodeURIComponent(currentDisease.diseaseCode))}>
-                  预研 · HCM 规则演练
-                </Button>}
+                {['I42.200','I42.200x002'].includes(currentDisease.diseaseCode) && (
+                  <>
+                    <Button type="primary" ghost onClick={() => navigate('/rules/hcm-golden')}>
+                      HCM 15条黄金规则 & SCD计算台
+                    </Button>
+                    <Button onClick={() => navigate('/hcm-lab?page=publish&mode=rules&code=' + encodeURIComponent(currentDisease.diseaseCode))}>
+                      预研 · HCM 规则演练
+                    </Button>
+                  </>
+                )}
                 <Popconfirm
                   title={`将「${currentDisease.diseaseName}」已通过的单项标准和各类规则写入 CDSS 业务库？`}
                   description="真实写入，可能停用范围内已移除的平台数据。运行状态需另行验证。"

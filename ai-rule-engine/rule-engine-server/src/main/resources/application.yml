@@ -1,0 +1,45 @@
+server:
+  port: 8082
+
+spring:
+  application:
+    name: rule-engine-server
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:192.168.2.166}:${MYSQL_PORT:3306}/${MYSQL_DB:ruleengine}?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&characterEncoding=utf8
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.MySQL8Dialect
+        format_sql: false
+        jdbc:
+          time_zone: Asia/Shanghai
+  jackson:
+    serialization:
+      fail-on-empty-beans: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+his:
+  enabled: false
+  base-url: ""
+  adapter-path: "/api/v1/adapter/emr"
+  auth-type: bearer
+  auth-token: ""
+  api-key: ""
+  connect-timeout-ms: 5000
+  read-timeout-ms: 10000
+
+logging:
+  level:
+    com.ruleengine: DEBUG
+    org.drools: INFO

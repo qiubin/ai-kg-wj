@@ -676,6 +676,8 @@ class GraphPersistMixin:
         with self.db.connect() as conn:
             has_source_tables = ensure_source_tables_exist(conn)
             doc_meta = load_doc_meta_map(conn) if has_source_tables else {}
+            title_row = conn.execute("SELECT title,filename FROM documents WHERE id=?", (doc_id,)).fetchone()
+            doc_title = (title_row[0] or title_row[1] or "") if title_row else ""
             doc_year = int((doc_meta.get(doc_id) or {}).get("year") or 0)
             node_status_map: dict[str, str] = {}
             # 依据边属性提升用：依据节点上已经抽到 direction/polarity/依据原文/出处，
@@ -1513,9 +1515,31 @@ class GraphPersistMixin:
                 verification_flag = verifier_flag(rel_evidence_payload.get("verification"))
                 if verification_flag and verification_flag not in rel_flags:
                     rel_flags.append(verification_flag)
+                if start_name in {"肥厚型心肌病", "肥厚性心肌病"}:
+                    from app.services.hcm_evidence import SUPPLEMENT
+                    if any(end_name == name and rel_type == kind for name, _, kind in SUPPLEMENT.values()):
+                        if rel_status == "active":
+                            rel_status = "pending"
+                        rel_flags.append("hcm_claim_review")
+                    from app.services.clinical_scope import enrich_clinical_scope
+                    rel_props = enrich_clinical_scope(rel_type, end_name, rel_props, citation, doc_title)
                 if rel_evidence_payload or therapeutic(rel_type):
                     if therapeutic(rel_type):
-                        rel_evidence_payload["scope"] = scope_details(rel_props)
+                        scope_info = scope_details(
+                            rel_props,
+                            relation_type=rel_type,
+                            target_name=end_name,
+                            quote=citation,
+                            doc_title=doc_title,
+                        )
+                        rel_evidence_payload["scope"] = scope_info
+                        if (
+                            scope_info.get("care_setting") == "provocation_test_emergency"
+                            and rel_type in {"DISEASE_HAS_INDICATED_DRUG", "HAS_DRUG", "RECOMMEND_TREATMENT"}
+                        ):
+                            rel_status = "pending"
+                            if "provocation_emergency_isolated" not in rel_flags:
+                                rel_flags.append("provocation_emergency_isolated")
                     support_flags = [f for f in rel_flags if f in RELATION_REVIEW_FLAGS]
                     if rel_status != "active" and not support_flags:
                         support_flags.append("review_required")
@@ -1916,12 +1940,12 @@ class GraphPersistMixin:
                 conditional_rel_ids: set[str] = set()
                 for pos_type, neg_type in _POLARITY_CONFLICT_PAIRS:
                     pos_rows = conn.execute(
-                        "SELECT id, start_node_id, end_node_id, properties_json FROM kg_relationships "
+                        "SELECT id, start_node_id, end_node_id, end_node_name, properties_json, evidence_json FROM kg_relationships "
                         "WHERE relation_type = ? AND status IN ('active', 'pending')",
                         (pos_type,),
                     ).fetchall()
                     neg_rows = conn.execute(
-                        "SELECT id, start_node_id, end_node_id, properties_json FROM kg_relationships "
+                        "SELECT id, start_node_id, end_node_id, end_node_name, properties_json, evidence_json FROM kg_relationships "
                         "WHERE relation_type = ? AND status IN ('active', 'pending')",
                         (neg_type,),
                     ).fetchall()
@@ -1938,9 +1962,18 @@ class GraphPersistMixin:
                             continue
                         p_props = self.db.json_loads(pr["properties_json"], {}) or {}
                         n_props = self.db.json_loads(nr["properties_json"], {}) or {}
-                        p_cond = str(p_props.get("condition") or p_props.get("usage_note") or "").strip()
-                        n_cond = str(n_props.get("condition") or n_props.get("usage_note") or "").strip()
-                        if disjoint_conditions(p_cond, n_cond):
+                        p_ev = self.db.json_loads(pr["evidence_json"], {}) or {}
+                        n_ev = self.db.json_loads(nr["evidence_json"], {}) or {}
+                        p_quote = str((p_ev.get("quote") if isinstance(p_ev, dict) else "") or p_props.get("evidence_text") or "")
+                        n_quote = str((n_ev.get("quote") if isinstance(n_ev, dict) else "") or n_props.get("evidence_text") or "")
+                        from app.services.clinical_support import disjoint_scope_edges
+                        if disjoint_scope_edges(
+                            p_props,
+                            n_props,
+                            target_name=str(pr["end_node_name"] or nr["end_node_name"] or ""),
+                            left_quote=p_quote,
+                            right_quote=n_quote,
+                        ):
                             conditional_rel_ids.add(str(pr["id"]))
                             conditional_rel_ids.add(str(nr["id"]))
                         else:

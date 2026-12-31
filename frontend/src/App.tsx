@@ -18,6 +18,7 @@ import { SystemSettings } from './pages/settings/SystemSettings';
 
 import {lazy, Suspense} from 'react';
 const Profiles=lazy(()=>import('./pages/hcm/Profiles'));
+const GoldenRules=lazy(()=>import('./pages/hcm/GoldenRules'));
 const Mapping = lazy(() => import('./pages/hcm/Mapping'));
 const HcmLab = lazy(() => import('./pages/hcm/Lab'));
 
@@ -62,6 +63,7 @@ export default function App() {
         {/* 规则中心：单指标依据标准 + 多指标组合规则统一图形工作台 */}
         <Route path="rules">
           <Route index element={<ResearchSwitch mode="rules"><RuleWorkbench /></ResearchSwitch>} />
+          <Route path="hcm-golden" element={<Suspense fallback="加载 HCM 黄金规则…"><GoldenRules/></Suspense>} />
           <Route path="hcm-templates" element={<Suspense fallback="加载规则模板…"><Profiles/></Suspense>} />
           <Route path="categories" element={<RuleCategoryConfigPage />} />
           <Route path="drafts" element={<Navigate to="/rules" replace />} />

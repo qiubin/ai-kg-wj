@@ -166,6 +166,7 @@ DEFAULT_CATEGORY_CONFIGS: dict[str, dict[str, Any]] = {
             "max_rules_per_disease": 3,
             "allowed_logic_modes": ["k_of_n", "all_groups"],
             "require_objective_leaf": True,
+            "allow_inferred_for_specialist_pack": False,
             "default_tiers": {"confirm": 35, "early": 25},
         },
     },

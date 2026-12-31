@@ -9,6 +9,7 @@ export const STRUCTURAL_RULE_BLOCK_FLAGS: Record<string, true> = {
   rule_non_initial: true,
   rule_subtype_only: true,
   rule_single_threshold: true,
+  rule_diagnostic_threshold_narrowed: true,
   diff_optional_finding: true,
   rule_population_mismatch: true,
   rule_standard_invalid: true,

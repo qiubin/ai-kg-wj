@@ -80,6 +80,34 @@ def disjoint_conditions(left, right):
     return False
 
 
+def disjoint_scope_edges(
+    left_props: dict | None,
+    right_props: dict | None,
+    *,
+    target_name: str = "",
+    left_quote: str = "",
+    right_quote: str = "",
+) -> bool:
+    """Check whether positive/negative therapeutic edges apply to mutually exclusive
+    clinical scopes (combining lexical opposites + 4D hemodynamic/stage/setting strata).
+    """
+    lp = dict(left_props or {})
+    rp = dict(right_props or {})
+    l_cond = str(lp.get("condition") or lp.get("usage_note") or "").strip()
+    r_cond = str(rp.get("condition") or rp.get("usage_note") or "").strip()
+    if disjoint_conditions(l_cond, r_cond):
+        return True
+    from app.services.clinical_scope import scopes_are_disjoint
+
+    return scopes_are_disjoint(
+        lp,
+        rp,
+        target_name=target_name,
+        left_quote=left_quote or str(lp.get("evidence_text") or ""),
+        right_quote=right_quote or str(rp.get("evidence_text") or ""),
+    )
+
+
 def in_source(value, source):
     term, text = normalize(value), normalize(source)
     if not term:
@@ -166,15 +194,22 @@ _UNCERTAIN = re.compile(
 _NEGATED = re.compile(r"不推荐|不适用|不建议|不应(?:使用|应用|给予|行)|禁止使用|禁用|应避免(?:使用|应用)")
 
 
-def scope_details(props):
-    """Keep the original expression. Extract limits for comparison, never infer AND/OR."""
+def scope_details(props, *, relation_type: str = "", target_name: str = "", quote: str = "", doc_title: str = ""):
+    """Keep the original expression. Extract limits and 4D clinical strata, never infer AND/OR."""
+    from app.services.clinical_scope import enrich_clinical_scope
+
     condition, population = (str(props.get(k) or "") for k in ("condition", "population"))
     expression = normalize(condition) + ";" + normalize(population)
+    enriched = enrich_clinical_scope(relation_type, target_name, props, quote=quote, doc_title=doc_title)
     return {
         "condition": condition, "population": population,
         "strata": list(dict.fromkeys(_STRATA.findall(expression))),
         "bounds": [m.groupdict(default="") for m in BOUND.finditer(expression)],
         "constraints": restrictions(expression),
+        "hemodynamic_subtype": enriched.get("hemodynamic_subtype", "all"),
+        "heart_function_stage": enriched.get("heart_function_stage", "all"),
+        "care_setting": enriched.get("care_setting", "routine_management"),
+        "polarity": enriched.get("clinical_polarity") or enriched.get("polarity", "RECOMMEND"),
     }
 
 

@@ -100,7 +100,14 @@ class AssetsMixin:
             affected_rel_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?",
                 (source_id, source_id)).fetchall()]
-            # 1) 关系端点改写 + 自环清理
+            # 1) 关系端点改写 + 自环清理（先记录原已在 target 上的边，去重时优先保留 active 及原 target 边）
+            orig_target_rels = {
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM kg_relationships WHERE start_node_id = ? OR end_node_id = ?",
+                    (target_id, target_id),
+                ).fetchall()
+            }
             migrated_start = conn.execute(
                 "UPDATE kg_relationships SET start_node_id = ?, start_node_name = ? WHERE start_node_id = ?",
                 (target_id, tgt_name, source_id),
@@ -113,25 +120,62 @@ class AssetsMixin:
                 "DELETE FROM kg_relationships WHERE start_node_id = end_node_id"
             ).rowcount
             # 回归：被去重删除的重复边也同步过业务库，必须收集进失效
-            # 集合，否则业务库里残留幽灵边。全局唯一主表下按 (start, type, end) 去重。
+            # 集合，否则业务库里残留幽灵边。全局唯一主表下按 (start, type, end) 去重，
+            # 优先保留 status='active' 及原 target 节点上的边，避免关联 basis_standards 断链。
             has_sources = ensure_source_tables_exist(conn)
-            keep_rel_rows = conn.execute(
-                "SELECT MIN(id) AS keep_id, start_node_id, relation_type, end_node_id "
-                "FROM kg_relationships GROUP BY start_node_id, relation_type, end_node_id"
-            ).fetchall()
-            keep_rel_map = {
-                (r["start_node_id"], r["relation_type"], r["end_node_id"]): r["keep_id"]
-                for r in keep_rel_rows
-            }
-            keep_ids_set = set(keep_rel_map.values())
-            dupe_rows = [
-                dict(r) for r in conn.execute(
-                    "SELECT id, start_node_id, relation_type, end_node_id FROM kg_relationships"
+            all_rel_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, start_node_id, relation_type, end_node_id, status FROM kg_relationships"
                 ).fetchall()
-                if r["id"] not in keep_ids_set
             ]
+            keep_rel_map: dict[tuple[Any, Any, Any], str] = {}
+            for r in sorted(
+                all_rel_rows,
+                key=lambda x: (
+                    0 if x["status"] == "active" else 1,
+                    0 if x["id"] in orig_target_rels else 1,
+                    str(x["id"]),
+                ),
+            ):
+                triple = (r["start_node_id"], r["relation_type"], r["end_node_id"])
+                if triple not in keep_rel_map:
+                    keep_rel_map[triple] = r["id"]
+            keep_ids_set = set(keep_rel_map.values())
+            dupe_rows = [r for r in all_rel_rows if r["id"] not in keep_ids_set]
             dupe_ids = [r["id"] for r in dupe_rows]
             touched_keep_rels: set[str] = set()
+            has_bstd_table = bool(
+                conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='basis_standards'").fetchone()
+            )
+            changed_edges = set(dupe_ids)
+            for dr in dupe_rows:
+                keep_rid = keep_rel_map.get((dr["start_node_id"], dr["relation_type"], dr["end_node_id"]))
+                if keep_rid and has_bstd_table:
+                    conflicts = conn.execute("""
+                        SELECT d.*, k.id AS retained_id FROM basis_standards d JOIN basis_standards k
+                        ON k.edge_id=? AND k.population_scope=d.population_scope WHERE d.edge_id=?
+                    """, (keep_rid, dr["id"])).fetchall()
+                    for duplicate in conflicts:
+                        changed_edges.add(keep_rid)
+                        conn.execute("""CREATE TABLE IF NOT EXISTS merged_basis_archive(
+                            original_id TEXT PRIMARY KEY, retained_id TEXT, snapshot TEXT, merged_at TEXT)""")
+                        conn.execute("INSERT INTO merged_basis_archive VALUES(?,?,?,?)",
+                                     (duplicate["id"], duplicate["retained_id"], json.dumps(dict(duplicate), ensure_ascii=False), now))
+                        conn.execute("DELETE FROM basis_standards WHERE id=?", (duplicate["id"],))
+                        conn.execute("UPDATE basis_standards SET status='pending',updated_at=? WHERE id=? AND status='active'",
+                                     (now, duplicate["retained_id"]))
+                    conn.execute(
+                        "UPDATE basis_standards SET edge_id = ?, updated_at = ? WHERE edge_id = ?",
+                        (keep_rid, now, dr["id"]),
+                    )
+            if changed_edges and conn.execute("SELECT 1 FROM sqlite_master WHERE name='generated_rules'").fetchone():
+                for rule in conn.execute("SELECT id,source_edge_ids,condition_json FROM generated_rules WHERE status='active'").fetchall():
+                    ids = set(self.db.json_loads(rule["source_edge_ids"], []) or [])
+                    cond = self.db.json_loads(rule["condition_json"], {}) or {}
+                    ids.update(leaf.get("edge_id") for leaf in cond.get("leaves", []) if isinstance(leaf, dict))
+                    if changed_edges.intersection(ids):
+                        conn.execute("UPDATE generated_rules SET status='stale', updated_at=? WHERE id=?", (now, rule["id"]))
             if has_sources and dupe_rows:
                 for dr in dupe_rows:
                     keep_rid = keep_rel_map.get((dr["start_node_id"], dr["relation_type"], dr["end_node_id"]))
@@ -141,6 +185,12 @@ class AssetsMixin:
                     for snap in conn.execute(
                         "SELECT * FROM kg_rel_sources WHERE rel_id = ?", (dr["id"],)
                     ).fetchall():
+                        existing_src = conn.execute(
+                            "SELECT status FROM kg_rel_sources WHERE rel_id = ? AND doc_id = ?",
+                            (keep_rid, snap["doc_id"]),
+                        ).fetchone()
+                        if existing_src and existing_src["status"] == "active":
+                            continue
                         upsert_rel_source(
                             conn,
                             rel_id=keep_rid, doc_id=snap["doc_id"],
@@ -237,6 +287,29 @@ class AssetsMixin:
                 "UPDATE kg_nodes SET merged_into = ?, status = 'merged', updated_at = ? WHERE id = ?",
                 (target_id, now, source_id),
             )
+            # 3.05) 若合并的是 Disease 节点且双方编码不同（如 I42.200x002 并入 I42.200），
+            # 同步把关联的 basis_standards / generated_rules 病种编码与名称归并至主病种，消除双码分裂。
+            src_code = str(src["dict_term_code"] or src["code"] or "").strip()
+            tgt_code = str(dict_term_code or tgt["code"] or "").strip()
+            if (src["label"] or "").strip() == "Disease" and src_code and tgt_code and src_code != tgt_code:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "basis_standards" in tables:
+                    conn.execute(
+                        "UPDATE basis_standards SET disease_code = ?, disease_name = ?, updated_at = ? "
+                        "WHERE disease_code = ?",
+                        (tgt_code, tgt_name, now, src_code),
+                    )
+                if "generated_rules" in tables:
+                    conn.execute(
+                        "UPDATE generated_rules SET disease_code = ?, disease_name = ?, updated_at = ? "
+                        "WHERE disease_code = ?",
+                        (tgt_code, tgt_name, now, src_code),
+                    )
+                    conn.execute(
+                        "UPDATE generated_rules SET target_disease_code = ?, target_disease_name = ?, updated_at = ? "
+                        "WHERE target_disease_code = ?",
+                        (tgt_code, tgt_name, now, src_code),
+                    )
 
         # 3.1) 取消同步：源节点与其旧边在业务库置失效、Neo4j 删边/删孤立节点
         if invalidate_remote:
@@ -1549,6 +1622,13 @@ class AssetsMixin:
                 (new_name, new_type, self.db.json_dumps(curr_props), self.db.json_dumps(new_flags),
                  new_status, new_reviewed_by, now, raw_evidence, selected_doc, selected_section, rel_id),
             )
+            # Preserve each other document's independent claim. Only the selected
+            # source receives the explicit reviewer decision.
+            if selected_doc and ensure_source_tables_exist(conn):
+                conn.execute(
+                    "UPDATE kg_rel_sources SET status=?,quality_flags=?,updated_at=? WHERE rel_id=? AND doc_id=?",
+                    (new_status, self.db.json_dumps(new_flags), now, rel_id, selected_doc),
+                )
             if new_status != row["status"] and row["doc_id"]:
                 # 关系启停会改变连通性：重算该文件节点的入图资格
                 self._refresh_graph_attachment(row["doc_id"], conn)

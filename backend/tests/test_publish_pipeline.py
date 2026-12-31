@@ -280,3 +280,60 @@ def test_partial_evidence_excluded_across_downstream_stages(pub_env):
     assert "unsupported_relationships_excluded" in {w["code"] for w in pre["warnings"]}
     assert "rel_ami_ctn" not in pre["scope_ids"]["rel_ids"]
     assert "rel_ami_st" in pre["scope_ids"]["rel_ids"]
+
+
+def test_pathway_review_batch_and_rollback(pub_env, monkeypatch):
+    from app.services.hcm_golden_rules import bind_and_persist_hcm_golden_rules, review_pathway
+    from app.api.knowledge.hcm_lab import PatientPathwayPayload, evaluate_golden_rules
+    import httpx
+
+    db, pub, sync = pub_env["db"], pub_env["pub"], pub_env["sync"]
+    _seed_ami_clean(db)
+    quote = "ＨＣＭ家族史、不明原因的症状如晕厥、收缩期喷射性杂音和心电图异\n常，需进一步行超声心动图"
+    with db.connect() as conn:
+        conn.execute("UPDATE kg_nodes SET name='肥厚型心肌病',dict_term_code='I42.200' WHERE id='dis_ami'")
+        conn.execute("UPDATE kg_nodes SET name='心电图异常' WHERE id='exam_st'")
+        conn.execute("UPDATE kg_relationships SET end_node_name='心电图异常' WHERE end_node_id='exam_st'")
+        conn.execute("UPDATE kg_relationships SET start_node_name='肥厚型心肌病', reviewed_by='human', evidence_json=? WHERE start_node_id='dis_ami'",
+                     (json.dumps({"quote":quote}, ensure_ascii=False),))
+    rule = bind_and_persist_hcm_golden_rules(db)[0]
+    assert rule["status"] == "pending" and rule["bound_edges"]
+    patient = PatientPathwayPayload(inputs={"confirmed_hcm":False, "hcm_family_history":True})
+    def run():
+        return evaluate_golden_rules(patient, db)["results"]
+    assert not run()
+    review_pathway(db, rule["id"], rule["version"], "active", "QA")
+    assert not run()
+    monkeypatch.setattr(sync, "sync_graph", lambda **kw: {"failed":[]})
+    monkeypatch.setattr(sync, "sync_standards", lambda **kw: {"failed":[]})
+    monkeypatch.setattr(sync, "sync_rules", lambda **kw: {"failed":[]})
+    monkeypatch.setattr(sync, "invalidate_local_entities", lambda ids: {})
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: httpx.Response(200, text="I42.200"))
+    # Separate engine contract from the mocked downstream CDSS verification.
+    from app.services import clinical_drools
+    def drools(payload):
+        assert payload == {"facts": patient.inputs, "enabled": ["HCM-G01"]}
+        return {"version": clinical_drools.artifact_version(), "results": [
+            {"rule_id":"HCM-G01","status":"HIT","missing_fields":[],"triggered_factors":["hcm_family_history"]}
+        ]}
+    monkeypatch.setattr(clinical_drools, "invoke", drools)
+    def publish():
+        batch = pub.publish(["I42.200"])
+        assert not run()
+        pub.verify_cdss(batch["id"], verify_url="http://cdss.local")
+        assert run()[0]["status"] == "HIT"
+        return batch["id"]
+    batch = publish()
+    pub.rollback_batch(batch)
+    assert not run()
+    publish()
+    review_pathway(db, rule["id"], rule["version"], "rejected", "QA")
+    assert not run()
+    review_pathway(db, rule["id"], rule["version"], "active", "QA")
+    assert not run()
+    publish()
+    with db.connect() as conn:
+        conn.execute("UPDATE kg_relationships SET status='pending' WHERE start_node_id='dis_ami'")
+    assert not run()
+    with pytest.raises(ValueError):
+        review_pathway(db, rule["id"], rule["version"], "active", "QA")

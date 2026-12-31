@@ -1,0 +1,257 @@
+.hc-view {
+  display: grid;
+  grid-template-columns: minmax(205px, 25%) 1fr;
+  min-height: 100%;
+  background: #f4f7fb;
+  color: #193149;
+  font: 14px/1.55 system-ui;
+}
+.hc-view aside {
+  background: white;
+  border-right: 1px solid #dae3ee;
+  padding: 10px;
+}
+.hc-view aside button {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: white;
+  text-align: left;
+  padding: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  color: inherit;
+  border-radius: 6px;
+}
+.hc-view aside button b {
+  margin-right: 6px;
+  color: #577997;
+}
+.hc-view aside button:hover,
+.hc-view aside button[aria-pressed="true"] {
+  background: #e5f1ff;
+  color: #015dc2;
+}
+.hc-view main {
+  min-width: 0;
+  padding: 24px;
+}
+.hc-view h2 {
+  font-size: 21px;
+  margin: 10px 0;
+}
+.hc-line,
+.hc-tabs {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.hc-line span {
+  font-size: 13px;
+  color: #55718b;
+}
+.hc-tabs {
+  margin: 20px 0 12px;
+}
+.hc-view section {
+  background: white;
+  border: 1px solid #dde5ed;
+  border-radius: 10px;
+  padding: 16px;
+  margin: 12px 0;
+}
+.hc-view p {
+  margin: 4px 0 10px;
+}
+.hc-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px;
+  margin: 14px 0;
+}
+.hc-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  justify-content: space-between;
+}
+.hc-view pre {
+  padding: 18px;
+  color: #e2edff;
+  background: #122c45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-radius: 10px;
+  line-height: 1.8;
+}
+.hc-view .hc-result {
+  border-left: 4px solid #067869;
+  color: #075c55;
+  background: #ecfaf7;
+}
+@media (max-width: 680px) {
+  .hc-view {
+    display: block;
+  }
+  .hc-view aside {
+    max-height: 175px;
+    overflow: auto;
+  }
+  .hc-view main {
+    padding: 12px;
+  }
+}
+.hc-view {
+  grid-template-columns: clamp(165px, 17vw, 236px) minmax(0, 1fr);
+}
+.hc-view main {
+  padding: 16px;
+}
+.hc-switch {
+  display: flex;
+  gap: 4px;
+  margin: 12px 0;
+}
+.hc-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.hc-split.both {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.hc-detail,
+.hc-board {
+  min-width: 0;
+}
+.hc-detail .hc-tabs {
+  gap: 4px;
+  margin: 0 0 10px;
+}
+.hc-tabs .ant-btn {
+  padding-inline: 9px;
+}
+.hc-board {
+  background: #fff;
+  border: 1px solid #dbe5ef;
+  border-radius: 12px;
+  overflow: hidden;
+  align-self: start;
+}
+.hc-caption {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  padding-left: 14px;
+}
+.hc-board small {
+  display: block;
+  padding: 10px;
+  color: #60778e;
+}
+#clinical-flow {
+  height: clamp(540px, 68vh, 820px);
+  background: #f7faff;
+}
+.hc-block {
+  background: white;
+  border: 1px solid #adbed2;
+  border-radius: 10px;
+  box-shadow: 0 3px 8px #1c497011;
+  text-align: center;
+  overflow: hidden;
+}
+.hc-block strong {
+  display: block;
+  padding: 7px;
+  font-size: 14px;
+  line-height: 20px;
+}
+.hc-block.start,
+.hc-block.logic {
+  background: #183e63;
+  border-color: #183e63;
+  color: white;
+}
+.hc-block.facts strong {
+  background: #e6f2ff;
+  color: #13599b;
+  text-align: left;
+  padding-left: 14px;
+}
+.hc-block button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  text-align: left;
+  gap: 4px;
+  width: 100%;
+  height: 42px;
+  border: 0;
+  border-top: 1px solid #e7edf4;
+  background: white;
+  color: #233951;
+  cursor: pointer;
+  padding: 3px 11px;
+  font: 13px/17px system-ui;
+}
+.hc-block button span {
+  overflow: hidden;
+  max-height: 35px;
+}
+.hc-block button b {
+  white-space: nowrap;
+  color: #056d64;
+}
+.hc-block button.missing b {
+  color: #ac5e10;
+}
+.hc-block button:hover,
+.hc-block button.selected,
+.hc-fields .focused {
+  background: #dcefff;
+}
+.hc-block.current {
+  background: #06786c;
+  color: white;
+  border-color: #06786c;
+}
+.hc-block .react-flow__handle {
+  background: #7191aa;
+}
+@media (max-width: 1000px) {
+  .hc-split.both {
+    grid-template-columns: 1fr;
+  }
+  .hc-view main {
+    padding: 10px;
+  }
+}
+@media (max-width: 680px) {
+  .hc-view {
+    display: block;
+  }
+}
+@media(min-width:580px) and (max-width:1000px){
+ .hc-view{display:block}
+ .hc-view aside{display:flex;overflow:auto;padding:5px;gap:3px}
+ .hc-view aside h3{display:none}
+ .hc-view aside button{flex:none;width:auto;font-size:0;padding:7px 5px}
+ .hc-view aside button b{font-size:12px;margin:0}
+ .hc-view main{padding:10px}
+ .hc-view h2{font-size:16px;margin:4px 0}
+ .hc-switch{margin:7px 0}
+ .hc-split.both{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:8px}
+ .hc-detail{font-size:12px}
+ .hc-view section{padding:9px;margin:7px 0}
+ .hc-detail .hc-tabs .ant-btn{font-size:12px;padding:0 5px;height:26px}
+ .hc-fields{gap:5px;margin:7px 0}
+ .hc-board{position:sticky;top:0}
+ #clinical-flow{height:clamp(435px,60vh,590px)}
+ .hc-caption{padding-top:5px}
+ .hc-board small{font-size:11px;padding:5px}
+}

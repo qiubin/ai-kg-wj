@@ -12,6 +12,7 @@ from app.services.explicit_diagnosis import missing_lead_scope, statement
 
 EVIDENCE_LABELS = {
     "rule_inferred_review": "跨段推导组合，需人工核对联合依据、分组及人群后再启用",
+    "rule_diagnostic_threshold_narrowed": "已达确诊阈值的独立定量标准不能与非必需症状或亚型特征拼接为早期疑似条件",
     "rule_single_threshold": "旧版自动单指标草稿，请保留单项标准并重新生成组合规则",
     "rule_subtype_only": "证据用于特定分型，不能直接反推原病",
     "rule_non_initial": "证据用于分期、疗效或预后评估，不能用于本病初诊",
@@ -299,6 +300,21 @@ def execution_flags(rule, condition=None):
             flags.append("rule_subtype_only")
         if any(non_initial_evidence(l.get("evidence_text")) for l in leaves):
             flags.append("rule_non_initial")
+        if (
+            len(leaves) >= 2
+            and (
+                condition.get("logic_mode") == "all_groups"
+                or int(condition.get("min_hit") or rule.get("min_hit") or len(leaves)) >= 2
+            )
+            and not _shared_sentences(leaves)
+            and (condition.get("basis") == "inferred" or any(l.get("item_kind") == "symptom" for l in leaves))
+            and any(
+                (l.get("judgment") or {}).get("kind") == "absolute"
+                and re.search(r"可确诊|即可确诊|即可诊断|临床诊断标准为", _compact(l.get("evidence_text")))
+                for l in leaves
+            )
+        ):
+            flags.append("rule_diagnostic_threshold_narrowed")
         if condition.get("basis") == "inferred":
             groups = {leaf.get("group_no") for leaf in leaves}
             required = len(groups) if condition.get("logic_mode") == "all_groups" else len(leaves)

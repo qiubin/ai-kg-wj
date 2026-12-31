@@ -130,3 +130,8 @@ LLM_MODEL_LIGHT=deepseek-flash
 ```
 
 模型以配置为准：`LLM_MODEL` 用于抽取，`LLM_MODEL_LIGHT` 用于标题结构复核、查询词扩写与图谱实体识别（可选，留空则跳过这些增强步骤）；代码中不写死任何模型名，模型取不到时任务直接失败而不会降级。
+
+
+## Drools 对照演示
+
+参见[启动、测试及长病历证据配置方案](integration/README.md)。
