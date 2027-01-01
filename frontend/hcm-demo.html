@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width, initial-scale=1"
+  />
+  <title>HCM 门诊病历 · 规则试算</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #eff4f7;
+      color: #173447;
+      font: 15px/1.55 system-ui;
+    }
+    header {
+      background: #12364a;
+      color: white;
+      padding: 15px 4%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    a {
+      color: inherit;
+    }
+    header b {
+      font-size: 18px;
+    }
+    main {
+      max-width: 1300px;
+      margin: auto;
+      padding: 20px 3%;
+    }
+    section,
+    article {
+      background: white;
+      border: 1px solid #dce5eb;
+      border-radius: 12px;
+      padding: 18px;
+    }
+    button,
+    select,
+    input,
+    textarea {
+      font: inherit;
+      color: inherit;
+      background: white;
+      border: 1px solid #cddbe3;
+      border-radius: 6px;
+      padding: 7px 9px;
+      min-width: 0;
+    }
+    select,
+    button {
+      cursor: pointer;
+    }
+    button:hover,
+    button.active {
+      color: #006d66;
+      background: #e3f5ef;
+      border-color: #319d8b;
+    }
+    h2,
+    h3,
+    p {
+      margin: 0;
+    }
+    h2 {
+      font-size: 18px;
+    }
+    h3 {
+      font-size: 16px;
+      margin-bottom: 8px;
+    }
+    small,
+    .note {
+      color: #567082;
+      font-size: 13px;
+    }
+    nav,
+    .row {
+      display: flex;
+      gap: 9px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .row {
+      justify-content: space-between;
+    }
+    nav {
+      margin: 12px 0;
+    }
+    #case {
+      flex: 1;
+      min-width: 200px;
+    }
+    #hint {
+      background: #e1f1f0;
+      padding: 11px 15px;
+      border-radius: 8px;
+      color: #075e5a;
+      margin-bottom: 14px;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 1.22fr 1fr;
+      gap: 16px;
+      align-items: start;
+    }
+    aside {
+      position: sticky;
+      top: 12px;
+    }
+    article {
+      margin-top: 10px;
+      padding: 14px;
+      border-left: 4px solid #b5c6cf;
+    }
+    article.focus {
+      border-left-color: #00877d;
+    }
+    article p {
+      margin: 7px 0;
+    }
+    article b {
+      font-size: 16px;
+    }
+    .pill,
+    em {
+      font-size: 12px;
+      font-weight: 600;
+      font-style: normal;
+      padding: 3px 7px;
+      border-radius: 5px;
+      color: #19678b;
+      background: #eaf4fa;
+    }
+    .HIT {
+      background: #d9f6ea;
+      color: #09634b;
+    }
+    .INSUFFICIENT_DATA {
+      background: #fff0d7;
+      color: #935402;
+    }
+    .NOT_APPLICABLE {
+      color: #606d7b;
+      background: #edf1f5;
+    }
+    fieldset {
+      border: 0;
+      border-top: 1px solid #dce6ed;
+      margin: 16px 0 0;
+      padding: 10px 0 0;
+    }
+    legend {
+      font-weight: 600;
+      padding: 0 10px 0 0;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px 12px;
+    }
+    label {
+      font-size: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    label span {
+      display: flex;
+      justify-content: space-between;
+      gap: 4px;
+    }
+    textarea {
+      resize: vertical;
+      width: 100%;
+    }
+    label.wide {
+      grid-column: 1/-1;
+    }
+    input:focus,
+    textarea:focus,
+    select:focus {
+      outline: 2px solid #40ae9d;
+    }
+    .highlight {
+      background: #f0fbf8;
+      border-radius: 5px;
+      box-shadow: 0 0 0 4px #f0fbf8;
+    }
+    .jump {
+      font-size: 13px;
+      margin: 3px 4px 0 0;
+      padding: 4px 7px;
+    }
+    summary {
+      cursor: pointer;
+      color: #126c74;
+      font-size: 13px;
+    }
+    details {
+      margin-top: 8px;
+    }
+    #status {
+      font-size: 13px;
+      color: #007366;
+    }
+    #results {
+      max-height: 85vh;
+      overflow: auto;
+    }
+    article.focus .row b {
+      color: #007366;
+    }
+    @media (max-width: 820px) {
+      .layout {
+        display: flex;
+        flex-direction: column;
+      }
+      aside,
+      section {
+        width: 100%;
+        position: static;
+      }
+      #results {
+        max-height: none;
+      }
+      header b {
+        font-size: 15px;
+      }
+      main {
+        padding: 12px;
+      }
+      section {
+        padding: 12px;
+      }
+      .grid {
+        gap: 10px;
+      }
+      label span {
+        flex-wrap: wrap;
+      }
+      nav button {
+        font-size: 13px;
+      }
+      #case {
+        width: 100%;
+      }
+    }
+
+    header {
+      background: #112e40;
+    }
+    header small {
+      color: #9fd5d3;
+    }
+    main {
+      max-width: 1500px;
+    }
+    section {
+      min-width: 0;
+    }
+    aside {
+      min-width: 0;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    button.primary,
+    .tabs button.active {
+      background: #066d68;
+      color: white;
+      border-color: #066d68;
+    }
+    .tabs {
+      border-bottom: 1px solid #cbdce3;
+      padding-bottom: 12px;
+    }
+    .tabs button {
+      border-radius: 20px;
+      padding: 7px 16px;
+    }
+    #case {
+      max-width: 100%;
+    }
+    #hint {
+      border-left: 4px solid #10837b;
+    }
+    #results {
+      max-height: 72vh;
+      padding-right: 5px;
+    }
+    article b {
+      overflow-wrap: anywhere;
+    }
+    article.focus {
+      border: 1px solid #359589;
+      border-left: 4px solid #10837b;
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      background: #f1f6f8;
+      padding: 12px;
+      font-size: 12px;
+    }
+    blockquote {
+      margin: 10px 0;
+      padding: 9px 13px;
+      border-left: 3px solid #71acae;
+      background: #f3f8fa;
+      overflow-wrap: anywhere;
+    }
+    section + section {
+      margin-top: 12px;
+    }
+    input,
+    select {
+      max-width: 100%;
+    }
+    details > summary {
+      font-weight: 600;
+    }
+    details[open] summary {
+      margin-bottom: 10px;
+    }
+    .notice {
+      color: #943910;
+      background: #fff2de;
+      padding: 10px 14px;
+      margin: 8px 0;
+      border-radius: 6px;
+    }
+    #messages {
+      position: sticky;
+      top: 2px;
+      z-index: 4;
+    }
+    #messages:empty {
+      display: none;
+    }
+    .condition {
+      display: grid;
+      grid-template-columns: 2fr 1fr 1fr auto;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    #flow {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      background: #eff6f7;
+      padding: 16px;
+      border-radius: 10px;
+    }
+    #flow em {
+      background: white;
+      border: 1px solid #b7d5d3;
+      padding: 8px;
+    }
+    #reviewList {
+      max-height: 430px;
+      overflow: auto;
+    }
+    #evidence article {
+      background: #f6fafb;
+    }
+    #evidence:empty {
+      display: none;
+    }
+    a {
+      color: #146c79;
+    }
+    header a {
+      color: white;
+    }
+    #progress {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding-top: 10px;
+    }
+    #progress button {
+      font-size: 12px;
+      border: 0;
+    }
+    @media (max-width: 820px) {
+      #results {
+        max-height: none;
+      }
+      .layout {
+        display: block;
+      }
+      aside {
+        margin-top: 10px;
+      }
+      header small {
+        display: none;
+      }
+      .condition {
+        grid-template-columns: 1fr 70px 80px 40px;
+      }
+      .grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+  <header>
+    <b>HCM　临床规则工作台　<small>Drools 7 · 合成病例沙箱</small></b
+    ><a href="/rules/hcm-golden">审核与发布 ↗</a>
+  </header>
+  <main>
+    <nav class="tabs">
+      <button data-page="casework" class="active">01　病历试算</button
+      ><button data-page="facts">02　事实与复核</button
+      ><button data-page="packs">03　规则编写与规则包</button
+      ><small id="build">连接中…</small>
+    </nav>
+    <div id="messages" class="notice" role="alert"></div>
+    <div id="casework" class="page">
+      <nav>
+        <select id="case" aria-label="选择示例病历"></select
+        ><button id="reset">恢复示例</button><button id="blank">空白病历</button
+        ><button id="go">查看结果 ↓</button>
+      </nav>
+      <div id="hint"></div>
+      <div class="layout">
+        <section>
+          <div class="row">
+            <h2>门诊病历</h2>
+            <small>仅限合成数据 · 未发布规则也参与试算</small>
+          </div>
+          <label
+            >主诉、现病史与检查记录<textarea
+              id="document"
+              rows="4"
+              placeholder="粘贴合成病历，按章节分行"
+            ></textarea>
+          </label>
+          <nav>
+            <button class="primary" id="extract">提取并核对证据</button
+            ><button id="semantic">本机语义复核</button
+            ><button id="conflict">载入冲突示例</button
+            ><small>候选不自动写入</small>
+          </nav>
+          <div id="evidence"></div>
+          <form id="chart" autocomplete="off" onsubmit="return false"></form>
+          <div id="optional"></div>
+        </section>
+        <aside id="panel">
+          <div class="row">
+            <h2>规则判定</h2>
+            <span id="status" role="status"></span>
+          </div>
+          <div id="progress"></div>
+          <div id="extra"></div>
+          <div id="results" aria-live="polite"></div>
+        </aside>
+      </div>
+    </div>
+    <div hidden id="facts" class="page layout">
+      <section>
+        <h2>临床事实字典</h2>
+        <details>
+          <summary>＋ 定义跨病种事实</summary>
+          <div class="grid">
+            <label
+              >编码（以 ext_ 开头）<input id="newCode" placeholder="ext_sbp"
+            /></label>
+            <label>名称<input id="newName" placeholder="收缩压" /></label>
+            <label
+              >类型<select id="newType">
+                <option value="number">数值</option>
+                <option value="boolean">是 / 否</option>
+              </select></label
+            >
+            <label>单位<input id="newUnit" placeholder="mmHg" /></label>
+            <label>来源<input id="newSource" placeholder="生命体征" /></label>
+            <label>创建人<input id="newActor" /></label>
+          </div>
+          <button id="define">新增事实</button>
+          <p class="note">
+            为保留历史含义，编码与单位创建后固定。新增事实将在病历和编写条件中可选。
+          </p>
+        </details>
+        <p class="note">
+          显示单位、来源、引用规则和提取方式。仅布尔字段可编辑召回词。
+        </p>
+        <nav>
+          <input id="search" placeholder="检索事实或 G01" /><span
+            id="total"
+          ></span>
+        </nav>
+        <div id="dictionary"></div>
+      </section>
+      <aside>
+        <section>
+          <h2>病历提取模板</h2>
+          <label>目标事实<select id="field"></select></label>
+          <label
+            >优先限定章节（空白表示全文）<input
+              id="section"
+              placeholder="家族史"
+          /></label>
+          <label
+            >候选召回词，每行一个<textarea id="terms" rows="4"></textarea>
+          </label>
+          <nav>
+            <input id="author" placeholder="编辑人" /><button
+              class="primary"
+              id="saveTemplate"
+            >
+              保存模板版本
+            </button>
+          </nav>
+          <p class="note">
+            仅按字面召回，结合主体、否定、疑似和数值单位检查。修改后重新提取。
+          </p>
+        </section>
+        <section>
+          <h2>复核记录</h2>
+          <div id="reviewList"></div>
+        </section>
+      </aside>
+    </div>
+    <div hidden id="packs" class="page layout">
+      <section>
+        <h2>可视化条件编写</h2>
+        <p class="note">引用当前病历的已录入事实。自定义规则仅在沙箱生效。</p>
+        <nav>
+          <select id="seed" aria-label="指南依据"></select
+          ><button id="parse">原文提取条件</button
+          ><button id="ai">本地 AI 起草</button>
+        </nav>
+        <p class="note">
+          原文提取使用词典与比较符，AI
+          起草需要本机模型。两者均只生成待核对的部分条件。
+        </p>
+        <div class="grid">
+          <label>病种包编码<input id="pack" value="COMMON" /></label
+          ><label>规则编码<input id="code" value="CHECK01" /></label>
+          <label
+            >条件组<select id="gate">
+              <option value="and">全部满足 AND</option>
+              <option value="or">任一满足 OR</option>
+            </select></label
+          >
+          <label>动作对象编码<input id="target" value="review" /></label>
+        </div>
+        <div id="conditions"></div>
+        <nav>
+          <button id="add">＋ 条件</button
+          ><select id="direction">
+            <option value="allow">建议</option>
+            <option value="avoid">避免</option>
+          </select>
+        </nav>
+        <label>动作说明<input id="action" value="核查示例记录" /></label>
+        <label
+          >指南证据或测试说明<textarea
+            id="source"
+            rows="3"
+            placeholder="请记录来源"
+          ></textarea>
+        </label>
+        <nav>
+          <input id="editor" placeholder="编写人或审核人" /><button
+            class="primary"
+            id="preview"
+          >
+            编译并试算</button
+          ><button id="saveRule">保存草稿</button>
+        </nav>
+        <div id="flow"></div>
+        <div id="compiled"></div>
+      </section>
+      <aside>
+        <section>
+          <h2>病种规则包</h2>
+          <p class="note">
+            草稿须由另一名署名人复核。启用后在病历底部勾选联合运行。此处不发布至临床。
+          </p>
+          <div id="list"></div>
+        </section>
+        <section>
+          <h2>版本历史</h2>
+          <div id="versions"></div>
+        </section>
+      </aside>
+    </div>
+  </main>
+  <script type="module" src="/hcm-case.js"></script>
+</html>

@@ -1518,7 +1518,7 @@ class RuleGenerationService:
             from app.services.differential_rule_drafter import generate_differential_drafts
         except ImportError:
             return {"diseases": 0, "candidates": 0, "created": 0, "staled": 0, "skipped": 0}
-        return await generate_differential_drafts(
+        res = await generate_differential_drafts(
             self,
             doc_id=doc_id,
             disease_code=disease_code,
@@ -1526,6 +1526,7 @@ class RuleGenerationService:
             local_only=local_only,
             diseases_out=diseases_out,
         )
+        return res
 
     def _explicit_alternatives(self, disease, edges, cfg):
         """Recover two explicit alternatives before prompt truncation, never infer OR by proximity."""
@@ -1671,15 +1672,26 @@ class RuleGenerationService:
                 result[action] = result.get(action, 0) + 1
                 count_this_disease += 1
             from app.services.ecg_criteria import early_ecg_candidates
+            from app.services.hcm_golden_rules import has_specialist_golden_pack
+
+            specialist_governed = has_specialist_golden_pack(disease_code, disease.get("disease_name", ""))
+            allow_inferred = (
+                bool((cfg.get("constraints") or {}).get("allow_inferred_for_specialist_pack", False))
+                if specialist_governed
+                else bool((cfg.get("constraints") or {}).get("allow_inferred_combinations", True))
+            )
+
             # Keep direct evidence first. Fill uncovered early patterns even when
             # the model only returned one morphology. All paths share the gates.
-            early = list(early_ecg_candidates(disease["disease_name"], disease_edges))
+            early = [] if specialist_governed else list(early_ecg_candidates(disease["disease_name"], disease_edges))
             for pos, cand in enumerate([*candidates, *early]):
                 if count_this_disease >= max_rules_cfg:
                     break
                 if not isinstance(cand, dict):
                     continue
                 inferred = cand.get("basis") == "inferred" or all(e.get("_cross_doc_review") for e in disease_edges)
+                if inferred and not allow_inferred:
+                    continue
                 rule = self._build_rule(
                     disease,
                     disease_edges,

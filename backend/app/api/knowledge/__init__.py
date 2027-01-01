@@ -29,6 +29,10 @@ from app.api.knowledge.template_admin import router as template_admin_router
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
 router.include_router(hcm_router)
+from app.api.knowledge.clinical_lab import router as clinical_router
+router.include_router(clinical_router)
+from app.api.knowledge.tag_rules import router as tag_router
+router.include_router(tag_router)
 router.include_router(template_admin_router)
 router.include_router(extraction_router)
 router.include_router(assets_router)

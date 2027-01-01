@@ -40,3 +40,5 @@ pypinyin>=0.53.0
 # ---- 测试（pytest 套件依赖；pytest-asyncio 供 async 测试用，缺它套件红）----
 pytest>=8.0
 pytest-asyncio>=1.0
+
+neo4j==5.28.8

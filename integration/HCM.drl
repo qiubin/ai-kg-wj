@@ -1,0 +1,251 @@
+package clinical
+import hcm.Decision
+global java.util.Map result
+global com.ruleengine.script.DictScriptService dictUtils
+
+rule "HCM-G01"
+when
+    $p : java.util.Map(this["HCM-G01"] == true)
+then
+    Decision d=new Decision($p,"HCM-G01",result);
+    if(!d.need("confirmed_hcm")){
+        if(d.yes("confirmed_hcm")) d.skip("已确诊，跳过初筛");
+        else d.clues("hcm_family_history scd_family_history unexplained_syncope exertional_dyspnea_or_chest_pain left_sternal_ejection_murmur ecg_giant_inverted_t_or_q_upright_t","存在初筛阳性线索");
+    }
+end
+
+rule "HCM-G02"
+when
+    $p : java.util.Map(this["HCM-G02"] == true)
+then
+    Decision d=new Decision($p,"HCM-G02",result);
+    String exclusion="secondary_hypertrophy_excluded";
+    if(!d.need("age_years")){
+        if(d.num("age_years")<18){
+            if(!d.need("pediatric_wall_thickness_z_score secondary_hypertrophy_excluded")){
+                if(d.num("pediatric_wall_thickness_z_score")>2 && d.yes(exclusion)){
+                    d.add("儿童 Z 值 >2"); d.add(exclusion); d.hit("儿童形态条件满足");
+                } else d.negative("儿童 Z 值或病因排除条件未满足");
+            }
+        } else if(!d.need("max_lv_wall_thickness_mm")){
+            double w=d.num("max_lv_wall_thickness_mm");
+            if(w<13 || d.no(exclusion)) d.negative("室壁厚度不足或病因未排除");
+            else if(w>=15 || d.yes("hcm_family_history") || d.yes("sarcomere_pathogenic_variant")){
+                if(w>=15) d.add("室壁厚度 ≥15 mm");
+                if(!d.need(exclusion)){
+                    if(w<15){
+                        d.add("室壁厚度 13 至 <15 mm");
+                        if(d.yes("hcm_family_history")) d.add("hcm_family_history");
+                        if(d.yes("sarcomere_pathogenic_variant")) d.add("sarcomere_pathogenic_variant");
+                    }
+                    d.add(exclusion); d.hit("成人形态条件满足");
+                }
+            } else if(!d.need("hcm_family_history sarcomere_pathogenic_variant")) d.negative("临界厚度缺乏阳性家族史或遗传依据");
+        }
+    }
+end
+
+rule "HCM-G03"
+when
+    $p : java.util.Map(this["HCM-G03"] == true)
+then
+    Decision d=new Decision($p,"HCM-G03",result);
+    if(d.eligible(18) && !d.need("resting_lvotg_mmhg")){
+        double rest=d.num("resting_lvotg_mmhg");
+        double prov=d.peak("valsalva_lvotg_mmhg exercise_lvotg_mmhg provoked_lvotg_mmhg");
+        double peak=Math.max(rest,prov);
+        boolean v=d.has("valsalva_lvotg_mmhg"), e=d.has("exercise_lvotg_mmhg");
+        boolean resistant=d.yes("refractory_symptoms_on_medical_therapy");
+        java.util.List follow=new java.util.ArrayList();
+        if(peak<50 && !e){
+            if(prov<0) follow.add("补充 Valsalva 激发资料");
+            if(resistant && (v || prov<0)) follow.add("核实运动负荷超声");
+        }
+        d.put("follow_up",follow);
+        d.put("peak_lvotg_mmhg",peak);
+        Boolean threshold=null;
+        if(peak>=50) threshold=Boolean.TRUE;
+        else if(follow.isEmpty() && prov>=0) threshold=Boolean.FALSE;
+        d.put("reaches_srt_gradient_50",threshold);
+        if(peak>=30){
+            d.put("inferred_subtype",rest>=30?"resting_obstruction":"latent_obstruction");
+            d.add("峰值 "+peak+" mmHg");
+            d.hit(rest>=30?"静息梗阻":"隐匿梗阻");
+        } else if(prov<0 || (v && !e && resistant)) d.need(v?"exercise_lvotg_mmhg":"provoked_lvotg_mmhg");
+        else {d.put("inferred_subtype","non_obstructive");d.negative("非梗阻型");}
+    }
+end
+
+rule "HCM-G04"
+when
+    $p : java.util.Map(this["HCM-G04"] == true)
+then
+    Decision d=new Decision($p,"HCM-G04",result);
+    if(d.adult() && !d.need("max_lv_wall_thickness_mm"))
+        d.clues("ecg_limb_low_voltage_or_mismatch biatrial_enlargement_pericardial_effusion carpal_tunnel_or_neuropathy persistent_mild_troponin_elevation echo_apical_sparing","存在淀粉样变鉴别线索");
+end
+
+rule "HCM-G05"
+when
+    $p : java.util.Map(this["HCM-G05"] == true)
+then
+    Decision d=new Decision($p,"HCM-G05",result);
+    if(!d.need("max_lv_wall_thickness_mm")){
+        d.clues("short_pr_without_preexcitation fabry_extracardiac_red_flags","存在 Fabry 病鉴别线索");
+        if(d.found()) d.add("female".equals(d.text("sex"))?"女性检测路径 · GLA 与 Lyso-GL-3":"male".equals(d.text("sex"))?"男性检测路径 · α-Gal A 与 GLA":"性别待核实");
+    }
+end
+
+rule "HCM-G06"
+when
+    $p : java.util.Map(this["HCM-G06"] == true)
+then
+    Decision d=new Decision($p,"HCM-G06",result);
+    if(!d.need("young_population_confirmed")){
+        if(d.no("young_population_confirmed")) d.skip("不属于目标年龄人群");
+        else if(!d.need("max_lv_wall_thickness_mm"))
+            d.clues("ventricular_preexcitation_wpw marked_ck_or_transaminase_elevation","存在年轻人遗传代谢病鉴别线索");
+    }
+end
+
+rule "HCM-G07"
+when
+    $p : java.util.Map(this["HCM-G07"] == true)
+then
+    Decision d=new Decision($p,"HCM-G07",result);
+    if(d.adult() && !d.need("max_lv_wall_thickness_mm long_standing_hypertension symmetric_lvh_ivs_free_wall_lt_1_3")){
+        if(d.num("max_lv_wall_thickness_mm")<=15 && d.yes("long_standing_hypertension") && d.yes("symmetric_lvh_ivs_free_wall_lt_1_3")){
+            d.add("long_standing_hypertension"); d.add("symmetric_lvh_ivs_free_wall_lt_1_3"); d.hit("长期高血压合并对称性肥厚，厚度 ≤15 mm");
+        } else d.negative("高血压相关肥厚鉴别条件未同时满足");
+    }
+end
+
+rule "HCM-G08"
+when
+    $p : java.util.Map(this["HCM-G08"] == true)
+then
+    Decision d=new Decision($p,"HCM-G08",result);
+    if(d.eligible(18)) d.clues("prior_arrest_vf_unstable_sustained_vt","存在二级预防事件史");
+end
+
+rule "HCM-G09"
+when
+    $p : java.util.Map(this["HCM-G09"] == true)
+then
+    Decision d=new Decision($p,"HCM-G09",result);
+    if(d.eligible(16)){
+        if(d.yes("prior_arrest_vf_unstable_sustained_vt")) d.skip("转二级预防 G08");
+        else {
+            String major="max_lv_wall_thickness_mm hcm_scd_first_degree_le50 recent_arrhythmic_syncope lv_apical_aneurysm lvef_percent";
+            if(d.num("max_lv_wall_thickness_mm")>=30) d.add("室壁厚度 ≥30 mm");
+            if(d.yes("hcm_scd_first_degree_le50")) d.add("hcm_scd_first_degree_le50");
+            if(d.yes("recent_arrhythmic_syncope")) d.add("recent_arrhythmic_syncope");
+            if(d.yes("lv_apical_aneurysm")) d.add("lv_apical_aneurysm");
+            if(d.num("lvef_percent")<50) d.add("LVEF <50%");
+            boolean primary=d.found();
+            boolean modifier=d.yes("holter_nsvt") || d.num("cmr_lge_percent")>=15;
+            if(primary || (modifier && !d.need(major))){
+                if(d.yes("holter_nsvt")) d.add("holter_nsvt");
+                if(d.num("cmr_lge_percent")>=15) d.add("LGE ≥15%");
+                d.put("icd_class",primary?"IIa":"IIb");
+                d.hit(primary?"存在主要危险因素":"仅有风险修饰因素");
+            } else if(!modifier && !d.need(major+" holter_nsvt cmr_lge_percent")) d.negative("未发现列出的危险因素");
+        }
+    }
+end
+
+rule "HCM-G10"
+when
+    $p : java.util.Map(this["HCM-G10"] == true)
+then
+    Decision d=new Decision($p,"HCM-G10",result);
+    if(d.eligible(16)) d.score();
+end
+
+rule "HCM-G11"
+when
+    $p : java.util.Map(this["HCM-G11"] == true)
+then
+    Decision d=new Decision($p,"HCM-G11",result);
+    if(d.eligible(18)){
+        double peak=d.peak("resting_lvotg_mmhg provoked_lvotg_mmhg");
+        if(peak<0) d.need("resting_lvotg_mmhg");
+        else if(peak<30) d.skip("峰值压差 <30 mmHg");
+        else if(!d.need("lvef_percent")){
+            if(d.num("lvef_percent")<50) d.skip("LVEF <50%");
+            else d.clues("active_vasodilator_or_digoxin_order","存在相关用药医嘱，峰值压差 "+peak+" mmHg");
+        }
+    }
+end
+
+rule "HCM-G12"
+when
+    $p : java.util.Map(this["HCM-G12"] == true)
+then
+    Decision d=new Decision($p,"HCM-G12",result);
+    if(d.eligible(18) && !d.need("resting_lvotg_mmhg")){
+        if(d.num("resting_lvotg_mmhg")<=100) d.skip("静息压差未超过 100 mmHg");
+        else if(!d.need("hypotension_or_resting_severe_dyspnea active_verapamil_order")){
+            if(d.yes("hypotension_or_resting_severe_dyspnea") && d.yes("active_verapamil_order")){
+                d.add("active_verapamil_order");d.add("hypotension_or_resting_severe_dyspnea");d.hit("高压差、症状和维拉帕米医嘱同时存在");
+            } else d.negative("症状和医嘱条件未同时满足");
+        }
+    }
+end
+
+rule "HCM-G13"
+when
+    $p : java.util.Map(this["HCM-G13"] == true)
+then
+    Decision d=new Decision($p,"HCM-G13",result);
+    if(d.eligible(18)){
+        if(d.no("clinical_atrial_fibrillation")) d.skip("无临床房颤");
+        else if(!d.need("clinical_atrial_fibrillation active_anticoagulation_order anticoagulation_contraindicated")){
+            if(d.yes("anticoagulation_contraindicated")) d.negative("存在抗凝禁忌");
+            else if(d.no("active_anticoagulation_order")){d.add("clinical_atrial_fibrillation"); d.hit("房颤且无抗凝禁忌，未见有效抗凝医嘱");}
+            else d.negative("已有抗凝医嘱");
+        }
+    }
+end
+
+rule "HCM-G14"
+when
+    $p : java.util.Map(this["HCM-G14"] == true)
+then
+    Decision d=new Decision($p,"HCM-G14",result);
+    if(d.eligible(18)){
+        if(d.no("clinical_atrial_fibrillation")) d.skip("无临床房颤");
+        else if(!d.need("clinical_atrial_fibrillation active_propafenone_order"))
+            d.clues("active_propafenone_order","房颤合并普罗帕酮医嘱");
+    }
+end
+
+rule "HCM-G15"
+when
+    $p : java.util.Map(this["HCM-G15"] == true)
+then
+    Decision d=new Decision($p,"HCM-G15",result);
+    if(d.eligible(18) && !d.need("mavacamten_status")){
+        String phase=d.text("mavacamten_status");
+        boolean start="initiating".equals(phase);
+        if("none".equals(phase)) d.skip("未使用");
+        else if(start && !d.yes("symptomatic_obstructive_hcm")){
+            if(!d.need("symptomatic_obstructive_hcm")) d.skip("不属于有症状梗阻人群");
+        } else if(!start || !d.need("lvef_percent")){
+            if(d.num("lvef_percent")<(start?55:50)) d.add(start?"起始前 LVEF <55%":"用药期 LVEF <50%");
+            if(d.yes("cyp2c19_strong_or_cyp3a4_mod_strong_inhibitor")) d.add("合并 CYP 抑制剂");
+            if(("initiation_phase_12w".equals(phase) && d.num("weeks_since_last_echo")>=4)
+                || ("maintenance".equals(phase) && d.num("weeks_since_last_echo")>=12)) d.add("达到超声随访时间");
+            if(d.found()) d.hit("触发药物安全或随访核查");
+            else if(!d.need("lvef_percent cyp2c19_strong_or_cyp3a4_mod_strong_inhibitor"+(start?"":" weeks_since_last_echo"))) d.negative("无对应预警");
+        }
+    }
+end
+
+rule "SCD"
+when
+    $p : java.util.Map(this["SCD"] == true)
+then
+    Decision d=new Decision($p,"SCD",result);
+    d.score();
+end

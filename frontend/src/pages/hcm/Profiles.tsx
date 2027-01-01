@@ -178,7 +178,12 @@ export default function Profiles() {
           <Tag color="orange">预研数据</Tag>
         </Space>
       }
-      extra={<Link to="/rules/categories">正式规则配置</Link>}
+      extra={
+        <Space>
+          <Link to="/rules/hcm-golden">HCM 15条黄金规则 & SCD计算台</Link>
+          <Link to="/rules/categories">正式规则配置</Link>
+        </Space>
+      }
     >
       <Alert
         type="info"

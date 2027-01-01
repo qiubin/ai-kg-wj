@@ -1915,6 +1915,8 @@ def project_clinical_facts_to_graph(
         })
         seen_triples[triple] = final_rels[-1]
 
+    from app.services.hcm_evidence import supplement_graph
+    supplement_graph(final_nodes, final_rels, chunks, allowed_labels, allowed_rels, doc_title)
     return {
         "nodes": final_nodes,
         "relationships": final_rels,

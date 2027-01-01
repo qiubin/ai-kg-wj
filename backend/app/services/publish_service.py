@@ -581,6 +581,10 @@ class PublishService:
             if dcode and str(rel.get("end_node_id") or "") not in node_disease_map:
                 node_disease_map[str(rel["end_node_id"])] = dcode
 
+        pathways = []
+        if "I42.200" in pre["disease_codes"] and not doc_id:
+            from app.services.hcm_golden_rules import bind_and_persist_hcm_golden_rules
+            pathways = bind_and_persist_hcm_golden_rules(self.db)
         initial_status = "prechecked" if dry_run else "publishing"
         stages = {
             "review": pre["stages"]["review"],
@@ -641,8 +645,19 @@ class PublishService:
                     batch_id, "generated_rule", str(r["id"]), str(r.get("disease_code") or ""),
                     "differential" if is_diff else str(r.get("rule_type") or "combination"),
                     rule_label,
-                    "", "pending", "", "", now,
+                    str(r.get("content_hash") or ""), "pending", "", "", now,
                 ))
+            if pathways:
+                from app.services.hcm_golden_rules import pathway_releases
+                approved = pathway_releases(conn, published=False)
+                rel_ids = {r["id"] for r in active_rels}
+                for rule in pathways:
+                    if rule["id"] not in approved:
+                        continue
+                    if not rule["bound_edges"] or not all(e["edge_id"] in rel_ids for e in rule["bound_edges"]):
+                        raise ValueError(f"{rule['id']} 证据不在本批有效关系内")
+                    item_rows.append((batch_id, "clinical_pathway_rule", rule["id"], "I42.200",
+                                      "local_pathway", rule["title"], approved[rule["id"]], "pending", "", "", now))
             conn.executemany(
                 "INSERT INTO publish_batch_items(batch_id, entity_type, local_id, disease_code, "
                 "label_or_kind, name, std_code, status, business_id, error_message, updated_at) "
@@ -778,6 +793,7 @@ class PublishService:
                 batch_status = "partial_failed"
                 stages["oracle_sync"] = "partial_failed"
             else:
+                conn.execute("UPDATE publish_batch_items SET status='synced' WHERE batch_id=? AND entity_type='clinical_pathway_rule'", (batch_id,))
                 batch_status = "synced_pending_verify"
                 stages["oracle_sync"] = "done"
             stages["cdss_verify"] = "pending"
@@ -907,6 +923,7 @@ class PublishService:
                 next_status = "verified"
             else:
                 stages["cdss_verify"] = "failed"
+                next_status = "synced_pending_verify"
             conn.execute(
                 "UPDATE publish_batches SET status = ?, stage_status_json = ?, "
                 "verify_result_json = ?, updated_at = ? WHERE id = ?",

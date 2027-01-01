@@ -1,10 +1,11 @@
 """HCM 功能预研。没有业务库写入路由。"""
 
-from typing import Literal
+from typing import Any, Literal
 
+import json
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.api.knowledge.providers import get_publish_service
 from app.clients.llm_client import LLMClient
@@ -277,3 +278,124 @@ def graph_schema(lab=Depends(store), db=Depends(get_db)):
 def edit_graph_schema(data: SchemaEdit, lab=Depends(store), db=Depends(get_db)):
     with lab.transaction() as c:
         return attempt(update_schema, c, db, data)
+
+
+class PatientPathwayPayload(BaseModel):
+    model_config = {"extra": "forbid"}
+    units: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_patient(self):
+        from app.services.hcm_golden_rules import validate_patient
+        validate_patient(self.inputs, self.units)
+        return self
+
+    inputs: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.get("/golden-rules")
+def get_hcm_golden_rules(db=Depends(get_db)):
+    from app.services.clinical_scope import (
+        CARE_SETTING_LABELS,
+        HEART_FUNCTION_STAGE_LABELS,
+        HEMODYNAMIC_SUBTYPE_LABELS,
+        POLARITY_LABELS,
+    )
+    from app.services.hcm_golden_rules import (
+        CLINICAL_INPUT_FIELDS,
+        CLINICAL_PRESET_CASES,
+        bind_and_persist_hcm_golden_rules,
+    )
+
+    rules = bind_and_persist_hcm_golden_rules(db)
+    from app.services.hcm_golden_rules import pathway_releases
+    with db.connect() as conn:
+        enabled = pathway_releases(conn)
+    for rule in rules:
+        rule["published"] = rule["id"] in enabled
+    scope_stats: dict[str, dict[str, int]] = {
+        "hemodynamic_subtype": {},
+        "heart_function_stage": {},
+        "care_setting": {},
+        "polarity": {},
+    }
+    rel_summary = {"active": 0, "pending": 0, "conditional_polarity": 0, "emergency_isolated": 0}
+    with db.connect() as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if {"kg_nodes", "kg_relationships"} <= tables:
+            rows_rel = conn.execute(
+                """
+                SELECT r.status, r.properties_json, r.quality_flags
+                FROM kg_relationships r
+                JOIN kg_nodes n ON r.start_node_id = n.id
+                WHERE n.name = '肥厚型心肌病' AND r.status IN ('active', 'pending')
+                """
+            ).fetchall()
+            for rr in rows_rel:
+                st = str(rr["status"] or "")
+                if st in rel_summary:
+                    rel_summary[st] += 1
+                flags = json.loads(rr["quality_flags"] or "[]")
+                if "conditional_polarity" in flags:
+                    rel_summary["conditional_polarity"] += 1
+                if "provocation_emergency_isolated" in flags:
+                    rel_summary["emergency_isolated"] += 1
+                props = json.loads(rr["properties_json"] or "{}")
+                for dim in ("hemodynamic_subtype", "heart_function_stage", "care_setting"):
+                    val = str(props.get(dim) or "").strip()
+                    if val:
+                        scope_stats[dim][val] = scope_stats[dim].get(val, 0) + 1
+                pol = str(props.get("clinical_polarity") or props.get("polarity") or "").strip()
+                if pol in POLARITY_LABELS:
+                    scope_stats["polarity"][pol] = scope_stats["polarity"].get(pol, 0) + 1
+
+    return {
+        "disease_code": "I42.200",
+        "disease_name": "肥厚型心肌病",
+        "rules": rules,
+        "input_fields": CLINICAL_INPUT_FIELDS,
+        "presets": CLINICAL_PRESET_CASES,
+        "scope_labels": {
+            "hemodynamic_subtype": HEMODYNAMIC_SUBTYPE_LABELS,
+            "heart_function_stage": HEART_FUNCTION_STAGE_LABELS,
+            "care_setting": CARE_SETTING_LABELS,
+            "polarity": POLARITY_LABELS,
+        },
+        "graph_scope_stats": scope_stats,
+        "graph_rel_summary": rel_summary,
+    }
+
+
+class PathwayReview(BaseModel):
+    version: str
+    reviewer: str = Field(min_length=1, max_length=80)
+    decision: Literal["active", "pending", "rejected"]
+
+
+@router.post("/golden-rules/{rule_id}/review")
+def review_golden(rule_id: str, payload: PathwayReview, db=Depends(get_db)):
+    from app.services.hcm_golden_rules import review_pathway
+    try:
+        return review_pathway(db, rule_id, **payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/golden-rules/evaluate")
+def evaluate_golden_rules(payload: PatientPathwayPayload, db=Depends(get_db)):
+    from app.services.hcm_golden_rules import (
+        bind_and_persist_hcm_golden_rules, pathway_releases,
+    )
+    bind_and_persist_hcm_golden_rules(db)
+    with db.connect() as conn:
+        enabled = pathway_releases(conn)
+    from app.services.clinical_drools import evaluate
+    return {**evaluate(payload.inputs, enabled=enabled), "versions": enabled}
+
+
+@router.post("/scd-calculator")
+def evaluate_scd_risk(payload: PatientPathwayPayload, db=Depends(get_db)):
+    result = evaluate_golden_rules(payload, db)["scd_calculator"]
+    if result is None:
+        raise HTTPException(409, "风险评分尚未审核发布或已撤销")
+    return result

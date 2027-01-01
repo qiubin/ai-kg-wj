@@ -1,0 +1,23 @@
+package hcm
+global java.util.Map result
+global com.ruleengine.script.DictScriptService dictUtils
+
+rule "HCM-G01"
+when
+    $p : java.util.Map()
+then
+    String status = "INSUFFICIENT_DATA";
+    if (Boolean.TRUE.equals($p.get("confirmed_hcm"))) {
+        status = "NOT_APPLICABLE";
+    } else if (Boolean.FALSE.equals($p.get("confirmed_hcm"))) {
+        String[] clues = {"hcm_family_history", "scd_family_history", "unexplained_syncope",
+            "exertional_dyspnea_or_chest_pain", "left_sternal_ejection_murmur",
+            "ecg_giant_inverted_t_or_q_upright_t"};
+        status = "NO_MATCH";
+        for (String key : clues) {
+            if (Boolean.TRUE.equals($p.get(key))) { status = "HIT"; break; }
+            if ($p.get(key) == null) status = "INSUFFICIENT_DATA";
+        }
+    }
+    result.put("G01",status);
+end

@@ -1,0 +1,209 @@
+.ce {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  color: #234264;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.ce select,
+.ce button,
+.ce input:not(.ant-select-selection-search-input) {
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px;
+  border: 1px solid #cad8e5;
+  border-radius: 5px;
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+.ce button {
+  color: #1266be;
+  cursor: pointer;
+}
+.ce button:hover {
+  border-color: #1266be;
+}
+.ce button.ce-primary,
+.ce-end {
+  background: #1369ba;
+  color: white;
+}
+.ce-line,
+.ce label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+.ce input:not(.ant-select-selection-search-input),
+.ce-item .ce-line select:last-of-type:nth-child(2) {
+  flex: 1;
+  width: 70px;
+}
+.ce-group {
+  padding: 9px;
+  border: 1px solid #ccdae7;
+  background: white;
+  border-radius: 8px;
+  margin: 7px 0;
+  text-align: left;
+}
+.ce-item {
+  border-top: 1px solid #e5edf5;
+  padding: 6px 0;
+}
+.ce-item > select {
+  width: 100%;
+}
+.ce-end,
+.ce details {
+  padding: 9px;
+  border-radius: 6px;
+}
+.ce details {
+  background: #dcf5ee;
+  cursor: pointer;
+}
+.ce pre {
+  white-space: pre-wrap;
+  max-height: 300px;
+  overflow: auto;
+}
+.ce [role="alert"] {
+  color: #ba3122;
+}
+.ce .hc-split > div {
+  min-width: 0;
+}
+.cf-board {
+  height: clamp(520px, 76vh, 850px);
+  position: sticky;
+  top: 8px;
+  background: #f4f8fc;
+  border: 1px solid #d8e4ed;
+  border-radius: 10px;
+  overflow: hidden;
+}
+.cf-board .react-flow__node {
+  border: 1px solid #91b7ce;
+  border-radius: 10px;
+  overflow: visible;
+  font-size: 14px;
+  box-shadow: 0 4px 12px #20466812;
+}
+.cf-board .cf-terminal,
+.cf-board .cf-join {
+  line-height: 40px;
+  background: #184978;
+  color: white;
+}
+.cf-board .cf-terminal div[title] {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  padding: 0 8px;
+}
+.cf-board .cf-join {
+  background: #e2efff;
+  color: #194b88;
+  border-radius: 24px;
+}
+.cf-head {
+  background: #ddf5ee;
+  color: #086657;
+  border-radius: 10px 10px 0 0;
+  line-height: 36px;
+  font-weight: 600;
+}
+.cf-trigger .cf-head {
+  background: #eae6ff;
+  color: #51419b;
+}
+.cf-board .react-flow__node button {
+  width: 100%;
+  border: 0;
+  padding: 3px 12px;
+  line-height: 30px;
+}
+.cf-board .react-flow__node button:hover {
+  background: #f3faff;
+}
+.cf-board button > span {
+  display: flex;
+  gap: 6px;
+  justify-content: space-between;
+  height: 30px;
+  border-bottom: 1px solid #ebeff4;
+}
+.cf-board button > span b {
+  white-space: nowrap;
+  color: #15477e;
+}
+.cf-board button .cf-field {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  color: #223e5a;
+  border-bottom: 1px solid #ebeff4;
+  height: 30px;
+}
+.cf-board .react-flow__controls button {
+  padding: 4px;
+  color: #214971;
+}
+.ce-nested {
+  border-left: 3px solid #97b9df;
+  padding-left: 6px;
+  margin: 10px 0;
+}
+.ce-nested .ce-group {
+  padding: 4px;
+  border-right: 0;
+}
+.ce-group .ce-line small {
+  color: #087966;
+}
+.ce-group {
+  min-width: 210px;
+}
+.ce .hc-split > div:not(.cf-board) {
+  overflow: auto;
+}
+.cf-board .cf-rec {
+  border-color: #9cc2f5;
+  background: #fff;
+}
+.cf-board .cf-rec-head {
+  background: #eaf2ff;
+  color: #1769e0;
+}
+.cf-board .cf-rec button > span {
+  align-items: center;
+  justify-content: flex-start;
+}
+.cf-board .cf-rec-pill {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 18px;
+  color: #5b6b7c;
+  border: 1px solid #d5dce6;
+  background: #fafbfd;
+  border-radius: 4px;
+  padding: 0 5px;
+  white-space: nowrap;
+}
+.cf-board .cf-rec .cf-empty {
+  color: #7a8899;
+  justify-content: center;
+}
+.cf-board .cf-rec button strong {
+  display: block;
+  font-size: 12px;
+  color: #1769e0;
+}

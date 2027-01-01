@@ -1,0 +1,867 @@
+{
+  "HCM-G01": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "field": "confirmed_hcm",
+          "operator": "==",
+          "value": false
+        },
+        {
+          "gate": "or",
+          "children": [
+            {
+              "field": "hcm_family_history",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "scd_family_history",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "unexplained_syncope",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "exertional_dyspnea_or_chest_pain",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "left_sternal_ejection_murmur",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "ecg_giant_inverted_t_or_q_upright_t",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G02": {
+    "tree": {
+      "gate": "or",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            },
+            {
+              "field": "max_lv_wall_thickness_mm",
+              "operator": ">=",
+              "value": 15
+            },
+            {
+              "field": "secondary_hypertrophy_excluded",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        },
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            },
+            {
+              "field": "max_lv_wall_thickness_mm",
+              "operator": ">=",
+              "value": 13
+            },
+            {
+              "field": "secondary_hypertrophy_excluded",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "hcm_family_history",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        },
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            },
+            {
+              "field": "max_lv_wall_thickness_mm",
+              "operator": ">=",
+              "value": 13
+            },
+            {
+              "field": "secondary_hypertrophy_excluded",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "sarcomere_pathogenic_variant",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        },
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": "<",
+              "value": 18
+            },
+            {
+              "field": "pediatric_wall_thickness_z_score",
+              "operator": ">",
+              "value": 2
+            },
+            {
+              "field": "secondary_hypertrophy_excluded",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G03": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "confirmed_hcm",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            }
+          ]
+        },
+        {
+          "field": "resting_lvotg_mmhg",
+          "operator": ">=",
+          "value": 0
+        },
+        {
+          "gate": "or",
+          "children": [
+            {
+              "field": "resting_lvotg_mmhg",
+              "operator": ">=",
+              "value": 30
+            },
+            {
+              "field": "valsalva_lvotg_mmhg",
+              "operator": ">=",
+              "value": 30
+            },
+            {
+              "field": "exercise_lvotg_mmhg",
+              "operator": ">=",
+              "value": 30
+            },
+            {
+              "field": "provoked_lvotg_mmhg",
+              "operator": ">=",
+              "value": 30
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G04": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            },
+            {
+              "field": "max_lv_wall_thickness_mm",
+              "operator": ">=",
+              "value": 0.01
+            }
+          ]
+        },
+        {
+          "gate": "or",
+          "children": [
+            {
+              "field": "ecg_limb_low_voltage_or_mismatch",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "biatrial_enlargement_pericardial_effusion",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "carpal_tunnel_or_neuropathy",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "persistent_mild_troponin_elevation",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "echo_apical_sparing",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G05": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "field": "max_lv_wall_thickness_mm",
+          "operator": ">=",
+          "value": 0.01
+        },
+        {
+          "gate": "or",
+          "children": [
+            {
+              "field": "short_pr_without_preexcitation",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "fabry_extracardiac_red_flags",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G06": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "young_population_confirmed",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "max_lv_wall_thickness_mm",
+              "operator": ">=",
+              "value": 0.01
+            }
+          ]
+        },
+        {
+          "gate": "or",
+          "children": [
+            {
+              "field": "ventricular_preexcitation_wpw",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "marked_ck_or_transaminase_elevation",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G07": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "field": "age_years",
+          "operator": ">=",
+          "value": 18
+        },
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "max_lv_wall_thickness_mm",
+              "operator": "<=",
+              "value": 15
+            },
+            {
+              "field": "long_standing_hypertension",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "symmetric_lvh_ivs_free_wall_lt_1_3",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G08": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "confirmed_hcm",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            }
+          ]
+        },
+        {
+          "field": "prior_arrest_vf_unstable_sustained_vt",
+          "operator": "==",
+          "value": true
+        }
+      ]
+    }
+  },
+  "HCM-G09": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "confirmed_hcm",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 16
+            },
+            {
+              "field": "prior_arrest_vf_unstable_sustained_vt",
+              "operator": "==",
+              "value": false
+            }
+          ]
+        },
+        {
+          "gate": "or",
+          "children": [
+            {
+              "gate": "or",
+              "children": [
+                {
+                  "field": "max_lv_wall_thickness_mm",
+                  "operator": ">=",
+                  "value": 30
+                },
+                {
+                  "field": "hcm_scd_first_degree_le50",
+                  "operator": "==",
+                  "value": true
+                },
+                {
+                  "field": "recent_arrhythmic_syncope",
+                  "operator": "==",
+                  "value": true
+                },
+                {
+                  "field": "lv_apical_aneurysm",
+                  "operator": "==",
+                  "value": true
+                },
+                {
+                  "field": "lvef_percent",
+                  "operator": "<",
+                  "value": 50
+                }
+              ]
+            },
+            {
+              "gate": "and",
+              "children": [
+                {
+                  "gate": "or",
+                  "children": [
+                    {
+                      "field": "holter_nsvt",
+                      "operator": "==",
+                      "value": true
+                    },
+                    {
+                      "field": "cmr_lge_percent",
+                      "operator": ">=",
+                      "value": 15
+                    }
+                  ]
+                },
+                {
+                  "gate": "or",
+                  "children": [
+                    {
+                      "field": "max_lv_wall_thickness_mm",
+                      "operator": ">=",
+                      "value": 30
+                    },
+                    {
+                      "field": "max_lv_wall_thickness_mm",
+                      "operator": "<",
+                      "value": 30
+                    }
+                  ]
+                },
+                {
+                  "gate": "or",
+                  "children": [
+                    {
+                      "field": "hcm_scd_first_degree_le50",
+                      "operator": "==",
+                      "value": true
+                    },
+                    {
+                      "field": "hcm_scd_first_degree_le50",
+                      "operator": "!=",
+                      "value": true
+                    }
+                  ]
+                },
+                {
+                  "gate": "or",
+                  "children": [
+                    {
+                      "field": "recent_arrhythmic_syncope",
+                      "operator": "==",
+                      "value": true
+                    },
+                    {
+                      "field": "recent_arrhythmic_syncope",
+                      "operator": "!=",
+                      "value": true
+                    }
+                  ]
+                },
+                {
+                  "gate": "or",
+                  "children": [
+                    {
+                      "field": "lv_apical_aneurysm",
+                      "operator": "==",
+                      "value": true
+                    },
+                    {
+                      "field": "lv_apical_aneurysm",
+                      "operator": "!=",
+                      "value": true
+                    }
+                  ]
+                },
+                {
+                  "gate": "or",
+                  "children": [
+                    {
+                      "field": "lvef_percent",
+                      "operator": "<",
+                      "value": 50
+                    },
+                    {
+                      "field": "lvef_percent",
+                      "operator": ">=",
+                      "value": 50
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G10": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "confirmed_hcm",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 16
+            },
+            {
+              "field": "prior_arrest_vf_unstable_sustained_vt",
+              "operator": "==",
+              "value": false
+            }
+          ]
+        },
+        {
+          "field": "prior_septal_reduction_therapy",
+          "operator": "==",
+          "value": false
+        },
+        {
+          "field": "max_lv_wall_thickness_mm",
+          "operator": ">=",
+          "value": 10
+        },
+        {
+          "field": "max_lv_wall_thickness_mm",
+          "operator": "<=",
+          "value": 35
+        },
+        {
+          "field": "scd_risk_percent",
+          "operator": ">=",
+          "value": 4
+        }
+      ]
+    }
+  },
+  "HCM-G11": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            },
+            {
+              "field": "confirmed_hcm",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "lvef_percent",
+              "operator": ">=",
+              "value": 50
+            }
+          ]
+        },
+        {
+          "gate": "or",
+          "children": [
+            {
+              "field": "resting_lvotg_mmhg",
+              "operator": ">=",
+              "value": 30
+            },
+            {
+              "field": "provoked_lvotg_mmhg",
+              "operator": ">=",
+              "value": 30
+            }
+          ]
+        },
+        {
+          "field": "active_vasodilator_or_digoxin_order",
+          "operator": "==",
+          "value": true
+        }
+      ]
+    }
+  },
+  "HCM-G12": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            },
+            {
+              "field": "confirmed_hcm",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "resting_lvotg_mmhg",
+              "operator": ">",
+              "value": 100
+            }
+          ]
+        },
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "hypotension_or_resting_severe_dyspnea",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "active_verapamil_order",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G13": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            },
+            {
+              "field": "confirmed_hcm",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "clinical_atrial_fibrillation",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        },
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "active_anticoagulation_order",
+              "operator": "==",
+              "value": false
+            },
+            {
+              "field": "anticoagulation_contraindicated",
+              "operator": "==",
+              "value": false
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "HCM-G14": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            },
+            {
+              "field": "confirmed_hcm",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "clinical_atrial_fibrillation",
+              "operator": "==",
+              "value": true
+            }
+          ]
+        },
+        {
+          "field": "active_propafenone_order",
+          "operator": "==",
+          "value": true
+        }
+      ]
+    }
+  },
+  "HCM-G15": {
+    "tree": {
+      "gate": "and",
+      "children": [
+        {
+          "gate": "and",
+          "children": [
+            {
+              "field": "age_years",
+              "operator": ">=",
+              "value": 18
+            },
+            {
+              "field": "confirmed_hcm",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "field": "mavacamten_status",
+              "operator": "!=",
+              "value": "none"
+            }
+          ]
+        },
+        {
+          "gate": "or",
+          "children": [
+            {
+              "field": "mavacamten_status",
+              "operator": "!=",
+              "value": "initiating"
+            },
+            {
+              "gate": "and",
+              "children": [
+                {
+                  "field": "symptomatic_obstructive_hcm",
+                  "operator": "==",
+                  "value": true
+                },
+                {
+                  "field": "lvef_percent",
+                  "operator": ">=",
+                  "value": 0
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "gate": "or",
+          "children": [
+            {
+              "gate": "and",
+              "children": [
+                {
+                  "field": "mavacamten_status",
+                  "operator": "==",
+                  "value": "initiating"
+                },
+                {
+                  "field": "symptomatic_obstructive_hcm",
+                  "operator": "==",
+                  "value": true
+                },
+                {
+                  "field": "lvef_percent",
+                  "operator": "<",
+                  "value": 55
+                }
+              ]
+            },
+            {
+              "gate": "and",
+              "children": [
+                {
+                  "field": "mavacamten_status",
+                  "operator": "!=",
+                  "value": "initiating"
+                },
+                {
+                  "field": "lvef_percent",
+                  "operator": "<",
+                  "value": 50
+                }
+              ]
+            },
+            {
+              "field": "cyp2c19_strong_or_cyp3a4_mod_strong_inhibitor",
+              "operator": "==",
+              "value": true
+            },
+            {
+              "gate": "and",
+              "children": [
+                {
+                  "field": "mavacamten_status",
+                  "operator": "==",
+                  "value": "initiation_phase_12w"
+                },
+                {
+                  "field": "weeks_since_last_echo",
+                  "operator": ">=",
+                  "value": 4
+                }
+              ]
+            },
+            {
+              "gate": "and",
+              "children": [
+                {
+                  "field": "mavacamten_status",
+                  "operator": "==",
+                  "value": "maintenance"
+                },
+                {
+                  "field": "weeks_since_last_echo",
+                  "operator": ">=",
+                  "value": 12
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

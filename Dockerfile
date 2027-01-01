@@ -31,6 +31,8 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple -r re
 
 # 复制后端代码与前端构建产物
 COPY backend/ ./
+COPY integration/HCM.drl /integration/HCM.drl
+COPY integration/hcm/Decision.java /integration/hcm/Decision.java
 COPY --from=frontend-builder /frontend/dist ./dist
 
 # Docling 布局模型离线固化：服务器无法访问 huggingface.co（境内直连超时），

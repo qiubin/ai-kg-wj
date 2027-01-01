@@ -456,6 +456,8 @@ SCOPE_FLAGS = {
     "plan_strategy_mismatch": "引文中的控制策略与方案不一致",
     "operation_as_context": "引文描述操作期间的注意事项，需核对操作推荐",
     "operation_plan_scope": "药物方案与操作推荐的归属需核对",
+    "hcm_claim_review": "指南补抽的 HCM 规则条件，需逐句复核",
+    "provocation_emergency_isolated": "检查操作中的急救复苏处置，与疾病常规长期治疗隔离",
 }
 
 

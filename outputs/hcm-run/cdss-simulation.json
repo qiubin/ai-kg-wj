@@ -1,0 +1,4638 @@
+{
+  "codes": [
+    "HCM"
+  ],
+  "mode": "research",
+  "items": [
+    {
+      "kind": "statement",
+      "id": "statement_117809d793f5",
+      "name": "心衰与 HCM 患者死亡风险增加独立相关。",
+      "origin": "预研",
+      "version": "814ec4bfbdff648b9063ce9b0de6e747eacdd87e9faaa5cff51586bf27d626f1",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_c707c2c45f0c4be9",
+        "quote": "心衰是HCM 广泛存在的并发症，与HCM 患\n者死亡风险增加独立相关[22]。",
+        "claim": "心衰与 HCM 患者死亡风险增加独立相关。",
+        "population": "成人 HCM",
+        "scenario": "预后关联",
+        "grade": "",
+        "attributes": {
+          "标准概念": "心力衰竭",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 4 页 · 切片 20"
+        },
+        "topic": "outcome",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 4,
+        "section": "4.1.3 病程特点",
+        "entity": "ClinicalOutcome",
+        "question": "有哪些可观察的结局及预测因素？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.042492+00:00"
+          }
+        ],
+        "id": "statement_117809d793f5",
+        "modified": "2026-12-22T09:01:28.042496+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "ClinicalOutcome",
+        "statement_117809d793f5",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_8ee528b6c09a",
+      "name": "心脏性猝死、心衰和血栓栓塞是主要死亡原因。",
+      "origin": "预研",
+      "version": "46e1e4620b95f0ba0bda488a464cbdeddd76a4e5afda68f9a6918543b4f8babb",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_c707c2c45f0c4be9",
+        "quote": "SCD、心衰和血栓栓塞是HCM 死亡的三大主要\n原因。",
+        "claim": "心脏性猝死、心衰和血栓栓塞是主要死亡原因。",
+        "population": "成人 HCM",
+        "scenario": "主要死亡原因",
+        "grade": "",
+        "attributes": {
+          "标准概念": "心脏性猝死",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 4 页 · 切片 20"
+        },
+        "topic": "outcome",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 4,
+        "section": "4.1.3 病程特点",
+        "entity": "ClinicalOutcome",
+        "question": "有哪些可观察的结局及预测因素？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.041697+00:00"
+          }
+        ],
+        "id": "statement_8ee528b6c09a",
+        "modified": "2026-12-22T09:01:28.041701+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "ClinicalOutcome",
+        "statement_8ee528b6c09a",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_cf88416f996c",
+      "name": "临床稳定且无不良事件时建议每 1–2 年复查经胸超声，临床加重或新发事件时另行复查。",
+      "origin": "预研",
+      "version": "ed9c120b36754891ce1208880cd4d1a6392bf2107c1f7a10dd476f597cbd6e8b",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_35fe17a2cb06450b",
+        "quote": "如果HCM患者的临床表现没有变化或者无不良事件 发生，建议每1~2年复查经胸超声心动图，评估心 肌肥厚的程度、左心室流出道梗阻、二尖瓣反流和 心肌功能[46]\tⅠ\tC\n对于临床表现加重或出现新发不良临床事件的HCM 患者，建议复查经胸超声心动图[47]\tⅠ\tB",
+        "claim": "临床稳定且无不良事件时建议每 1–2 年复查经胸超声，临床加重或新发事件时另行复查。",
+        "population": "成人 HCM",
+        "scenario": "稳定期复查",
+        "grade": "",
+        "attributes": {
+          "标准概念": "经胸超声心动图",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 6 页 · 切片 31"
+        },
+        "topic": "followup",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 6,
+        "section": "4.2.4 超声心动图",
+        "entity": "FollowUpPlan",
+        "question": "复查周期与哪些变化或事件相关？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 3 支持初评经胸超声、稳定期定期复查及病情变化时提前评估。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.040924+00:00"
+          }
+        ],
+        "id": "statement_cf88416f996c",
+        "modified": "2026-12-22T09:01:28.040928+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 3 支持初评经胸超声、稳定期定期复查及病情变化时提前评估。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "FollowUpPlan",
+        "statement_cf88416f996c",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_03ff9ad0c3ee",
+      "name": "孕前和产前均应提供生殖和遗传学咨询。",
+      "origin": "预研",
+      "version": "f8e12c1758cb901bed807d052b79951972da298ad040dadb16fb24d1a77e8a5c",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_2a41a3b880c44692",
+        "quote": "对于有HCM家族史的夫妇，应在孕前和产前提供生殖 和遗传学咨询\tⅠ\tB",
+        "claim": "孕前和产前均应提供生殖和遗传学咨询。",
+        "population": "有 HCM 家族史的夫妇",
+        "scenario": "生育咨询",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "遗传咨询",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 22 页 · 切片 120"
+        },
+        "topic": "special",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 22,
+        "section": "8.1 妊娠时HCM的诊治",
+        "entity": "PopulationStratum",
+        "question": "儿童、孕产妇和运动员有哪些适用限制？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 8 覆盖遗传咨询和生育相关咨询。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.040129+00:00"
+          }
+        ],
+        "id": "statement_03ff9ad0c3ee",
+        "modified": "2026-12-22T09:01:28.040133+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 8 覆盖遗传咨询和生育相关咨询。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "PopulationStratum",
+        "statement_03ff9ad0c3ee",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_c95be5d9c5bb",
+      "name": "需心血管专科及产科共同管理，高风险者还需转诊母胎医学专家。",
+      "origin": "预研",
+      "version": "5f434ea4322fde6500c51b5871e924fd8ab951d4a4c1c2ef4498fac9ce7c073b",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_2a41a3b880c44692",
+        "quote": "HCM妊娠女性需要心血管专科和产科医师共同管理， 对于评定为高风险的HCM患者，需要转诊至母胎医 学专家\tⅠ\tC",
+        "claim": "需心血管专科及产科共同管理，高风险者还需转诊母胎医学专家。",
+        "population": "HCM 妊娠女性",
+        "scenario": "妊娠期管理",
+        "grade": "Ⅰ C",
+        "attributes": {
+          "标准概念": "孕产期联合管理",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 22 页 · 切片 120"
+        },
+        "topic": "special",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 22,
+        "section": "8.1 妊娠时HCM的诊治",
+        "entity": "PopulationStratum",
+        "question": "儿童、孕产妇和运动员有哪些适用限制？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.039368+00:00"
+          }
+        ],
+        "id": "statement_c95be5d9c5bb",
+        "modified": "2026-12-22T09:01:28.039371+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "PopulationStratum",
+        "statement_c95be5d9c5bb",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_1bf354c0eef2",
+      "name": "房颤是 HCM 患者血栓栓塞的常见原因。",
+      "origin": "预研",
+      "version": "feb424c0051e466dd42b52b7fc6016f3843fadec8393f0fcd78ca616132e83bb",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_c707c2c45f0c4be9",
+        "quote": "HCM 患者血栓栓塞的最常见原因是房颤，患病\n率20% 左右[20]",
+        "claim": "房颤是 HCM 患者血栓栓塞的常见原因。",
+        "population": "成人 HCM",
+        "scenario": "血栓栓塞关联",
+        "grade": "",
+        "attributes": {
+          "标准概念": "心房颤动",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 4 页 · 切片 20"
+        },
+        "topic": "event",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 4,
+        "section": "4.1.3 病程特点",
+        "entity": "ClinicalEvent",
+        "question": "合并事件和应急处置如何区分？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.038604+00:00"
+          }
+        ],
+        "id": "statement_1bf354c0eef2",
+        "modified": "2026-12-22T09:01:28.038608+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "ClinicalEvent",
+        "statement_1bf354c0eef2",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_91f1fc8063e6",
+      "name": "指南将既往心脏骤停、室颤等事件纳入 ICD 二级预防评估，须区分一级预防。",
+      "origin": "预研",
+      "version": "6a344ec973d6e5667dc8a74a5872e678ac142d10119626b39766fca038223806",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_ca9a8ad6df624162",
+        "quote": "既往明确发生过SCD 事件，包括心\n脏骤停、室颤、持续性室速导致意识丧失或血流\n动力学紊乱的HCM 患者推荐植入ICD 进行SCD 二\n级预防。",
+        "claim": "指南将既往心脏骤停、室颤等事件纳入 ICD 二级预防评估，须区分一级预防。",
+        "population": "成人 HCM",
+        "scenario": "猝死二级预防",
+        "grade": "",
+        "attributes": {
+          "标准概念": "植入式心律转复除颤器",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 13 页 · 切片 76"
+        },
+        "topic": "surgery",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 13,
+        "section": "5.1 危险分层方法与防治",
+        "entity": "Operation",
+        "question": "适应条件和术前评估要求有哪些？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 10 讨论既往心脏骤停等情况。未自动转为器械植入指令。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.037812+00:00"
+          }
+        ],
+        "id": "statement_91f1fc8063e6",
+        "modified": "2026-12-22T09:01:28.037816+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 10 讨论既往心脏骤停等情况。未自动转为器械植入指令。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Operation",
+        "statement_91f1fc8063e6",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_2efb93a434ee",
+      "name": "临床评估后 ICD 决策仍不明确时，可通过 CMR 复核壁厚、LVEF、心尖室壁瘤和纤维化范围。",
+      "origin": "预研",
+      "version": "786ae195bc27f7d5a78bb695b2f9beb964672d00e40b91a2217992cdd2eb6824",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_f81e7c115d73435b",
+        "quote": "经过临床评估后，未定义为高风险患\n者或者不确定是否安装ICD 的HCM 患者，可以通\n过CMR 来评估患者最大左心室壁厚度、LVEF、左\n心室心尖室壁瘤和LGE 心肌纤维化范围（Ⅰ，B）",
+        "claim": "临床评估后 ICD 决策仍不明确时，可通过 CMR 复核壁厚、LVEF、心尖室壁瘤和纤维化范围。",
+        "population": "成人 HCM",
+        "scenario": "植入 ICD 决策不明确",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "心脏磁共振",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 15 页 · 切片 81"
+        },
+        "topic": "risk",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 15,
+        "section": "5.2 风险评估指标",
+        "entity": "RiskModel",
+        "question": "评估模型适用于谁，需要哪些指标和时限？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 5 补充 ICD 决策不明确时的 CMR 风险评价。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.036207+00:00"
+          }
+        ],
+        "id": "statement_2efb93a434ee",
+        "modified": "2026-12-22T09:01:28.036211+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 5 补充 ICD 决策不明确时的 CMR 风险评价。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "RiskModel",
+        "statement_2efb93a434ee",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_5a82d85d728c",
+      "name": "猝死风险评估需综合病史、家族史、超声指标与动态心电图中的非持续性室速等信息。",
+      "origin": "预研",
+      "version": "65d7a8c3485696cf422ef13737ec4459f044bbdd8a8980a6847cbb86b777c587",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_f81e7c115d73435b",
+        "quote": "HCM 患者应该在最初诊断以及每1~2 年进行系\n统的、全面的非侵入性的SCD 风险评估（Ⅰ，B），\n[128]\n内容包括：（1）心脏骤停或者持续性室性心律失常\n的个人史；（2）怀疑心律失常晕厥史；（3）HCM 相关\n猝死、心脏骤停、持续性室性心律失常的家族史；（4）\n超声心动图评估最大左心室壁厚度、LVEF、左心房\n内径、左心室心尖室壁瘤等；（5）动态心电图监测发\n现的NSVT。",
+        "claim": "猝死风险评估需综合病史、家族史、超声指标与动态心电图中的非持续性室速等信息。",
+        "population": "成人 HCM",
+        "scenario": "风险指标记录",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "非持续性室速",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 15 页 · 切片 81"
+        },
+        "topic": "risk",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 15,
+        "section": "5.2 风险评估指标",
+        "entity": "RiskModel",
+        "question": "评估模型适用于谁，需要哪些指标和时限？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 10 同样强调重复评估及多项风险指标。24 个月只用于窗口上限提醒。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.035451+00:00"
+          }
+        ],
+        "id": "statement_5a82d85d728c",
+        "modified": "2026-12-22T09:01:28.035455+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 10 同样强调重复评估及多项风险指标。24 个月只用于窗口上限提醒。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "RiskModel",
+        "statement_5a82d85d728c",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_777364417efd",
+      "name": "法布雷病与 GLA 基因相关，心脏受累可呈向心性肥厚，需结合蛋白尿、少汗及神经疼痛等心外线索鉴别。",
+      "origin": "预研",
+      "version": "ad9e77add066b7be4b07ff56aea67da3f08f4a66c0caa36658708f98d0fca7d0",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_6cebe3a984a74a55",
+        "quote": "法布雷病是一种X 连锁遗传的溶酶体贮积病，\n编码α- 半乳糖苷酶A 的GLA 基因变异引起该酶\n活性降低或缺失，以致其降解底物——神经鞘脂类\n化合物及衍生物在心脏等全身多个器官组织细胞中\n贮积，引起相应多脏器病变，如外周神经疼痛、少\n汗、皮肤血管角化瘤、蛋白尿、肾功能不全、眼部\n及心脏病变等。经典型多于儿童期发病，迟发型多\n为成年后发病，往往男性（半合子）临床表现及分\n型重于女性（杂合子）。35 岁以上表现为HCM 的患\n者中0.5%~1.0% 为该病。心脏受累多表现为向心性\n心肌肥厚",
+        "claim": "法布雷病与 GLA 基因相关，心脏受累可呈向心性肥厚，需结合蛋白尿、少汗及神经疼痛等心外线索鉴别。",
+        "population": "成人左室肥厚",
+        "scenario": "多系统线索",
+        "grade": "",
+        "attributes": {
+          "标准概念": "法布雷病",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 11 页 · 切片 64"
+        },
+        "topic": "differential",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 11,
+        "section": "4.4.8 法布雷病",
+        "entity": "Disease",
+        "question": "哪些特征有助于鉴别其他心肌肥厚原因？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 2 提醒核查其他肥厚病因及心外表现。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.034694+00:00"
+          }
+        ],
+        "id": "statement_777364417efd",
+        "modified": "2026-12-22T09:01:28.034698+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 2 提醒核查其他肥厚病因及心外表现。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Disease",
+        "statement_777364417efd",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_48fd7d9633f6",
+      "name": "淀粉样变累及心脏时也可出现心肌肥厚和舒张功能受损。",
+      "origin": "预研",
+      "version": "9a3dfe2226f79799f447ef0cde94aedfd5bd03a14d328800a4255fc66ec2e9f5",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_72a7092dff054bea",
+        "quote": "淀粉样变是由遗传、变性和感染等因素引起蛋\n白前体形成不可溶性淀粉样纤维并沉积于器官或组\n织细胞外，导致其结构和功能障碍的一组疾病，其\n中心脏是淀粉样变常累及的器官，表现为心肌肥厚\n和舒张功能受损。",
+        "claim": "淀粉样变累及心脏时也可出现心肌肥厚和舒张功能受损。",
+        "population": "成人左室肥厚",
+        "scenario": "浸润性疾病鉴别",
+        "grade": "",
+        "attributes": {
+          "标准概念": "心脏淀粉样变",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 11 页 · 切片 63"
+        },
+        "topic": "differential",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 11,
+        "section": "4.4.7 淀粉样变",
+        "entity": "Disease",
+        "question": "哪些特征有助于鉴别其他心肌肥厚原因？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 2 提醒核查其他肥厚病因及心外表现。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.033923+00:00"
+          }
+        ],
+        "id": "statement_48fd7d9633f6",
+        "modified": "2026-12-22T09:01:28.033927+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 2 提醒核查其他肥厚病因及心外表现。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Disease",
+        "statement_48fd7d9633f6",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_290399048940",
+      "name": "观察项目包括 SAM 征及分级、血流加速、梗阻部位、最大血流速度及压力阶差。",
+      "origin": "预研",
+      "version": "0534ce864b29d8c4b46c7d8e6e270fda625c6f38bdbf9b5379c03e397db7a434",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_8c77393cadd347c4",
+        "quote": "激发/负荷超声心动图检查观察内容包括:评\n估有无二尖瓣前叶SAM征及分级、左心室流出道血\n流加速情况、左心室腔梗阻位置、左心室梗阻部位最\n大血流速度及压力阶差(Ⅰ,B)。",
+        "claim": "观察项目包括 SAM 征及分级、血流加速、梗阻部位、最大血流速度及压力阶差。",
+        "population": "成人 HCM",
+        "scenario": "激发或负荷检查记录",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "二尖瓣前叶 SAM 征",
+          "来源版本": "负荷超声 2024",
+          "原文位置": "PDF 第 11 页 · 切片 59"
+        },
+        "topic": "exam",
+        "doc_id": "doc_513c76007095",
+        "title": "肥厚型心肌病激发负荷超声心动图临床应用指南2024",
+        "page": 11,
+        "section": "3.激发/负荷超声心动图检查观察内容包括:评",
+        "entity": "Check / LabCheck",
+        "question": "检查的目的、状态和时机是什么？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。中国激发/负荷超声指南 2024 · 与本地同版指南对照。静息和激发后压差须分别记录，检查安全条件需单独审核。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.033131+00:00"
+          }
+        ],
+        "id": "statement_290399048940",
+        "modified": "2026-12-22T09:01:28.033135+00:00",
+        "web": [
+          {
+            "source": 4,
+            "note": "与本地同版指南对照。静息和激发后压差须分别记录，检查安全条件需单独审核。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Check / LabCheck",
+        "statement_290399048940",
+        "doc_513c76007095"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_211d70d98259",
+      "name": "CMR 结合钆对比剂延迟强化可识别心肌纤维化。",
+      "origin": "预研",
+      "version": "60506fa05ba140c9661b3e976e75ecd74564f7ad35b2a0581a52e53b86eff886",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_3c0f95f8cd2042fe",
+        "quote": "对比超声心动图，CMR 除了能够准确显示心脏\n结构与功能变化外，还可以结合钆对比剂延迟强化\n（late gadolinium contrast enhancement，LGE）在体识\n别心肌纤维化[52]。",
+        "claim": "CMR 结合钆对比剂延迟强化可识别心肌纤维化。",
+        "population": "成人 HCM",
+        "scenario": "纤维化识别",
+        "grade": "",
+        "attributes": {
+          "标准概念": "心脏磁共振",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 6 页 · 切片 33"
+        },
+        "topic": "exam",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 6,
+        "section": "4.2.5 心脏磁共振成像",
+        "entity": "Check / LabCheck",
+        "question": "检查的目的、状态和时机是什么？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.032407+00:00"
+          }
+        ],
+        "id": "statement_211d70d98259",
+        "modified": "2026-12-22T09:01:28.032411+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Check / LabCheck",
+        "statement_211d70d98259",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_afab82aa261f",
+      "name": "指南推荐将常规心电图纳入疑诊或确诊患者的评估。",
+      "origin": "预研",
+      "version": "31e025e3de8ef36ecdd8ce618dc5626106ce2674583b3d25d4b45fdc1579afa9",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_638f2067d4e94f1e",
+        "quote": "作为初筛和随访的主要手段之一，推荐\n对所有疑诊和确诊的HCM 患者进行常规心电图检\n查（Ⅰ， B）",
+        "claim": "指南推荐将常规心电图纳入疑诊或确诊患者的评估。",
+        "population": "成人疑诊或确诊 HCM",
+        "scenario": "心电初评",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "常规心电图",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 5 页 · 切片 25"
+        },
+        "topic": "exam",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 5,
+        "section": "4.2.2 心电信息检查",
+        "entity": "Check / LabCheck",
+        "question": "检查的目的、状态和时机是什么？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 6 包括初评心电图，复查间隔另行核查。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.031680+00:00"
+          }
+        ],
+        "id": "statement_afab82aa261f",
+        "modified": "2026-12-22T09:01:28.031684+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 6 包括初评心电图，复查间隔另行核查。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Check / LabCheck",
+        "statement_afab82aa261f",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_bf6b56d3e624",
+      "name": "胸骨左缘第 3–4 肋间可闻及喷射性收缩期杂音。",
+      "origin": "预研",
+      "version": "f6be6ac582471a8d397a1c8075240794f042ee088b7a310a921b491bfc689584",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_06e939d4116a4d06",
+        "quote": "梗阻性HCM 患者胸骨左缘第3~4 肋间可闻及\n较粗糙的喷射性收缩期杂音，杂音通常是收缩期渐\n强- 渐弱杂音，不向颈部传导",
+        "claim": "胸骨左缘第 3–4 肋间可闻及喷射性收缩期杂音。",
+        "population": "成人梗阻性 HCM",
+        "scenario": "听诊体征",
+        "grade": "",
+        "attributes": {
+          "标准概念": "喷射性收缩期杂音",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 3 页 · 切片 18"
+        },
+        "topic": "symptom",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 3,
+        "section": "4.1.2 体征",
+        "entity": "Symptom",
+        "question": "哪些症状和体征需要结合发作场景判断？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.030984+00:00"
+          }
+        ],
+        "id": "statement_bf6b56d3e624",
+        "modified": "2026-12-22T09:01:28.030987+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Symptom",
+        "statement_bf6b56d3e624",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_c3aaae29bdec",
+      "name": "呼吸困难常见，多与活动相关，可涉及左室舒张期充盈压升高。",
+      "origin": "预研",
+      "version": "57232e73a9ae9ddf92b5dcd4f3b657da45eeb0767ab3ab215c09ea1fba079fbd",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_b41ebe8a0aa4431a",
+        "quote": "呼吸困难：是最常见的症状，多为劳力性\n呼吸困难[12]。主要是由左心室舒张期充盈压升高，\n以及升高的左心室压力传回肺循环所致。",
+        "claim": "呼吸困难常见，多与活动相关，可涉及左室舒张期充盈压升高。",
+        "population": "成人 HCM",
+        "scenario": "症状评估",
+        "grade": "",
+        "attributes": {
+          "标准概念": "劳力性呼吸困难",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 3 页 · 切片 17"
+        },
+        "topic": "symptom",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 3,
+        "section": "4.1.1 症状",
+        "entity": "Symptom",
+        "question": "哪些症状和体征需要结合发作场景判断？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.030254+00:00"
+          }
+        ],
+        "id": "statement_c3aaae29bdec",
+        "modified": "2026-12-22T09:01:28.030258+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Symptom",
+        "statement_c3aaae29bdec",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_eb6d25ae8e67",
+      "name": "HCM 合并心衰以射血分数保留者为主，主要与心室舒张功能异常有关。",
+      "origin": "预研",
+      "version": "d082482bc78b2ece93b52e431414e47bce40fdd813679015baf9ae3cc6e8ecec",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_c707c2c45f0c4be9",
+        "quote": "HCM 的心衰以射血\n分数保留的心衰（heart failure with preserved ejection\nfraction，HFpEF）为主，主要由心室舒张功能异常\n引起。",
+        "claim": "HCM 合并心衰以射血分数保留者为主，主要与心室舒张功能异常有关。",
+        "population": "成人 HCM",
+        "scenario": "舒张功能障碍",
+        "grade": "",
+        "attributes": {
+          "标准概念": "射血分数保留的心衰",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 4 页 · 切片 20"
+        },
+        "topic": "stage",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 4,
+        "section": "4.1.3 病程特点",
+        "entity": "DiseaseStage",
+        "question": "如何区分疾病阶段与演变？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.028854+00:00"
+          }
+        ],
+        "id": "statement_eb6d25ae8e67",
+        "modified": "2026-12-22T09:01:28.028858+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "DiseaseStage",
+        "statement_eb6d25ae8e67",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_739cd6b9c9c8",
+      "name": "心尖部肥厚主要位于左心室乳头肌水平以下，通常不伴 LVOTG 升高。",
+      "origin": "预研",
+      "version": "e2e7b2303f3ac3fec8a549587d20818df0d7b154afb06db254509f11c8f44f2f",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_7491149536c649f4",
+        "quote": "心尖部肥厚：主要累及左心室乳头肌水平\n以下心尖部，通常不伴LVOTG 升高。",
+        "claim": "心尖部肥厚主要位于左心室乳头肌水平以下，通常不伴 LVOTG 升高。",
+        "population": "成人 HCM",
+        "scenario": "解剖分型",
+        "grade": "",
+        "attributes": {
+          "标准概念": "心尖部肥厚",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 2 页 · 切片 10"
+        },
+        "topic": "phenotype",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 2,
+        "section": "1.3 根据心肌肥厚部位",
+        "entity": "DiseaseSubtype",
+        "question": "如何区分静息与激发条件下的表型？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.028173+00:00"
+          }
+        ],
+        "id": "statement_739cd6b9c9c8",
+        "modified": "2026-12-22T09:01:28.028177+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "DiseaseSubtype",
+        "statement_739cd6b9c9c8",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_93b343cbe8bf",
+      "name": "HCM 一级亲属的家系初筛和定期随访推荐经胸超声。",
+      "origin": "预研",
+      "version": "90ea968d15d12226624b893160f887655c65a868d19ee43776648e1185091f76",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_35fe17a2cb06450b",
+        "quote": "对于HCM患者的一级亲属，推荐采用经胸超声心动 图进行家系初筛和定期随访[48]\tⅠ\tB",
+        "claim": "HCM 一级亲属的家系初筛和定期随访推荐经胸超声。",
+        "population": "成人一级亲属",
+        "scenario": "家系初筛",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "经胸超声心动图",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 6 页 · 切片 31"
+        },
+        "topic": "family",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 6,
+        "section": "4.2.4 超声心动图",
+        "entity": "Gene / GeneticVariant",
+        "question": "哪些亲属需要评估，如何记录遗传背景？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.027497+00:00"
+          }
+        ],
+        "id": "statement_93b343cbe8bf",
+        "modified": "2026-12-22T09:01:28.027501+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Gene / GeneticVariant",
+        "statement_93b343cbe8bf",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_9c10dcd1d09e",
+      "name": "不宜仅凭肌小节相关基因筛查阴性排除 HCM。",
+      "origin": "预研",
+      "version": "f1c7f807d174482c86c06e40d63d87e3431168b822c4afa454e0279fd6f97992",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_510da09492b243a9",
+        "quote": "不建议将肌小节相关基因筛查阴性结果作为排除HCM 的依据[2]\tⅢ\tB",
+        "claim": "不宜仅凭肌小节相关基因筛查阴性排除 HCM。",
+        "population": "成人",
+        "scenario": "阴性结果解读",
+        "grade": "Ⅲ B",
+        "attributes": {
+          "标准概念": "基因筛查阴性",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 9 页 · 切片 51"
+        },
+        "topic": "family",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 9,
+        "section": "4.3.3 先证者基因诊断",
+        "entity": "Gene / GeneticVariant",
+        "question": "哪些亲属需要评估，如何记录遗传背景？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.026813+00:00"
+          }
+        ],
+        "id": "statement_9c10dcd1d09e",
+        "modified": "2026-12-22T09:01:28.026817+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Gene / GeneticVariant",
+        "statement_9c10dcd1d09e",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_abfa30c0ae75",
+      "name": "是否进一步筛查基因不影响指南对遗传咨询的推荐。",
+      "origin": "预研",
+      "version": "2d60e11aceed2e4d54b3b76fcac64e5c4f372a97bb247c01f87fa456afcee726",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_27353a0807864c5e",
+        "quote": "无论是否行进一步临床诊疗或基因筛查，推\n荐所有HCM 患者进行遗传咨询（Ⅰ，B）",
+        "claim": "是否进一步筛查基因不影响指南对遗传咨询的推荐。",
+        "population": "成人 HCM",
+        "scenario": "初次遗传咨询",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "遗传咨询",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 8 页 · 切片 45"
+        },
+        "topic": "family",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 8,
+        "section": "4.3.2 先证者的遗传咨询",
+        "entity": "Gene / GeneticVariant",
+        "question": "哪些亲属需要评估，如何记录遗传背景？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 8 覆盖遗传咨询和生育相关咨询。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.026129+00:00"
+          }
+        ],
+        "id": "statement_abfa30c0ae75",
+        "modified": "2026-12-22T09:01:28.026133+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 8 覆盖遗传咨询和生育相关咨询。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Gene / GeneticVariant",
+        "statement_abfa30c0ae75",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_5e8afe42051b",
+      "name": "临床表型受基因型、修饰因子及环境条件共同影响。",
+      "origin": "预研",
+      "version": "8266d2bad12b7ab9c6d047a8705b182bd0040c52c40745af0d3b829d587726d8",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_89fb8983b5e44823",
+        "quote": "虽然HCM 被传统观点认为是单基因疾病，但\n是，HCM 的最终临床表型是基因型、修饰因子以及\n环境条件等多种因素共同作用的结果。",
+        "claim": "临床表型受基因型、修饰因子及环境条件共同影响。",
+        "population": "成人 HCM",
+        "scenario": "同一基因变异",
+        "grade": "",
+        "attributes": {
+          "标准概念": "表型差异",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 3 页 · 切片 14"
+        },
+        "topic": "mechanism",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 3,
+        "section": "3 病因和发病机制",
+        "entity": "Pathogenesis",
+        "question": "哪些机制与心肌改变相关？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.025453+00:00"
+          }
+        ],
+        "id": "statement_5e8afe42051b",
+        "modified": "2026-12-22T09:01:28.025456+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Pathogenesis",
+        "statement_5e8afe42051b",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_7f4fdf257c79",
+      "name": "基因变异可影响肌小节结构和功能，继而影响收缩和舒张，并导致细胞肥大、间质纤维化及心肌重塑。",
+      "origin": "预研",
+      "version": "20bf2841753e05eb5c8c169ab9ef63b0d6cd816b06b314cd9e21593519cb9884",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_89fb8983b5e44823",
+        "quote": "基因变异可以通过改变氨基酸序列，即显性负\n效应（毒肽效应），产生具有生物学功能缺陷的蛋\n白；也可以通过降低编码蛋白的表达水平（单倍型剂\n量不足），使正常蛋白合成不足，最终造成肌小节\n或肌小节相关蛋白结构或功能异常，如Ca2+ 敏感性\n增加、ATP 酶活性异常、肌球- 肌动蛋白相互作用\n或肌小节装配发生改变等，使得心肌收缩异常、舒\n张功能受损、能量消耗增加，进而引起心肌压力感\n受及应答通路异常，诱发心肌细胞的组织学和形态\n学变化，导致心肌细胞肥大、排列紊乱、间质纤维化、\n心肌重塑等[10-11]。",
+        "claim": "基因变异可影响肌小节结构和功能，继而影响收缩和舒张，并导致细胞肥大、间质纤维化及心肌重塑。",
+        "population": "成人 HCM",
+        "scenario": "结构与功能改变",
+        "grade": "",
+        "attributes": {
+          "标准概念": "心肌纤维化",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 3 页 · 切片 14"
+        },
+        "topic": "mechanism",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 3,
+        "section": "3 病因和发病机制",
+        "entity": "Pathogenesis",
+        "question": "哪些机制与心肌改变相关？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.024787+00:00"
+          }
+        ],
+        "id": "statement_7f4fdf257c79",
+        "modified": "2026-12-22T09:01:28.024791+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Pathogenesis",
+        "statement_7f4fdf257c79",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_3adf4818721c",
+      "name": "MYH7、MYBPC3 是指南列举的主要致病基因。",
+      "origin": "预研",
+      "version": "34dbd9e62bcaad1c3d583d619e1a3eede7399c0bbcec77da92b53ea3b939669d",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_89fb8983b5e44823",
+        "quote": "编码粗肌丝相关的β-\n肌球蛋白重链基因（β-myosin heavy chain， MYH7）\n和心脏型肌球蛋白结合蛋白C 基因（myosin binding\nprotein C， MYBPC3）是HCM 最主要的致病基因，约\n各占HCM 的15%~30%。",
+        "claim": "MYH7、MYBPC3 是指南列举的主要致病基因。",
+        "population": "成人 HCM",
+        "scenario": "相关基因",
+        "grade": "",
+        "attributes": {
+          "标准概念": "MYH7 与 MYBPC3",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 3 页 · 切片 14"
+        },
+        "topic": "cause",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 3,
+        "section": "3 病因和发病机制",
+        "entity": "Etiology",
+        "question": "有哪些病因及需要排除的负荷因素？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.024117+00:00"
+          }
+        ],
+        "id": "statement_3adf4818721c",
+        "modified": "2026-12-22T09:01:28.024120+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Etiology",
+        "statement_3adf4818721c",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_c8d68d8ee939",
+      "name": "主要病因涉及编码肌小节蛋白或相关结构蛋白的基因变异，主要表现为常染色体显性遗传，仍有部分患者未明确致病基因。",
+      "origin": "预研",
+      "version": "051cf5730f7a99263e54bcd72e2e74c6340fbaf5fd7ada164d31e9437aad828e",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_89fb8983b5e44823",
+        "quote": "HCM 的主要病因是编码肌小节蛋白或肌小节相\n关结构蛋白的基因变异，主要表现为常染色体显性\n遗传，约60% 的HCM 存在致病性或可能致病性基\n因变异[10]，仍有大约40% 的HCM 未找到明确致病\n基因。",
+        "claim": "主要病因涉及编码肌小节蛋白或相关结构蛋白的基因变异，主要表现为常染色体显性遗传，仍有部分患者未明确致病基因。",
+        "population": "成人 HCM",
+        "scenario": "遗传病因",
+        "grade": "",
+        "attributes": {
+          "标准概念": "肌小节蛋白基因变异",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 3 页 · 切片 14"
+        },
+        "topic": "cause",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 3,
+        "section": "3 病因和发病机制",
+        "entity": "Etiology",
+        "question": "有哪些病因及需要排除的负荷因素？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.023437+00:00"
+          }
+        ],
+        "id": "statement_c8d68d8ee939",
+        "modified": "2026-12-22T09:01:28.023441+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Etiology",
+        "statement_c8d68d8ee939",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_11b3ec61855c",
+      "name": "21 世纪初国内八千余人的超声筛查中患病率约 80/10 万。早期筛查可能低估，不能直接外推到当前人群。",
+      "origin": "预研",
+      "version": "0b628fa139143dc14d9335e9545f2199902103f834eb600ce856dc5358f77ea1",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_ea9f70bfbac24361",
+        "quote": "21 世纪初\n中国在8 000 余名普通人群中超声心动图筛查HCM\n患病率约为80/100 000[7]。但早期筛查手段的限制\n导致HCM 患病率很可能被低估。",
+        "claim": "21 世纪初国内八千余人的超声筛查中患病率约 80/10 万。早期筛查可能低估，不能直接外推到当前人群。",
+        "population": "中国普通人群",
+        "scenario": "历史筛查数据",
+        "grade": "",
+        "attributes": {
+          "标准概念": "人群超声筛查",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 3 页 · 切片 13"
+        },
+        "topic": "epi",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 3,
+        "section": "20 世纪90 年代国外基于超声心动图筛查的研",
+        "entity": "Epidemiology",
+        "question": "研究人群和患病率如何对应？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.022720+00:00"
+          }
+        ],
+        "id": "statement_11b3ec61855c",
+        "modified": "2026-12-22T09:01:28.022724+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Epidemiology",
+        "statement_11b3ec61855c",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_4639b0140b85",
+      "name": "HCM 以心肌肥厚为特征，常累及左心室，需排除其他心血管、全身性及代谢性病因。",
+      "origin": "预研",
+      "version": "e297b50d2c532521247c7590676a673a34ce680eea5616b15ac6b4f56a1025b6",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_4cae2b7609e64fd0",
+        "quote": "HCM 主要是由于编码肌小节相关蛋白基因致病\n性变异导致的、或病因不明的以心肌肥厚为特征的\n心肌病，左心室壁受累常见，需排除其他的心血管\n疾病或全身性、代谢性疾病引起的心室壁增厚。",
+        "claim": "HCM 以心肌肥厚为特征，常累及左心室，需排除其他心血管、全身性及代谢性病因。",
+        "population": "成人",
+        "scenario": "疾病界定",
+        "grade": "",
+        "attributes": {
+          "标准概念": "心肌肥厚",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 2 页 · 切片 7"
+        },
+        "topic": "definition",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 2,
+        "section": "1 定义和分型",
+        "entity": "Disease",
+        "question": "哪些定义与编码界定 HCM？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。ESC 2023 心肌病指南 · 成人 15 mm 影像界值方向一致。判断还需考虑负荷及其他原因。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.022056+00:00"
+          }
+        ],
+        "id": "statement_4639b0140b85",
+        "modified": "2026-12-22T09:01:28.022059+00:00",
+        "web": [
+          {
+            "source": 0,
+            "note": "成人 15 mm 影像界值方向一致。判断还需考虑负荷及其他原因。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Disease",
+        "statement_4639b0140b85",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_b9762465a87c",
+      "name": "室间隔减容术后 3–6 个月推荐静息及激发或负荷超声复核残余梗阻。",
+      "origin": "预研",
+      "version": "df7201795fda658160c6dd70e52af8cc0a11e52909b6bd415569c421867357d6",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_e59eab6e1c2e46dd",
+        "quote": "行室间隔减容术的HCM患者,推荐术后\n3~6个月行静息及激发/负荷超声心动图检查评估是\n否仍存在左心室流出道梗阻(Ⅰ,B)。",
+        "claim": "室间隔减容术后 3–6 个月推荐静息及激发或负荷超声复核残余梗阻。",
+        "population": "成人 HCM",
+        "scenario": "室间隔减容术后随访",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "术后残余梗阻",
+          "来源版本": "负荷超声 2024",
+          "原文位置": "PDF 第 12 页 · 切片 67"
+        },
+        "topic": "followup",
+        "doc_id": "doc_513c76007095",
+        "title": "肥厚型心肌病激发负荷超声心动图临床应用指南2024",
+        "page": 12,
+        "section": "12.药物负荷试验阳性标准:吸入亚硝酸异戊酯",
+        "entity": "FollowUpPlan",
+        "question": "复查周期与哪些变化或事件相关？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。中国激发/负荷超声指南 2024 · 与同版网络正文核对复评窗口。两份本地指南的时间一致，负荷超声指南补充检查状态。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.021435+00:00"
+          }
+        ],
+        "id": "statement_b9762465a87c",
+        "modified": "2026-12-22T09:01:28.021439+00:00",
+        "web": [
+          {
+            "source": 4,
+            "note": "与同版网络正文核对复评窗口。两份本地指南的时间一致，负荷超声指南补充检查状态。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "FollowUpPlan",
+        "statement_b9762465a87c",
+        "doc_513c76007095"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_fbec202e845b",
+      "name": "室间隔减容术后 3–6 个月建议经胸超声评估疗效。",
+      "origin": "预研",
+      "version": "e5996efdf8fbeeac1012cb8426033601c2f518682f9c7ab0c52651c1eaba4d25",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_35fe17a2cb06450b",
+        "quote": "对于已经进行室间隔减容术的HCM患者，建议术 后3~6个月进行经胸超声心动图检查评估手术疗 效[45]\tⅠ\tB",
+        "claim": "室间隔减容术后 3–6 个月建议经胸超声评估疗效。",
+        "population": "成人 HCM",
+        "scenario": "室间隔减容术后随访",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "经胸超声心动图",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 6 页 · 切片 31"
+        },
+        "topic": "followup",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 6,
+        "section": "4.2.4 超声心动图",
+        "entity": "FollowUpPlan",
+        "question": "复查周期与哪些变化或事件相关？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。中国激发/负荷超声指南 2024 · 与同版网络正文核对复评窗口。两份本地指南的时间一致，负荷超声指南补充检查状态。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.020807+00:00"
+          }
+        ],
+        "id": "statement_fbec202e845b",
+        "modified": "2026-12-22T09:01:28.020810+00:00",
+        "web": [
+          {
+            "source": 4,
+            "note": "与同版网络正文核对复评窗口。两份本地指南的时间一致，负荷超声指南补充检查状态。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "FollowUpPlan",
+        "statement_fbec202e845b",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_727fd926d46b",
+      "name": "一个适应证分支涉及症状、充分药物治疗后的生活受限、静息或运动激发 LVOTG ≥50 mmHg、室间隔肥厚与 SAM 及可切除厚度。",
+      "origin": "预研",
+      "version": "5fbb82d4231311b432d6b6bfae77e686626194f928c20955e18d411f7bc4404a",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_e0f80404924d4197",
+        "quote": "（1）对于NYHA 心功能分级Ⅲ/ Ⅳ级，或有严\n重胸痛，或偶尔出现流出道梗阻导致的其他劳累症\n状（如晕厥、先兆晕厥）的流出道梗阻患者，尽管\n采用了合理的、最大耐受剂量的药物治疗，但仍影\n响到日常活动或生活质量；且静息或运动激发下的\nLVOTG ≥50 mmHg，与室间隔肥厚和二尖瓣SAM\n征有关；且拟切除的室间隔的厚度足以安全有效地\n进行手术（Ⅰ，B）。",
+        "claim": "一个适应证分支涉及症状、充分药物治疗后的生活受限、静息或运动激发 LVOTG ≥50 mmHg、室间隔肥厚与 SAM 及可切除厚度。",
+        "population": "成人梗阻性 HCM",
+        "scenario": "切除术专科评估",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "室间隔心肌切除术",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 17 页 · 切片 96"
+        },
+        "topic": "surgery",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 17,
+        "section": "6.2.3.2 适应证",
+        "entity": "Operation",
+        "question": "适应条件和术前评估要求有哪些？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。ESC 2023 心肌病指南 · ESC 将 30 mmHg 梗阻界值与通常用于侵入性治疗评估的 50 mmHg 区分。压差本身不能决定手术。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.020191+00:00"
+          }
+        ],
+        "id": "statement_727fd926d46b",
+        "modified": "2026-12-22T09:01:28.020195+00:00",
+        "web": [
+          {
+            "source": 0,
+            "note": "ESC 将 30 mmHg 梗阻界值与通常用于侵入性治疗评估的 50 mmHg 区分。压差本身不能决定手术。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Operation",
+        "statement_727fd926d46b",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_8f9ee1cdd2a7",
+      "name": "使用 β 受体阻滞剂时须关注禁忌证、心率、血压及个体耐受性。",
+      "origin": "预研",
+      "version": "030454044b0d70a025615cc81b655ff6c3a503d78fea81bcbe2163936a9be46b",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_ac3fc9cb6b5d4e33",
+        "quote": "梗阻性HCM 患者，在无禁忌证情况下，\n根据心率、血压情况，从小剂量开始使用β 受体阻\n滞剂，逐步滴定至最大耐受剂量[140]（Ⅰ，B）。除\n非在治疗过程中有明显β 受体阻滞剂不耐受。",
+        "claim": "使用 β 受体阻滞剂时须关注禁忌证、心率、血压及个体耐受性。",
+        "population": "成人梗阻性 HCM",
+        "scenario": "用药前核查",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "β 受体阻滞剂",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 15 页 · 切片 86"
+        },
+        "topic": "drug",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 15,
+        "section": "6.2.1.1 常规药物治疗",
+        "entity": "DosageRegimen",
+        "question": "药物在什么场景下使用，有哪些限制？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 11 限定有症状的梗阻性人群并细分药物。演练只检查用药前记录。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.019565+00:00"
+          }
+        ],
+        "id": "statement_8f9ee1cdd2a7",
+        "modified": "2026-12-22T09:01:28.019569+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 11 限定有症状的梗阻性人群并细分药物。演练只检查用药前记录。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "DosageRegimen",
+        "statement_8f9ee1cdd2a7",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_f94e8c70f8fb",
+      "name": "运动负荷试验中出现症状性低血压且收缩压下降 ≥40 mmHg 属于指南列出的终止条件之一。",
+      "origin": "预研",
+      "version": "3ff45f060f99d48c00bce8ce3955ce4c5b0de476e0157d9797a2c2c71329611c",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_9ec14d11b42942e8",
+        "quote": "运动负荷试验终止标准包括:患者不能耐受\n继续运动;血压上升至220/120mmHg;症状性低\n血压(收缩压下降≥40mmHg);心律失常(室上性\n心动过速、房颤、频繁或复杂性室性异位心律)\n(Ⅱa,B)。",
+        "claim": "运动负荷试验中出现症状性低血压且收缩压下降 ≥40 mmHg 属于指南列出的终止条件之一。",
+        "population": "接受运动负荷试验的成人 HCM 患者",
+        "scenario": "试验中症状性低血压",
+        "grade": "Ⅱa B",
+        "attributes": {
+          "标准概念": "运动负荷试验终止条件",
+          "来源版本": "负荷超声 2024",
+          "原文位置": "PDF 第 12 页 · 切片 65"
+        },
+        "topic": "event",
+        "doc_id": "doc_513c76007095",
+        "title": "肥厚型心肌病激发负荷超声心动图临床应用指南2024",
+        "page": 12,
+        "section": "10.运动负荷试验终止标准包括:患者不能耐受",
+        "entity": "ClinicalEvent",
+        "question": "合并事件和应急处置如何区分？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.018955+00:00"
+          }
+        ],
+        "id": "statement_f94e8c70f8fb",
+        "modified": "2026-12-22T09:01:28.018959+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "ClinicalEvent",
+        "statement_f94e8c70f8fb",
+        "doc_513c76007095"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_78f5e8d35435",
+      "name": "合并临床房颤时，指南建议在无禁忌证的前提下评估抗凝，不以 CHA₂DS₂-VASc 评分高低作为限制。",
+      "origin": "预研",
+      "version": "a32905d5a5e481d6b3d47960c7202aea849d49e1e9e325c8b24e4294cc8891e2",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_c51c4faf5b9f46db",
+        "quote": "对于HCM 合并临床房颤的患者，无论\nCHA2DS2-VASc 评分情况，在无禁忌证时均建议抗\n凝治疗。",
+        "claim": "合并临床房颤时，指南建议在无禁忌证的前提下评估抗凝，不以 CHA₂DS₂-VASc 评分高低作为限制。",
+        "population": "成人 HCM",
+        "scenario": "临床房颤合并血栓风险",
+        "grade": "",
+        "attributes": {
+          "标准概念": "临床房颤",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 19 页 · 切片 106"
+        },
+        "topic": "event",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 19,
+        "section": "6.4.1.1 合并房颤的药物治疗",
+        "entity": "ClinicalEvent",
+        "question": "合并事件和应急处置如何区分？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 14 也将临床房颤与亚临床房颤分开，当前规则只做临床房颤评估提醒。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.018346+00:00"
+          }
+        ],
+        "id": "statement_78f5e8d35435",
+        "modified": "2026-12-22T09:01:28.018350+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 14 也将临床房颤与亚临床房颤分开，当前规则只做临床房颤评估提醒。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "ClinicalEvent",
+        "statement_78f5e8d35435",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_4d9f321aaf56",
+      "name": "不明原因晕厥是 HCM 诊断流程中的线索之一，应结合病史、影像和其他病因综合判断。",
+      "origin": "预研",
+      "version": "29598960f07f4e82ab4ec2ec9288429efde7dad5ece63bb3429f85b652aaa0d0",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_0a22f2ca60d64166",
+        "quote": "临床诊断HCM 应基于以下因素：HCM 家族史、\n不明原因的症状（如呼吸困难、胸痛、乏力、心悸、\n晕厥或先兆晕厥）、收缩期喷射性杂音和心电图异\n常，有上述一个或多个临床发现时，应进一步行超\n声心动图和（或）CMR 检查等以确定诊断",
+        "claim": "不明原因晕厥是 HCM 诊断流程中的线索之一，应结合病史、影像和其他病因综合判断。",
+        "population": "成人",
+        "scenario": "症状线索核查",
+        "grade": "",
+        "attributes": {
+          "标准概念": "不明原因晕厥",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 12 页 · 切片 72"
+        },
+        "topic": "symptom",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 12,
+        "section": "4.5 诊断流程",
+        "entity": "Symptom",
+        "question": "哪些症状和体征需要结合发作场景判断？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.017749+00:00"
+          }
+        ],
+        "id": "statement_4d9f321aaf56",
+        "modified": "2026-12-22T09:01:28.017752+00:00",
+        "web": [],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Symptom",
+        "statement_4d9f321aaf56",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_63d0e45431b8",
+      "name": "长期高血压可伴心肌肥厚，也可能与 HCM 重叠，需结合临床经过鉴别。",
+      "origin": "预研",
+      "version": "be5e7afa800df4d3ec251548ccf729046dac8d18b63546d1838d295d1dde8293",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_8fee941d6fd14d2b",
+        "quote": "高血压导致的心肌肥厚，患者多有长期的高血\n压病史，心肌肥厚通常呈对称性，超声显示肥厚心\n肌为均匀的低回声，一般室壁厚度≤15 mm，室间\n隔与左心室游离壁的厚度比多小于1.3。经严格血压\n控制 6~12 个月后，左心室壁肥厚程度一般可减轻\n或者消退[92]。临床上高血压及HCM 两种情况重叠\n的患者并不少见，对于诊断不明确及治疗效果不佳\n的患者筛查HCM 致病基因有助于鉴别诊断。",
+        "claim": "长期高血压可伴心肌肥厚，也可能与 HCM 重叠，需结合临床经过鉴别。",
+        "population": "成人左室肥厚",
+        "scenario": "高血压与 HCM 鉴别",
+        "grade": "",
+        "attributes": {
+          "标准概念": "高血压相关心肌肥厚",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 10 页 · 切片 56"
+        },
+        "topic": "differential",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 10,
+        "section": "4.4.1 高血压",
+        "entity": "Disease",
+        "question": "哪些特征有助于鉴别其他心肌肥厚原因？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 2 提醒核查其他肥厚病因及心外表现。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.017141+00:00"
+          }
+        ],
+        "id": "statement_63d0e45431b8",
+        "modified": "2026-12-22T09:01:28.017145+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 2 提醒核查其他肥厚病因及心外表现。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Disease",
+        "statement_63d0e45431b8",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_76bf6d82be46",
+      "name": "家系中先证者已检出明确致病变异时，直系亲属无论有无症状均应评估该变异。",
+      "origin": "预研",
+      "version": "2a64d0c46bb2f4e1b0aef3767854defaf11a22164f22ad81773806aa173cd3e2",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_92aecf2dea1d45f1",
+        "quote": "对于检测到明确致病基因变异的家庭，如果先\n证者筛查出明确的致病变异，其直系亲属无论是否\n具有临床表现，均推荐Sanger 法一代测序，验证此\n致病变异[2， 73]（Ⅰ，C）",
+        "claim": "家系中先证者已检出明确致病变异时，直系亲属无论有无症状均应评估该变异。",
+        "population": "成人一级亲属",
+        "scenario": "先证者明确致病变异",
+        "grade": "Ⅰ C",
+        "attributes": {
+          "标准概念": "家系致病变异",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 10 页 · 切片 54"
+        },
+        "topic": "family",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 10,
+        "section": "4.3.4 先证者亲属的基因筛查",
+        "entity": "Gene / GeneticVariant",
+        "question": "哪些亲属需要评估，如何记录遗传背景？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 8 强调先证者的致病变异。演练只取一级直系亲属这一交集，不包含意义未明变异。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.016539+00:00"
+          }
+        ],
+        "id": "statement_76bf6d82be46",
+        "modified": "2026-12-22T09:01:28.016543+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 8 强调先证者的致病变异。演练只取一级直系亲属这一交集，不包含意义未明变异。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Gene / GeneticVariant",
+        "statement_76bf6d82be46",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_303c48b22d63",
+      "name": "初诊及其后每 1–2 年进行全面的非侵入性猝死风险评估。",
+      "origin": "预研",
+      "version": "823330e8217612540978095d1767eebaa6e741e92974de406c3c50ada4305401",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_f81e7c115d73435b",
+        "quote": "HCM 患者应该在最初诊断以及每1~2 年进行系\n统的、全面的非侵入性的SCD 风险评估（Ⅰ，B）",
+        "claim": "初诊及其后每 1–2 年进行全面的非侵入性猝死风险评估。",
+        "population": "成人 HCM",
+        "scenario": "猝死风险再评估",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "心脏性猝死风险",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 15 页 · 切片 81"
+        },
+        "topic": "risk",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 15,
+        "section": "5.2 风险评估指标",
+        "entity": "RiskModel",
+        "question": "评估模型适用于谁，需要哪些指标和时限？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 10 同样强调重复评估及多项风险指标。24 个月只用于窗口上限提醒。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.015928+00:00"
+          }
+        ],
+        "id": "statement_303c48b22d63",
+        "modified": "2026-12-22T09:01:28.015932+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 10 同样强调重复评估及多项风险指标。24 个月只用于窗口上限提醒。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "RiskModel",
+        "statement_303c48b22d63",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_76a39e84365f",
+      "name": "静息 LVOTG <50 mmHg 且药物疗效不佳时，指南建议激发或负荷超声评估压差变化。",
+      "origin": "预研",
+      "version": "ea30bd813c7197248def552ac3f2f374439bedaeeb1793c0f59f01758631586e",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_8f1951878ab84b89",
+        "quote": "对于静息状态下LVOTG<50mmHg且药物\n治疗效果不佳的HCM患者,推荐进行激发/负荷超\n声心动图检查,测定LVOTG的变化,以明确是否\n需要手术干预(Ⅰ,B)。",
+        "claim": "静息 LVOTG <50 mmHg 且药物疗效不佳时，指南建议激发或负荷超声评估压差变化。",
+        "population": "成人 HCM",
+        "scenario": "药物治疗效果不佳",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "激发或负荷超声",
+          "来源版本": "负荷超声 2024",
+          "原文位置": "PDF 第 11 页 · 切片 58"
+        },
+        "topic": "exam",
+        "doc_id": "doc_513c76007095",
+        "title": "肥厚型心肌病激发负荷超声心动图临床应用指南2024",
+        "page": 11,
+        "section": "2.对于静息状态下LVOTG<50mmHg且药物",
+        "entity": "Check / LabCheck",
+        "question": "检查的目的、状态和时机是什么？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。中国激发/负荷超声指南 2024 · 与本地同版指南对照。静息和激发后压差须分别记录，检查安全条件需单独审核。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.015296+00:00"
+          }
+        ],
+        "id": "statement_76a39e84365f",
+        "modified": "2026-12-22T09:01:28.015300+00:00",
+        "web": [
+          {
+            "source": 4,
+            "note": "与本地同版指南对照。静息和激发后压差须分别记录，检查安全条件需单独审核。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Check / LabCheck",
+        "statement_76a39e84365f",
+        "doc_513c76007095"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_0804fa6f9e33",
+      "name": "疑似 HCM 患者初始评估推荐经胸超声心动图。",
+      "origin": "预研",
+      "version": "9d92bde2980fcb26e0cd3e794ebdee06805b78c14927dc8ca3d3562fb7760afd",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_47e4200c275e42dd",
+        "quote": "对于疑似HCM的患者，推荐采用经胸超声心动图进 行初始评估\tⅠ\tB",
+        "claim": "疑似 HCM 患者初始评估推荐经胸超声心动图。",
+        "population": "疑诊 HCM 的成人",
+        "scenario": "初次影像评估",
+        "grade": "Ⅰ B",
+        "attributes": {
+          "标准概念": "经胸超声心动图",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 6 页 · 切片 30"
+        },
+        "topic": "exam",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 6,
+        "section": "4.2.4 超声心动图",
+        "entity": "Check / LabCheck",
+        "question": "检查的目的、状态和时机是什么？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。AHA/ACC 2024 指南要点 · 要点 3 支持初评经胸超声、稳定期定期复查及病情变化时提前评估。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.014676+00:00"
+          }
+        ],
+        "id": "statement_0804fa6f9e33",
+        "modified": "2026-12-22T09:01:28.014680+00:00",
+        "web": [
+          {
+            "source": 1,
+            "note": "要点 3 支持初评经胸超声、稳定期定期复查及病情变化时提前评估。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "Check / LabCheck",
+        "statement_0804fa6f9e33",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_0f2b1c0dbd79",
+      "name": "静息 LVOTG <30 mmHg 时，激发后压差变化有助于识别隐匿梗阻。",
+      "origin": "预研",
+      "version": "57f601399e1a264b46b35c7f42ef707a4779182e049457a517bd7531aa8bfce7",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_ff2bd14ad502493f",
+        "quote": "通常临床对静息状态下超声\n[7]\n心动图测量LVOTG<30mmHg (1mmHg=0.133\nkPa)的患者给予激发/负荷试验后观察LVOTG变\n化,确定左心室流出道是否存在隐匿性梗阻",
+        "claim": "静息 LVOTG <30 mmHg 时，激发后压差变化有助于识别隐匿梗阻。",
+        "population": "成人 HCM",
+        "scenario": "静息与激发压差对照",
+        "grade": "",
+        "attributes": {
+          "标准概念": "隐匿梗阻",
+          "来源版本": "负荷超声 2024",
+          "原文位置": "PDF 第 2 页 · 切片 4"
+        },
+        "topic": "phenotype",
+        "doc_id": "doc_513c76007095",
+        "title": "肥厚型心肌病激发负荷超声心动图临床应用指南2024",
+        "page": 2,
+        "section": null,
+        "entity": "DiseaseSubtype",
+        "question": "如何区分静息与激发条件下的表型？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。ESC 2023 心肌病指南 · ESC 将 30 mmHg 梗阻界值与通常用于侵入性治疗评估的 50 mmHg 区分。压差本身不能决定手术。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.014072+00:00"
+          }
+        ],
+        "id": "statement_0f2b1c0dbd79",
+        "modified": "2026-12-22T09:01:28.014076+00:00",
+        "web": [
+          {
+            "source": 0,
+            "note": "ESC 将 30 mmHg 梗阻界值与通常用于侵入性治疗评估的 50 mmHg 区分。压差本身不能决定手术。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "DiseaseSubtype",
+        "statement_0f2b1c0dbd79",
+        "doc_513c76007095"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_d36f5b5821cf",
+      "name": "静息 LVOTG 峰值 ≥30 mmHg 是成人静息梗阻的分型界值。",
+      "origin": "预研",
+      "version": "7dc6b56d31190d722742e20f6ad7b9a5bcc6adf5a25a04216e34c9820b421ad7",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_1fbcb27df93f4a38",
+        "quote": "根据LVOTG 的变化情况分为静息梗\n阻性和隐匿梗阻性，前者指静息时LVOTG 峰值\n≥30 mmHg（1 mmHg=0.133 kPa）",
+        "claim": "静息 LVOTG 峰值 ≥30 mmHg 是成人静息梗阻的分型界值。",
+        "population": "成人 HCM",
+        "scenario": "静息流出道评估",
+        "grade": "",
+        "attributes": {
+          "标准概念": "静息梗阻",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 2 页 · 切片 8"
+        },
+        "topic": "phenotype",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 2,
+        "section": "1.1 根据血流动力学特点",
+        "entity": "DiseaseSubtype",
+        "question": "如何区分静息与激发条件下的表型？",
+        "templateVersion": "v1",
+        "verdict": "采纳",
+        "history": [
+          {
+            "verdict": "采纳",
+            "note": "连续引文已匹配。仅限预研模拟。ESC 2023 心肌病指南 · ESC 将 30 mmHg 梗阻界值与通常用于侵入性治疗评估的 50 mmHg 区分。压差本身不能决定手术。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.013444+00:00"
+          }
+        ],
+        "id": "statement_d36f5b5821cf",
+        "modified": "2026-12-22T09:01:28.013448+00:00",
+        "web": [
+          {
+            "source": 0,
+            "note": "ESC 将 30 mmHg 梗阻界值与通常用于侵入性治疗评估的 50 mmHg 区分。压差本身不能决定手术。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "DiseaseSubtype",
+        "statement_d36f5b5821cf",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_1c488982ea22",
+      "name": "静息 LVOTG 峰值 <30 mmHg，激发后峰值 ≥30 mmHg，符合隐匿梗阻的血流动力学条件。",
+      "origin": "预研",
+      "version": "dc2276449c775ad111e5a8e813f1fd083fbd6e7781d65f3b5ea82d725ade8a05",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_1fbcb27df93f4a38",
+        "quote": "根据LVOTG 的变化情况分为静息梗\n阻性和隐匿梗阻性，前者指静息时LVOTG 峰值\n≥30 mmHg（1 mmHg=0.133 kPa），后者指静息时\nLVOTG 峰值<30 mmHg 而激发后LVOTG 峰值≥30\nmmHg[3]。",
+        "claim": "静息 LVOTG 峰值 <30 mmHg，激发后峰值 ≥30 mmHg，符合隐匿梗阻的血流动力学条件。",
+        "population": "成人 HCM",
+        "scenario": "静息与激发压差对照",
+        "grade": "",
+        "attributes": {
+          "标准概念": "隐匿梗阻",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 2 页 · 切片 8"
+        },
+        "topic": "phenotype",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 2,
+        "section": "1.1 根据血流动力学特点",
+        "entity": "DiseaseSubtype",
+        "question": "如何区分静息与激发条件下的表型？",
+        "templateVersion": "v1",
+        "verdict": "互补",
+        "history": [
+          {
+            "verdict": "互补",
+            "note": "连续引文已匹配。仅限预研模拟。ESC 2023 心肌病指南 · ESC 将 30 mmHg 梗阻界值与通常用于侵入性治疗评估的 50 mmHg 区分。压差本身不能决定手术。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.012700+00:00"
+          }
+        ],
+        "id": "statement_1c488982ea22",
+        "modified": "2026-12-22T09:01:28.012706+00:00",
+        "web": [
+          {
+            "source": 0,
+            "note": "ESC 将 30 mmHg 梗阻界值与通常用于侵入性治疗评估的 50 mmHg 区分。压差本身不能决定手术。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "DiseaseSubtype",
+        "statement_1c488982ea22",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "statement",
+      "id": "statement_084066cd1171",
+      "name": "超声或 CMR 示左室舒张末任一节段室壁厚度 ≥15 mm，须同时排除其他已知肥厚病因。",
+      "origin": "预研",
+      "version": "45be9aedcce66482c0f06e5d8bdf56508fffa4a37194f95ef7c80caadf8c8a83",
+      "data": {
+        "paper": "",
+        "chunk": "chunk_0a22f2ca60d64166",
+        "quote": "成人HCM 的临床诊断标准为二维超声心动\n图或CMR 测量的左心室舒张末任意节段室壁厚度\n≥15 mm，且无其他已知的可引起心肌肥厚的病因。",
+        "claim": "超声或 CMR 示左室舒张末任一节段室壁厚度 ≥15 mm，须同时排除其他已知肥厚病因。",
+        "population": "疑诊 HCM 的成人",
+        "scenario": "成人影像诊断复核",
+        "grade": "",
+        "attributes": {
+          "标准概念": "左室舒张末期室壁厚度",
+          "来源版本": "成人 2023",
+          "原文位置": "PDF 第 12 页 · 切片 72"
+        },
+        "topic": "diagnosis",
+        "doc_id": "doc_76e0cc951cb7",
+        "title": "中国成人肥厚型心肌病诊断与治疗指南2023",
+        "page": 12,
+        "section": "4.5 诊断流程",
+        "entity": "ExamBasis / LabBasis",
+        "question": "成人、儿童和家系成员分别适用哪些标准？",
+        "templateVersion": "v1",
+        "verdict": "一致",
+        "history": [
+          {
+            "verdict": "一致",
+            "note": "连续引文已匹配。仅限预研模拟。ESC 2023 心肌病指南 · 成人 15 mm 影像界值方向一致。判断还需考虑负荷及其他原因。",
+            "reviewer": "AI 初筛（未经专家审核）",
+            "time": "2026-12-22T09:01:28.010853+00:00"
+          }
+        ],
+        "id": "statement_084066cd1171",
+        "modified": "2026-12-22T09:01:28.010857+00:00",
+        "web": [
+          {
+            "source": 0,
+            "note": "成人 15 mm 影像界值方向一致。判断还需考虑负荷及其他原因。"
+          }
+        ],
+        "provenance": "当前对话模型抽取，未获临床专家审核",
+        "stale": false
+      },
+      "path": [
+        "HCM",
+        "ExamBasis / LabBasis",
+        "statement_084066cd1171",
+        "doc_76e0cc951cb7"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_5455f7ea703b",
+      "name": "稳定随访已达常规窗口上限，核实经胸超声复查计划。病情变化应提前评估。",
+      "origin": "预研",
+      "version": "2449aa2a28470b6ab74cb0f46ad2370d42312b40b0c511e27ee32d67919d7a7c",
+      "data": {
+        "category": "followup",
+        "statement": "statement_cf88416f996c",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "临床稳定且无新发不良事件",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "距上次经胸超声",
+            "op": ">=",
+            "value": "24",
+            "unit": "月"
+          },
+          {
+            "field": "已安排复查",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "稳定随访已达常规窗口上限，核实经胸超声复查计划。病情变化应提前评估。",
+        "population": "成人 HCM",
+        "scenario": "稳定期复查",
+        "evidenceVersion": "2026-12-22T09:01:28.040928+00:00",
+        "topic": "followup",
+        "id": "draft_5455f7ea703b",
+        "modified": "2026-12-22T09:01:28.055540+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.055525+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055527+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.055527+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.055528+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055529+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055530+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055531+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055532+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "数值无效",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055533+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055534+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055535+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055536+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055536+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_5455f7ea703b",
+        "statement_cf88416f996c"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_4848fdcc1453",
+      "name": "提示核对心血管与产科联合管理计划，并复核高风险转诊需求。",
+      "origin": "预研",
+      "version": "245e7a4da33f1f2e6090f47fde95710f24b37faf1b429598ce83d0dd950e4ac5",
+      "data": {
+        "category": "followup",
+        "statement": "statement_c95be5d9c5bb",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "已确认妊娠",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "有心血管与产科联合管理计划",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "提示核对心血管与产科联合管理计划，并复核高风险转诊需求。",
+        "population": "HCM 妊娠女性",
+        "scenario": "妊娠期管理",
+        "evidenceVersion": "2026-12-22T09:01:28.039371+00:00",
+        "topic": "special",
+        "id": "draft_4848fdcc1453",
+        "modified": "2026-12-22T09:01:28.055124+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.055115+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055116+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.055117+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.055118+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055119+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055120+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.055121+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_4848fdcc1453",
+        "statement_c95be5d9c5bb"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_31d7adb7547a",
+      "name": "提示复核心脏磁共振资料与适宜性，补充风险评估。",
+      "origin": "预研",
+      "version": "aa8d9ad43413db8308b9af3b2b9725ea24d937f38d5cbd38f770104f1f4675b5",
+      "data": {
+        "category": "risk",
+        "statement": "statement_2efb93a434ee",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "完成临床评估后 ICD 决策仍不明确",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "已复核 CMR 资料",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "提示复核心脏磁共振资料与适宜性，补充风险评估。",
+        "population": "成人 HCM",
+        "scenario": "植入 ICD 决策不明确",
+        "evidenceVersion": "2026-12-22T09:01:28.036211+00:00",
+        "topic": "risk",
+        "id": "draft_31d7adb7547a",
+        "modified": "2026-12-22T09:01:28.054730+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.054719+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.054720+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.054721+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.054722+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.054723+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.054724+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.054726+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_31d7adb7547a",
+        "statement_2efb93a434ee"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_d0c6c4d37047",
+      "name": "核对初次评估的常规心电图是否遗漏。",
+      "origin": "预研",
+      "version": "9c8391c6196136201c0c04059f5e57510fe1a366d7767460b074ea1f5f91061b",
+      "data": {
+        "category": "exam",
+        "statement": "statement_afab82aa261f",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "疑诊或确诊 HCM",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "已完成或安排常规心电图",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "核对初次评估的常规心电图是否遗漏。",
+        "population": "成人疑诊或确诊 HCM",
+        "scenario": "心电初评",
+        "evidenceVersion": "2026-12-22T09:01:28.031684+00:00",
+        "topic": "exam",
+        "id": "draft_d0c6c4d37047",
+        "modified": "2026-12-22T09:01:28.054316+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.054306+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.054308+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.054309+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.054310+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.054311+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.054311+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.054312+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_d0c6c4d37047",
+        "statement_afab82aa261f"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_407db987f7d3",
+      "name": "提示核对家系初筛和定期随访中的经胸超声安排。",
+      "origin": "预研",
+      "version": "85e7770530108d975d6834abb0638b1e1d1358ce585eede6d3ff617ba73e56e8",
+      "data": {
+        "category": "family",
+        "statement": "statement_93b343cbe8bf",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "属于 HCM 一级亲属",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "已完成或安排家系初筛",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "提示核对家系初筛和定期随访中的经胸超声安排。",
+        "population": "成人一级亲属",
+        "scenario": "家系初筛",
+        "evidenceVersion": "2026-12-22T09:01:28.027501+00:00",
+        "topic": "family",
+        "id": "draft_407db987f7d3",
+        "modified": "2026-12-22T09:01:28.053904+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.053895+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053896+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.053897+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.053898+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053899+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053900+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053901+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_407db987f7d3",
+        "statement_93b343cbe8bf"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_e5d6f3177482",
+      "name": "提示复核遗传检测范围及临床影像，避免仅凭阴性结果排除 HCM。",
+      "origin": "预研",
+      "version": "984ad24ce455accc6d495263f69f7f32b4c4acd9ecc0d13119afa750679554be",
+      "data": {
+        "category": "family",
+        "statement": "statement_9c10dcd1d09e",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "肌小节相关基因筛查阴性",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "仍有临床疑诊线索",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          }
+        ],
+        "action": "提示复核遗传检测范围及临床影像，避免仅凭阴性结果排除 HCM。",
+        "population": "成人",
+        "scenario": "阴性结果解读",
+        "evidenceVersion": "2026-12-22T09:01:28.026817+00:00",
+        "topic": "family",
+        "id": "draft_e5d6f3177482",
+        "modified": "2026-12-22T09:01:28.053497+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.053488+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053489+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.053490+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.053491+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053492+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053493+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053494+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_e5d6f3177482",
+        "statement_9c10dcd1d09e"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_d5d7902f7188",
+      "name": "进入术后 3–6 个月复查窗口，核对静息及激发或负荷超声评估计划。",
+      "origin": "预研",
+      "version": "bdc56e9265daaead13f3ec7fefe7c119423c2afbd8cc9d89ba4a0529bfd32d9b",
+      "data": {
+        "category": "followup",
+        "statement": "statement_b9762465a87c",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "距室间隔减容术",
+            "op": ">=",
+            "value": "3",
+            "unit": "月"
+          },
+          {
+            "field": "距室间隔减容术",
+            "op": "<=",
+            "value": "6",
+            "unit": "月"
+          },
+          {
+            "field": "已完成本期超声复查",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "进入术后 3–6 个月复查窗口，核对静息及激发或负荷超声评估计划。",
+        "population": "成人 HCM",
+        "scenario": "室间隔减容术后随访",
+        "evidenceVersion": "2026-12-22T09:01:28.021439+00:00",
+        "topic": "followup",
+        "id": "draft_d5d7902f7188",
+        "modified": "2026-12-22T09:01:28.053095+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.053079+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053080+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.053081+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.053082+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053083+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053084+00:00",
+            "result": "资料不足",
+            "details": [
+              "数值无效",
+              "数值无效",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053085+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053086+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053087+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053087+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053088+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053089+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053090+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.053091+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_d5d7902f7188",
+        "statement_b9762465a87c"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_bfc3a1dee64e",
+      "name": "仅覆盖 NYHA Ⅲ/Ⅳ 级这一分支，提示由有经验的多学科团队复核术式和风险。",
+      "origin": "预研",
+      "version": "b6070929d62726229a8cc33ca4866e02f2f7b1c5d4da8698733103b127e7b08e",
+      "data": {
+        "category": "operation",
+        "statement": "statement_727fd926d46b",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "NYHA Ⅲ 或 Ⅳ 级",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "合理最大耐受药物治疗后仍影响生活",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "静息或运动激发 LVOTG 最大值",
+            "op": ">=",
+            "value": "50",
+            "unit": "mmHg"
+          },
+          {
+            "field": "梗阻与室间隔肥厚及 SAM 相关",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "拟切除部位厚度经评估足够",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          }
+        ],
+        "action": "仅覆盖 NYHA Ⅲ/Ⅳ 级这一分支，提示由有经验的多学科团队复核术式和风险。",
+        "population": "成人梗阻性 HCM",
+        "scenario": "切除术专科评估",
+        "evidenceVersion": "2026-12-22T09:01:28.020195+00:00",
+        "topic": "surgery",
+        "id": "draft_bfc3a1dee64e",
+        "modified": "2026-12-22T09:01:28.052624+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.052605+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052606+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.052607+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.052608+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足",
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052609+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足",
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052610+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符",
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052611+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足",
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052612+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "满足",
+              "缺失或单位不符",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052613+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "满足",
+              "缺失或单位不符",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052614+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "满足",
+              "数值无效",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052615+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "满足",
+              "不满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052616+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052617+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052618+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "满足",
+              "满足",
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052619+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足",
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052620+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "满足",
+              "满足",
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052621+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足",
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_bfc3a1dee64e",
+        "statement_727fd926d46b"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_b9c6c843f4e3",
+      "name": "提示补充心率、血压、禁忌证及既往耐受性核查，供处方人员复核。",
+      "origin": "预研",
+      "version": "870afbb0a30e97baa879c1985f6e31d5f180d5773d17981fc7f74852f9028739",
+      "data": {
+        "category": "medication",
+        "statement": "statement_8f9ee1cdd2a7",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "拟使用 β 受体阻滞剂",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "已完整记录用药前核查",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "提示补充心率、血压、禁忌证及既往耐受性核查，供处方人员复核。",
+        "population": "成人梗阻性 HCM",
+        "scenario": "用药前核查",
+        "evidenceVersion": "2026-12-22T09:01:28.019569+00:00",
+        "topic": "drug",
+        "id": "draft_b9c6c843f4e3",
+        "modified": "2026-12-22T09:01:28.052118+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.052110+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052111+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.052112+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.052113+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052114+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052114+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.052115+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_b9c6c843f4e3",
+        "statement_8f9ee1cdd2a7"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_84bfe5e866f9",
+      "name": "提示现场团队立即复核运动试验终止标准。仅演示一个条件，未命中不能作为继续试验的依据。",
+      "origin": "预研",
+      "version": "6f63c8c7d1c838064474a50e5e25013db49f6be445ef58003ad66a53e7662f62",
+      "data": {
+        "category": "alert",
+        "statement": "statement_f94e8c70f8fb",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "出现症状性低血压",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "收缩压下降幅度",
+            "op": ">=",
+            "value": "40",
+            "unit": "mmHg"
+          }
+        ],
+        "action": "提示现场团队立即复核运动试验终止标准。仅演示一个条件，未命中不能作为继续试验的依据。",
+        "population": "接受运动负荷试验的成人 HCM 患者",
+        "scenario": "试验中症状性低血压",
+        "evidenceVersion": "2026-12-22T09:01:28.018959+00:00",
+        "topic": "event",
+        "id": "draft_84bfe5e866f9",
+        "modified": "2026-12-22T09:01:28.051738+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.051726+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051727+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.051728+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.051729+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051730+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051731+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051732+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051733+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "数值无效"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051733+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051734+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051735+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_84bfe5e866f9",
+        "statement_f94e8c70f8fb"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_41da793aa24a",
+      "name": "提示医生复核卒中及出血风险、禁忌证与抗凝计划，区分临床和亚临床房颤。",
+      "origin": "预研",
+      "version": "b7cc4a9e16b4a5f533202c2938659bde793e1351cef3d20c1742a0ab943be255",
+      "data": {
+        "category": "treatment",
+        "statement": "statement_78f5e8d35435",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "合并临床房颤",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "已记录抗凝评估",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "提示医生复核卒中及出血风险、禁忌证与抗凝计划，区分临床和亚临床房颤。",
+        "population": "成人 HCM",
+        "scenario": "临床房颤合并血栓风险",
+        "evidenceVersion": "2026-12-22T09:01:28.018350+00:00",
+        "topic": "event",
+        "id": "draft_41da793aa24a",
+        "modified": "2026-12-22T09:01:28.051337+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.051329+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051330+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.051331+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.051332+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051332+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051333+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.051334+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_41da793aa24a",
+        "statement_78f5e8d35435"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_878d7a57e93d",
+      "name": "将 HCM 纳入晕厥鉴别清单，复核家族史及心脏影像。晕厥病因需独立评估。",
+      "origin": "预研",
+      "version": "8781b3c79924f468ac20af4e7f8a6d3030ed767964d439db653c98337565e59c",
+      "data": {
+        "category": "suspected",
+        "statement": "statement_4d9f321aaf56",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "存在原因未明的晕厥",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          }
+        ],
+        "action": "将 HCM 纳入晕厥鉴别清单，复核家族史及心脏影像。晕厥病因需独立评估。",
+        "population": "成人",
+        "scenario": "症状线索核查",
+        "evidenceVersion": "2026-12-22T09:01:28.017752+00:00",
+        "topic": "symptom",
+        "id": "draft_878d7a57e93d",
+        "modified": "2026-12-22T09:01:28.050951+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.050944+00:00",
+            "result": "命中",
+            "details": [
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050945+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.050946+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.050947+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050948+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_878d7a57e93d",
+        "statement_4d9f321aaf56"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_3da77dd2f721",
+      "name": "复核负荷因素和其他 HCM 线索，避免仅凭厚度定性。",
+      "origin": "预研",
+      "version": "8038ffbdda820cf1b7f9a47acd6a9b9b5a2dec4cfad5e2993fa031c91bf685b4",
+      "data": {
+        "category": "differential",
+        "statement": "statement_63d0e45431b8",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "有长期高血压史",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "左室肥厚原因未明",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          }
+        ],
+        "action": "复核负荷因素和其他 HCM 线索，避免仅凭厚度定性。",
+        "population": "成人左室肥厚",
+        "scenario": "高血压与 HCM 鉴别",
+        "evidenceVersion": "2026-12-22T09:01:28.017145+00:00",
+        "topic": "differential",
+        "id": "draft_3da77dd2f721",
+        "modified": "2026-12-22T09:01:28.050579+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.050569+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050571+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.050572+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.050573+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050574+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050574+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050575+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_3da77dd2f721",
+        "statement_63d0e45431b8"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_a79041c38bbc",
+      "name": "提示遗传咨询，核对先证者致病变异报告及亲属的知情意愿，再讨论针对性验证。",
+      "origin": "预研",
+      "version": "6de4cf20f55565d73372c5c5235e14b4800d6e40919fd4b10b2964601232abc9",
+      "data": {
+        "category": "family",
+        "statement": "statement_76bf6d82be46",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "先证者明确致病变异",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "属于一级直系亲属",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "已完成家系变异验证",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "提示遗传咨询，核对先证者致病变异报告及亲属的知情意愿，再讨论针对性验证。",
+        "population": "成人一级亲属",
+        "scenario": "先证者明确致病变异",
+        "evidenceVersion": "2026-12-22T09:01:28.016543+00:00",
+        "topic": "family",
+        "id": "draft_a79041c38bbc",
+        "modified": "2026-12-22T09:01:28.050198+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.050187+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050188+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.050190+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.050190+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050191+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050192+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050193+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050194+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.050195+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_a79041c38bbc",
+        "statement_76bf6d82be46"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_9f0a81161c22",
+      "name": "已达常规复评窗口上限，核查是否已完成猝死风险系统评估。此规则不计算风险分值。",
+      "origin": "预研",
+      "version": "b1f45a24442562e733347ded5fc2d81d26a49fe5a788c786aadda18addd7de88",
+      "data": {
+        "category": "risk",
+        "statement": "statement_303c48b22d63",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "距上次完整评估",
+            "op": ">=",
+            "value": "24",
+            "unit": "月"
+          },
+          {
+            "field": "已安排本次复评",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "已达常规复评窗口上限，核查是否已完成猝死风险系统评估。此规则不计算风险分值。",
+        "population": "成人 HCM",
+        "scenario": "猝死风险再评估",
+        "evidenceVersion": "2026-12-22T09:01:28.015932+00:00",
+        "topic": "risk",
+        "id": "draft_9f0a81161c22",
+        "modified": "2026-12-22T09:01:28.049789+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.049776+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049777+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.049778+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.049779+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049780+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049781+00:00",
+            "result": "资料不足",
+            "details": [
+              "数值无效",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049782+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049783+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049784+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049785+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049786+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_9f0a81161c22",
+        "statement_303c48b22d63"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_f2314c4f8090",
+      "name": "提示专科评估激发或负荷超声的适宜性，先复核禁忌证和检查安全条件。",
+      "origin": "预研",
+      "version": "91a67ac7bdaa4886247d44d178950dd01f498249b34710f22a880f16d268e69e",
+      "data": {
+        "category": "exam",
+        "statement": "statement_76a39e84365f",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "静息 LVOTG 峰值",
+            "op": "<",
+            "value": "50",
+            "unit": "mmHg"
+          },
+          {
+            "field": "药物治疗效果不佳",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          }
+        ],
+        "action": "提示专科评估激发或负荷超声的适宜性，先复核禁忌证和检查安全条件。",
+        "population": "成人 HCM",
+        "scenario": "药物治疗效果不佳",
+        "evidenceVersion": "2026-12-22T09:01:28.015300+00:00",
+        "topic": "exam",
+        "id": "draft_f2314c4f8090",
+        "modified": "2026-12-22T09:01:28.049387+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.049374+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049376+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.049377+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.049378+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049379+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049379+00:00",
+            "result": "资料不足",
+            "details": [
+              "数值无效",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049380+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049381+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049382+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049383+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.049384+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_f2314c4f8090",
+        "statement_76a39e84365f"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_0d266a18316b",
+      "name": "核对初评经胸超声心动图是否已安排。",
+      "origin": "预研",
+      "version": "d3f0d70108b246f743490c7551f9c45cf7562af850f56a2a159f0e5f49c09b3e",
+      "data": {
+        "category": "exam",
+        "statement": "statement_0804fa6f9e33",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "临床疑诊 HCM",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "已安排或完成经胸超声",
+            "op": "=",
+            "value": "否",
+            "unit": ""
+          }
+        ],
+        "action": "核对初评经胸超声心动图是否已安排。",
+        "population": "疑诊 HCM 的成人",
+        "scenario": "初次影像评估",
+        "evidenceVersion": "2026-12-22T09:01:28.014680+00:00",
+        "topic": "exam",
+        "id": "draft_0d266a18316b",
+        "modified": "2026-12-22T09:01:28.048979+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.048970+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048971+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.048972+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.048973+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048974+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048975+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048976+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_0d266a18316b",
+        "statement_0804fa6f9e33"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_cb25355609fa",
+      "name": "核对静息梗阻分型，不能据此判断手术适应证。",
+      "origin": "预研",
+      "version": "c864e50f423ebd49ad8d827d1c406597fde7064ffb062196cd9d306723862642",
+      "data": {
+        "category": "subtype",
+        "statement": "statement_d36f5b5821cf",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "静息 LVOTG 峰值",
+            "op": ">=",
+            "value": "30",
+            "unit": "mmHg"
+          }
+        ],
+        "action": "核对静息梗阻分型，不能据此判断手术适应证。",
+        "population": "成人 HCM",
+        "scenario": "静息流出道评估",
+        "evidenceVersion": "2026-12-22T09:01:28.013448+00:00",
+        "topic": "phenotype",
+        "id": "draft_cb25355609fa",
+        "modified": "2026-12-22T09:01:28.048542+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.048530+00:00",
+            "result": "命中",
+            "details": [
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048531+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.048532+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.048533+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048534+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048535+00:00",
+            "result": "资料不足",
+            "details": [
+              "数值无效"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048536+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048537+00:00",
+            "result": "命中",
+            "details": [
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048538+00:00",
+            "result": "命中",
+            "details": [
+              "满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_cb25355609fa",
+        "statement_d36f5b5821cf"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_c85b2ebe6bee",
+      "name": "提示复核隐匿梗阻表型，确认压差测量位置和激发方式。",
+      "origin": "预研",
+      "version": "9f7adae52e34df1c5c5c92130c770716bd8cc183674be6673260c81cd5fc4d33",
+      "data": {
+        "category": "subtype",
+        "statement": "statement_1c488982ea22",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "静息 LVOTG 峰值",
+            "op": "<",
+            "value": "30",
+            "unit": "mmHg"
+          },
+          {
+            "field": "激发后 LVOTG 峰值",
+            "op": ">=",
+            "value": "30",
+            "unit": "mmHg"
+          }
+        ],
+        "action": "提示复核隐匿梗阻表型，确认压差测量位置和激发方式。",
+        "population": "成人 HCM",
+        "scenario": "静息与激发压差对照",
+        "evidenceVersion": "2026-12-22T09:01:28.012706+00:00",
+        "topic": "phenotype",
+        "id": "draft_c85b2ebe6bee",
+        "modified": "2026-12-22T09:01:28.048135+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.048119+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048120+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.048121+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.048122+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048123+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048124+00:00",
+            "result": "资料不足",
+            "details": [
+              "数值无效",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048125+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048126+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048127+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048127+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048128+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048129+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "数值无效"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048130+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048131+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.048132+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_c85b2ebe6bee",
+        "statement_1c488982ea22"
+      ]
+    },
+    {
+      "kind": "draft",
+      "id": "draft_4c36170c7c46",
+      "name": "提示核对成人 HCM 影像标准、测量部位和病因排除记录，交由专科确认。",
+      "origin": "预研",
+      "version": "325f0f1d89b21bc55d338806e28e16b4cf9c8fd17fd1f31afb3231f28e801854",
+      "data": {
+        "category": "diagnosis",
+        "statement": "statement_084066cd1171",
+        "mode": "all",
+        "conditions": [
+          {
+            "field": "左室舒张末最大室壁厚度",
+            "op": ">=",
+            "value": "15",
+            "unit": "mm"
+          },
+          {
+            "field": "二维超声或 CMR 测量",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          },
+          {
+            "field": "已排除其他已知肥厚病因",
+            "op": "=",
+            "value": "是",
+            "unit": ""
+          }
+        ],
+        "action": "提示核对成人 HCM 影像标准、测量部位和病因排除记录，交由专科确认。",
+        "population": "疑诊 HCM 的成人",
+        "scenario": "成人影像诊断复核",
+        "evidenceVersion": "2026-12-22T09:01:28.010857+00:00",
+        "topic": "diagnosis",
+        "id": "draft_4c36170c7c46",
+        "modified": "2026-12-22T09:01:28.047713+00:00",
+        "trials": [
+          {
+            "time": "2026-12-22T09:01:28.047697+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047699+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.047700+00:00",
+            "result": "不适用",
+            "details": []
+          },
+          {
+            "time": "2026-12-22T09:01:28.047701+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047702+00:00",
+            "result": "资料不足",
+            "details": [
+              "缺失或单位不符",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047703+00:00",
+            "result": "资料不足",
+            "details": [
+              "数值无效",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047704+00:00",
+            "result": "未命中",
+            "details": [
+              "不满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047705+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047706+00:00",
+            "result": "命中",
+            "details": [
+              "满足",
+              "满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047707+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "缺失或单位不符",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047707+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "不满足",
+              "满足"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047708+00:00",
+            "result": "资料不足",
+            "details": [
+              "满足",
+              "满足",
+              "缺失或单位不符"
+            ]
+          },
+          {
+            "time": "2026-12-22T09:01:28.047709+00:00",
+            "result": "未命中",
+            "details": [
+              "满足",
+              "满足",
+              "不满足"
+            ]
+          }
+        ]
+      },
+      "path": [
+        "draft_4c36170c7c46",
+        "statement_084066cd1171"
+      ]
+    }
+  ],
+  "version": "8d9cb2c847655415d91f347cce50e648ca9e1bd7db0de237c4f64ebed85e77f6",
+  "counts": {
+    "statement": 43,
+    "draft": 20
+  },
+  "direct": {},
+  "excluded": [],
+  "blockers": [],
+  "warnings": [
+    "仅含当前版本采纳的陈述与已有试算记录的草案。试算次数不代表临床有效性。"
+  ],
+  "status": "已启用",
+  "events": [
+    {
+      "time": "2026-12-22T09:01:28.059595+00:00",
+      "action": "load",
+      "scenario": "normal",
+      "status": "已装载",
+      "detail": "本次处理 63 项"
+    },
+    {
+      "time": "2026-12-22T09:01:28.061987+00:00",
+      "action": "verify",
+      "scenario": "normal",
+      "status": "已验证",
+      "detail": "仅核对模拟版本、编码及逐项回执，不代表临床试算通过"
+    },
+    {
+      "time": "2026-12-22T09:01:28.069610+00:00",
+      "action": "activate",
+      "scenario": "normal",
+      "status": "已启用",
+      "detail": ""
+    }
+  ],
+  "receipts": {
+    "statement_117809d793f5": "已装载",
+    "statement_8ee528b6c09a": "已装载",
+    "statement_cf88416f996c": "已装载",
+    "statement_03ff9ad0c3ee": "已装载",
+    "statement_c95be5d9c5bb": "已装载",
+    "statement_1bf354c0eef2": "已装载",
+    "statement_91f1fc8063e6": "已装载",
+    "statement_2efb93a434ee": "已装载",
+    "statement_5a82d85d728c": "已装载",
+    "statement_777364417efd": "已装载",
+    "statement_48fd7d9633f6": "已装载",
+    "statement_290399048940": "已装载",
+    "statement_211d70d98259": "已装载",
+    "statement_afab82aa261f": "已装载",
+    "statement_bf6b56d3e624": "已装载",
+    "statement_c3aaae29bdec": "已装载",
+    "statement_eb6d25ae8e67": "已装载",
+    "statement_739cd6b9c9c8": "已装载",
+    "statement_93b343cbe8bf": "已装载",
+    "statement_9c10dcd1d09e": "已装载",
+    "statement_abfa30c0ae75": "已装载",
+    "statement_5e8afe42051b": "已装载",
+    "statement_7f4fdf257c79": "已装载",
+    "statement_3adf4818721c": "已装载",
+    "statement_c8d68d8ee939": "已装载",
+    "statement_11b3ec61855c": "已装载",
+    "statement_4639b0140b85": "已装载",
+    "statement_b9762465a87c": "已装载",
+    "statement_fbec202e845b": "已装载",
+    "statement_727fd926d46b": "已装载",
+    "statement_8f9ee1cdd2a7": "已装载",
+    "statement_f94e8c70f8fb": "已装载",
+    "statement_78f5e8d35435": "已装载",
+    "statement_4d9f321aaf56": "已装载",
+    "statement_63d0e45431b8": "已装载",
+    "statement_76bf6d82be46": "已装载",
+    "statement_303c48b22d63": "已装载",
+    "statement_76a39e84365f": "已装载",
+    "statement_0804fa6f9e33": "已装载",
+    "statement_0f2b1c0dbd79": "已装载",
+    "statement_d36f5b5821cf": "已装载",
+    "statement_1c488982ea22": "已装载",
+    "statement_084066cd1171": "已装载",
+    "draft_5455f7ea703b": "已装载",
+    "draft_4848fdcc1453": "已装载",
+    "draft_31d7adb7547a": "已装载",
+    "draft_d0c6c4d37047": "已装载",
+    "draft_407db987f7d3": "已装载",
+    "draft_e5d6f3177482": "已装载",
+    "draft_d5d7902f7188": "已装载",
+    "draft_bfc3a1dee64e": "已装载",
+    "draft_b9c6c843f4e3": "已装载",
+    "draft_84bfe5e866f9": "已装载",
+    "draft_41da793aa24a": "已装载",
+    "draft_878d7a57e93d": "已装载",
+    "draft_3da77dd2f721": "已装载",
+    "draft_a79041c38bbc": "已装载",
+    "draft_9f0a81161c22": "已装载",
+    "draft_f2314c4f8090": "已装载",
+    "draft_0d266a18316b": "已装载",
+    "draft_cb25355609fa": "已装载",
+    "draft_c85b2ebe6bee": "已装载",
+    "draft_4c36170c7c46": "已装载"
+  },
+  "created": "2026-12-22T09:01:28.057171+00:00",
+  "environment": "LOCAL_SIMULATION",
+  "id": "release_a712cc77cb71",
+  "modified": "2026-12-22T09:01:28.069632+00:00"
+}

@@ -336,8 +336,25 @@ class StoreMixin:
                     PRIMARY KEY (rel_id, doc_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_kg_rel_sources_doc ON kg_rel_sources(doc_id);
+                CREATE TRIGGER IF NOT EXISTS rel_review_downgrade
+                AFTER UPDATE OF status ON kg_relationships
+                WHEN NEW.status='pending' AND OLD.status='active'
+                BEGIN
+                    UPDATE kg_rel_sources SET status='pending',updated_at=NEW.updated_at
+                    WHERE rel_id=NEW.id AND doc_id=NEW.doc_id AND status='active';
+                END;
+                UPDATE kg_rel_sources SET status='pending' WHERE status='active' AND EXISTS (
+                    SELECT 1 FROM kg_relationships r WHERE r.id=kg_rel_sources.rel_id
+                    AND r.doc_id=kg_rel_sources.doc_id AND r.status='pending'
+                    AND r.start_node_name IN ('肥厚型心肌病','肥厚性心肌病')
+                );
                 """
             )
+
+            # One-time quarantine of legacy script decisions with a synthetic reviewer.
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='hcm_review_quarantine'").fetchone():
+                conn.execute("CREATE TABLE hcm_review_quarantine AS SELECT * FROM kg_relationships WHERE status='active' AND evidence_json LIKE '%cardiology_specialist_4d_upgrade%'")
+                conn.execute("UPDATE kg_relationships SET status='pending' WHERE id IN (SELECT id FROM hcm_review_quarantine)")
 
             # AI 预审列：graph_persist 重抽时会重置这些列（陈旧建议作废），
             # 因此不能等 AiReviewService 首次构造才迁移——纯抽取部署也会

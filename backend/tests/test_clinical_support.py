@@ -178,3 +178,25 @@ def test_legacy_and_conflicting_claims_cannot_be_synced_by_changing_status():
         "DISEASE_HAS_CONTRAINDICATED_DRUG", "无禁忌证可使用甲药", "甲病", "甲药", {})
     assert "multiple_grade_scopes" in relation_support_flags(
         "DISEASE_HAS_INDICATED_DRUG", "成人推荐甲药（Ⅰ，B），儿童可选甲药（Ⅱa，C）", "甲病", "甲药", {})
+
+
+def test_new_hcm_relation_scope_in_properties_and_snapshot(tmp_path):
+    settings = _make_settings(tmp_path)
+    db = Database(settings.sqlite_path)
+    svc = KnowledgeCenterService(db, settings)
+    quote = "成年甲病患者可选用示例甲药（Ⅰ，B）。"
+    graph = project([drug("示例甲药", quote, "成年", "成年")])
+    graph = json.loads(json.dumps(graph, ensure_ascii=False).replace("甲病", "肥厚型心肌病"))
+    now = utc_now()
+    with db.connect() as conn:
+        conn.execute("INSERT INTO documents(id,filename,title,file_path,status,created_at,updated_at) "
+                     "VALUES('t','t.pdf','合成指南','/tmp/t.pdf','parsed',?,?)", (now, now))
+        conn.execute("INSERT INTO chunks(id,doc_id,doc_title,content,page_no,section_title,chunk_index,"
+                     "metadata_json,created_at) VALUES('ch','t','合成指南',?,1,'治疗',0,'{}',?)",
+                     (quote.replace("甲病", "肥厚型心肌病"), now))
+    svc._persist_graph("t", graph, node_classes=CLASSES, relation_templates=RELATIONS)
+    with db.connect() as conn:
+        row = conn.execute("SELECT r.properties_json,s.properties_json FROM kg_relationships r "
+                           "JOIN kg_rel_sources s ON s.rel_id=r.id").fetchone()
+        for raw in row:
+            assert {"hemodynamic_subtype","heart_function_stage","care_setting","clinical_polarity"} <= json.loads(raw).keys()
